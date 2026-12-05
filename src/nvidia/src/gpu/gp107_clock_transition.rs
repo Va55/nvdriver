@@ -39,6 +39,17 @@ pub struct OperatingPoint {
     pub rail: LogicRail,
 }
 
+/// Which VBIOS VPState 2.0 base-clock row anchors the rated operating point.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum BoostAnchor {
+    /// Prefer the second row (`turbo_boost_clock`) when present, else fall back to `boost_clock`.
+    /// Used on GTX 1080 Ti (and GP107, which has no turbo row).
+    TurboOrBase,
+    /// Anchor on the first row (`boost_clock`) even when `turbo_boost_clock` is present.
+    /// Used on Tesla P40, where `turbo_boost_clock` (3060 MHz GPC2) sits on the P0 ceiling (3062 MHz).
+    BaseOnly,
+}
+
 #[derive(Clone, Copy)]
 pub enum VoltageAction {
     Validate,
@@ -176,18 +187,33 @@ pub(crate) fn slave_frequency(
     Ok(frequency * 1000)
 }
 
-/// Derive GP107's active FLL target using the board's boost request and
-/// the actual signed-firmware results. This does not program a clock.
+/// Derive GP107/GP102's active FLL target using the board's boost request and
+/// the actual signed-firmware results, preferring `turbo_boost_clock` when present.
+/// This does not program a clock.
 pub fn boost_operating_point(
     rom: &[u8],
     fll: &[u8],
     status: &[u8],
 ) -> Result<OperatingPoint, NvStatus> {
+    boost_operating_point_with_anchor(rom, fll, status, BoostAnchor::TurboOrBase)
+}
+
+/// Derive the active FLL target using an explicit per-board VPState anchor selection.
+/// This does not program a clock.
+pub fn boost_operating_point_with_anchor(
+    rom: &[u8],
+    fll: &[u8],
+    status: &[u8],
+    anchor: BoostAnchor,
+) -> Result<OperatingPoint, NvStatus> {
     let pstates = ClockPstates::from_rom(rom)?;
-    let boost = pstates
-        .turbo_boost_clock(0)
-        .or_else(|| pstates.boost_clock(0))
-        .ok_or(NvStatus::NOT_SUPPORTED)?;
+    let boost = match anchor {
+        BoostAnchor::TurboOrBase => pstates
+            .turbo_boost_clock(0)
+            .or_else(|| pstates.boost_clock(0)),
+        BoostAnchor::BaseOnly => pstates.boost_clock(0),
+    }
+    .ok_or(NvStatus::NOT_SUPPORTED)?;
     let active = pstates
         .state_by_id(boost.pstate_id)
         .ok_or(NvStatus::NOT_SUPPORTED)?;
@@ -553,5 +579,189 @@ mod tests {
             Ok(())
         );
         assert!(log.is_empty());
+    }
+
+    #[test]
+    fn p40_anchor_selects_first_base_clock_row_without_affecting_turbo_path() {
+        let mut rom = std::vec![0u8; 0x1000];
+        let bit = 0x100usize;
+        rom[bit..bit + 6].copy_from_slice(b"\xff\xb8BIT\x00");
+        rom[bit + 6..bit + 8].copy_from_slice(&0x0100u16.to_le_bytes());
+        rom[bit + 8] = 12;
+        rom[bit + 9] = 6;
+        rom[bit + 10] = 2;
+        let sum = rom[bit..bit + 11]
+            .iter()
+            .fold(0u8, |acc, &b| acc.wrapping_add(b));
+        rom[bit + 11] = 0u8.wrapping_sub(sum);
+
+        // Token 'P' v2 @ 0x200, Token 'C' v2 @ 0x260.
+        let t0 = bit + 12;
+        rom[t0] = b'P';
+        rom[t0 + 1] = 2;
+        rom[t0 + 2..t0 + 4].copy_from_slice(&0x40u16.to_le_bytes());
+        rom[t0 + 4..t0 + 6].copy_from_slice(&0x0200u16.to_le_bytes());
+        let t1 = t0 + 6;
+        rom[t1] = b'C';
+        rom[t1 + 1] = 2;
+        rom[t1 + 2..t1 + 4].copy_from_slice(&0x20u16.to_le_bytes());
+        rom[t1 + 4..t1 + 6].copy_from_slice(&0x0260u16.to_le_bytes());
+
+        // PState 5.0 @ 0x300 (P8 initial + P0 from Tesla P40 PROM 86.02.23.00.01).
+        rom[0x200..0x204].copy_from_slice(&0x0300u32.to_le_bytes());
+        rom[0x238..0x23c].copy_from_slice(&0x0480u32.to_le_bytes());
+        rom[0x300..0x30a].copy_from_slice(&[0x50, 10, 3, 2, 6, 9, 0, 7, 0, 5]);
+        rom[0x30a] = 7; // P8
+        rom[0x30a + (3 + 9 * 6)] = 15; // P0
+        let mut write_ps_dom = |slot: usize, dom: usize, nom: u16, mn: u16, mx: u16| {
+            let co = 0x30a + slot * (3 + 9 * 6) + 3 + dom * 6;
+            rom[co..co + 2].copy_from_slice(&nom.to_le_bytes());
+            let lim = u32::from(mn) | (u32::from(mx) << 14);
+            rom[co + 2..co + 6].copy_from_slice(&lim.to_le_bytes());
+        };
+        for d in 0..9 {
+            write_ps_dom(0, d, 1088, 1088, 1088);
+            write_ps_dom(1, d, 1088, 1088, 3062);
+        }
+        // P8 memory 405 MHz; P0 GPC2 1088/1139/3062, XBAR2 1417/1417/2986, MCLK 3615, SYS2 1316/1316/2759, video 1325, PCIe 3.
+        write_ps_dom(0, 2, 405, 405, 405);
+        write_ps_dom(1, 0, 1139, 1088, 3062);
+        write_ps_dom(1, 1, 1417, 1417, 2986);
+        write_ps_dom(1, 2, 3615, 3615, 3615);
+        write_ps_dom(1, 3, 1316, 1316, 2759);
+        write_ps_dom(1, 7, 1325, 405, 1325);
+        write_ps_dom(1, 8, 3, 3, 3);
+
+        // VPState 2.0 @ 0x480: row 0 = boost_clock (2604 GPC2), row 1 = turbo_boost_clock (3060 GPC2).
+        rom[0x480..0x490].copy_from_slice(&[
+            0x20, 0x10, 1, 2, 4, 10, 0, 1, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff,
+        ]);
+        rom[0x490] = 15;
+        rom[0x493..0x495].copy_from_slice(&(2604u16 / 4).to_le_bytes());
+        let row1 = 0x490 + 41;
+        rom[row1] = 15;
+        rom[row1 + 3..row1 + 5].copy_from_slice(&(3060u16 / 4).to_le_bytes());
+
+        // ClockDomains @ 0x600, ClockPrograms @ 0x680, FLL @ 0x800.
+        rom[0x268..0x26c].copy_from_slice(&0x0600u32.to_le_bytes());
+        rom[0x26c..0x270].copy_from_slice(&0x0680u32.to_le_bytes());
+        rom[0x270..0x274].copy_from_slice(&0x0800u32.to_le_bytes());
+        rom[0x600..0x607].copy_from_slice(&[0x10, 7, 9, 9, 2, 0xe8, 0x03]);
+        for (i, (usage, prog, master)) in [
+            (1u8, 0u8, 0u8), // 0 GPC2 -> prog 0 (FLL master)
+            (2, 3, 0),       // 1 XBAR2 -> prog 3 (FLL slave, master 0)
+            (1, 1, 0),       // 2 MCLK -> prog 1 (PLL master)
+            (2, 4, 0),       // 3 SYS2 -> prog 4 (FLL slave, master 0)
+            (2, 3, 7),
+            (0, 0, 0),
+            (0, 0, 0),
+            (1, 2, 0), // 7 video -> prog 2 (PLL master)
+            (2, 3, 2),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let o = 0x607 + i * 9;
+            rom[o] = usage;
+            rom[o + 1] = prog;
+            rom[o + 2] = prog;
+            rom[o + 3] = master;
+        }
+
+        // ClockPrograms @ 0x680: 5 rows including P40 FLL bytes 5..13 (`20 a1 07 00 2e 00 00 00`).
+        let p40_fll_tail = [0x20u8, 0xa1, 0x07, 0x00, 0x2e, 0x00, 0x00, 0x00];
+        rom[0x680..0x688].copy_from_slice(&[0x10, 8, 13, 5, 3, 4, 2, 1]);
+        // prog 0: GPC master-ratio FLL (3822 MHz, XBAR 97%, SYS 90%)
+        let p0 = 0x688usize;
+        rom[p0] = 0xa0;
+        rom[p0 + 1..p0 + 3].copy_from_slice(&3822u16.to_le_bytes());
+        rom[p0 + 5..p0 + 13].copy_from_slice(&p40_fll_tail);
+        rom[p0 + 13..p0 + 16].copy_from_slice(&[1, 97, 0]);
+        rom[p0 + 16..p0 + 19].copy_from_slice(&[3, 90, 0]);
+        rom[p0 + 19..p0 + 25].fill(0xff);
+        rom[p0 + 25..p0 + 27].copy_from_slice(&[0x07, 0x4a]);
+        // prog 1: MCLK PLL 3615 MHz
+        let p1 = p0 + 27;
+        rom[p1] = 0x81;
+        rom[p1 + 1..p1 + 3].copy_from_slice(&3615u16.to_le_bytes());
+        rom[p1 + 13..p1 + 25].fill(0xff);
+        rom[p1 + 25..p1 + 27].copy_from_slice(&[0x33, 0xff]);
+        // prog 2: video PLL 1325 MHz
+        let p2 = p0 + 2 * 27;
+        rom[p2] = 0x01;
+        rom[p2 + 1..p2 + 3].copy_from_slice(&1325u16.to_le_bytes());
+        rom[p2 + 13..p2 + 25].fill(0xff);
+        rom[p2 + 25..p2 + 27].copy_from_slice(&[0x2e, 0xff]);
+        // prog 3/4: XBAR/SYS slave FLL with P40 bytes 5..13
+        for (idx, max_mhz) in [(3usize, 3695u16), (4, 3417)] {
+            let ps = p0 + idx * 27;
+            rom[ps] = 0x22;
+            rom[ps + 1..ps + 3].copy_from_slice(&max_mhz.to_le_bytes());
+            rom[ps + 5..ps + 13].copy_from_slice(&p40_fll_tail);
+            rom[ps + 13..ps + 27].fill(0xff);
+        }
+
+        // FLL @ 0x800: GPC, SYS, XBAR controllers (ref=405, div=16).
+        rom[0x800..0x806].copy_from_slice(&[0x10, 6, 15, 3, 0, 0]);
+        for (slot, (dom, id)) in [(0u8, 3u8), (3, 0), (1, 2)].into_iter().enumerate() {
+            let o = 0x806 + slot * 15;
+            rom[o] = 1;
+            rom[o + 1] = dom;
+            rom[o + 2] = id;
+            rom[o + 3] = 0x29;
+            rom[o + 6] = 6;
+            rom[o + 7] = 16;
+            rom[o + 11..o + 13].copy_from_slice(&405u16.to_le_bytes());
+        }
+
+        let domains = ClockDomains::from_rom(&rom).unwrap();
+        let mut fll = std::vec![0u8; gp107_clock_fll::GROUP_BYTES];
+        gp107_clock_fll::serialize_group(&rom, &domains, &mut fll).unwrap();
+
+        // Evaluated VF status: 80 GPC FLL points (1088..3062 MHz) + 1 MCLK (3615) + 1 video (1325).
+        let mut status = std::vec![0u8; super::super::gp107_clock_points::STATUS_BYTES];
+        status[0] = 5;
+        status[1] = 0xff;
+        status[2] = 5;
+        let total = usize::from(LUT_POINTS) + 2;
+        status[4..6].copy_from_slice(&(total as u16).to_le_bytes());
+        for i in 0..usize::from(LUT_POINTS) {
+            status[8 + i / 8] |= 1 << (i % 8);
+            let off = 0x110 + i * 0xa0;
+            status[off] = 3;
+            let uv = 650_000u32 + (i as u32) * 6_250;
+            let mhz = (1088u32 + (i as u32) * 25).min(3062) as u16;
+            status[off + 12..off + 14].copy_from_slice(&mhz.to_le_bytes());
+            status[off + 16..off + 20].copy_from_slice(&uv.to_le_bytes());
+        }
+        // Index 80: MCLK 3615 MHz @ 775 mV; index 81: video 1325 MHz @ 750 mV.
+        for (idx, mhz, uv) in [
+            (usize::from(LUT_POINTS), 3615u16, 775_000u32),
+            (usize::from(LUT_POINTS) + 1, 1325, 750_000),
+        ] {
+            status[8 + idx / 8] |= 1 << (idx % 8);
+            let off = 0x110 + idx * 0xa0;
+            status[off] = 2;
+            status[off + 12..off + 14].copy_from_slice(&mhz.to_le_bytes());
+            status[off + 16..off + 20].copy_from_slice(&uv.to_le_bytes());
+        }
+
+        let base_pt =
+            boost_operating_point_with_anchor(&rom, &fll, &status, BoostAnchor::BaseOnly).unwrap();
+        // Lowest point >= 2604 MHz on the 1088 + 25*i curve is i=61 -> 2613 MHz.
+        assert_eq!(base_pt.clocks.gpc_khz, 2_613_000);
+        assert_eq!(base_pt.rail.minimum_uv, 775_000);
+        assert!(base_pt.clocks.xbar_khz <= 2_986_000);
+        assert!(base_pt.clocks.sys_khz <= 2_759_000);
+
+        // TurboOrBase (and default boost_operating_point) keeps selecting the second row (3060 MHz -> 3062 MHz).
+        let turbo_pt =
+            boost_operating_point_with_anchor(&rom, &fll, &status, BoostAnchor::TurboOrBase)
+                .unwrap();
+        assert_eq!(turbo_pt.clocks.gpc_khz, 3_062_000);
+        assert_eq!(
+            boost_operating_point(&rom, &fll, &status).unwrap(),
+            turbo_pt
+        );
     }
 }
