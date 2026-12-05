@@ -85,14 +85,29 @@ impl<'a> ClockPrograms<'a> {
             .as_chunks::<ROM_PROGRAM_BYTES>()
             .0;
         for record in records {
-            if record[0] & 0x0f > SLAVE
-                || clock_source(record[0]) > FLL
-                || record[5..ROM_SLAVES_OFFSET].iter().any(|&byte| byte != 0)
-            {
+            let source = clock_source(record[0]);
+            // `vbios_clock_programming_table_1x_entry` (0x0d B) types bytes 5..13 as
+            // `u32 rsvd; u32 rsvd1;` and ignores them for FLL entries
+            // (`CTCaer/switch-l4t-kernel-nvgpu@1ae0167` `include/nvgpu/bios.h:258-267`,
+            // `clk/clk_prog.c:271-273`; no public source maps their VBIOS bitfields,
+            // though `ctrl/ctrlclk.h:86-94` defines `ctrl_clk_clk_prog_1x_master_source_fll`
+            // with `base_vfsmooth_volt_uv`, `max_vf_ramprate`, `max_freq_stepsize_mhz`).
+            // Keep the zero check for all non-FLL rows.
+            let unexpected_tail =
+                source != FLL && record[5..ROM_SLAVES_OFFSET].iter().any(|&byte| byte != 0);
+            if record[0] & 0x0f > SLAVE || source > FLL || unexpected_tail {
                 return Err(NvStatus::NOT_SUPPORTED);
             }
         }
         Ok(Self { records })
+    }
+
+    pub fn len(&self) -> usize {
+        self.records.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.records.is_empty()
     }
 
     pub fn validate_vfe(&self, vfe: &ClockVfe<'_>) -> Result<(), NvStatus> {
@@ -313,6 +328,128 @@ mod tests {
             assert_eq!(actual, expected);
             if actual.is_ok() {
                 assert_eq!(next, first_count + second_count);
+            }
+        }
+    }
+
+    fn make_clock_programs_rom(records: &[[u8; ROM_PROGRAM_BYTES]]) -> std::vec::Vec<u8> {
+        let mut rom = std::vec![0u8; 0x600];
+        let bit = 0x20usize;
+        let header = &mut rom[bit..bit + 12];
+        header.copy_from_slice(&[0xff, 0xb8, b'B', b'I', b'T', 0, 0, 1, 12, 6, 1, 0]);
+        header[11] = 0u8.wrapping_sub(header.iter().fold(0u8, |sum, &b| sum.wrapping_add(b)));
+        rom[bit + 12..bit + 18].copy_from_slice(&[b'C', 2, 16, 0, 0x50, 0]);
+        // BIT 'C' +0x08 -> ClockDomains @ 0x80, +0x0c -> ClockPrograms @ 0x100.
+        rom[0x58..0x5c].copy_from_slice(&0x80u32.to_le_bytes());
+        rom[0x5c..0x60].copy_from_slice(&0x100u32.to_le_bytes());
+        rom[0x80..0x87].copy_from_slice(&[0x10, 7, 9, 9, 2, 0, 0]);
+        for (record, (usage, first, last, master)) in
+            rom[0x87..0xd8].as_chunks_mut::<9>().0.iter_mut().zip([
+                (1u8, 0u8, 0u8, 0u8), // 0 GPC2 -> prog 0 (FLL master)
+                (2, 1, 1, 0),         // 1 XBAR2 -> prog 1 (FLL slave, master 0)
+                (1, 3, 3, 0),         // 2 MCLK -> prog 3 (PLL master)
+                (2, 2, 2, 0),         // 3 SYS2 -> prog 2 (FLL slave, master 0)
+                (2, 4, 4, 7),         // 4 -> prog 4 (ONE_SOURCE slave)
+                (0, 0, 0, 0),
+                (0, 0, 0, 0),
+                (1, 5, 5, 0), // 7 -> prog 5 (ONE_SOURCE master)
+                (2, 4, 4, 2),
+            ])
+        {
+            record[0] = usage;
+            record[1] = first;
+            record[2] = last;
+            record[3] = master;
+        }
+
+        rom[0x100..0x108].copy_from_slice(&[
+            0x10,
+            ROM_HEADER_BYTES as u8,
+            ROM_SLAVES_OFFSET as u8,
+            records.len() as u8,
+            3,
+            SLAVE_COUNT,
+            2,
+            VF_ENTRY_COUNT,
+        ]);
+        for (idx, rec) in records.iter().enumerate() {
+            let off = 0x108 + idx * ROM_PROGRAM_BYTES;
+            rom[off..off + ROM_PROGRAM_BYTES].copy_from_slice(rec);
+        }
+        rom
+    }
+
+    #[test]
+    fn fll_rows_accept_p40_source_specific_bytes_while_non_fll_rows_still_reject() {
+        let p40_fll_tail = [0x20u8, 0xa1, 0x07, 0x00, 0x2e, 0x00, 0x00, 0x00];
+        let mut base = [[0u8; ROM_PROGRAM_BYTES]; 6];
+
+        // 0: P40 GPC master-ratio FLL (flags 0xa0, max 3822 MHz, 500000 / 46, XBAR 97%, SYS 90%).
+        base[0][0] = 0xa0;
+        base[0][1..3].copy_from_slice(&3822u16.to_le_bytes());
+        base[0][5..13].copy_from_slice(&p40_fll_tail);
+        base[0][13..16].copy_from_slice(&[1, 97, 0]);
+        base[0][16..19].copy_from_slice(&[3, 90, 0]);
+        base[0][19..25].fill(0xff);
+        base[0][25..27].copy_from_slice(&[0x07, 0x4a]);
+
+        // 1: P40 XBAR slave FLL (flags 0x22, max 3695 MHz, 500000 / 46).
+        base[1][0] = 0x22;
+        base[1][1..3].copy_from_slice(&3695u16.to_le_bytes());
+        base[1][5..13].copy_from_slice(&p40_fll_tail);
+        base[1][13..27].fill(0xff);
+
+        // 2: P40 SYS slave FLL (flags 0x22, max 3417 MHz, 500000 / 46).
+        base[2][0] = 0x22;
+        base[2][1..3].copy_from_slice(&3417u16.to_le_bytes());
+        base[2][5..13].copy_from_slice(&p40_fll_tail);
+        base[2][13..27].fill(0xff);
+
+        // 3: MCLK master-table PLL (flags 0x81, max 3615 MHz, zero tail).
+        base[3][0] = 0x81;
+        base[3][1..3].copy_from_slice(&3615u16.to_le_bytes());
+        base[3][13..25].fill(0xff);
+        base[3][25..27].copy_from_slice(&[0x33, 0xff]);
+
+        // 4: Slave ONE_SOURCE (flags 0x12, zero tail).
+        base[4][0] = 0x12;
+        base[4][1..3].copy_from_slice(&810u16.to_le_bytes());
+        base[4][13..27].fill(0xff);
+
+        // 5: Master-table ONE_SOURCE (flags 0x11, max 405 MHz, zero tail).
+        base[5][0] = 0x11;
+        base[5][1..3].copy_from_slice(&405u16.to_le_bytes());
+        base[5][13..25].fill(0xff);
+        base[5][25..27].copy_from_slice(&[0x16, 0xff]);
+
+        let rom = make_clock_programs_rom(&base);
+        let domains = ClockDomains::from_rom(&rom).unwrap();
+        let programs = ClockPrograms::from_rom(&rom).unwrap();
+        assert_eq!(programs.len(), 6);
+        assert_eq!(programs.slave_ratio(0, 1), Some(97));
+        assert_eq!(programs.slave_ratio(0, 3), Some(90));
+
+        let mut total_points = 0u16;
+        programs
+            .visit_vf_programs(&domains, 80, |prog| {
+                total_points += prog.last - prog.first + 1;
+                Ok(())
+            })
+            .unwrap();
+        assert_eq!(total_points, 82); // 80 FLL + 1 MCLK PLL + 1 ONE_SOURCE
+
+        // Any nonzero byte in 5..13 on PLL, ONE_SOURCE, or empty rows must still be rejected.
+        for (row_idx, flags) in [(3usize, 0x81u8), (4, 0x12), (5, 0x11), (5, 0x00)] {
+            for tail_offset in 5..ROM_SLAVES_OFFSET {
+                let mut bad = base;
+                bad[row_idx][0] = flags;
+                bad[row_idx][tail_offset] = 1;
+                let bad_rom = make_clock_programs_rom(&bad);
+                assert_eq!(
+                    ClockPrograms::from_rom(&bad_rom).err(),
+                    Some(NvStatus::NOT_SUPPORTED),
+                    "expected non-FLL row flags={flags:#x} offset={tail_offset} to fail"
+                );
             }
         }
     }
