@@ -45,7 +45,10 @@ pub fn serialize_group(
             || record[3] != 1
             || record[5] != 1
             || record.iter().enumerate().any(|(offset, value)| {
-                *value != 0 && !matches!(offset, 0 | 1 | 2 | 3 | 5 | 0x1a | 0x1b | 0x22 | 0x26)
+                *value != 0
+                    && !matches!(offset, 0 | 1 | 2 | 3 | 5 | 0x1a | 0x1b | 0x22 | 0x26)
+                    // 34-byte vbios_fct_1x_entry param2..param6 (bytes 6..26).
+                    && !(stride == 34 && (6..26).contains(&offset))
             })
         {
             return Err(NvStatus::NOT_SUPPORTED);
@@ -73,8 +76,20 @@ pub fn serialize_group(
         row[0xc] = record[0x1a];
         row[0xd] = record[0x1b];
         row[0x39] = record[5];
-        row[0x3a] = record.get(0x22).copied().unwrap_or(0);
-        row[0x3e] = record.get(0x26).copied().unwrap_or(0);
+        if stride == 34 {
+            // Stock row layout for 34-byte records (P40 capture): proportional
+            // gain +0x24, integral gain/decay +0x28/+0x2c (bios.h order,
+            // unconfirmed: zero on P40), voltage delta min/max +0x30/+0x34,
+            // and 0xff at +0x3a/+0x3e.
+            for (dst, src) in [(0x24, 6), (0x28, 10), (0x2c, 14), (0x30, 18), (0x34, 22)] {
+                row[dst..dst + 4].copy_from_slice(&record[src..src + 4]);
+            }
+            row[0x3a] = u8::MAX;
+            row[0x3e] = u8::MAX;
+        } else {
+            row[0x3a] = record[0x22];
+            row[0x3e] = record[0x26];
+        }
         mask |= 1 << index;
     }
     if mask == 0 {
@@ -167,8 +182,8 @@ mod tests {
         assert_eq!(out34[HEADER_BYTES], 1);
         assert_eq!(out34[HEADER_BYTES + 5], 3);
         assert_eq!(out34[HEADER_BYTES + 0xc], 0x4c);
-        assert_eq!(out34[HEADER_BYTES + 0x3a], 0);
-        assert_eq!(out34[HEADER_BYTES + 0x3e], 0);
+        assert_eq!(out34[HEADER_BYTES + 0x3a], 0xff);
+        assert_eq!(out34[HEADER_BYTES + 0x3e], 0xff);
 
         let rom42 = make_rom(42, 0x12, 0x34);
         let domains42 = ClockDomains::from_rom(&rom42).unwrap();
@@ -184,5 +199,103 @@ mod tests {
             serialize_group(&rom36, &domains36, &mut out36),
             Err(NvStatus::NOT_SUPPORTED)
         );
+    }
+
+    #[test]
+    fn freq_controller_34_byte_record_forwards_pi_gains_and_voltage_deltas() {
+        let build = |tweak: &dyn Fn(&mut [u8])| {
+            let mut rom = std::vec![0u8; 0x600];
+            let bit = 0x100usize;
+            rom[bit..bit + 6].copy_from_slice(b"\xff\xb8BIT\x00");
+            rom[bit + 6..bit + 8].copy_from_slice(&0x0100u16.to_le_bytes());
+            rom[bit + 8] = 12;
+            rom[bit + 9] = 6;
+            rom[bit + 10] = 1;
+            let sum = rom[bit..bit + 11]
+                .iter()
+                .fold(0u8, |a, &b| a.wrapping_add(b));
+            rom[bit + 11] = 0u8.wrapping_sub(sum);
+            let tok = bit + 12;
+            rom[tok] = b'C';
+            rom[tok + 1] = 2;
+            rom[tok + 2..tok + 4].copy_from_slice(&0x20u16.to_le_bytes());
+            rom[tok + 4..tok + 6].copy_from_slice(&0x0200u16.to_le_bytes());
+            rom[0x208..0x20c].copy_from_slice(&0x0300u32.to_le_bytes());
+            rom[0x218..0x21c].copy_from_slice(&0x0400u32.to_le_bytes());
+            rom[0x300..0x307].copy_from_slice(&[0x10, 7, 9, 9, 2, 0xc8, 0x00]);
+            let usages = [1u8, 2, 1, 2, 2, 0, 0, 1, 2];
+            for (idx, usage) in usages.into_iter().enumerate() {
+                let off = 0x307 + idx * 9;
+                rom[off] = usage;
+                if usage != 0 {
+                    rom[off + 2] = 1;
+                }
+            }
+            rom[0x400..0x406].copy_from_slice(&[0x10, 6, 34, 1, 0x0a, 0x00]);
+            let rec = &mut rom[0x406..0x406 + 34];
+            rec[..6].copy_from_slice(&[1, 0, 3, 1, 0, 1]);
+            rec[0x1a] = 0x4c;
+            rec[6..10].copy_from_slice(&0x000f7000u32.to_le_bytes());
+            rec[18..22].copy_from_slice(&0xfffe7960u32.to_le_bytes());
+            rec[22..26].copy_from_slice(&0x000186a0u32.to_le_bytes());
+            tweak(rec);
+            rom
+        };
+        let run = |rom: &[u8]| {
+            let domains = ClockDomains::from_rom(rom).unwrap();
+            let mut out = [0u8; GROUP_BYTES];
+            let status = serialize_group(rom, &domains, &mut out);
+            (status, out)
+        };
+        let (status, out) = run(&build(&|_| {}));
+        assert_eq!(status, Ok(()));
+        let row = &out[HEADER_BYTES..HEADER_BYTES + RECORD_BYTES];
+        assert_eq!(row[0x24..0x28], 0x000f7000u32.to_le_bytes());
+        assert_eq!(row[0x28..0x2c], [0; 4]);
+        assert_eq!(row[0x2c..0x30], [0; 4]);
+        assert_eq!(row[0x30..0x34], 0xfffe7960u32.to_le_bytes());
+        assert_eq!(row[0x34..0x38], 0x000186a0u32.to_le_bytes());
+        assert_eq!(row[0x3a], 0xff);
+        assert_eq!(row[0x3e], 0xff);
+        // Integral gain/decay forward to +0x28/+0x2c.
+        let (status, out) = run(&build(&|r| {
+            r[10..14].copy_from_slice(&1u32.to_le_bytes());
+            r[14..18].copy_from_slice(&2u32.to_le_bytes());
+        }));
+        assert_eq!(status, Ok(()));
+        let row = &out[HEADER_BYTES..HEADER_BYTES + RECORD_BYTES];
+        assert_eq!(row[0x28..0x2c], 1u32.to_le_bytes());
+        assert_eq!(row[0x2c..0x30], 2u32.to_le_bytes());
+        // Unknown non-zero bytes are still refused.
+        let (status, _) = run(&build(&|r| r[4] = 1));
+        assert_eq!(status, Err(NvStatus::NOT_SUPPORTED));
+        let (status, _) = run(&build(&|r| r[0x1c] = 1));
+        assert_eq!(status, Err(NvStatus::NOT_SUPPORTED));
+        let (status, _) = run(&build(&|r| r[0x20] = 1));
+        assert_eq!(status, Err(NvStatus::NOT_SUPPORTED));
+    }
+
+    #[test]
+    #[ignore = "requires the P40 board ROM (P40_BOARD_ROM); captures default to captures/p40-stock-groups"]
+    fn p40_frequency_controllers_match_stock() {
+        let Some(rom_path) = std::env::var_os("P40_BOARD_ROM") else {
+            std::eprintln!("skipping: P40_BOARD_ROM not set");
+            return;
+        };
+        let captures = std::env::var_os("P40_STOCK_BOARD_GROUPS")
+            .map(std::path::PathBuf::from)
+            .unwrap_or_else(|| {
+                std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+                    .join("../../captures/p40-stock-groups")
+            });
+        let rom = std::fs::read(rom_path).unwrap();
+        let stock = std::fs::read(captures.join("group_0d_06_07cfa0.bin")).unwrap();
+        let domains = ClockDomains::from_rom(&rom).unwrap();
+        let mut actual = [0u8; GROUP_BYTES];
+        assert_eq!(serialize_group(&rom, &domains, &mut actual), Ok(()));
+        assert_eq!(actual.len(), stock.len());
+        for (offset, (actual, stock)) in actual.into_iter().zip(stock).enumerate() {
+            assert_eq!(actual, stock, "Controller at {offset:#x}");
+        }
     }
 }
