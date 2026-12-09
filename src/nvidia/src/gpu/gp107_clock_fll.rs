@@ -164,7 +164,7 @@ pub fn serialize_group(
     }
     let mut mask = 0u32;
     let mut masters = 0u32;
-    let mut dvco_1x = 0u32;
+    let mut skip_pldiv = 0u32;
     let mut controller_ids = 0u32;
     let mut domain_master = [u8::MAX; 32];
     let mut broadcast = [0u32; 32];
@@ -224,10 +224,22 @@ pub fn serialize_group(
         row[0x22] = record[10];
         row[0x23] = skip_pldiv_below_dvco_min;
         row[0x24] = 1;
-        dvco_1x |= u32::from(row[0x23]) << index;
+        skip_pldiv |= u32::from(row[0x23]) << index;
     }
     if mask == 0 {
         return Err(NvStatus::NOT_SUPPORTED);
+    }
+    // Header dvco_1x mask: skip-PLDIV controllers that drive their DVCO alone.
+    // A controller whose LUT is broadcast to slave controllers (the P40's six
+    // GPC FLLs) is excluded, as is every slave. Stock P40 writes 0xc0 (SYS and
+    // XBAR only) while GP107 and the 1080 Ti, with one controller per domain,
+    // write the plain skip mask. No public source defines this header word, so
+    // the rule is inferred from those captures only.
+    let mut dvco_1x = 0u32;
+    for (index, attached) in broadcast.into_iter().enumerate() {
+        if attached != 0 && attached == 1 << index {
+            dvco_1x |= skip_pldiv & attached;
+        }
     }
     for (index, attached) in broadcast.into_iter().enumerate() {
         if attached != 0 {
@@ -502,7 +514,8 @@ mod tests {
         assert_eq!(serialize_group(&rom, &domains, &mut out), Ok(()));
 
         // Set header: E32 super (0x00..0x0c), masters (0x0c), lut params (0x10..0x19),
-        // pad (0x19), max_min_freq_mhz=1088 (0x1a..0x1c), mask (0x1c), dvco_1x (0x20).
+        // pad (0x19), max_min_freq_mhz=1088 (0x1a..0x1c), mask (0x1c), dvco_1x (0x20, 0xc0:
+        // the six broadcast GPC controllers have skip_pldiv set but are not 1x).
         assert_eq!(&out[0..4], &[1, 1, 4, 0]);
         assert_eq!(u16::from_le_bytes([out[4], out[5]]), 8);
         assert_eq!(u32::from_le_bytes([out[8], out[9], out[10], out[11]]), 0xff);
@@ -527,7 +540,7 @@ mod tests {
         );
         assert_eq!(
             u32::from_le_bytes([out[0x20], out[0x21], out[0x22], out[0x23]]),
-            0xff
+            0xc0 // stock P40: only the lone SYS (6) and XBAR (7) controllers
         );
         assert!(out[0x24..HEADER_BYTES].iter().all(|&b| b == 0));
 
