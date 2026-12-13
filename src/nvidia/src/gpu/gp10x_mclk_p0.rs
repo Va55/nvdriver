@@ -1123,13 +1123,18 @@ pub const GTX_1080_TI_PROFILE: MclkProfile = MclkProfile {
     shape: SeqRpcShape::LEGACY,
 };
 
+/// `active_subp0` measured on our board: `0x021c00` reads `0x0000_0000`, so all six FBPs have both
+/// subpartitions enabled.
+///
+/// Evidence class: silicon, 2026-12-13 (JOURNAL W07) — a probe-only module mapped BAR0 and read
+/// `0x0 = 0x132000a1`, `0x021c00 = 0x00000000`, `0x22438 = 0x00000006`, then refused the device.
+/// Matches the independent cross-check from the 384-bit bus (the 1080 Ti, 352-bit, is `0x3e`).
+pub const P40_ACTIVE_SUBP0: u8 = 0x3f;
+
 pub const TESLA_P40_PROFILE: MclkProfile = MclkProfile {
     board: MclkBoard::TeslaP40,
     pci_id: PCI_ID_TESLA_P40,
-    // Not observed: the scrubbed stock trace omits the reads of `0x021c00` (the fuse word that
-    // yields `active_subp0`). Reading it on the card is the first step of the first MCLK window;
-    // until then the P40 fails closed here.
-    active_subp0: None,
+    active_subp0: Some(P40_ACTIVE_SUBP0),
     shape: SeqRpcShape::P40_STOCK,
 };
 
@@ -2138,33 +2143,34 @@ mod tests {
     /// fuse word (`0x021c00`), which the scrubbed copy omits. Until it is read on the card the
     /// board fails closed, and the refactor must not change the GTX 1080 Ti verdict at all.
     #[test]
-    fn p40_trace_probe_is_classified_but_fails_closed_on_the_unread_fuse() {
+    fn p40_probe_is_admitted_with_the_measured_layout() {
         assert_eq!((P40_STRAP_WORD_TRACED & 0x3c) >> 2, 0);
         let p40 = ScopeProbe {
             boot0: 0x1320_00a1,
             pci_id: PCI_ID_TESLA_P40,
             strap: P40_STRAP_WORD_TRACED,
             fbp_count: 6,
-            // Value unknown on the P40: the scrubbed trace has no `0x021c00` read.
-            fuse_subp0: 0,
+            // Measured on the card: `0x021c00 = 0x00000000` (JOURNAL W07).
+            fuse_subp0: 0x0000_0000,
         };
         assert_eq!(
             mclk_profile(PCI_ID_TESLA_P40).map(|p| p.board),
             Some(MclkBoard::TeslaP40)
         );
-        assert_eq!(mclk_admit(&p40), None, "unobserved layout must fail closed");
-        // Same probe with a layout supplied (what the first window will fill in) is admitted.
-        let known = MclkProfile {
-            active_subp0: Some(0x3f),
-            ..TESLA_P40_PROFILE
-        };
-        assert_eq!(mclk_admit_with(&p40, &known), Some(0x3f));
-        // A P40 with a layout other than the recorded one is still refused.
-        let other = MclkProfile {
-            active_subp0: Some(0x3e),
-            ..TESLA_P40_PROFILE
-        };
-        assert_eq!(mclk_admit_with(&p40, &other), None);
+        assert_eq!(
+            mclk_admit(&p40),
+            Some((&TESLA_P40_PROFILE, P40_ACTIVE_SUBP0))
+        );
+        assert_eq!(P40_ACTIVE_SUBP0, 0x3f);
+        // A P40 whose fuse word disagrees with the measured layout is refused, not re-admitted
+        // with a different mask: the scripts were not observed for it.
+        for fuse in [0x0000_0001, 0x0000_0020, 0xffff_ffff, 0xbadf_5040] {
+            let probe = ScopeProbe {
+                fuse_subp0: fuse,
+                ..p40
+            };
+            assert_eq!(mclk_admit(&probe), None, "{fuse:#x}");
+        }
     }
 
     #[test]
