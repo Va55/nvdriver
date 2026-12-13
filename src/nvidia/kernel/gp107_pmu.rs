@@ -2980,6 +2980,7 @@ impl ClockHardware {
         transport: &mut pmu_fbq::Transport,
         word_count: usize,
         sequence: u32,
+        shape: gp10x_mclk_p0::SeqRpcShape,
     ) -> Result<NvStatus, NvStatus> {
         use pmu_fbq::Io;
         if transport.has_failed() {
@@ -2991,7 +2992,20 @@ impl ClockHardware {
         }
         let bytes = &seq_buf.bytes()[..byte_len];
         io.surface_write(gp10x_mclk_p0::SEQ_SURFACE_OFFSET, bytes)?;
-        let mut rpc = gp10x_mclk_p0::build_seq_rpc(byte_len as u32);
+        let mut rpc = gp10x_mclk_p0::build_seq_rpc_with(byte_len as u32, shape);
+        // The request the firmware actually receives, so a refusal is attributable without
+        // guessing (JOURNAL W21a): request bytes 0..4, then the shape that produced them.
+        io.note(
+            0x4c47_0210,
+            u32::from(rpc[0])
+                | (u32::from(rpc[1]) << 8)
+                | (u32::from(rpc[2]) << 16)
+                | (u32::from(rpc[3]) << 24),
+        );
+        io.note(
+            0x4c47_0211,
+            u32::from(shape.request_byte0) | (u32::from(shape.out_bytes) << 8),
+        );
         io.note(0x4c47_0205, (sequence << 16) | byte_len as u32);
         let res = transport.execute_on(io, pmu_fbq::Queue::High, &mut rpc);
         io.note(0x4c47_0206, (sequence << 16) | res.unwrap_or_else(|status| status).0);
@@ -3005,6 +3019,16 @@ impl ClockHardware {
     }
 
     #[inline(never)]
+    /// Wire shape of the run-script request for the admitted board: the P40 needs stock's
+    /// (byte 0 = 0x01, OUT 0x30), the 1080 Ti path keeps the shape it has always sent.
+    fn rpc_shape(&self) -> gp10x_mclk_p0::SeqRpcShape {
+        if self.mclk_p40 {
+            gp10x_mclk_p0::SeqRpcShape::P40_STOCK
+        } else {
+            gp10x_mclk_p0::SeqRpcShape::LEGACY
+        }
+    }
+
     fn run_seq_words(
         &mut self,
         io: &mut PmuIo<'_, '_>,
@@ -3015,7 +3039,15 @@ impl ClockHardware {
         if self.mclk_restore_failed || transport.has_failed() {
             return Err(INVALID_STATE);
         }
-        Self::run_seq_words_in(self.seq_buf.as_ref().ok_or(INVALID_STATE)?, io, transport, word_count, sequence)
+        let shape = self.rpc_shape();
+        Self::run_seq_words_in(
+            self.seq_buf.as_ref().ok_or(INVALID_STATE)?,
+            io,
+            transport,
+            word_count,
+            sequence,
+            shape,
+        )
     }
 
     #[inline(never)]
@@ -3241,7 +3273,14 @@ impl ClockHardware {
             let n3 = Self::write_seq_words_in(seq_buf, |w| {
                 gp10x_mclk_p0::build_seq3_p0_to_p5(active_subp0, pad_b08, pad_b18, w)
             })?;
-            Self::run_seq_words_in(seq_buf, io, transport, n3, 3)?;
+            Self::run_seq_words_in(
+                seq_buf,
+                io,
+                transport,
+                n3,
+                3,
+                gp10x_mclk_p0::SeqRpcShape::LEGACY,
+            )?;
             Self::write_pairs(io, &gp10x_mclk_p0::FBPA_04XX_P5)?;
             Self::write_fbpa_050_all(io, true)?;
             Self::log_mclk_snapshot(io, 0x0303);
@@ -3255,7 +3294,14 @@ impl ClockHardware {
             let n4 = Self::write_seq_words_in(seq_buf, |w| {
                 gp10x_mclk_p0::build_seq4_p5_to_p8(active_subp0, w)
             })?;
-            Self::run_seq_words_in(seq_buf, io, transport, n4, 4)?;
+            Self::run_seq_words_in(
+                seq_buf,
+                io,
+                transport,
+                n4,
+                4,
+                gp10x_mclk_p0::SeqRpcShape::LEGACY,
+            )?;
             Self::write_pairs(io, &gp10x_mclk_p0::FBPA_04XX_SAFE)?;
             Self::write_fbpa_050_all(io, false)?;
             *mclk_p0_active = false;
