@@ -240,12 +240,78 @@ pub const fn pad_cal_rmw(current: u32, upper16: u16) -> u32 {
     (current & 0x0000_ffff) | ((upper16 as u32) << 16)
 }
 
+/// Wire shape of an `RM_PMU_UNIT_SEQ` run-script request, as observed on stock 580.178.04.
+///
+/// The two fields are independent of the opcode/unit header and of the script length:
+/// - `request_byte0` is request byte 0 (element byte `0x14`). Stock sends `0x01` on both the
+///   GTX 1080 Ti and the Tesla P40; this driver had always sent `0x00`.
+/// - `out_bytes` is the OUT `reg_alloc` size at request bytes `0x1c..0x20`. Stock allocates an
+///   output buffer so the PMU can write progress words into the script surface, which stock then
+///   reads back at `script_start + 0x728`.
+///
+/// Evidence class: original-driver mmiotrace observation, decoded in the #476 / #530 threads.
+/// P40: request byte 0 `0x01`, OUT `0x30` (12 words), readback of **two** words at `+0x728`.
+/// GTX 1080 Ti: request byte 0 `0x01`, OUT `0x38` (14 words), readback of **four** words at `+0x728`.
+/// Whether the OUT size follows the board or the script is **not established**; the value is
+/// therefore a parameter, never derived from the script length.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SeqRpcShape {
+    pub request_byte0: u8,
+    pub out_bytes: u16,
+}
+
+impl SeqRpcShape {
+    /// What this driver has always sent: request byte 0 zero, no OUT allocation.
+    /// This is the shape the GTX 1080 Ti path ships today and it switches clocks, so it stays the
+    /// default until a board-specific shape is selected deliberately.
+    pub const LEGACY: Self = Self {
+        request_byte0: 0x00,
+        out_bytes: 0,
+    };
+    /// Stock 580.178.04 on the Tesla P40 (`10de:1b38`, GDDR5).
+    pub const P40_STOCK: Self = Self {
+        request_byte0: 0x01,
+        out_bytes: 0x30,
+    };
+    /// Stock 580.178.04 on the GTX 1080 Ti (`10de:1b06`, GDDR5X).
+    pub const GTX_1080_TI_STOCK: Self = Self {
+        request_byte0: 0x01,
+        out_bytes: 0x38,
+    };
+}
+
+/// Offset of the first PMU progress word inside the script surface, relative to the script start.
+/// Stock reads the reply here after each run-script command (two words on the P40, four on the
+/// GTX 1080 Ti).
+pub const SEQ_REPLY_OFFSET: u32 = 0x728;
+
+/// Absolute BAR0 offset of the first progress word for a script staged at `script_offset`.
+pub const fn seq_reply_offset(script_offset: u32) -> u32 {
+    script_offset + SEQ_REPLY_OFFSET
+}
+
+/// Builds a run-script request in the shape this driver has always sent.
 pub fn build_seq_rpc(script_bytes: u32) -> [u8; 0x20] {
+    build_seq_rpc_with(script_bytes, SeqRpcShape::LEGACY)
+}
+
+/// Builds a run-script request for an explicit wire shape (see [`SeqRpcShape`]).
+pub fn build_seq_rpc_with(script_bytes: u32, shape: SeqRpcShape) -> [u8; 0x20] {
     let mut rpc = [0u8; 0x20];
-    rpc[0] = 0x00;
-    rpc[1] = PMU_UNIT_SEQ;
-    rpc[2] = 0x00;
-    rpc[0x18..0x1c].copy_from_slice(&script_bytes.to_le_bytes());
+    let len = script_bytes.to_le_bytes();
+    let out = shape.out_bytes.to_le_bytes();
+    rpc[0x00] = shape.request_byte0;
+    rpc[0x01] = PMU_UNIT_SEQ;
+    rpc[0x02] = 0x00;
+    // Request bytes 0x10..0x18 are zero: stock sends no address with the run-script command.
+    rpc[0x18] = len[0];
+    rpc[0x19] = len[1];
+    rpc[0x1a] = len[2];
+    rpc[0x1b] = len[3];
+    rpc[0x1c] = out[0];
+    rpc[0x1d] = out[1];
+    rpc[0x1e] = 0x00;
+    rpc[0x1f] = 0x00;
     rpc
 }
 
@@ -1703,6 +1769,52 @@ mod tests {
             u32::from_le_bytes(rpc[0x18..0x1c].try_into().unwrap()),
             1380
         );
+    }
+
+    /// Stock 580.178.04 on the Tesla P40: request byte 0 `0x01`, OUT `0x30`, two-word readback at
+    /// `script + 0x728`. Decoded in the #530 thread (P40 init/up/down commands).
+    #[test]
+    fn seq_rpc_p40_shape_matches_stock_trace() {
+        let rpc = build_seq_rpc_with(0x280, SeqRpcShape::P40_STOCK);
+        assert_eq!(rpc[0x00], 0x01);
+        assert_eq!(rpc[0x01], PMU_UNIT_SEQ);
+        assert_eq!(rpc[0x02], 0x00);
+        // No address accompanies the command.
+        assert_eq!(&rpc[0x10..0x18], &[0u8; 8]);
+        // Script length, unchanged from the legacy builder.
+        assert_eq!(
+            u32::from_le_bytes(rpc[0x18..0x1c].try_into().unwrap()),
+            0x280
+        );
+        // OUT allocation: 0x30 bytes, 12 words, low half only.
+        assert_eq!(&rpc[0x1c..0x20], &[0x30, 0x00, 0x00, 0x00]);
+    }
+
+    /// Stock on the GTX 1080 Ti differs only in the OUT size (`0x38`, 14 words).
+    #[test]
+    fn seq_rpc_gtx_1080_ti_shape_differs_only_in_out_size() {
+        let ti = build_seq_rpc_with(0x344, SeqRpcShape::GTX_1080_TI_STOCK);
+        let p40 = build_seq_rpc_with(0x344, SeqRpcShape::P40_STOCK);
+        assert_eq!(ti[0x00], 0x01);
+        assert_eq!(&ti[0x1c..0x20], &[0x38, 0x00, 0x00, 0x00]);
+        assert_eq!(ti[..0x1c], p40[..0x1c]);
+    }
+
+    /// The legacy default must not change under the existing call site: the GTX 1080 Ti path ships
+    /// this shape today and it switches clocks.
+    #[test]
+    fn seq_rpc_legacy_default_is_unchanged() {
+        assert_eq!(
+            build_seq_rpc(0x5a8)[..],
+            build_seq_rpc_with(0x5a8, SeqRpcShape::LEGACY)[..]
+        );
+        assert_eq!(build_seq_rpc(0x5a8)[0x1c..0x20], [0, 0, 0, 0]);
+    }
+
+    /// Where stock reads the PMU progress words after a run-script command.
+    #[test]
+    fn seq_reply_offset_is_script_plus_0x728() {
+        assert_eq!(seq_reply_offset(SEQ_SURFACE_OFFSET), 0x0020_7688);
     }
 
     /// Synthetic in-scope probe (GP102, `10de:1b06`, strap 0, FBP0 subpartition 0 fused off).
