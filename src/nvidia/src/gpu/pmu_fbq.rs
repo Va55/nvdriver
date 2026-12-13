@@ -292,6 +292,56 @@ pub fn command_header_with_scratch(
     Some((element, heap_bytes as u16))
 }
 
+/// Size of the self-contained run-script element (`_nv016035rm` memsets 0x724 and submits 0x720).
+pub const RUN_SCRIPT_ELEMENT: usize = 0x720;
+/// Where `_nv016035rm` copies the script into the element (`memcpy(element + 0x18, …)`).
+pub const RUN_SCRIPT_OFFSET: usize = 0x18;
+/// Length fields `_nv016035rm` writes at the element's tail: words, then bytes.
+pub const RUN_SCRIPT_WORDS: usize = 0x718;
+pub const RUN_SCRIPT_BYTES: usize = 0x71c;
+
+/// Builds the run-script element exactly as `_nv016035rm` does (REA, JOURNAL W26):
+///
+/// * `element[0]` = queue element index, `element[1] = 0x02`, `element[2] = 0x01`
+/// * the script words are copied **into the element** at [`RUN_SCRIPT_OFFSET`]
+/// * `u32` script length in words at [`RUN_SCRIPT_WORDS`], in bytes at [`RUN_SCRIPT_BYTES`]
+/// * the reply/OUT area is the element's own tail (submit length [`RUN_SCRIPT_ELEMENT`])
+///
+/// The P40 does not take the script through the surface offset and a pointer; that was our
+/// mistake for many windows. `None` when the script does not fit, matching the original's
+/// `(len + 3 & ~3) + len * 4 <= 0x700` bound.
+pub fn run_script_element(index: u8, script: &[u32], out: &mut [u8]) -> Option<usize> {
+    let words = script.len();
+    let bytes = words.checked_mul(4)?;
+    let end = RUN_SCRIPT_OFFSET.checked_add(bytes)?;
+    if out.len() < RUN_SCRIPT_ELEMENT || end > RUN_SCRIPT_WORDS {
+        return None;
+    }
+    // The original's bound: the length prefix and the script's OUT area must fit before 0x700.
+    if ((bytes + 3) & !3) + bytes > 0x700 {
+        return None;
+    }
+    out[..RUN_SCRIPT_ELEMENT].fill(0);
+    out[0] = index;
+    out[1] = 0x02;
+    out[2] = 0x01;
+    let mut i = 0;
+    while i < words {
+        let w = script[i].to_le_bytes();
+        let at = RUN_SCRIPT_OFFSET + i * 4;
+        out[at] = w[0];
+        out[at + 1] = w[1];
+        out[at + 2] = w[2];
+        out[at + 3] = w[3];
+        i += 1;
+    }
+    let w = (words as u32).to_le_bytes();
+    out[RUN_SCRIPT_WORDS..RUN_SCRIPT_WORDS + 4].copy_from_slice(&w);
+    let b = (bytes as u32).to_le_bytes();
+    out[RUN_SCRIPT_BYTES..RUN_SCRIPT_BYTES + 4].copy_from_slice(&b);
+    Some(RUN_SCRIPT_ELEMENT)
+}
+
 /// The command element the original builds for a request: the header, the
 /// request and zeros.
 pub fn command_element(
@@ -837,3 +887,53 @@ impl Transport {
 #[cfg(test)]
 #[path = "pmu_fbq_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+mod run_script_element_tests {
+    use super::*;
+
+    /// The layout is the one `_nv016035rm` builds (REA, JOURNAL W26): header bytes at 0..2, the
+    /// script inside the element at 0x18, word and byte lengths at 0x718/0x71c.
+    #[test]
+    fn run_script_element_matches_the_original_layout() {
+        let script = [0x0002_0034u32, 0x0000_000a, 0x0003_0020, 0x0000_0001];
+        let mut el = [0u8; RUN_SCRIPT_ELEMENT];
+        assert_eq!(run_script_element(0x0c, &script, &mut el), Some(RUN_SCRIPT_ELEMENT));
+        assert_eq!(el[0], 0x0c, "queue element index");
+        assert_eq!(el[1], 0x02);
+        assert_eq!(el[2], 0x01);
+        assert_eq!(&el[3..RUN_SCRIPT_OFFSET], &[0u8; RUN_SCRIPT_OFFSET - 3], "header is zero-filled");
+        assert_eq!(
+            u32::from_le_bytes([el[0x18], el[0x19], el[0x1a], el[0x1b]]),
+            0x0002_0034,
+            "first script word sits at +0x18"
+        );
+        assert_eq!(
+            u32::from_le_bytes([
+                el[RUN_SCRIPT_WORDS],
+                el[RUN_SCRIPT_WORDS + 1],
+                el[RUN_SCRIPT_WORDS + 2],
+                el[RUN_SCRIPT_WORDS + 3]
+            ]),
+            script.len() as u32,
+            "length in words at 0x718"
+        );
+        assert_eq!(
+            u32::from_le_bytes([
+                el[RUN_SCRIPT_BYTES],
+                el[RUN_SCRIPT_BYTES + 1],
+                el[RUN_SCRIPT_BYTES + 2],
+                el[RUN_SCRIPT_BYTES + 3]
+            ]),
+            (script.len() * 4) as u32,
+            "length in bytes at 0x71c"
+        );
+    }
+
+    #[test]
+    fn run_script_element_refuses_an_oversized_script() {
+        let script = [0u32; 0x200]; // 0x800 bytes: beyond the 0x700 tail bound
+        let mut el = [0u8; RUN_SCRIPT_ELEMENT];
+        assert_eq!(run_script_element(1, &script, &mut el), None);
+    }
+}
