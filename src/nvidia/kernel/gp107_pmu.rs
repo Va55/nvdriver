@@ -1868,13 +1868,37 @@ impl Session {
                 && !clock.hardware.raised
                 && !clock.hardware.clock_changed
                 && !clock.hardware.voltage_changed;
-            if clock.hardware.gp102 && all_idle {
-                let mclk_gen = unsafe { nv_rs_gp10x_mclk_p0_gen() };
-                if mclk_gen != clock.hardware.mclk_gen {
+            // W22 saw a mode write produce no notes at all, so the tick's own decision is now
+            // recorded: 4c470213 = (gen << 8) | reason bits, emitted whenever the generation moved
+            // (bit0 = not all_idle, bit1 = not gp102, bit2 = thermal latched, bit3 = restore_failed);
+            // 4c470214 = (gen << 8) | mode when the service pass is actually entered.
+            let mclk_gen = unsafe { nv_rs_gp10x_mclk_p0_gen() };
+            let gen_changed = mclk_gen != clock.hardware.mclk_gen;
+            if gen_changed {
+                const REASON_NOT_IDLE: u32 = 1 << 0;
+                const REASON_NOT_GP102: u32 = 1 << 1;
+                const REASON_LATCHED: u32 = 1 << 2;
+                const REASON_RESTORE_FAILED: u32 = 1 << 3;
+                let mut flags = 0u32;
+                if !all_idle {
+                    flags |= REASON_NOT_IDLE;
+                }
+                if !clock.hardware.gp102 {
+                    flags |= REASON_NOT_GP102;
+                }
+                if clock.hardware.thermal_guard.is_latched() {
+                    flags |= REASON_LATCHED;
+                }
+                if clock.hardware.mclk_restore_failed {
+                    flags |= REASON_RESTORE_FAILED;
+                }
+                io.note(0x4c47_0213, (mclk_gen << 8) | flags);
+                if clock.hardware.gp102 && all_idle {
                     clock.hardware.mclk_gen = mclk_gen;
                     let mode = crate::adapter_start::effective_gp10x_mclk_p0(
                         io.aperture.guard.pci_token(),
                     );
+                    io.note(0x4c47_0214, (mclk_gen << 8) | mode);
                     let _ = clock.hardware.service_mclk_p0(&mut io, &mut self.transport, mode);
                 }
             }
