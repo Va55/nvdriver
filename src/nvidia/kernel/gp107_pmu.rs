@@ -3973,6 +3973,10 @@ impl pmu_ls_start::Io for PmuIo<'_, '_> {
 impl pmu_fbq::Io for PmuIo<'_, '_> {
     type Timeout = u64;
 
+    fn note(&mut self, code: u32, value: u32) {
+        PmuIo::note(self, code, value)
+    }
+
     fn read32(&mut self, offset: u32) -> Result<u32, NvStatus> {
         self.register(offset)
     }

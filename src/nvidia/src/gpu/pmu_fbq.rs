@@ -127,6 +127,10 @@ pub trait Io {
     fn surface_read(&mut self, offset: u32, out: &mut [u8]) -> Result<(), NvStatus>;
     /// Copy into the mapped surface.
     fn surface_write(&mut self, offset: u32, bytes: &[u8]) -> Result<(), NvStatus>;
+    /// Optional diagnostic channel: the kernel provider records a bring-up note, tests and other
+    /// providers ignore it. Used to attribute a refusal to one of this module's own checks.
+    fn note(&mut self, _code: u32, _value: u32) {}
+
     /// Copy a command element into the mapped surface: `header`, then
     /// `request`, then zeros up to `COMMAND_ELEMENT` bytes. The original
     /// makes one 0x800-byte copy, and so does this default; a provider that
@@ -699,12 +703,15 @@ impl Transport {
         reply: &mut [u8],
     ) -> Result<NvStatus, NvStatus> {
         if self.failed {
+            io.note(0x4c47_0218, 1);
             return Err(INVALID_STATE);
         }
         if !self.ready {
+            io.note(0x4c47_0218, 2);
             return Ok(NOT_READY);
         }
         if reply.len() < 0x10 {
+            io.note(0x4c47_0218, 3);
             return Err(NvStatus::INVALID_ARGUMENT);
         }
         let bytes = script.len();
@@ -721,8 +728,10 @@ impl Transport {
         io.read32(head)?;
         io.read32(head)?;
         if index >= ELEMENTS {
+            io.note(0x4c47_0219, index);
             return Err(INVALID_STATE);
         }
+        io.note(0x4c47_0219, index);
         let slot = queue.offset() + index * COMMAND_ELEMENT;
         let mut header = [0u8; RUN_SCRIPT_OFFSET];
         header[0] = index as u8;
@@ -758,10 +767,14 @@ impl Transport {
         let waited = self.wait_reply(io, reply, &mut timeout);
         let retired = self.pending.take().is_some_and(|pending| pending.done);
         let status = waited.inspect_err(|_| self.failed |= !retired)?;
+        // 4c47021a: the wait's own outcome (0 = retired, else the status/timeout code).
+        io.note(0x4c47_021a, if retired { 0 } else { status.0 });
         if status != NvStatus::OK {
             self.failed = true;
             return Ok(status);
         }
+        // 4c47021b: the reply byte the status is decoded from, so "the PMU said" is checkable.
+        io.note(0x4c47_021b, u32::from(reply[5]));
         Ok(firmware_status(reply[5]))
     }
 
