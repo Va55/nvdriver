@@ -1934,12 +1934,24 @@ pub(crate) unsafe fn activate_runtime(
     }
 }
 
+/// Pre-GSP boards whose live hwmon/NAFLL telemetry is enabled: the GP102 devices whose SM clock has
+/// been read and decoded on hardware (GTX 1080 Ti, and the Tesla P40 since JOURNAL W18 — without the
+/// P40, `gpc_clock_mhz` stayed empty and a clock change could not be proven).
+fn live_telemetry_scope(facts: &GpuFacts) -> bool {
+    (facts.boot0 >> 20) & 0x1ff == 0x132
+        && matches!(facts.pci_device_id, 0x1b06_10de | 0x1b38_10de)
+}
+
 /// On-demand rate-limited hwmon refresh for pre-GSP GPUs (Maxwell/Pascal/Volta).
 #[cfg(not(nv_rs_edu_guest))]
 pub(crate) fn poll_legacy_hwmon_locked(gpu_id: u32) {
     unsafe {
-        if RMAPI_NODE_PTR.is_null() || !(*RMAPI_NODE_PTR).gpus.facts(gpu_id)
-            .is_some_and(|f| (f.boot0 >> 20) & 0x1ff == 0x132 && f.pci_device_id == 0x1b06_10de) {
+        if RMAPI_NODE_PTR.is_null()
+            || !(*RMAPI_NODE_PTR)
+                .gpus
+                .facts(gpu_id)
+                .is_some_and(live_telemetry_scope)
+        {
             return;
         }
         let pci = (&*ptr::addr_of!(LIVE_ENGINES))
@@ -2106,14 +2118,19 @@ pub(crate) unsafe fn update_live_telemetry(
             f.temp_celsius = 0;
         }
         let boot_id = nv_rs_core::gpu::chip_arch::BootId::decode(f.boot0, 0);
+        // Boards whose NAFLL SM clock has been read and decoded live. The Tesla P40 shares the
+        // GP102 boot0 (0x132000a1) and `decode_nafll_khz` scales it the GP10x way, so the only
+        // reason it was excluded before was the device-ID test — which left hwmon's
+        // `gpc_clock_mhz` empty, i.e. no way to prove a clock change (JOURNAL W18).
         let boost3_scope = (f.boot0 >> 20) & 0x1ff == 0x132 && f.pci_device_id == 0x1b06_10de;
+        let nafll_scope = live_telemetry_scope(f);
         let read_nafll_khz = |reg: u64| -> Option<u32> {
-            let boot0 = if (f.boot0 >> 20) & 0x1ff == 0x132 && f.pci_device_id == 0x1b06_10de { f.boot0 } else { 0 };
+            let boot0 = if nafll_scope { f.boot0 } else { 0 };
             nv_rs_core::gpu::gp107_clock_fll::decode_nafll_khz(boot0, rd(reg))
         };
         if let Some(khz) = read_nafll_khz(0x13_2a58) {
             f.live_gpc_khz = khz;
-        } else if boost3_scope {
+        } else if nafll_scope {
             // Clear stale clock when live NAFLL register is unreadable on Pascal/Volta.
             f.live_gpc_khz = 0;
         }
