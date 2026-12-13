@@ -267,6 +267,8 @@ struct ClockHardware {
     packet: ImageBuffer,
     seq_buf: Option<ImageBuffer>,
     mclk_gen: u32,
+    /// Set once the tick has recorded its first decision (4c470228), so silence stops being ambiguous.
+    mclk_tick_noted: bool,
     mclk_init_done: bool,
     mclk_p0_active: bool,
     mclk_restore_failed: bool,
@@ -1874,6 +1876,26 @@ impl Session {
             // 4c470214 = (gen << 8) | mode when the service pass is actually entered.
             let mclk_gen = unsafe { nv_rs_gp10x_mclk_p0_gen() };
             let gen_changed = mclk_gen != clock.hardware.mclk_gen;
+            if !clock.hardware.mclk_tick_noted {
+                // First decision, recorded even when nothing is done (4c470228): bit0 gen_changed,
+                // bit1 all_idle, bit2 gp102, and the generation in bits 8+. Without this, "the
+                // service never ran" and "it ran and correctly did nothing" look identical in dmesg -
+                // five windows were spent in exactly that ambiguity (W38-W42).
+                clock.hardware.mclk_tick_noted = true;
+                let mut flags = 0u32;
+                if !all_idle {
+                    flags |= 1;
+                }
+                if !clock.hardware.gp102 {
+                    flags |= 2;
+                }
+                io.note(0x4c47_0228, (mclk_gen << 8) | flags);
+                if !gen_changed {
+                    // The request predates this tick, so nothing will happen: still show the memory
+                    // state the card was handed over in (was stock's teardown at P0 or P8?).
+                    let _ = ClockHardware::read_mclk_snapshot(&mut io);
+                }
+            }
             if gen_changed {
                 const REASON_NOT_IDLE: u32 = 1 << 0;
                 const REASON_NOT_GP102: u32 = 1 << 1;
@@ -2043,6 +2065,7 @@ impl RuntimeClock {
             core::ptr::addr_of_mut!((*hardware).packet).write(packet);
             core::ptr::addr_of_mut!((*hardware).seq_buf).write(seq_buf);
             core::ptr::addr_of_mut!((*hardware).mclk_gen).write(if gp102 { nv_rs_gp10x_mclk_p0_gen() } else { 0 });
+            core::ptr::addr_of_mut!((*hardware).mclk_tick_noted).write(false);
             core::ptr::addr_of_mut!((*hardware).mclk_init_done).write(false);
             core::ptr::addr_of_mut!((*hardware).mclk_p0_active).write(false);
             core::ptr::addr_of_mut!((*hardware).mclk_restore_failed).write(false);
