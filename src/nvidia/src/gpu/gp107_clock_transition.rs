@@ -190,6 +190,19 @@ pub(crate) fn slave_frequency(
 /// Derive GP107/GP102's active FLL target using the board's boost request and
 /// the actual signed-firmware results, preferring `turbo_boost_clock` when present.
 /// This does not program a clock.
+/// Which VPState row the rated point comes from, per board.
+///
+/// On the GTX 1080 Ti the second row (turbo) is the right anchor. On the Tesla P40 the second row
+/// sits on the ceiling, so the rated point must come from row 0 (`boost_clock`), which matches
+/// stock's 1303 MHz default application clock and 1531 MHz maximum. Evidence: the P40 owner's
+/// BPMP/PROM analysis and on-card runs in the #530 thread (2026-12-05/06).
+pub const fn boost_anchor_for_pci_id(pci_id: u32) -> BoostAnchor {
+    match pci_id {
+        0x1b38_10de => BoostAnchor::BaseOnly,
+        _ => BoostAnchor::TurboOrBase,
+    }
+}
+
 pub fn boost_operating_point(
     rom: &[u8],
     fll: &[u8],
