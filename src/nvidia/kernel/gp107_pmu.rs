@@ -801,12 +801,16 @@ impl BoardGroups {
 
     #[inline(never)]
     fn note_operating_point(
-        io: &PmuIo<'_, '_>,
+        io: &mut PmuIo<'_, '_>,
         rom: &[u8],
         fll: &[u8],
         status: &[u8],
     ) -> Result<OperatingPoint, NvStatus> {
-        let point = gp107_clock_transition::boost_operating_point(rom, fll, status)?;
+        let pci_id = io.register(gp10x_mclk_p0::PCI_CONFIG_MIRROR)?;
+        let anchor = gp107_clock_transition::boost_anchor_for_pci_id(pci_id);
+        io.note(0x4c47_01bf, u32::from(anchor as u8));
+        let point =
+            gp107_clock_transition::boost_operating_point_with_anchor(rom, fll, status, anchor)?;
         io.note(0x4c47_01a1, point.clocks.gpc_khz);
         io.note(0x4c47_01a2, point.clocks.xbar_khz);
         io.note(0x4c47_01a3, point.clocks.sys_khz);
