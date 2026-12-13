@@ -145,6 +145,9 @@ pub fn service<S: Io>(
         }
     }
     if pass.pending & BIT_HALT != 0 {
+        // 4c4702d3: the pending bits the halt arrived with, so the halt can be classified instead of
+        // surfacing as an unexplained INVALID_STATE (it comes from our own halted()).
+        io.note(0x4c47_02d3, pass.pending);
         io.halted()?;
     }
     io.write32(IRQSCLR, pass.pending)?;

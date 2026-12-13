@@ -4141,6 +4141,21 @@ impl pmu_fbq::Io for PmuIo<'_, '_> {
     }
 
     fn halted(&mut self) -> Result<(), NvStatus> {
+        // The PMU stopped. Semantics are unchanged - a halted PMU is not a recoverable reply, so the
+        // caller still sees INVALID_STATE - but the evidence is recorded: CPUCTL (halt bit and reason
+        // field), BOOTVEC, the OS word, both mailboxes and IRQSTAT.
+        let cpuctl = self.register(pmu_ls_start::CPUCTL).unwrap_or(0xffff_ffff);
+        let bootvec = self.register(pmu_ls_start::BOOTVEC).unwrap_or(0xffff_ffff);
+        let os = self.register(pmu_ls_start::OS).unwrap_or(0xffff_ffff);
+        let mail0 = self.register(pmu_ls_start::MAILBOX0).unwrap_or(0xffff_ffff);
+        let mail1 = self.register(pmu_ls_start::MAILBOX0 + 4).unwrap_or(0xffff_ffff);
+        let irq = self.register(0x0010_a008).unwrap_or(0xffff_ffff);
+        self.note(0x4c47_02d4, cpuctl);
+        self.note(0x4c47_02d5, bootvec);
+        self.note(0x4c47_02d6, os);
+        self.note(0x4c47_02d7, mail0);
+        self.note(0x4c47_02d8, mail1);
+        self.note(0x4c47_02d9, irq);
         Err(INVALID_STATE)
     }
 }
