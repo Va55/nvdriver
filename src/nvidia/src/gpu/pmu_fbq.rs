@@ -648,6 +648,16 @@ impl Transport {
 
     /// What a wait pass runs when the PMU interrupt was pending.
     fn pass<S: Io>(&mut self, io: &mut S, reply: &mut [u8]) -> Result<(), NvStatus> {
+        // 4c4702d0 = (kernel_state << 16) | (ready << 1) | failed. service() refuses with
+        // INVALID_STATE on exactly these inputs, so the note names the branch it would take.
+        let state = match self.interrupt_entry {
+            Some(gate) => gate.kernel_state,
+            None => 0xffff,
+        };
+        io.note(
+            0x4c47_02d0,
+            (state << 16) | (u32::from(self.ready) << 1) | u32::from(self.failed),
+        );
         // The interrupt-service path deliberately refuses when the gate has not been promoted to
         // INIT_DONE (pmu_irq_service::service, "the state word and the transport must agree"). The
         // per-board Pascal path completes its session init without the bring-up handshake that does
@@ -934,14 +944,23 @@ impl Transport {
         timeout: &mut S::Timeout,
     ) -> Result<NvStatus, NvStatus> {
         let done = |transport: &Self| transport.pending.is_some_and(|pending| pending.done);
+        let mut iteration = 0u32;
         loop {
-            if io.interrupt_pass()? {
+            // 4c4702d1 = (iteration << 1) | interrupt_pass, so a wait that never sees an interrupt is
+            // distinguishable from one whose service refuses, and from one that times out at once.
+            let irq = io.interrupt_pass()?;
+            io.note(0x4c47_02d1, (iteration << 1) | u32::from(irq));
+            iteration = iteration.wrapping_add(1);
+            if irq {
                 self.pass(io, request)?;
             }
             if done(self) {
                 return Ok(NvStatus::OK);
             }
             let status = io.timeout_check(timeout, REPLY_CHECK_LINE)?;
+            if status != NvStatus::OK {
+                io.note(0x4c47_02d2, status.0);
+            }
             if status == TIMEOUT {
                 if io.interrupt_pass()? {
                     self.pass(io, request)?;
