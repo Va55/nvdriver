@@ -2036,7 +2036,11 @@ pub(crate) fn prepare_runtime_clock(
             return Err(-95);
         }
     }
+    // Progress markers (4c4701bc = step about to run). W14 proved this function is entered and
+    // never returns Ok; the last marker before the 4c4701b5 error names the failing step.
+    unsafe { nv_rs_bringup_note(pci, 0x4c47_01bc, 1) };
     let fuses = pmu::read_vin_fuses(&mut guard, gp102)?;
+    unsafe { nv_rs_bringup_note(pci, 0x4c47_01bc, 2) };
     let debug = guard.read(PMU + 0xc08)? & (1 << 20) != 0;
     let registers = PmuFirmwareRegisters {
         pmu_hwcfg: guard.read(PMU + 0x108)?,
@@ -2045,6 +2049,7 @@ pub(crate) fn prepare_runtime_clock(
     };
     drop(guard);
     let protected = shadow.checked_add(u64::from(PMU_REGION_BYTES)).ok_or(-22)?;
+    unsafe { nv_rs_bringup_note(pci, 0x4c47_01bc, 3) };
     let board = match unsafe { pmu::BoardGroups::from_acpi(pci, &fuses, gp102) } {
         Ok(board) => board,
         Err(_) if gp102 => {
@@ -2053,6 +2058,7 @@ pub(crate) fn prepare_runtime_clock(
         }
         Err(error) => return Err(error),
     };
+    unsafe { nv_rs_bringup_note(pci, 0x4c47_01bc, 4) };
     let firmware = unsafe { prepare_image(chip, pci, shadow, protected, debug, Some(registers))? };
     unsafe { nv_rs_bringup_note(pci, 0x4c47_01ba, 1) };
     Ok((firmware, RuntimeClockBoard(board)))
