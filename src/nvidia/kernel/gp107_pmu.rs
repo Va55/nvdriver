@@ -4142,20 +4142,32 @@ impl pmu_fbq::Io for PmuIo<'_, '_> {
 
     fn halted(&mut self) -> Result<(), NvStatus> {
         // The PMU stopped. Semantics are unchanged - a halted PMU is not a recoverable reply, so the
-        // caller still sees INVALID_STATE - but the evidence is recorded: CPUCTL (halt bit and reason
-        // field), BOOTVEC, the OS word, both mailboxes and IRQSTAT.
+        // caller still sees INVALID_STATE - but the evidence is recorded. Two things this deliberately
+        // does *not* claim: CPUCTL has no documented "reason" field (two independent reviews; the stall
+        // reason lives in the firmware's own crash record or in MAILBOX/OS), and BOOTVEC is the boot
+        // vector, not the current program counter.
         let cpuctl = self.register(pmu_ls_start::CPUCTL).unwrap_or(0xffff_ffff);
         let bootvec = self.register(pmu_ls_start::BOOTVEC).unwrap_or(0xffff_ffff);
         let os = self.register(pmu_ls_start::OS).unwrap_or(0xffff_ffff);
         let mail0 = self.register(pmu_ls_start::MAILBOX0).unwrap_or(0xffff_ffff);
         let mail1 = self.register(pmu_ls_start::MAILBOX0 + 4).unwrap_or(0xffff_ffff);
         let irq = self.register(0x0010_a008).unwrap_or(0xffff_ffff);
+        // 02da engine reset status: nonzero means a watchdog/reset fired - fatal, not a refusal.
+        // 02db/02dc HPQ head and tail: did the PMU consume the element at all? Consumed without
+        // output means it died executing the command; unconsumed means it died on the doorbell or
+        // queue path - the discriminator the review asked for.
+        let engine = self.register(0x0010_a3c4).unwrap_or(0xffff_ffff);
+        let hpq_head = self.register(pmu_fbq::HPQ_HEAD).unwrap_or(0xffff_ffff);
+        let hpq_tail = self.register(pmu_fbq::HPQ_HEAD + 4).unwrap_or(0xffff_ffff);
         self.note(0x4c47_02d4, cpuctl);
         self.note(0x4c47_02d5, bootvec);
         self.note(0x4c47_02d6, os);
         self.note(0x4c47_02d7, mail0);
         self.note(0x4c47_02d8, mail1);
         self.note(0x4c47_02d9, irq);
+        self.note(0x4c47_02da, engine);
+        self.note(0x4c47_02db, hpq_head);
+        self.note(0x4c47_02dc, hpq_tail);
         Err(INVALID_STATE)
     }
 }
