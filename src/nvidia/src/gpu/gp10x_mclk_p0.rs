@@ -1392,6 +1392,60 @@ pub const THERMAL_SAMPLE_INTERVAL_NS: u64 = 1_000_000_000;
 /// MCLK P0 in place (anti-oscillation; memory stays at P8 until the next context).
 pub const THERMAL_RERAISE_TRIP_LIMIT: u32 = 2;
 
+/// Passive Tesla P40 soft/hard thermal limits for MCLK work.
+///
+/// The 1080 Ti limits above come from its VBIOS BIT P+0x50 (84/90/91). The P40 is a passively
+/// cooled 250 W board whose VBIOS reports **no** thermal target (`0xff` index) and only a 92 C
+/// slowdown, so the maintainer's P40 guard uses deliberately tighter numbers. Stock reaches
+/// 44 C under a 27-minute SGEMM soak in a rack, so 87/90 leaves margin without throttling in
+/// normal use.
+///
+/// Evidence: P40 thermal policy (slowdown 92 C, shutdown 95 C, no target) from a stock run;
+/// 87/90 chosen in `p40-profile` commit `c0036d8`.
+pub const THERMAL_P40_SOFT_C: u32 = 87;
+pub const THERMAL_P40_HARD_C: u32 = 90;
+
+/// `(soft, hard)` MCLK thermal limits for a board.
+pub const fn thermal_limits(board: MclkBoard) -> (u32, u32) {
+    match board {
+        MclkBoard::Gtx1080Ti => (THERMAL_STEPDOWN_DEFAULT_C, THERMAL_HARD_LATCH_C),
+        MclkBoard::TeslaP40 => (THERMAL_P40_SOFT_C, THERMAL_P40_HARD_C),
+    }
+}
+
+/// Outcome of the pre-write thermal gate.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ThermalPrecheck {
+    Ok,
+    /// The sensor did not decode: treat as unsafe, never as "cool".
+    SensorUnreadable,
+    /// At or above the board's soft limit.
+    TooHot,
+}
+
+/// Decides whether an MCLK script may touch the card **before** the first write.
+///
+/// This is deliberately separate from [`ThermalGuard`], which samples once per second after the
+/// fact: a mode that writes must not rely on a guard that has not sampled yet. `override_c` is the
+/// module parameter and may only *lower* the soft trip.
+pub fn mclk_thermal_precheck(
+    temp_c: Option<u32>,
+    board: MclkBoard,
+    override_c: u32,
+) -> ThermalPrecheck {
+    let (soft, _hard) = thermal_limits(board);
+    let soft = if override_c != 0 && override_c < soft {
+        override_c
+    } else {
+        soft
+    };
+    match temp_c {
+        None => ThermalPrecheck::SensorUnreadable,
+        Some(c) if c >= soft => ThermalPrecheck::TooHot,
+        Some(_) => ThermalPrecheck::Ok,
+    }
+}
+
 /// Decodes `0x020460` integer temperature in degrees C (`None` on bus error, cleared valid bit,
 /// or out-of-range value).
 pub fn decode_gp100_temp_c(raw: u32) -> Option<u32> {
@@ -2098,6 +2152,50 @@ mod tests {
         for (name, probe) in cases {
             assert_eq!(mclk_admit_with(&probe, &profile), None, "{name}");
         }
+    }
+
+    /// The pre-write gate: unreadable is unsafe, per-board limits differ, and the module
+    /// parameter may only lower the soft trip.
+    #[test]
+    fn mclk_thermal_precheck_is_fail_closed_and_board_specific() {
+        assert_eq!(thermal_limits(MclkBoard::Gtx1080Ti), (90, 91));
+        assert_eq!(thermal_limits(MclkBoard::TeslaP40), (87, 90));
+        // Unreadable, bus-error and out-of-range sensors are unsafe, never "cool".
+        assert_eq!(
+            mclk_thermal_precheck(None, MclkBoard::TeslaP40, 0),
+            ThermalPrecheck::SensorUnreadable
+        );
+        assert_eq!(decode_gp100_temp_c(0xffff_ffff), None);
+        assert_eq!(decode_gp100_temp_c(0xbad0_0000), None);
+        assert_eq!(decode_gp100_temp_c(0x0000_0000), None); // valid bit clear
+        assert_eq!(decode_gp100_temp_c(0x2000_2d00), Some(45));
+        // A P40 refuses at 87 C where the 1080 Ti is still allowed; both refuse at 90 C.
+        let raw = |c: u32| 0x2000_0000 | (c << 8);
+        assert_eq!(
+            mclk_thermal_precheck(decode_gp100_temp_c(raw(86)), MclkBoard::TeslaP40, 0),
+            ThermalPrecheck::Ok
+        );
+        assert_eq!(
+            mclk_thermal_precheck(decode_gp100_temp_c(raw(87)), MclkBoard::TeslaP40, 0),
+            ThermalPrecheck::TooHot
+        );
+        assert_eq!(
+            mclk_thermal_precheck(decode_gp100_temp_c(raw(89)), MclkBoard::Gtx1080Ti, 0),
+            ThermalPrecheck::Ok
+        );
+        assert_eq!(
+            mclk_thermal_precheck(decode_gp100_temp_c(raw(90)), MclkBoard::Gtx1080Ti, 0),
+            ThermalPrecheck::TooHot
+        );
+        // The override lowers the soft trip and never raises it.
+        assert_eq!(
+            mclk_thermal_precheck(Some(70), MclkBoard::TeslaP40, 60),
+            ThermalPrecheck::TooHot
+        );
+        assert_eq!(
+            mclk_thermal_precheck(Some(80), MclkBoard::TeslaP40, 95),
+            ThermalPrecheck::Ok
+        );
     }
 
     #[test]
