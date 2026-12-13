@@ -1074,13 +1074,84 @@ pub struct ScopeProbe {
 /// another set of fused-off subpartitions were never observed. Its bits above 5 are not
 /// interpreted.
 pub fn gp102_strap0_scope(probe: &ScopeProbe) -> Option<u8> {
+    // Delegates to the board table, but stays GTX 1080 Ti only: a board that gains a profile
+    // later must not silently widen this historical entry point.
+    let (profile, active_subp0) = mclk_admit(probe)?;
+    if profile.board != MclkBoard::Gtx1080Ti {
+        return None;
+    }
+    Some(active_subp0)
+}
+
+/// Device ID of the Tesla P40 (GP102GL, GDDR5, 24 GB).
+pub const PCI_ID_TESLA_P40: u32 = 0x1b38_10de;
+
+/// `0x101000` as read by stock 580.178.04 on the P40: bits 5:2 (the RAM strap) are zero, so the
+/// P40 shares the GTX 1080 Ti's strap. Bits 6 and 22 are set and not interpreted.
+///
+/// Evidence class: original-driver mmiotrace observation (single read, t=175584.7837).
+pub const P40_STRAP_WORD_TRACED: u32 = 0x0040_0080;
+
+/// A GP102 board the MCLK scripts are allowed to run on.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MclkBoard {
+    /// `10de:1b06`, GDDR5X — the board all four SEQ scripts were traced on.
+    Gtx1080Ti,
+    /// `10de:1b38`, GDDR5.
+    TeslaP40,
+}
+
+/// Everything the admission check needs to know about one board.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct MclkProfile {
+    pub board: MclkBoard,
+    pub pci_id: u32,
+    /// `active_subp0` observed on this board, or `None` when its fuse word was never read.
+    /// A profile without an observed layout never admits: the per-FBP `0x910`/`0x914` writes and
+    /// training masks of the scripts were derived from one specific layout.
+    pub active_subp0: Option<u8>,
+    /// Wire shape of the run-script request this board's stock driver sends.
+    pub shape: SeqRpcShape,
+}
+
+pub const GTX_1080_TI_PROFILE: MclkProfile = MclkProfile {
+    board: MclkBoard::Gtx1080Ti,
+    pci_id: PCI_ID_GTX_1080_TI,
+    active_subp0: Some(TRACED_ACTIVE_SUBP0),
+    // Stock sends `GTX_1080_TI_STOCK`, but the shipping path sends the legacy shape and switches
+    // clocks; changing that is a separate, testable step, not a side effect of this table.
+    shape: SeqRpcShape::LEGACY,
+};
+
+pub const TESLA_P40_PROFILE: MclkProfile = MclkProfile {
+    board: MclkBoard::TeslaP40,
+    pci_id: PCI_ID_TESLA_P40,
+    // Not observed: the scrubbed stock trace omits the reads of `0x021c00` (the fuse word that
+    // yields `active_subp0`). Reading it on the card is the first step of the first MCLK window;
+    // until then the P40 fails closed here.
+    active_subp0: None,
+    shape: SeqRpcShape::P40_STOCK,
+};
+
+/// Profile for a device ID, if the MCLK scripts may ever run on it.
+pub const fn mclk_profile(pci_id: u32) -> Option<&'static MclkProfile> {
+    if pci_id == PCI_ID_GTX_1080_TI {
+        Some(&GTX_1080_TI_PROFILE)
+    } else if pci_id == PCI_ID_TESLA_P40 {
+        Some(&TESLA_P40_PROFILE)
+    } else {
+        None
+    }
+}
+
+/// Applies one profile to a probe. `None` means "leave MCLK alone".
+pub fn mclk_admit_with(probe: &ScopeProbe, profile: &MclkProfile) -> Option<u8> {
     let chip = (probe.boot0 >> 20) & 0x1ff;
     let strap = (probe.strap & 0x3c) >> 2;
-    if chip != 0x132
-        || probe.pci_id != PCI_ID_GTX_1080_TI
-        || strap != 0
-        || probe.fbp_count != FBP_COUNT as u32
-    {
+    if chip != 0x132 || strap != 0 || probe.fbp_count != FBP_COUNT as u32 {
+        return None;
+    }
+    if probe.pci_id != profile.pci_id {
         return None;
     }
     let fuse = probe.fuse_subp0;
@@ -1088,10 +1159,17 @@ pub fn gp102_strap0_scope(probe: &ScopeProbe) -> Option<u8> {
         return None;
     }
     let active_subp0 = !(fuse as u8) & FBP_MASK;
-    if active_subp0 != TRACED_ACTIVE_SUBP0 {
+    if profile.active_subp0? != active_subp0 {
         return None;
     }
     Some(active_subp0)
+}
+
+/// Selects the board profile by device ID and admits it; `None` means "leave MCLK alone".
+pub fn mclk_admit(probe: &ScopeProbe) -> Option<(&'static MclkProfile, u8)> {
+    let profile = mclk_profile(probe.pci_id)?;
+    let active_subp0 = mclk_admit_with(probe, profile)?;
+    Some((profile, active_subp0))
 }
 
 /// Latches the fail-closed MCLK state only for a failure that follows a hardware write.
@@ -1904,6 +1982,116 @@ mod tests {
             ..IN_SCOPE
         };
         assert_eq!(gp102_strap0_scope(&probe), Some(TRACED_ACTIVE_SUBP0));
+    }
+
+    /// The P40's probe values come from the captured stock trace; the only missing input is the
+    /// fuse word (`0x021c00`), which the scrubbed copy omits. Until it is read on the card the
+    /// board fails closed, and the refactor must not change the GTX 1080 Ti verdict at all.
+    #[test]
+    fn p40_trace_probe_is_classified_but_fails_closed_on_the_unread_fuse() {
+        assert_eq!((P40_STRAP_WORD_TRACED & 0x3c) >> 2, 0);
+        let p40 = ScopeProbe {
+            boot0: 0x1320_00a1,
+            pci_id: PCI_ID_TESLA_P40,
+            strap: P40_STRAP_WORD_TRACED,
+            fbp_count: 6,
+            // Value unknown on the P40: the scrubbed trace has no `0x021c00` read.
+            fuse_subp0: 0,
+        };
+        assert_eq!(
+            mclk_profile(PCI_ID_TESLA_P40).map(|p| p.board),
+            Some(MclkBoard::TeslaP40)
+        );
+        assert_eq!(mclk_admit(&p40), None, "unobserved layout must fail closed");
+        // Same probe with a layout supplied (what the first window will fill in) is admitted.
+        let known = MclkProfile {
+            active_subp0: Some(0x3f),
+            ..TESLA_P40_PROFILE
+        };
+        assert_eq!(mclk_admit_with(&p40, &known), Some(0x3f));
+        // A P40 with a layout other than the recorded one is still refused.
+        let other = MclkProfile {
+            active_subp0: Some(0x3e),
+            ..TESLA_P40_PROFILE
+        };
+        assert_eq!(mclk_admit_with(&p40, &other), None);
+    }
+
+    #[test]
+    fn mclk_profiles_select_the_boards_own_wire_shape() {
+        assert_eq!(
+            mclk_profile(PCI_ID_GTX_1080_TI).unwrap().shape,
+            SeqRpcShape::LEGACY
+        );
+        assert_eq!(
+            mclk_profile(PCI_ID_TESLA_P40).unwrap().shape,
+            SeqRpcShape::P40_STOCK
+        );
+        assert_eq!(mclk_profile(0x1b00_10de), None);
+        assert_eq!(mclk_profile(0x1b02_10de), None);
+    }
+
+    #[test]
+    fn mclk_common_guard_rejects_bad_probes_for_every_board() {
+        let base = ScopeProbe {
+            boot0: 0x1320_00a1,
+            pci_id: PCI_ID_TESLA_P40,
+            strap: P40_STRAP_WORD_TRACED,
+            fbp_count: 6,
+            fuse_subp0: 0,
+        };
+        let profile = MclkProfile {
+            active_subp0: Some(0x3f),
+            ..TESLA_P40_PROFILE
+        };
+        assert_eq!(mclk_admit_with(&base, &profile), Some(0x3f));
+        let cases = [
+            (
+                "GP104 chip",
+                ScopeProbe {
+                    boot0: 0x1340_00a1,
+                    ..base
+                },
+            ),
+            (
+                "other RAM strap",
+                ScopeProbe {
+                    strap: 0x0000_0004,
+                    ..base
+                },
+            ),
+            (
+                "four FBPs",
+                ScopeProbe {
+                    fbp_count: 4,
+                    ..base
+                },
+            ),
+            (
+                "unreadable fuse",
+                ScopeProbe {
+                    fuse_subp0: 0xffff_ffff,
+                    ..base
+                },
+            ),
+            (
+                "PRI error word",
+                ScopeProbe {
+                    fuse_subp0: 0xbadf_5040,
+                    ..base
+                },
+            ),
+            (
+                "profile/ID mismatch",
+                ScopeProbe {
+                    pci_id: PCI_ID_GTX_1080_TI,
+                    ..base
+                },
+            ),
+        ];
+        for (name, probe) in cases {
+            assert_eq!(mclk_admit_with(&probe, &profile), None, "{name}");
+        }
     }
 
     #[test]
