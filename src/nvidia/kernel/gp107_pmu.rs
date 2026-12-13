@@ -267,7 +267,7 @@ struct ClockHardware {
     packet: ImageBuffer,
     seq_buf: Option<ImageBuffer>,
     mclk_gen: u32,
-    /// Set once the tick has recorded its first decision (4c470228), so silence stops being ambiguous.
+    /// Set once the tick has recorded its first decision (4c4702cf), so silence stops being ambiguous.
     mclk_tick_noted: bool,
     mclk_init_done: bool,
     mclk_p0_active: bool,
@@ -1877,7 +1877,7 @@ impl Session {
             let mclk_gen = unsafe { nv_rs_gp10x_mclk_p0_gen() };
             let gen_changed = mclk_gen != clock.hardware.mclk_gen;
             if !clock.hardware.mclk_tick_noted {
-                // First decision, recorded even when nothing is done (4c470228): bit0 gen_changed,
+                // First decision, recorded even when nothing is done (4c4702cf): bit0 gen_changed,
                 // bit1 all_idle, bit2 gp102, and the generation in bits 8+. Without this, "the
                 // service never ran" and "it ran and correctly did nothing" look identical in dmesg -
                 // five windows were spent in exactly that ambiguity (W38-W42).
@@ -1889,7 +1889,7 @@ impl Session {
                 if !clock.hardware.gp102 {
                     flags |= 2;
                 }
-                io.note(0x4c47_0228, (mclk_gen << 8) | flags);
+                io.note(0x4c47_02cf, (mclk_gen << 8) | flags);
                 if !gen_changed {
                     // The request predates this tick, so nothing will happen: still show the memory
                     // state the card was handed over in (was stock's teardown at P0 or P8?).

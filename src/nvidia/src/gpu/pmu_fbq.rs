@@ -557,15 +557,15 @@ impl Transport {
             }
             if taken_messages >= RECEIVE_LIMIT {
                 // 4c470221/0222/0223: the queue never drained — head, tail, messages taken.
-                io.note(0x4c47_0221, head);
-                io.note(0x4c47_0222, tail);
-                io.note(0x4c47_0223, taken_messages);
+                io.note(0x4c47_02c9, head);
+                io.note(0x4c47_02ca, tail);
+                io.note(0x4c47_02cb, taken_messages);
                 return Err(INVALID_STATE);
             }
             taken_messages += 1;
             let position = io.read32(MSGQ_TAIL)?;
             if position >= ELEMENTS {
-                io.note(0x4c47_0224, position);
+                io.note(0x4c47_02cc, position);
                 return Err(INVALID_STATE);
             }
             io.read32(MSGQ_HEAD)?;
@@ -719,15 +719,15 @@ impl Transport {
         reply: &mut [u8],
     ) -> Result<NvStatus, NvStatus> {
         if self.failed {
-            io.note(0x4c47_0218, 1);
+            io.note(0x4c47_02c0, 1);
             return Err(INVALID_STATE);
         }
         if !self.ready {
-            io.note(0x4c47_0218, 2);
+            io.note(0x4c47_02c0, 2);
             return Ok(NOT_READY);
         }
         if reply.len() < 0x10 {
-            io.note(0x4c47_0218, 3);
+            io.note(0x4c47_02c0, 3);
             return Err(NvStatus::INVALID_ARGUMENT);
         }
         let bytes = script.len();
@@ -744,17 +744,17 @@ impl Transport {
         io.read32(head)?;
         io.read32(head)?;
         if index >= ELEMENTS {
-            io.note(0x4c47_0219, index);
+            io.note(0x4c47_02c1, index);
             return Err(INVALID_STATE);
         }
-        io.note(0x4c47_0219, index);
+        io.note(0x4c47_02c1, index);
         let slot = queue.offset() + index * COMMAND_ELEMENT;
         let mut header = [0u8; RUN_SCRIPT_OFFSET];
         header[0] = index as u8;
         header[1] = 0x02;
         header[2] = 0x01;
         if let Err(error) = io.surface_write(slot, &header) {
-            io.note(0x4c47_021c, error.0);
+            io.note(0x4c47_02c4, error.0);
             return Err(error);
         }
         // Straight from the caller's slice: no intermediate buffer, so no memcpy/memset and no
@@ -765,7 +765,7 @@ impl Transport {
             if let Err(error) =
                 io.surface_write(slot + RUN_SCRIPT_OFFSET as u32 + done as u32, &script[done..done + n])
             {
-                io.note(0x4c47_021d, error.0);
+                io.note(0x4c47_02c5, error.0);
                 return Err(error);
             }
             done += n;
@@ -773,20 +773,20 @@ impl Transport {
         let words = ((bytes / 4) as u32).to_le_bytes();
         let nbytes = (bytes as u32).to_le_bytes();
         if let Err(error) = io.surface_write(slot + RUN_SCRIPT_WORDS as u32, &words) {
-            io.note(0x4c47_021e, error.0);
+            io.note(0x4c47_02c6, error.0);
             return Err(error);
         }
         if let Err(error) = io.surface_write(slot + RUN_SCRIPT_BYTES as u32, &nbytes) {
-            io.note(0x4c47_021e, error.0);
+            io.note(0x4c47_02c6, error.0);
             return Err(error);
         }
         if let Err(error) = io.bus_flush() {
-            io.note(0x4c47_021f, error.0);
+            io.note(0x4c47_02c7, error.0);
             return Err(error);
         }
         self.last_sequence = sequence;
         if let Err(error) = io.write32(head, (index + 1) % ELEMENTS) {
-            io.note(0x4c47_0220, error.0);
+            io.note(0x4c47_02c8, error.0);
             self.failed = true;
             return Err(error);
         }
@@ -802,22 +802,22 @@ impl Transport {
         let retired = self.pending.take().is_some_and(|pending| pending.done);
         // Noted *before* propagating (A74): on Err this is the only record of the wait outcome.
         io.note(
-            0x4c47_021a,
+            0x4c47_02c2,
             match &waited {
                 Ok(status) => status.0,
                 Err(error) => error.0,
             },
         );
-        io.note(0x4c47_0225, u32::from(retired));
+        io.note(0x4c47_02cd, u32::from(retired));
         let status = waited.inspect_err(|_| self.failed |= !retired)?;
         // 4c47021a: the wait's own outcome (0 = retired, else the status/timeout code).
-        io.note(0x4c47_021a, if retired { 0 } else { status.0 });
+        io.note(0x4c47_02c2, if retired { 0 } else { status.0 });
         if status != NvStatus::OK {
             self.failed = true;
             return Ok(status);
         }
         // 4c47021b: the reply byte the status is decoded from, so "the PMU said" is checkable.
-        io.note(0x4c47_021b, u32::from(reply[5]));
+        io.note(0x4c47_02c3, u32::from(reply[5]));
         Ok(firmware_status(reply[5]))
     }
 

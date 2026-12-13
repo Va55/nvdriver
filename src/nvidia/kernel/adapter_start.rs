@@ -2432,10 +2432,10 @@ fn serve_gp107_runtime(
 ) -> Result<(), crate::gp107_firmware::Gp107RuntimeError> {
     use crate::gp107_firmware::Gp107RuntimeError;
 
-    // 4c470227: 1 = this runtime services the clock (park_legacy_runtime with Some), 0 = the
+    // 4c4702ce: 1 = this runtime services the clock (park_legacy_runtime with Some), 0 = the
     // no-clock path, which never sets runtime_clock_available and therefore never ticks the MCLK
     // service (A81). One note removes the "which runtime am I in" guess from every window.
-    unsafe { nv_rs_bringup_note(pci, 0x4c47_0227, u32::from(clock.is_some())) };
+    unsafe { nv_rs_bringup_note(pci, 0x4c47_02ce, u32::from(clock.is_some())) };
     unsafe {
         let _api = ApiGuard::acquire();
         if let Err(error) = crate::rmapi_node::activate_legacy_runtime(
