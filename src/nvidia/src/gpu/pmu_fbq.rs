@@ -748,6 +748,14 @@ impl Transport {
             return Ok(TOO_LARGE);
         }
         let mut timeout = io.timeout_start()?;
+        // W51: the vendor's completion predicate is 0x10a050 == 0x10a054 (drained push/pull pair). It can
+        // only mean "our command finished" if it was *unequal* before we published - otherwise it is
+        // vacuous. 02e1 = 1 when the pair was already equal at submit; 02e2/02e3 are its two halves.
+        let pre_low = io.read32(0x0010_a050).unwrap_or(0xffff_ffff);
+        let pre_high = io.read32(0x0010_a054).unwrap_or(0xffff_ffff);
+        io.note(0x4c47_02e1, u32::from(pre_low == pre_high));
+        io.note(0x4c47_02e2, pre_low);
+        io.note(0x4c47_02e3, pre_high);
         let sequence = (self.last_sequence + 1) % SEQUENCES;
         let head = self.command_head(queue);
         let index = io.read32(head)?;
@@ -808,7 +816,7 @@ impl Transport {
             bytes: reply.len(),
             done: false,
         });
-        let waited = self.wait_reply(io, reply, &mut timeout);
+        let waited = self.wait_reply(io, reply, &mut timeout, Some((pre_low, pre_high)));
         let retired = self.pending.take().is_some_and(|pending| pending.done);
         // Noted *before* propagating (A74): on Err this is the only record of the wait outcome.
         io.note(
@@ -922,7 +930,7 @@ impl Transport {
         // The pending record ends with this call on every exit: a provider
         // failure inside the wait must not leave it for a later caller's
         // shorter buffer.
-        let waited = self.wait_reply(io, request, &mut timeout);
+        let waited = self.wait_reply(io, request, &mut timeout, None);
         let retired = self.pending.take().is_some_and(|pending| pending.done);
         let status = waited.inspect_err(|_| self.failed |= !retired)?;
         if status != NvStatus::OK {
@@ -942,6 +950,7 @@ impl Transport {
         io: &mut S,
         request: &mut [u8],
         timeout: &mut S::Timeout,
+        vendor_pre: Option<(u32, u32)>,
     ) -> Result<NvStatus, NvStatus> {
         let done = |transport: &Self| transport.pending.is_some_and(|pending| pending.done);
         let mut iteration = 0u32;
@@ -959,6 +968,16 @@ impl Transport {
             // instead of failing the wait.
             let vendor_low = io.read32(0x0010_a050).unwrap_or(0xffff_ffff);
             let vendor_high = io.read32(0x0010_a054).unwrap_or(0xffff_ffff);
+            // The vendor's condition, adopted as a success path only when it can mean something: the
+            // pair must have been *unequal* at submit and equal now. A pair that was already equal
+            // cannot report our command's completion, and pretending otherwise would fabricate a
+            // success (02e1 records which case we are in).
+            if let Some((pre_low, pre_high)) = vendor_pre {
+                if vendor_low == vendor_high && pre_low != pre_high {
+                    io.note(0x4c47_02e4, iteration);
+                    return Ok(NvStatus::OK);
+                }
+            }
             io.note(0x4c47_02de, vendor_low);
             io.note(0x4c47_02df, vendor_high);
             let vendor_irq = io.read32(0x0010_a008).unwrap_or(0xffff_ffff);
