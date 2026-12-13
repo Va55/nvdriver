@@ -3030,11 +3030,6 @@ impl ClockHardware {
             0x4c47_0211,
             u32::from(shape.request_byte0) | (u32::from(shape.out_bytes) << 8),
         );
-        io.note(
-            0x4c47_0212,
-            u32::from(rpc[0x10]) | (u32::from(rpc[0x11]) << 8) | (u32::from(rpc[0x12]) << 16)
-                | (u32::from(rpc[0x13]) << 24),
-        );
         io.note(0x4c47_0205, (sequence << 16) | byte_len as u32);
         let res = transport.execute_on(io, pmu_fbq::Queue::High, &mut rpc);
         io.note(0x4c47_0206, (sequence << 16) | res.unwrap_or_else(|status| status).0);
