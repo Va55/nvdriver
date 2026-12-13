@@ -1648,11 +1648,16 @@ impl Session {
         tables: &ClockTables<'_>,
         mut status: ImageBuffer,
     ) -> Result<RuntimeClock, NvStatus> {
+        io.note(0x4c47_01be, 1);
         BoardGroups::read_clock_curve(io, transport, status.bytes_mut())?;
+        io.note(0x4c47_01be, 2);
         let point = BoardGroups::note_operating_point(io, tables.rom, tables.fll, status.bytes())?;
+        io.note(0x4c47_01be, 3);
         let vid = gp107_voltage::ThermalVid::from_groups(board.voltage.bytes())?;
         vid.expected_duty(point.rail.target_uv)?;
+        io.note(0x4c47_01be, 4);
         let (duty, initial_uv) = BoardGroups::read_vid(io, &vid)?;
+        io.note(0x4c47_01be, 5);
         let initial = BoardGroups::read_fll_requests(io, tables.fll, board.gp102)?;
         // GP102 boots in P8 at 0.700 V below the P0 MCLK/video VFE floor (observed on GP102 only).
         if initial_uv != BoardGroups::read_logic_voltage(io, transport)?
@@ -1675,8 +1680,11 @@ impl Session {
             return Err(INVALID_STATE);
         }
         let (vid_period, vid_base_uv, vid_scale_uv) = vid.calibration();
+        io.note(0x4c47_01be, 6);
         let levels = gp107_clock_pstate::ClockPstates::from_rom(tables.rom)?;
+        io.note(0x4c47_01be, 7);
         let boost3 = if board.gp102 { Self::try_init_boost3(io, transport, tables, status, point, initial_uv)? } else { None };
+        io.note(0x4c47_01be, 8);
         let clock = RuntimeClock::allocate(tables.fll, tables.rom, vid, baseline, point, levels.highest_target(), board.gp102, boost3);
         if board.gp102 {
             let pci = io.aperture.guard.pci_token();
