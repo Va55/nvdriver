@@ -648,9 +648,19 @@ impl Transport {
 
     /// What a wait pass runs when the PMU interrupt was pending.
     fn pass<S: Io>(&mut self, io: &mut S, reply: &mut [u8]) -> Result<(), NvStatus> {
+        // The interrupt-service path deliberately refuses when the gate has not been promoted to
+        // INIT_DONE (pmu_irq_service::service, "the state word and the transport must agree"). The
+        // per-board Pascal path completes its session init without the bring-up handshake that does
+        // the promoting, so the gate stays STARTED while the transport is ready - and every reply
+        // was then discarded as INVALID_STATE (0x40) before the message queue was read. The queue
+        // itself only needs a ready transport, so take that path instead of weakening the invariant.
         match self.interrupt_entry {
-            Some(gate) => pmu_irq_service::service(io, self, &gate, reply).map(|_| ()),
-            None => self.receive(io, reply),
+            Some(gate)
+                if gate.kernel_state == pmu_irq_service::STATE_INIT_DONE && self.ready =>
+            {
+                pmu_irq_service::service(io, self, &gate, reply).map(|_| ())
+            }
+            _ => self.receive(io, reply),
         }
     }
 
