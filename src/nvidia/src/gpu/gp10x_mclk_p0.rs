@@ -315,6 +315,17 @@ pub fn build_seq_rpc_with(script_bytes: u32, shape: SeqRpcShape) -> [u8; 0x20] {
     rpc[0x1d] = out[1];
     rpc[0x1e] = 0x00;
     rpc[0x1f] = 0x00;
+    // A shape that allocates an OUT buffer also has to say where the script lives: with byte 0 =
+    // 0x01 plus OUT, the P40 firmware answers INVALID_POINTER (0x3d) when bytes 0x10..0x18 are zero
+    // (JOURNAL W24). Stock's P40 command carries the surface offset here. The legacy shape has never
+    // sent an address and keeps sending zeros, so the 1080 Ti path stays byte-identical.
+    if shape.out_bytes != 0 {
+        let addr = SEQ_SURFACE_OFFSET.to_le_bytes();
+        rpc[0x10] = addr[0];
+        rpc[0x11] = addr[1];
+        rpc[0x12] = addr[2];
+        rpc[0x13] = addr[3];
+    }
     rpc
 }
 
@@ -2044,6 +2055,11 @@ mod tests {
         );
         // OUT allocation: 0x30 bytes, 12 words, low half only.
         assert_eq!(&rpc[0x1c..0x20], &[0x30, 0x00, 0x00, 0x00]);
+        // ... and the script's surface offset, which the firmware needs once an OUT buffer exists.
+        assert_eq!(
+            u64::from_le_bytes(rpc[0x10..0x18].try_into().unwrap()),
+            u64::from(SEQ_SURFACE_OFFSET)
+        );
     }
 
     /// Stock on the GTX 1080 Ti differs only in the OUT size (`0x38`, 14 words).
@@ -2058,6 +2074,14 @@ mod tests {
 
     /// The legacy default must not change under the existing call site: the GTX 1080 Ti path ships
     /// this shape today and it switches clocks.
+    /// The legacy shape must stay address-free: it is what the shipping GTX 1080 Ti path sends.
+    #[test]
+    fn seq_rpc_legacy_shape_sends_no_address() {
+        let rpc = build_seq_rpc_with(0x5a8, SeqRpcShape::LEGACY);
+        assert_eq!(&rpc[0x10..0x18], &[0u8; 8]);
+        assert_eq!(&rpc[0x1c..0x20], &[0u8; 4]);
+    }
+
     #[test]
     fn seq_rpc_legacy_default_is_unchanged() {
         assert_eq!(
