@@ -2014,6 +2014,15 @@ pub(crate) fn prepare_runtime_clock(
     let mut guard = unsafe { lease.lock_register_io()? };
     let pci = guard.pci_token();
     let gp102 = chip == ChipId::Gp102;
+    // Entry/exit markers: W12 saw the runtime-clock -95 without being able to tell whether this
+    // function was even called (4c4701b9 = entered, 4c4701ba = returned Ok).
+    unsafe {
+        nv_rs_bringup_note(
+            guard.pci_token(),
+            0x4c47_01b9,
+            u32::from(u8::from(gp102)) | (guard.read(0x0008_8000).unwrap_or(0) << 8),
+        )
+    };
     if gp102 {
         unsafe extern "C" {
             fn nv_rs_gp102_runtime_clock_p40() -> bool;
@@ -2045,6 +2054,7 @@ pub(crate) fn prepare_runtime_clock(
         Err(error) => return Err(error),
     };
     let firmware = unsafe { prepare_image(chip, pci, shadow, protected, debug, Some(registers))? };
+    unsafe { nv_rs_bringup_note(pci, 0x4c47_01ba, 1) };
     Ok((firmware, RuntimeClockBoard(board)))
 }
 

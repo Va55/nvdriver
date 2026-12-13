@@ -1324,12 +1324,39 @@ impl Session {
         vfe_touched: &mut bool,
         fan_loaded: &mut bool,
     ) -> Result<RuntimeClock, i32> {
-        let tables = board.load_tables(io, transport, fan_loaded).map_err(errno)?;
-        let mut status = ImageBuffer::allocate(gp107_clock_points::STATUS_BYTES)?;
-        gp107_clock_points::serialize_status(tables.points, status.bytes_mut()).map_err(errno)?;
+        // Stage markers so a refusal names the step it came from instead of only its code
+        // (0x4c47_01b5 records just the error; JOURNAL W12 could not tell the sites apart).
+        let tables = match board.load_tables(io, transport, fan_loaded) {
+            Ok(tables) => tables,
+            Err(status) => {
+                io.note(0x4c47_01bb, 1);
+                return Err(errno(status));
+            }
+        };
+        let mut status = match ImageBuffer::allocate(gp107_clock_points::STATUS_BYTES) {
+            Ok(status) => status,
+            Err(error) => {
+                io.note(0x4c47_01bb, 2);
+                return Err(error);
+            }
+        };
+        if let Err(status) = gp107_clock_points::serialize_status(tables.points, status.bytes_mut())
+        {
+            io.note(0x4c47_01bb, 3);
+            return Err(errno(status));
+        }
         *vfe_touched = true;
-        BoardGroups::set_vfe_active(io, transport, true).map_err(errno)?;
-        Self::apply_runtime_clock(io, transport, board, &tables, status).map_err(errno)
+        if let Err(status) = BoardGroups::set_vfe_active(io, transport, true) {
+            io.note(0x4c47_01bb, 4);
+            return Err(errno(status));
+        }
+        match Self::apply_runtime_clock(io, transport, board, &tables, status) {
+            Ok(clock) => Ok(clock),
+            Err(status) => {
+                io.note(0x4c47_01bb, 5);
+                Err(errno(status))
+            }
+        }
     }
 
     #[inline(never)]
