@@ -950,6 +950,19 @@ impl Transport {
             // distinguishable from one whose service refuses, and from one that times out at once.
             let irq = io.interrupt_pass()?;
             io.note(0x4c47_02d1, (iteration << 1) | u32::from(irq));
+            // Observation only (behaviour unchanged): stock's own completion test reads 0x10a050 and
+            // 0x10a054 and treats *equal* as done, then waits on IRQSTAT bit 3 (`_nv052279rm`). We
+            // watch MSGQ head/tail instead, so record the vendor's pair and the raw status alongside
+            // ours — one window then shows which mechanism this PMU actually uses (A101).
+            // Tolerant reads: an observation must never change control flow (A74's rule), so a
+            // provider that cannot serve these (tests, or a closed register window) records 0xffff_ffff
+            // instead of failing the wait.
+            let vendor_low = io.read32(0x0010_a050).unwrap_or(0xffff_ffff);
+            let vendor_high = io.read32(0x0010_a054).unwrap_or(0xffff_ffff);
+            io.note(0x4c47_02de, vendor_low);
+            io.note(0x4c47_02df, vendor_high);
+            let vendor_irq = io.read32(0x0010_a008).unwrap_or(0xffff_ffff);
+            io.note(0x4c47_02e0, vendor_irq);
             iteration = iteration.wrapping_add(1);
             if irq {
                 self.pass(io, request)?;

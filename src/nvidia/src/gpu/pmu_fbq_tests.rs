@@ -90,10 +90,15 @@ impl Io for Model {
             self.fail_head_after_reply = false;
             return Err(NvStatus(0x999));
         }
-        let value = *self
-            .registers
-            .get(&offset)
-            .unwrap_or_else(|| panic!("unexpected read {offset:#x}"));
+        // The wait also observes the vendor's completion signals (0x10a050/0x10a054/IRQSTAT) without
+        // letting them affect control flow; a model that has no opinion about them reports 0 rather
+        // than failing the read, so the observation stays inert in tests that predate it.
+        const VENDOR_COMPLETION: [u32; 3] = [0x0010_a050, 0x0010_a054, 0x0010_a008];
+        let value = match self.registers.get(&offset) {
+            Some(value) => *value,
+            None if VENDOR_COMPLETION.contains(&offset) => 0,
+            None => panic!("unexpected read {offset:#x}"),
+        };
         self.trace.push(format!("r:{offset:x}:{value:x}"));
         Ok(value)
     }
