@@ -1290,6 +1290,107 @@ pub fn mclk_reads_p8(mux_f0: u32, ref_coeff: u32, ref_sdm: u32) -> bool {
         && refmpll_khz(ref_coeff, ref_sdm).is_some_and(|khz| khz <= MCLK_P8_KHZ + MCLK_P8_KHZ / 100)
 }
 
+/// The Tesla P40's two MCLK readback bundles, read by stock 580.178.04 around the
+/// P8 -> P0 transition (P8 at trace t=175591.7519, P0 at t=175633.0768).
+///
+/// The P8 bundle is **identical** to the GTX 1080 Ti's (`0x00043b01` / `0x06671000`, 405 MHz);
+/// only the P0 REF PLL bundle differs, which is why [`mclk_reads_p8`] needs no board parameter
+/// but a P0 check does.
+///
+/// Evidence class: original-driver mmiotrace observation, Tesla P40
+/// (`10de:1b38`, VBIOS `86.02.23.00.01`), stock 580.178.04.
+pub const P40_P8_REF_COEFF: u32 = 0x0004_3b01;
+pub const P40_P8_REF_SDM: u32 = 0x0667_1000;
+pub const P40_P0_REF_COEFF: u32 = 0x0005_3301;
+pub const P40_P0_REF_SDM: u32 = 0xf969_0000;
+
+/// Observed MCLK state of a GP10x board, from registers only.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MclkState {
+    /// `mux_f0 & 3 == 1`: DRAM on REFMPLL, the boot state.
+    P8,
+    /// `mux_f0 & 3 == 2` with the P40's P0 REF PLL bundle: DRAM PLL feeding MCLK.
+    P40P0,
+    /// Anything else, including PRI error words and a mux mid-transition.
+    Unknown,
+}
+
+/// Classifies the P40's MCLK state from the three registers stock reads back.
+///
+/// The DRAM PLL coefficient (`0x132004`) is deliberately **not** an input: in the captured
+/// P40 trace stock reads it exactly once, before the switch, and never re-reads it after the
+/// PMU reprograms the DRAM PLL. Its post-switch value is therefore unverified: do **not** gate on
+/// it, but do measure it once during the first P0 window. A frequency claim needs the live counter
+/// or a bandwidth measurement.
+pub fn p40_mclk_state(mux_f0: u32, ref_coeff: u32, ref_sdm: u32) -> MclkState {
+    if [mux_f0, ref_coeff, ref_sdm]
+        .iter()
+        .any(|&value| value == u32::MAX || (value >> 20) == 0xbad)
+    {
+        return MclkState::Unknown;
+    }
+    match mux_f0 & 3 {
+        1 => MclkState::P8,
+        2 if ref_coeff == P40_P0_REF_COEFF && ref_sdm == P40_P0_REF_SDM => MclkState::P40P0,
+        _ => MclkState::Unknown,
+    }
+}
+
+/// True when a single FBP's training-status word (`0x900974 + fbp * FBP_STRIDE`) is a valid
+/// BAR0 read with all active subpartition training bits clear. Rejects PRI-error words
+/// (`0xbadXXXXX`) and `u32::MAX` before masking.
+pub const fn training_status_ok(st: u32, mask: u32) -> bool {
+    st != u32::MAX && (st >> 20) != 0xbad && (st & mask) == 0
+}
+
+/// True when every FBP reports clean GDDR5X training status for `active_subp0`.
+pub fn training_clean(active_subp0: u8, mut read: impl FnMut(u32) -> Option<u32>) -> bool {
+    let mut fbp = 0usize;
+    while fbp < FBP_COUNT {
+        let mask = training_status_mask(active_subp0, fbp);
+        let reg = 0x0090_0974 + (fbp as u32) * FBP_STRIDE;
+        let Some(st) = read(reg) else {
+            return false;
+        };
+        if !training_status_ok(st, mask) {
+            return false;
+        }
+        fbp += 1;
+    }
+    true
+}
+
+/// Sample GP102 REFMPLL/DRAMPLL telemetry. When `mode == 0` and MCLK was never sampled,
+/// performs no BAR0 reads (preserving default-off boot behavior). Once sampled, continues
+/// reading after `mode` returns to `0` so a P0 -> P8 restore refreshes telemetry instead
+/// of leaving stale P0 frequency published.
+pub fn sample_gp102_mclk_telemetry<R: FnMut(u32) -> u32>(
+    mode: u32,
+    sampled: &mut bool,
+    live_mclk_khz: &mut u32,
+    mut rd: R,
+) {
+    if mode == 0 && !*sampled {
+        return;
+    }
+    *sampled = true;
+    let mux_f0 = rd(0x13_73f0);
+    let ref_coeff = rd(0x13_2024);
+    let ref_sdm = rd(0x13_2034);
+    let dram_coeff = rd(0x13_2004);
+    if [mux_f0, ref_coeff, ref_sdm, dram_coeff]
+        .iter()
+        .any(|&v| v == u32::MAX || (v >> 20) == 0xbad)
+    {
+        *live_mclk_khz = 0;
+        return;
+    }
+    match mclk_khz(mux_f0, ref_coeff, ref_sdm, dram_coeff) {
+        Some(khz) if (200_000..=6_500_000).contains(&khz) => *live_mclk_khz = khz,
+        _ => *live_mclk_khz = 0,
+    }
+}
+
 /// How the teardown last resort for a latched MCLK failure ended.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum TeardownOutcome {
@@ -1952,6 +2053,56 @@ mod tests {
     #[test]
     fn seq_reply_offset_is_script_plus_0x728() {
         assert_eq!(seq_reply_offset(SEQ_SURFACE_OFFSET), 0x0020_7688);
+    }
+
+    /// The P40's P8/P0 register bundles come from stock 580.178.04 at the captured transition;
+    /// the P8 bundle must decode to 405 MHz with the existing decoder, and the P0 bundle must
+    /// be recognisable without the DRAM PLL coefficient (stock never re-reads it).
+    #[test]
+    fn p40_mclk_bundles_decode_as_observed() {
+        assert_eq!(
+            refmpll_khz(P40_P8_REF_COEFF, P40_P8_REF_SDM),
+            Some(MCLK_P8_KHZ)
+        );
+        assert!(mclk_reads_p8(1, P40_P8_REF_COEFF, P40_P8_REF_SDM));
+        assert_eq!(refmpll_khz(P40_P0_REF_COEFF, P40_P0_REF_SDM), Some(275_400));
+        assert!(!mclk_reads_p8(2, P40_P0_REF_COEFF, P40_P0_REF_SDM));
+    }
+
+    #[test]
+    fn p40_mclk_state_classifies_the_captured_transition() {
+        // Exactly the values stock read at t=175591.7519 and t=175633.0768.
+        assert_eq!(
+            p40_mclk_state(0x0000_0001, P40_P8_REF_COEFF, P40_P8_REF_SDM),
+            MclkState::P8
+        );
+        assert_eq!(
+            p40_mclk_state(0x0000_0002, P40_P0_REF_COEFF, P40_P0_REF_SDM),
+            MclkState::P40P0
+        );
+        // P0 mux with the P8 bundle is not a state stock shows: transitional or mixed.
+        assert_eq!(
+            p40_mclk_state(0x0000_0002, P40_P8_REF_COEFF, P40_P8_REF_SDM),
+            MclkState::Unknown
+        );
+        // The GTX 1080 Ti's P0 bundle is not the P40's.
+        assert_eq!(
+            p40_mclk_state(0x0000_0002, 0x0005_3201, 0x0e5f_1000),
+            MclkState::Unknown
+        );
+        // Mux mid-transition, PRI error words and unreadable words are never a state.
+        assert_eq!(
+            p40_mclk_state(0x0000_0003, P40_P0_REF_COEFF, P40_P0_REF_SDM),
+            MclkState::Unknown
+        );
+        assert_eq!(
+            p40_mclk_state(0x0000_0002, 0xbad4_0000, P40_P0_REF_SDM),
+            MclkState::Unknown
+        );
+        assert_eq!(
+            p40_mclk_state(u32::MAX, P40_P0_REF_COEFF, P40_P0_REF_SDM),
+            MclkState::Unknown
+        );
     }
 
     /// Synthetic in-scope probe (GP102, `10de:1b06`, strap 0, FBP0 subpartition 0 fused off).
