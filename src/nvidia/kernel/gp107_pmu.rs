@@ -275,6 +275,9 @@ struct ClockHardware {
     mclk_touched: bool,
     mclk_scope_checked: bool,
     mclk_supported: bool,
+    /// The admitted board is a Tesla P40: replay its own captured programmes instead of the
+    /// GTX 1080 Ti builders (JOURNAL W20b/W20c).
+    mclk_p40: bool,
     thermal_guard: gp10x_mclk_p0::ThermalGuard,
     thermal_last_sample_ns: u64,
     boost_tick_last_ns: u64,
@@ -2023,6 +2026,7 @@ impl RuntimeClock {
             core::ptr::addr_of_mut!((*hardware).mclk_touched).write(false);
             core::ptr::addr_of_mut!((*hardware).mclk_scope_checked).write(false);
             core::ptr::addr_of_mut!((*hardware).mclk_supported).write(false);
+            core::ptr::addr_of_mut!((*hardware).mclk_p40).write(false);
             core::ptr::addr_of_mut!((*hardware).thermal_guard).write(gp10x_mclk_p0::ThermalGuard::new());
             core::ptr::addr_of_mut!((*hardware).thermal_last_sample_ns).write(0);
             core::ptr::addr_of_mut!((*hardware).boost_tick_last_ns).write(0);
@@ -3070,6 +3074,7 @@ impl ClockHardware {
                 }
                 self.mclk_active_subp0 = active_subp0;
                 self.mclk_supported = true;
+                self.mclk_p40 = board == gp10x_mclk_p0::MclkBoard::TeslaP40;
             } else {
                 self.mclk_supported = false;
             }
@@ -3109,6 +3114,26 @@ impl ClockHardware {
         for idx in 0..gp10x_mclk_p0::PATTERN_ENTRIES {
             let writes = gp10x_mclk_p0::pattern_ram_writes(idx).ok_or(INVALID_STATE)?;
             Self::write_pairs(io, &writes)?;
+        }
+        if self.mclk_p40 {
+            // The P40's own INIT: 1518 host writes captured from stock 580.178.04 on this board,
+            // then its 640-byte SEQ script. Replaying the 1080 Ti programme here leaves the
+            // per-FBP training status at 0xA and no context can be created afterwards.
+            for &(reg, value) in gp10x_mclk_p0::p40_seq::P40_INIT_WRITES.iter() {
+                io.write_register(reg, value)?;
+            }
+            let n1 = self.write_seq_words(|w| {
+                if w.len() < gp10x_mclk_p0::p40_seq::P40_SEQ_INIT.len() {
+                    return None;
+                }
+                for (dst, &src) in w.iter_mut().zip(gp10x_mclk_p0::p40_seq::P40_SEQ_INIT.iter()) {
+                    *dst = core::hint::black_box(src);
+                }
+                Some(gp10x_mclk_p0::p40_seq::P40_SEQ_INIT.len())
+            })?;
+            self.run_seq_words(io, transport, n1, 1)?;
+            self.mclk_init_done = true;
+            return Ok(());
         }
         io.write_register(0x0013_7300, 0x2000_0103)?;
         let n1 = self.write_seq_words(|w| gp10x_mclk_p0::build_seq1_init_p8(active_subp0, w))?;

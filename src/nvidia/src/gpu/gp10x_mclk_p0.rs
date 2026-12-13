@@ -18,6 +18,9 @@
 
 use nv_rs_abi::NvStatus;
 
+/// Tesla P40 memory-controller programmes recovered from its own stock mmiotrace.
+pub use super::p40_seq;
+
 pub const SEQ_SURFACE_OFFSET: u32 = 0x0020_6f60;
 pub const SEQ_MAX_BYTES: usize = 0x0020_7a00 - SEQ_SURFACE_OFFSET as usize;
 pub const SEQ_MAX_WORDS: usize = SEQ_MAX_BYTES / 4;
