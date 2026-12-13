@@ -737,22 +737,40 @@ impl Transport {
         header[0] = index as u8;
         header[1] = 0x02;
         header[2] = 0x01;
-        io.surface_write(slot, &header)?;
+        if let Err(error) = io.surface_write(slot, &header) {
+            io.note(0x4c47_021c, error.0);
+            return Err(error);
+        }
         // Straight from the caller's slice: no intermediate buffer, so no memcpy/memset and no
         // stack growth (the codegen gate bounds both).
         let mut done = 0usize;
         while done < bytes {
             let n = core::cmp::min(256, bytes - done);
-            io.surface_write(slot + RUN_SCRIPT_OFFSET as u32 + done as u32, &script[done..done + n])?;
+            if let Err(error) =
+                io.surface_write(slot + RUN_SCRIPT_OFFSET as u32 + done as u32, &script[done..done + n])
+            {
+                io.note(0x4c47_021d, error.0);
+                return Err(error);
+            }
             done += n;
         }
         let words = ((bytes / 4) as u32).to_le_bytes();
         let nbytes = (bytes as u32).to_le_bytes();
-        io.surface_write(slot + RUN_SCRIPT_WORDS as u32, &words)?;
-        io.surface_write(slot + RUN_SCRIPT_BYTES as u32, &nbytes)?;
-        io.bus_flush()?;
+        if let Err(error) = io.surface_write(slot + RUN_SCRIPT_WORDS as u32, &words) {
+            io.note(0x4c47_021e, error.0);
+            return Err(error);
+        }
+        if let Err(error) = io.surface_write(slot + RUN_SCRIPT_BYTES as u32, &nbytes) {
+            io.note(0x4c47_021e, error.0);
+            return Err(error);
+        }
+        if let Err(error) = io.bus_flush() {
+            io.note(0x4c47_021f, error.0);
+            return Err(error);
+        }
         self.last_sequence = sequence;
         if let Err(error) = io.write32(head, (index + 1) % ELEMENTS) {
+            io.note(0x4c47_0220, error.0);
             self.failed = true;
             return Err(error);
         }
