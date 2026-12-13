@@ -3016,6 +3016,22 @@ impl ClockHardware {
         }
         let bytes = &seq_buf.bytes()[..byte_len];
         io.surface_write(gp10x_mclk_p0::SEQ_SURFACE_OFFSET, bytes)?;
+        // Read the staging back so a later refusal can be attributed to what the surface actually
+        // holds (W24b): first two script words at the staging offset, and the first word of the
+        // OUT region the PMU writes its reply into (`script + 0x700`, read back at `+0x728`).
+        let mut head = [0u8; 8];
+        if io.surface_read(gp10x_mclk_p0::SEQ_SURFACE_OFFSET, &mut head).is_ok() {
+            io.note(0x4c47_0215, u32::from_le_bytes([head[0], head[1], head[2], head[3]]));
+            io.note(0x4c47_0216, u32::from_le_bytes([head[4], head[5], head[6], head[7]]));
+        }
+        let out_off = gp10x_mclk_p0::SEQ_SURFACE_OFFSET + 0x700;
+        let mut out_word = [0u8; 4];
+        if io.surface_read(out_off, &mut out_word).is_ok() {
+            io.note(
+                0x4c47_0217,
+                u32::from_le_bytes([out_word[0], out_word[1], out_word[2], out_word[3]]),
+            );
+        }
         let mut rpc = gp10x_mclk_p0::build_seq_rpc_with(byte_len as u32, shape);
         // The request the firmware actually receives, so a refusal is attributable without
         // guessing (JOURNAL W21a): request bytes 0..4, then the shape that produced them.
