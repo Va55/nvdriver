@@ -2064,7 +2064,15 @@ impl RuntimeClock {
             core::ptr::addr_of_mut!((*hardware).rollback_retries).write(0);
             core::ptr::addr_of_mut!((*hardware).packet).write(packet);
             core::ptr::addr_of_mut!((*hardware).seq_buf).write(seq_buf);
-            core::ptr::addr_of_mut!((*hardware).mclk_gen).write(if gp102 { nv_rs_gp10x_mclk_p0_gen() } else { 0 });
+            // W43: seeding with the *current* generation swallows a request that was made before
+            // this runtime existed - the probe wrote mode 2 during insmod, the runtime pooled the
+            // hardware here afterwards, the seed recorded gen 2, so the first tick saw
+            // gen_changed = 0 and serviced nothing. Seed one below when a request is pending
+            // (gen != 0): the first tick then services exactly that request once. With no request
+            // (gen == 0) the seed is unchanged, so a plain boot still services nothing.
+            let current = if gp102 { nv_rs_gp10x_mclk_p0_gen() } else { 0 };
+            let seed = if current == 0 { 0 } else { current.wrapping_sub(1) };
+            core::ptr::addr_of_mut!((*hardware).mclk_gen).write(seed);
             core::ptr::addr_of_mut!((*hardware).mclk_tick_noted).write(false);
             core::ptr::addr_of_mut!((*hardware).mclk_init_done).write(false);
             core::ptr::addr_of_mut!((*hardware).mclk_p0_active).write(false);
