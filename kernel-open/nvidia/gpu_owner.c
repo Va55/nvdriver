@@ -99,6 +99,13 @@ static bool gp107_pmu_runtime_clock_control = true;
 module_param(gp107_pmu_runtime_clock_control, bool, 0400);
 MODULE_PARM_DESC(gp107_pmu_runtime_clock_control, "Enable signed-PMU runtime clock control (CUDA boost) on Pascal GP102/GP104/GP106/GP107; 0 keeps boot clocks and starts the runtime without clock control");
 bool nv_rs_gp107_pmu_runtime_clock_control(void) { return gp107_pmu_runtime_clock_control; }
+static bool gp102_runtime_clock_p40;
+module_param(gp102_runtime_clock_p40, bool, 0400);
+MODULE_PARM_DESC(gp102_runtime_clock_p40,
+                 "Allow the GP102 runtime clock path (signed-PMU boost / MCLK) on the Tesla P40 "
+                 "(10de:1b38). Off by default: the traced clock tables come from a GTX 1080 Ti, so "
+                 "enable this only in a maintenance window");
+bool nv_rs_gp102_runtime_clock_p40(void) { return gp102_runtime_clock_p40; }
 static unsigned int gp102_events = 3;
 module_param(gp102_events, uint, 0444);
 MODULE_PARM_DESC(gp102_events, "Global GP102 runtime interrupts on each card's MSI vector: bit 0 non-stall RM events, bit 1 PGRAPH stall service (default: 3; 0 = disabled; applies to all GP102 cards)");
