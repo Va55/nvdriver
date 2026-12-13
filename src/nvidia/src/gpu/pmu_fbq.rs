@@ -551,15 +551,21 @@ impl Transport {
         let mut taken_messages = 0u32;
         loop {
             let head = io.read32(MSGQ_HEAD)?;
-            if head == io.read32(MSGQ_TAIL)? {
+            let tail = io.read32(MSGQ_TAIL)?;
+            if head == tail {
                 return Ok(());
             }
             if taken_messages >= RECEIVE_LIMIT {
+                // 4c470221/0222/0223: the queue never drained — head, tail, messages taken.
+                io.note(0x4c47_0221, head);
+                io.note(0x4c47_0222, tail);
+                io.note(0x4c47_0223, taken_messages);
                 return Err(INVALID_STATE);
             }
             taken_messages += 1;
             let position = io.read32(MSGQ_TAIL)?;
             if position >= ELEMENTS {
+                io.note(0x4c47_0224, position);
                 return Err(INVALID_STATE);
             }
             io.read32(MSGQ_HEAD)?;
@@ -784,6 +790,15 @@ impl Transport {
         });
         let waited = self.wait_reply(io, reply, &mut timeout);
         let retired = self.pending.take().is_some_and(|pending| pending.done);
+        // Noted *before* propagating (A74): on Err this is the only record of the wait outcome.
+        io.note(
+            0x4c47_021a,
+            match &waited {
+                Ok(status) => status.0,
+                Err(error) => error.0,
+            },
+        );
+        io.note(0x4c47_0225, u32::from(retired));
         let status = waited.inspect_err(|_| self.failed |= !retired)?;
         // 4c47021a: the wait's own outcome (0 = retired, else the status/timeout code).
         io.note(0x4c47_021a, if retired { 0 } else { status.0 });
