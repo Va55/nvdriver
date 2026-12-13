@@ -684,6 +684,87 @@ impl Transport {
     }
 
     /// _nv052461rm with its queue argument.
+    /// Submits the self-contained run-script element (`_nv016035rm`, JOURNAL W26/W27) and waits
+    /// for its reply.
+    ///
+    /// The element is 0x720 bytes, so it is staged in pieces (header, script words, length fields)
+    /// instead of being held on the stack: the codegen gate bounds a function's stack to 1 KiB.
+    /// Everything else — sequence, head advance, pending record, reply wait — follows
+    /// `execute_with_scratch`, so the transport's invariants are unchanged.
+    pub fn execute_run_script<S: Io>(
+        &mut self,
+        io: &mut S,
+        queue: Queue,
+        script: &[u8],
+        reply: &mut [u8],
+    ) -> Result<NvStatus, NvStatus> {
+        if self.failed {
+            return Err(INVALID_STATE);
+        }
+        if !self.ready {
+            return Ok(NOT_READY);
+        }
+        if reply.len() < 0x10 {
+            return Err(NvStatus::INVALID_ARGUMENT);
+        }
+        let bytes = script.len();
+        if bytes == 0 || bytes % 4 != 0 || RUN_SCRIPT_OFFSET + bytes > RUN_SCRIPT_WORDS {
+            return Err(NvStatus::INVALID_ARGUMENT);
+        }
+        if ((bytes + 3) & !3) + bytes > 0x700 {
+            return Ok(TOO_LARGE);
+        }
+        let mut timeout = io.timeout_start()?;
+        let sequence = (self.last_sequence + 1) % SEQUENCES;
+        let head = self.command_head(queue);
+        let index = io.read32(head)?;
+        io.read32(head)?;
+        io.read32(head)?;
+        if index >= ELEMENTS {
+            return Err(INVALID_STATE);
+        }
+        let slot = queue.offset() + index * COMMAND_ELEMENT;
+        let mut header = [0u8; RUN_SCRIPT_OFFSET];
+        header[0] = index as u8;
+        header[1] = 0x02;
+        header[2] = 0x01;
+        io.surface_write(slot, &header)?;
+        // Straight from the caller's slice: no intermediate buffer, so no memcpy/memset and no
+        // stack growth (the codegen gate bounds both).
+        let mut done = 0usize;
+        while done < bytes {
+            let n = core::cmp::min(256, bytes - done);
+            io.surface_write(slot + RUN_SCRIPT_OFFSET as u32 + done as u32, &script[done..done + n])?;
+            done += n;
+        }
+        let words = ((bytes / 4) as u32).to_le_bytes();
+        let nbytes = (bytes as u32).to_le_bytes();
+        io.surface_write(slot + RUN_SCRIPT_WORDS as u32, &words)?;
+        io.surface_write(slot + RUN_SCRIPT_BYTES as u32, &nbytes)?;
+        io.bus_flush()?;
+        self.last_sequence = sequence;
+        if let Err(error) = io.write32(head, (index + 1) % ELEMENTS) {
+            self.failed = true;
+            return Err(error);
+        }
+        self.pending = Some(Pending {
+            queue,
+            sequence,
+            index,
+            heap_offset: 0,
+            bytes: reply.len(),
+            done: false,
+        });
+        let waited = self.wait_reply(io, reply, &mut timeout);
+        let retired = self.pending.take().is_some_and(|pending| pending.done);
+        let status = waited.inspect_err(|_| self.failed |= !retired)?;
+        if status != NvStatus::OK {
+            self.failed = true;
+            return Ok(status);
+        }
+        Ok(firmware_status(reply[5]))
+    }
+
     pub fn execute_on<S: Io>(
         &mut self,
         io: &mut S,

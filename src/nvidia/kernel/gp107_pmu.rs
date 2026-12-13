@@ -3032,6 +3032,19 @@ impl ClockHardware {
                 u32::from_le_bytes([out_word[0], out_word[1], out_word[2], out_word[3]]),
             );
         }
+        // The P40 path: the script travels inside the command element (REA, JOURNAL W26), so the
+        // surface staging above is only what the other shapes need.
+        if shape == gp10x_mclk_p0::SeqRpcShape::P40_STOCK {
+            let mut reply = [0u8; 0x20];
+            io.note(0x4c47_0205, (sequence << 16) | byte_len as u32);
+            let res = transport.execute_run_script(io, pmu_fbq::Queue::High, bytes, &mut reply);
+            io.note(0x4c47_0206, (sequence << 16) | res.unwrap_or_else(|status| status).0);
+            let status = res?;
+            if status != NvStatus::OK {
+                return Err(status);
+            }
+            return Ok(status);
+        }
         let mut rpc = gp10x_mclk_p0::build_seq_rpc_with(byte_len as u32, shape);
         // The request the firmware actually receives, so a refusal is attributable without
         // guessing (JOURNAL W21a): request bytes 0..4, then the shape that produced them.
