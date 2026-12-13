@@ -2881,7 +2881,10 @@ impl ClockHardware {
     /// Scope guard of the MCLK switch: reads only. The decision itself is
     /// `gp10x_mclk_p0::gp102_strap0_scope`, which host tests cover.
     #[inline(never)]
-    fn verify_gp102_strap0(io: &mut PmuIo<'_, '_>) -> Result<u8, NvStatus> {
+    /// Board profile and `active_subp0` for this card, or `NOT_SUPPORTED` when no profile admits it.
+    fn verify_gp102_strap0(
+        io: &mut PmuIo<'_, '_>,
+    ) -> Result<(gp10x_mclk_p0::MclkBoard, u8), NvStatus> {
         let probe = gp10x_mclk_p0::ScopeProbe {
             boot0: io.register(0x0000_0000)?,
             pci_id: io.register(gp10x_mclk_p0::PCI_CONFIG_MIRROR)?,
@@ -2889,7 +2892,7 @@ impl ClockHardware {
             fbp_count: io.register(0x0002_2438)?,
             fuse_subp0: io.register(0x0002_1c00)?,
         };
-        let Some(active_subp0) = gp10x_mclk_p0::gp102_strap0_scope(&probe) else {
+        let Some((profile, active_subp0)) = gp10x_mclk_p0::mclk_admit(&probe) else {
             // The refused identity, so a log shows which term of the guard said no.
             io.note(0x4c47_01eb, probe.pci_id);
             io.note(0x4c47_01ec, (probe.boot0 >> 20) | ((probe.strap & 0x3c) << 14));
@@ -2897,7 +2900,7 @@ impl ClockHardware {
             return Err(NvStatus::NOT_SUPPORTED);
         };
         io.note(0x4c47_01d3, u32::from(active_subp0) | ((probe.fuse_subp0 & 0xff) << 8));
-        Ok(active_subp0)
+        Ok((profile.board, active_subp0))
     }
 
     #[inline(never)]
@@ -2995,11 +2998,42 @@ impl ClockHardware {
     #[inline(never)]
     fn mclk_in_scope(&mut self, io: &mut PmuIo<'_, '_>) -> Result<bool, NvStatus> {
         if !self.mclk_scope_checked {
-            let scope = gp10x_mclk_p0::mclk_scope_decision(Self::verify_gp102_strap0(io))?;
-            if let Some(active_subp0) = scope {
+            let scope = match Self::verify_gp102_strap0(io) {
+                Ok(admitted) => Some(admitted),
+                Err(status) if status == NvStatus::NOT_SUPPORTED => None,
+                Err(status) => return Err(status),
+            };
+            if let Some((board, active_subp0)) = scope {
+                // Pre-write thermal gate. `ThermalGuard` samples once per second *after* the fact,
+                // so a mode that writes must not rely on a guard that has not sampled yet: an
+                // unreadable sensor is treated as unsafe, never as "cool". A refusal is not
+                // cached, so a later attempt re-checks once the card has cooled.
+                let temp_c = io
+                    .register(gp10x_mclk_p0::GP100_THERM_SENSOR_REG)
+                    .ok()
+                    .and_then(gp10x_mclk_p0::decode_gp100_temp_c);
+                let verdict = gp10x_mclk_p0::mclk_thermal_precheck(
+                    temp_c,
+                    board,
+                    unsafe { nv_rs_gp10x_thermal_trip_c() },
+                );
+                if verdict != gp10x_mclk_p0::ThermalPrecheck::Ok {
+                    io.note(0x4c47_0246, temp_c.unwrap_or(0xffff));
+                    io.note(
+                        0x4c47_0247,
+                        match verdict {
+                            gp10x_mclk_p0::ThermalPrecheck::SensorUnreadable => 1,
+                            gp10x_mclk_p0::ThermalPrecheck::TooHot => 2,
+                            gp10x_mclk_p0::ThermalPrecheck::Ok => 0,
+                        },
+                    );
+                    return Err(INVALID_STATE);
+                }
                 self.mclk_active_subp0 = active_subp0;
+                self.mclk_supported = true;
+            } else {
+                self.mclk_supported = false;
             }
-            self.mclk_supported = scope.is_some();
             self.mclk_scope_checked = true;
         }
         Ok(self.mclk_supported)
