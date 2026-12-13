@@ -776,3 +776,28 @@ fn a_failed_stage_preserves_the_sequence_and_command_heap() {
         assert_eq!(broken.0.registers[&head], index);
     }
 }
+
+/// WC fix: a transport whose session init completed while the gate was never promoted to INIT_DONE
+/// (the per-board Pascal path) must read the message queue rather than run the interrupt service,
+/// which refuses that exact disagreement with INVALID_STATE (0x40). This is the condition that ate
+/// every run-script reply in W30-W42; service() and its own invariant test are untouched.
+#[test]
+fn unpromoted_gate_takes_the_queue_not_the_interrupt_service() {
+    let mut model = Model::new(0);
+    let mut transport = Transport::default();
+    transport.ready = true;
+    transport.interrupt_entry =
+        Some(pmu_irq_service::Gate::running(pmu_irq_service::STATE_STARTED));
+    // An empty queue: head == tail, so receive() completes without any message.
+    assert_eq!(transport.pass(&mut model, &mut []), Ok(()));
+    // The service path is what used to run here, and it refuses this state by design.
+    assert_eq!(
+        pmu_irq_service::service(
+            &mut model,
+            &mut transport,
+            &pmu_irq_service::Gate::running(pmu_irq_service::STATE_STARTED),
+            &mut [],
+        ),
+        Err(pmu_irq_service::INVALID_STATE)
+    );
+}
