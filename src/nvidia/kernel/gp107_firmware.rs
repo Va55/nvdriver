@@ -2096,7 +2096,19 @@ pub(crate) fn prepare_runtime_clock(
     let mut guard = unsafe { lease.lock_register_io()? };
     let pci = guard.pci_token();
     let gp102 = chip == ChipId::Gp102;
-    if gp102 && guard.read(0x0008_8000)? != 0x1b06_10de { return Err(-95); }
+    if gp102 {
+        unsafe extern "C" {
+            fn nv_rs_gp102_runtime_clock_p40() -> bool;
+        }
+        let pci_id = guard.read(0x0008_8000)?;
+        if !nv_rs_core::gpu::gp10x_mclk_p0::runtime_clock_gp102_admitted(pci_id, unsafe {
+            nv_rs_gp102_runtime_clock_p40()
+        }) {
+            // The board, not the error text, decides: this used to be a hard `!= 0x1b06_10de`.
+            unsafe { nv_rs_bringup_note(guard.pci_token(), 0x4c47_01b8, pci_id) };
+            return Err(-95);
+        }
+    }
     let fuses = pmu::read_vin_fuses(&mut guard, gp102)?;
     let debug = guard.read(PMU + 0xc08)? & (1 << 20) != 0;
     let registers = PmuFirmwareRegisters {

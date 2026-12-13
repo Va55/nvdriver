@@ -1138,6 +1138,21 @@ pub const TESLA_P40_PROFILE: MclkProfile = MclkProfile {
     shape: SeqRpcShape::P40_STOCK,
 };
 
+/// Whether the *runtime clock path* (signed-PMU boost, which also owns the MCLK scripts) may
+/// initialise on a GP102 device.
+///
+/// The clock tables were traced on a GTX 1080 Ti, so this used to be a hard `== 0x1b06_10de` test in
+/// `prepare_runtime_clock()`. The P40 is admitted only when the operator asks for it
+/// (`gp102_runtime_clock_p40=1`), because a board whose tables were never compared against the 1080 Ti
+/// should not enter that path by accident.
+pub const fn runtime_clock_gp102_admitted(pci_id: u32, allow_p40: bool) -> bool {
+    match pci_id {
+        PCI_ID_GTX_1080_TI => true,
+        PCI_ID_TESLA_P40 => allow_p40,
+        _ => false,
+    }
+}
+
 /// Profile for a device ID, if the MCLK scripts may ever run on it.
 pub const fn mclk_profile(pci_id: u32) -> Option<&'static MclkProfile> {
     if pci_id == PCI_ID_GTX_1080_TI {
@@ -2302,6 +2317,29 @@ mod tests {
         ];
         for (name, probe) in cases {
             assert_eq!(mclk_admit_with(&probe, &profile), None, "{name}");
+        }
+    }
+
+    /// Runtime-clock admission: the 1080 Ti is always allowed, the P40 only on request, and no
+    /// other GP102 device at all (this is what `prepare_runtime_clock` used to hard-code).
+    #[test]
+    fn runtime_clock_admission_is_board_specific_and_opt_in() {
+        assert!(runtime_clock_gp102_admitted(PCI_ID_GTX_1080_TI, false));
+        assert!(runtime_clock_gp102_admitted(PCI_ID_GTX_1080_TI, true));
+        assert!(!runtime_clock_gp102_admitted(PCI_ID_TESLA_P40, false));
+        assert!(runtime_clock_gp102_admitted(PCI_ID_TESLA_P40, true));
+        for other in [
+            0x1b00_10de,
+            0x1b02_10de,
+            0x1b30_10de,
+            0x1b80_10de,
+            0x0000_0000,
+            u32::MAX,
+        ] {
+            assert!(
+                !runtime_clock_gp102_admitted(other, true),
+                "{other:#x} must never be admitted"
+            );
         }
     }
 
