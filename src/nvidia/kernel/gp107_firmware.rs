@@ -718,7 +718,7 @@ fn get_word(bytes: &[u8]) -> u32 {
     u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]])
 }
 
-fn read_snapshot(aperture: &mut Aperture<'_>, address: u64, bytes: &mut [u8]) -> Result<(), i32> {
+pub(crate) fn read_snapshot(aperture: &mut Aperture<'_>, address: u64, bytes: &mut [u8]) -> Result<(), i32> {
     aperture.with_pramin(|ap| {
         for (index, word) in bytes.chunks_exact_mut(4).enumerate() {
             word.copy_from_slice(&ap.read(address + index as u64 * 4)?.to_le_bytes());

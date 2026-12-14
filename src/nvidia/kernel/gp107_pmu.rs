@@ -26,6 +26,7 @@ use super::{
     Aperture, ImageBuffer, PAGE, PMU, SEC2,
 };
 use crate::{clock::LinuxClock, gpu::LockedGpuRegisters};
+use crate::gp107_firmware::read_snapshot;
 
 const DEADLINE_NS: u64 = 2_000_000_000;
 const INVALID_STATE: NvStatus = NvStatus(0x40);
@@ -96,6 +97,7 @@ pub(super) fn verify_clock_state(
 
 unsafe extern "C" {
     fn nv_rs_gp10x_mclk_p0_gen() -> u32;
+    fn nv_rs_scan_element() -> u32;
     fn nv_rs_fan_dry_run_log(
         pci: *mut c_void, pci_id: u32, pwm_cfg0: u32, therm_ref: u32, class_id: u8,
         surface_offset: u32, data: *const u8, len: usize,
@@ -269,6 +271,8 @@ struct ClockHardware {
     mclk_gen: u32,
     /// Set once the tick has recorded its first decision (4c4702cf), so silence stops being ambiguous.
     mclk_tick_noted: bool,
+    /// Set once the optional read-only element scan has run (`scan_element`).
+    scan_done: bool,
     mclk_init_done: bool,
     mclk_p0_active: bool,
     mclk_restore_failed: bool,
@@ -1874,6 +1878,46 @@ impl Session {
             // recorded: 4c470213 = (gen << 8) | reason bits, emitted whenever the generation moved
             // (bit0 = not all_idle, bit1 = not gp102, bit2 = thermal latched, bit3 = restore_failed);
             // 4c470214 = (gen << 8) | mode when the service pass is actually entered.
+            // W60a: read-only scan for a vendor command element left in framebuffer by a previous
+            // driver. FB is not cleared on unload, so this recovers the vendor's own bytes instead of
+            // reconstructing them (W59a showed the trace has no payload). It only reads.
+            if !clock.hardware.scan_done {
+                clock.hardware.scan_done = true;
+                let mib = unsafe { nv_rs_scan_element() };
+                if mib != 0 {
+                    let limit = u64::from(mib).saturating_mul(1 << 20);
+                    let mut found = 0xffff_ffffu32;
+                    let mut address = io.framebuffer.surface & !0x7ff;
+                    while address < limit && found == 0xffff_ffff {
+                        let mut word = [0u8; 4];
+                        if read_snapshot(io.aperture, address, &mut word).is_ok() {
+                            let head = u32::from_le_bytes(word);
+                            // byte[1] == 0x02 and byte[2] == 0x01 is the vendor element's shape.
+                            if (head >> 8) & 0xffff == 0x0102 {
+                                found = address as u32;
+                                let mut counts = [0u8; 8];
+                                if read_snapshot(io.aperture, address + 0x718, &mut counts).is_ok() {
+                                    let words = u32::from_le_bytes(counts[0..4].try_into().unwrap());
+                                    let bytes = u32::from_le_bytes(counts[4..8].try_into().unwrap());
+                                    io.note(0x4c47_02e8, words);
+                                    io.note(0x4c47_02e9, bytes);
+                                }
+                                let mut first = [0u8; 0x10];
+                                if read_snapshot(io.aperture, address, &mut first).is_ok() {
+                                    for (index, chunk) in first.chunks_exact(4).enumerate() {
+                                        io.note(
+                                            0x4c47_02ea + index as u32,
+                                            u32::from_le_bytes(chunk.try_into().unwrap()),
+                                        );
+                                    }
+                                }
+                            }
+                        }
+                        address += 0x800;
+                    }
+                    io.note(0x4c47_02e7, found);
+                }
+            }
             let mclk_gen = unsafe { nv_rs_gp10x_mclk_p0_gen() };
             let gen_changed = mclk_gen != clock.hardware.mclk_gen;
             if !clock.hardware.mclk_tick_noted {
@@ -2074,6 +2118,7 @@ impl RuntimeClock {
             let seed = if current == 0 { 0 } else { current.wrapping_sub(1) };
             core::ptr::addr_of_mut!((*hardware).mclk_gen).write(seed);
             core::ptr::addr_of_mut!((*hardware).mclk_tick_noted).write(false);
+            core::ptr::addr_of_mut!((*hardware).scan_done).write(false);
             core::ptr::addr_of_mut!((*hardware).mclk_init_done).write(false);
             core::ptr::addr_of_mut!((*hardware).mclk_p0_active).write(false);
             core::ptr::addr_of_mut!((*hardware).mclk_restore_failed).write(false);

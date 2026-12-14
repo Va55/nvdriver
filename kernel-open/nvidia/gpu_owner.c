@@ -166,6 +166,13 @@ static const struct kernel_param_ops gp10x_mclk_p0_ops = {
 };
 module_param_cb(gp10x_mclk_p0, &gp10x_mclk_p0_ops, &gp10x_mclk_p0, 0644);
 MODULE_PARM_DESC(gp10x_mclk_p0, "GP102 GDDR5X P8(405MHz)<->P0(5508MHz) MCLK switch (0=off/restore, 1=state dump (arms and restores the 0x132128 clock counter) + no-op/FB_STOP SEQ probe, 2=FBIO init+SEQ1 at 405MHz, 3=enable P0 5508MHz during CUDA boost; overridable per-BDF via gp10x_mclk_p0_map)");
+/* W60a: read-only scan of framebuffer memory for a vendor command element, so a stock run's element can be
+ * read back after a driver swap (FB survives an unload). Value = how many MiB to scan at the element stride;
+ * 0 disables it. Read-only by construction: it only issues reads. */
+static unsigned int scan_element;
+module_param(scan_element, uint, 0600);
+MODULE_PARM_DESC(scan_element, "Read-only scan of the first N MiB of framebuffer for a PMU command element (0=off)");
+u32 nv_rs_scan_element(void) { return READ_ONCE(scan_element); }
 u32 nv_rs_gp10x_mclk_p0(void) { return READ_ONCE(gp10x_mclk_p0); }
 u32 nv_rs_gp10x_mclk_p0_gen(void)
 {
