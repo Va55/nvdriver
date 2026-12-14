@@ -1889,7 +1889,11 @@ impl Session {
                     let mut found = 0xffff_ffffu32;
                     let mut reads_ok = 0u32;
                     let mut reads_failed = 0u32;
-                    let mut address = io.framebuffer.surface & !0x7ff;
+                    // W62: starting at the surface meant zero iterations when the surface sits above the
+                    // limit (02ee = 02ef = 0 while the planted self-test passed). Scan FB from 0, and
+                    // record where our surface is (02f2) so that fact is visible rather than implied.
+                    io.note(0x4c47_02f2, io.framebuffer.surface as u32);
+                    let mut address = 0u64;
                     while address < limit && found == 0xffff_ffff {
                         let mut counts = [0u8; 8];
                         if read_snapshot(io.aperture, address + 0x718, &mut counts).is_ok() {
@@ -1930,7 +1934,7 @@ impl Session {
                     // 02f1 predicate. The marker is zeroed again afterwards.
                     io.note(0x4c47_02ee, reads_ok);
                     io.note(0x4c47_02ef, reads_failed);
-                    let plant = (io.framebuffer.surface & !0x7ff) + 0x20_0000;
+                    let plant = (io.framebuffer.surface & !0x7ff) + 0x20_0000; // inside our surface tail
                     let marker = [0x80u8, 0x02, 0, 0, 0x00, 0x0a, 0, 0]; // 0x280 words, 0x0a00 bytes
                     let mut planted = 0u32;
                     let mut matched = 0u32;
