@@ -98,6 +98,7 @@ pub(super) fn verify_clock_state(
 unsafe extern "C" {
     fn nv_rs_gp10x_mclk_p0_gen() -> u32;
     fn nv_rs_scan_element() -> u32;
+    fn nv_rs_p40_plain_rpc() -> bool;
     fn nv_rs_fan_dry_run_log(
         pci: *mut c_void, pci_id: u32, pwm_cfg0: u32, therm_ref: u32, class_id: u8,
         surface_offset: u32, data: *const u8, len: usize,
@@ -3147,7 +3148,15 @@ impl ClockHardware {
         }
         // The P40 path: the script travels inside the command element (REA, JOURNAL W26), so the
         // surface staging above is only what the other shapes need.
-        if shape == gp10x_mclk_p0::SeqRpcShape::P40_STOCK {
+        let plain_rpc = shape == gp10x_mclk_p0::SeqRpcShape::P40_STOCK
+            && unsafe { nv_rs_p40_plain_rpc() };
+        if plain_rpc {
+            // W79: upstream #476/#1580 submit SEQ through execute_on + build_seq_rpc (LEGACY shape).
+            // The 0x40 that originally pushed us onto the element shape was our own halted() stub
+            // (A92), so the plain path was never fairly retried. Note the choice so the window shows it.
+            io.note(0x4c47_02f6, 1);
+        }
+        if shape == gp10x_mclk_p0::SeqRpcShape::P40_STOCK && !plain_rpc {
             let mut reply = [0u8; 0x20];
             io.note(0x4c47_0205, (sequence << 16) | byte_len as u32);
             let res = transport.execute_run_script(io, pmu_fbq::Queue::High, bytes, &mut reply);
@@ -3158,7 +3167,12 @@ impl ClockHardware {
             }
             return Ok(status);
         }
-        let mut rpc = gp10x_mclk_p0::build_seq_rpc_with(byte_len as u32, shape);
+        let effective = if plain_rpc {
+            gp10x_mclk_p0::SeqRpcShape::LEGACY
+        } else {
+            shape
+        };
+        let mut rpc = gp10x_mclk_p0::build_seq_rpc_with(byte_len as u32, effective);
         // The request the firmware actually receives, so a refusal is attributable without
         // guessing (JOURNAL W21a): request bytes 0..4, then the shape that produced them.
         io.note(

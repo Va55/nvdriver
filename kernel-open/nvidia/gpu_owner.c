@@ -173,6 +173,13 @@ static unsigned int scan_element;
 module_param(scan_element, uint, 0600);
 MODULE_PARM_DESC(scan_element, "Read-only scan of the first N MiB of framebuffer for a PMU command element (0=off)");
 u32 nv_rs_scan_element(void) { return READ_ONCE(scan_element); }
+/* W79: use the plain build_seq_rpc+execute_on path for the P40 memory-clock script instead of the
+ * run-script element shape. Upstream PR #1580 (P102-100) and #476 (1080 Ti) both submit SEQ that way. */
+static bool p40_plain_rpc;
+module_param(p40_plain_rpc, bool, 0644);
+MODULE_PARM_DESC(p40_plain_rpc, "Submit the P40 MCLK script with the plain SEQ RPC instead of the run-script element");
+bool nv_rs_p40_plain_rpc(void) { return READ_ONCE(p40_plain_rpc); }
+
 u32 nv_rs_gp10x_mclk_p0(void) { return READ_ONCE(gp10x_mclk_p0); }
 u32 nv_rs_gp10x_mclk_p0_gen(void)
 {
