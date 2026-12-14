@@ -1889,27 +1889,29 @@ impl Session {
                     let mut found = 0xffff_ffffu32;
                     let mut address = io.framebuffer.surface & !0x7ff;
                     while address < limit && found == 0xffff_ffff {
-                        let mut word = [0u8; 4];
-                        if read_snapshot(io.aperture, address, &mut word).is_ok() {
-                            let head = u32::from_le_bytes(word);
-                            // byte[1] == 0x02 and byte[2] == 0x01 is the vendor element's shape.
-                            if (head >> 8) & 0xffff == 0x0102 {
+                        let mut counts = [0u8; 8];
+                        if read_snapshot(io.aperture, address + 0x718, &mut counts).is_ok() {
+                            let words = u32::from_le_bytes(counts[0..4].try_into().unwrap());
+                            let bytes = u32::from_le_bytes(counts[4..8].try_into().unwrap());
+                            // W61 searched for the header (byte1 0x02, byte2 0x01) that came from
+                            // _nv016035rm - a function nothing calls (A110) - and found nothing in
+                            // 2 GiB. Search instead for the *length pair*, which is independent of
+                            // that model: a word count of one of the P40 programmes with a byte count
+                            // of exactly four times it.
+                            if matches!(words, 0x280 | 0x4f0 | 0x42c) && bytes == words * 4 {
                                 found = address as u32;
-                                let mut counts = [0u8; 8];
-                                if read_snapshot(io.aperture, address + 0x718, &mut counts).is_ok() {
-                                    let words = u32::from_le_bytes(counts[0..4].try_into().unwrap());
-                                    let bytes = u32::from_le_bytes(counts[4..8].try_into().unwrap());
-                                    io.note(0x4c47_02e8, words);
-                                    io.note(0x4c47_02e9, bytes);
-                                }
-                                let mut first = [0u8; 0x10];
-                                if read_snapshot(io.aperture, address, &mut first).is_ok() {
-                                    for (index, chunk) in first.chunks_exact(4).enumerate() {
-                                        io.note(
-                                            0x4c47_02ea + index as u32,
-                                            u32::from_le_bytes(chunk.try_into().unwrap()),
-                                        );
-                                    }
+                                io.note(0x4c47_02e8, words);
+                                io.note(0x4c47_02e9, bytes);
+                            }
+                        }
+                        if found != 0xffff_ffff {
+                            let mut first = [0u8; 0x10];
+                            if read_snapshot(io.aperture, u64::from(found), &mut first).is_ok() {
+                                for (index, chunk) in first.chunks_exact(4).enumerate() {
+                                    io.note(
+                                        0x4c47_02ea + index as u32,
+                                        u32::from_le_bytes(chunk.try_into().unwrap()),
+                                    );
                                 }
                             }
                         }
