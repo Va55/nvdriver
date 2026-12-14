@@ -190,6 +190,41 @@ mod tests {
         bytes
     }
 
+    /// W68a: dump the decoded PMU firmware records for offline disassembly.
+    /// Ignored by default; runs only when NVRS_DUMP_PACK is set.
+    #[test]
+    #[ignore]
+    fn dump_pack_records_for_analysis() {
+        use crate::gpu::firmware_unpack::{self, Limits, Role, Workspace};
+        let path = match std::env::var("NVRS_DUMP_PACK") {
+            Ok(p) if !p.is_empty() => p,
+            _ => return,
+        };
+        let dir = std::env::var("NVRS_DUMP_DIR").unwrap_or_else(|_| std::string::String::from("/tmp/fw"));
+        let _ = std::fs::create_dir_all(&dir);
+        let bytes = std::fs::read(&path).unwrap();
+        let pack = Pack::parse(&bytes).unwrap();
+        let mut workspace = std::boxed::Box::new(Workspace::new());
+        for record in pack.records() {
+            let out = if record.header.flags & 1 == 0 {
+                record.stored.to_vec()
+            } else {
+                let size = record.header.allocation_size(Role::Primary).unwrap();
+                let mut output = std::vec![0u8; size];
+                let limits = Limits { max_output: size, max_blocks: 4096, max_symbols: 1 << 24 };
+                let decoded = firmware_unpack::unpack(
+                    record.header, record.stored, &mut output, &mut workspace, limits,
+                )
+                .unwrap();
+                output.truncate(decoded.bytes());
+                output
+            };
+            let name = std::format!("{}/{:#010x}.bin", dir, record.descriptor);
+            std::fs::write(&name, &out).unwrap();
+            std::println!("wrote {} bytes -> {}", out.len(), name);
+        }
+    }
+
     #[test]
     fn lookups_return_the_stored_bytes_and_header() {
         let bytes = build(&[
