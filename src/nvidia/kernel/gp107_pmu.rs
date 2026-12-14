@@ -4271,6 +4271,13 @@ impl pmu_fbq::Io for PmuIo<'_, '_> {
         self.note(0x4c47_02dd, msgq_head);
         let msgq_tail = self.register(pmu_fbq::MSGQ_TAIL).unwrap_or(0xffff_ffff);
         self.note(0x4c47_02e6, msgq_tail);
+        // W77: full sweep of the falcon host block 0x10a000..0x10a1fc at the halt (128 registers,
+        // codes 0x4c47_0400..0x4c47_047f). The falcon is stopped, so the state is stable, and the
+        // firmware reading predicts 0x10a138 is the interrupt handler's IO target (A143). Read-only.
+        for index in 0..128u32 {
+            let value = self.register(0x0010_a000 + index * 4).unwrap_or(0xffff_ffff);
+            self.note(0x4c47_0400 + index, value);
+        }
         Err(INVALID_STATE)
     }
 }
