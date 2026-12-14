@@ -1887,10 +1887,13 @@ impl Session {
                 if mib != 0 {
                     let limit = u64::from(mib).saturating_mul(1 << 20);
                     let mut found = 0xffff_ffffu32;
+                    let mut reads_ok = 0u32;
+                    let mut reads_failed = 0u32;
                     let mut address = io.framebuffer.surface & !0x7ff;
                     while address < limit && found == 0xffff_ffff {
                         let mut counts = [0u8; 8];
                         if read_snapshot(io.aperture, address + 0x718, &mut counts).is_ok() {
+                            reads_ok = reads_ok.saturating_add(1);
                             let words = u32::from_le_bytes(counts[0..4].try_into().unwrap());
                             let bytes = u32::from_le_bytes(counts[4..8].try_into().unwrap());
                             // W61 searched for the header (byte1 0x02, byte2 0x01) that came from
@@ -1903,6 +1906,8 @@ impl Session {
                                 io.note(0x4c47_02e8, words);
                                 io.note(0x4c47_02e9, bytes);
                             }
+                        } else {
+                            reads_failed = reads_failed.saturating_add(1);
                         }
                         if found != 0xffff_ffff {
                             let mut first = [0u8; 0x10];
@@ -1918,6 +1923,32 @@ impl Session {
                         address += 0x800;
                     }
                     io.note(0x4c47_02e7, found);
+                    // W62a: a negative only means something if the reads worked and the test can fire.
+                    // 02ee/02ef count successful/failed slot reads; the planted self-test then writes a
+                    // marker of our own inside our surface tail (never read by the PMU) and checks that
+                    // the same read path and the same length-pair predicate find it - 02f0 read-back,
+                    // 02f1 predicate. The marker is zeroed again afterwards.
+                    io.note(0x4c47_02ee, reads_ok);
+                    io.note(0x4c47_02ef, reads_failed);
+                    let plant = (io.framebuffer.surface & !0x7ff) + 0x20_0000;
+                    let marker = [0x80u8, 0x02, 0, 0, 0x00, 0x0a, 0, 0]; // 0x280 words, 0x0a00 bytes
+                    let mut planted = 0u32;
+                    let mut matched = 0u32;
+                    if write_image(io.aperture, plant + 0x718, &marker).is_ok() {
+                        let mut back = [0u8; 8];
+                        if read_snapshot(io.aperture, plant + 0x718, &mut back).is_ok() && back == marker {
+                            planted = 1;
+                            let words = u32::from_le_bytes(back[0..4].try_into().unwrap());
+                            let bytes = u32::from_le_bytes(back[4..8].try_into().unwrap());
+                            if words == 0x280 && bytes == words * 4 {
+                                matched = 1;
+                            }
+                        }
+                        let zero = [0u8; 8];
+                        let _ = write_image(io.aperture, plant + 0x718, &zero);
+                    }
+                    io.note(0x4c47_02f0, planted);
+                    io.note(0x4c47_02f1, matched);
                 }
             }
             let mclk_gen = unsafe { nv_rs_gp10x_mclk_p0_gen() };

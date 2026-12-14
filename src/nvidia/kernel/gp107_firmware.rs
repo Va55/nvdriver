@@ -727,7 +727,7 @@ pub(crate) fn read_snapshot(aperture: &mut Aperture<'_>, address: u64, bytes: &m
     })
 }
 
-fn write_image(aperture: &mut Aperture<'_>, address: u64, bytes: &[u8]) -> Result<(), i32> {
+pub(crate) fn write_image(aperture: &mut Aperture<'_>, address: u64, bytes: &[u8]) -> Result<(), i32> {
     aperture.with_pramin(|ap| {
         for (index, word) in bytes.chunks_exact(4).enumerate() {
             ap.write(address + index as u64 * 4, get_word(word))?;
