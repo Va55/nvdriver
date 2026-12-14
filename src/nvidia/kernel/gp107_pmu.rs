@@ -3594,6 +3594,17 @@ impl ClockHardware {
             return Err(INVALID_STATE);
         }
         self.mclk_touched = false;
+        // W75a: the firmware's own state routine polls host register 0x10a240 (iord I[0x240], bit 0 gates a
+        // branch - A136). Read the gate and its neighbours before the submit, so one window shows whether
+        // our start-up leaves it in the wrong condition.
+        for (code, offset) in [
+            (0x4c47_02f3u32, 0x0010_a240u32),
+            (0x4c47_02f4, 0x0010_a23c),
+            (0x4c47_02f5, 0x0010_a244),
+        ] {
+            let value = io.register(offset).unwrap_or(0xffff_ffff);
+            io.note(code, value);
+        }
         let res = match mode {
             0 => self.restore_mclk_p8(io, transport),
             1 => self.probe_mclk_seq(io, transport),
