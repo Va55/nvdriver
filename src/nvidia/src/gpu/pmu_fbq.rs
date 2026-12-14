@@ -59,8 +59,14 @@ pub const BUILD_FIELDS: [u32; 2] = [0x1_0624, 0x1_0634];
 pub const BUILD_FIELD_BYTES: usize = 0x10;
 pub const HPQ_HEAD: u32 = 0x10_a800;
 pub const LPQ_HEAD: u32 = 0x10_a804;
-const GP107_HPQ_HEAD: u32 = 0x10_a4a0;
-const GP107_LPQ_HEAD: u32 = 0x10_a4a4;
+/// The **Pascal** command doorbells. Evidence (W56, from the P40 stock trace, 89 508 writes): the vendor
+/// driver writes `0x10a4a0` 26 times with a 4-bit counter that wraps at 16 — `1..f,0,1..a` — i.e. the
+/// push index of a 16-element queue, and it **never** writes `0x10a800`, which is the GP100-family default
+/// this module still uses elsewhere (A111).
+pub const PASCAL_HPQ_HEAD: u32 = 0x10_a4a0;
+pub const PASCAL_LPQ_HEAD: u32 = 0x10_a4a4;
+const GP107_HPQ_HEAD: u32 = PASCAL_HPQ_HEAD;
+const GP107_LPQ_HEAD: u32 = PASCAL_LPQ_HEAD;
 pub const MSGQ_HEAD: u32 = 0x10_a4c8;
 pub const MSGQ_TAIL: u32 = 0x10_a4cc;
 pub const INIT_MESSAGE_BYTES: usize = 0x3c;

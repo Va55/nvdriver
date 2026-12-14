@@ -806,3 +806,17 @@ fn unpromoted_gate_takes_the_queue_not_the_interrupt_service() {
         Err(pmu_irq_service::INVALID_STATE)
     );
 }
+
+/// A111: the Pascal doorbells are `0x10a4a0`/`0x10a4a4`. The P40 stock trace writes the first 26 times as a
+/// 4-bit counter wrapping at 16 and never writes `0x10a800`, so a diagnostic that samples the GP100 default
+/// is sampling a register this board's firmware does not use.
+#[test]
+fn pascal_doorbells_are_the_ones_stock_writes() {
+    assert_eq!(PASCAL_HPQ_HEAD, 0x10_a4a0);
+    assert_eq!(PASCAL_LPQ_HEAD, 0x10_a4a4);
+    assert_ne!(PASCAL_HPQ_HEAD, HPQ_HEAD);
+    let transport = Transport::for_gp107();
+    assert_eq!(transport.command_heads, [PASCAL_HPQ_HEAD, PASCAL_LPQ_HEAD]);
+    // The push index wraps at the queue depth, which is what the trace's 1..f,0,1..a sequence shows.
+    assert_eq!(ELEMENTS, 16);
+}

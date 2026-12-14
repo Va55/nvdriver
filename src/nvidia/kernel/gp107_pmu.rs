@@ -4160,13 +4160,12 @@ impl pmu_fbq::Io for PmuIo<'_, '_> {
         // output means it died executing the command; unconsumed means it died on the doorbell or
         // queue path - the discriminator the review asked for.
         let engine = self.register(0x0010_a3c4).unwrap_or(0xffff_ffff);
-        let hpq_head = self.register(pmu_fbq::HPQ_HEAD).unwrap_or(0xffff_ffff);
-        let hpq_tail = self.register(pmu_fbq::HPQ_HEAD + 4).unwrap_or(0xffff_ffff);
-        // 02dd: 0x10a820. Stock's own offset accessor (_nv052243rm) returns 0x10a800, 0x10a820,
-        // 0x10a4c8, 0x10a4cc - i.e. the second queue head is 0x20 above the first, not 4 as our
-        // LPQ_HEAD assumes. Reading both here settles whether 0x10a804 is the HPQ tail or something
-        // else, instead of renaming a constant that live paths already use.
-        let second_queue = self.register(0x0010_a820).unwrap_or(0xffff_ffff);
+        // W56: the consumption question must be asked of the registers the vendor actually uses. The
+        // stock trace writes 0x10a4a0 26 times as a 4-bit counter wrapping at 16 and never writes
+        // 0x10a800, so these three notes previously sampled a dead register (0xbadf5040).
+        let hpq_head = self.register(pmu_fbq::PASCAL_HPQ_HEAD).unwrap_or(0xffff_ffff);
+        let lpq_head = self.register(pmu_fbq::PASCAL_LPQ_HEAD).unwrap_or(0xffff_ffff);
+        let msgq_head = self.register(pmu_fbq::MSGQ_HEAD).unwrap_or(0xffff_ffff);
         self.note(0x4c47_02d4, cpuctl);
         self.note(0x4c47_02d5, bootvec);
         self.note(0x4c47_02d6, os);
@@ -4175,8 +4174,10 @@ impl pmu_fbq::Io for PmuIo<'_, '_> {
         self.note(0x4c47_02d9, irq);
         self.note(0x4c47_02da, engine);
         self.note(0x4c47_02db, hpq_head);
-        self.note(0x4c47_02dc, hpq_tail);
-        self.note(0x4c47_02dd, second_queue);
+        self.note(0x4c47_02dc, lpq_head);
+        self.note(0x4c47_02dd, msgq_head);
+        let msgq_tail = self.register(pmu_fbq::MSGQ_TAIL).unwrap_or(0xffff_ffff);
+        self.note(0x4c47_02e6, msgq_tail);
         Err(INVALID_STATE)
     }
 }
