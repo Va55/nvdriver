@@ -822,6 +822,10 @@ impl PmuIo<'_, '_> {
         let fixed = self.parts.fixed;
         pmu_irq_service::Gate {
             kernel_state: *field!(self, kernel_state),
+            // Historical value: this provider does not yet know its family here, and A107 says the
+            // vendor's Pascal bit is 0x8. Kept at ours until a window measures which bit arrives
+            // (the observation at 02e5 records the vendor bit when it does).
+            message_bit: pmu_irq_service::BIT_MESSAGE,
             gpu_915: fixed.flags.byte_915,
             gpu_917: fixed.flags.byte_917,
             gpu_918: fixed.word_918(),

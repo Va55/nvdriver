@@ -40,6 +40,10 @@ pub const EXTERNAL_ERROR: u32 = 0x10_a16c;
 pub const BIT_HALT: u32 = 0x10;
 pub const BIT_EXTERNAL_ERROR: u32 = 0x20;
 pub const BIT_MESSAGE: u32 = 0x40;
+/// The message/ack bit the reference Pascal module tests: `_nv052279rm` does `test $0x8,%al` on IRQSTAT.
+/// Ours is `0x40`, so the two families disagree - see A107. Kept as a separate constant and *observed*
+/// (02e5) before any behaviour is switched to it.
+pub const BIT_MESSAGE_PASCAL: u32 = 0x08;
 pub const MAILBOX_MARKER: u32 = 0xfeed_feed;
 pub const DUMP_KIND: u32 = 1;
 pub const INVALID_STATE: NvStatus = NvStatus(0x40);
@@ -55,6 +59,8 @@ pub const STATE_INIT_DONE: u32 = 4;
 pub struct Gate {
     /// 0: the PMU was not started (or was unloaded): nothing is serviced.
     pub kernel_state: u32,
+    /// Which IRQSTAT bit means "a message is waiting". `BIT_MESSAGE` unless a family says otherwise.
+    pub message_bit: u32,
     pub gpu_915: bool,
     pub gpu_917: bool,
     /// The 16-bit word GPU+918 (bytes +918 and +919).
@@ -67,6 +73,7 @@ impl Gate {
     pub const fn running(kernel_state: u32) -> Self {
         Self {
             kernel_state,
+            message_bit: BIT_MESSAGE,
             gpu_915: true,
             gpu_917: false,
             gpu_918: 0,
@@ -131,7 +138,11 @@ pub fn service<S: Io>(
         io.write32(EXTERNAL_ERROR, value & 0x7fff_ffff)?;
     }
     let mut serviced = false;
-    if pass.pending & BIT_MESSAGE != 0 {
+    if gate.message_bit != BIT_MESSAGE_PASCAL && pass.pending & BIT_MESSAGE_PASCAL != 0 {
+        // 4c4702e5: the reference module's message bit arrived while we were watching another one.
+        io.note(0x4c47_02e5, pass.pending);
+    }
+    if pass.pending & gate.message_bit != 0 {
         if io.read32(MAILBOX0)? == MAILBOX_MARKER {
             io.write32(MAILBOX0, 0)?;
             pass.marker = true;

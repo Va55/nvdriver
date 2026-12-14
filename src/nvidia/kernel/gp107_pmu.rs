@@ -4094,8 +4094,11 @@ impl pmu_fbq::Io for PmuIo<'_, '_> {
     fn interrupt_pass(&mut self) -> Result<bool, NvStatus> {
         // Poll the real Falcon interrupt under the exclusive register lease.
         // pmu_irq_service tests the local destination and mask before consuming it.
+        // BIT_MESSAGE_PASCAL is included so that a Pascal PMU setting the vendor's bit (0x8) still
+        // causes a pass; the pass itself decides what that bit means (A107).
         Ok(self.register(pmu_irq_service::IRQSTAT)?
             & (pmu_irq_service::BIT_MESSAGE
+                | pmu_irq_service::BIT_MESSAGE_PASCAL
                 | pmu_irq_service::BIT_HALT
                 | pmu_irq_service::BIT_EXTERNAL_ERROR)
             != 0)

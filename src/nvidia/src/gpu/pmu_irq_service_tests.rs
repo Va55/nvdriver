@@ -517,3 +517,24 @@ fn compare_original_requests_through_service() {
     }
     assert_eq!(rows.len(), 39);
 }
+
+/// A107: the two families do not agree on which IRQSTAT bit means "message". Ours is 0x40 and the
+/// reference Pascal module tests 0x8, so the gate carries the bit explicitly while `running()` keeps the
+/// historical default, and the pass reports the vendor bit as pending when the gate watches it.
+#[test]
+fn gate_carries_the_message_bit_and_defaults_to_ours() {
+    assert_eq!(Gate::running(STATE_STARTED).message_bit, BIT_MESSAGE);
+    assert_ne!(BIT_MESSAGE, BIT_MESSAGE_PASCAL);
+
+    let (mut model, mut transport) = Model::started(1, 1);
+    // pending() is IRQDEST & IRQSTAT & IRQMASK, so all three must carry the bit.
+    let both = vec![BIT_MESSAGE_PASCAL, BIT_MESSAGE_PASCAL];
+    model.reads.insert(IRQSTAT, both.clone());
+    model.reads.insert(IRQMASK, both.clone());
+    model.reads.insert(IRQDEST, both);
+    model.reads.insert(MAILBOX0, vec![0]);
+    let mut gate = Gate::running(STATE_INIT_DONE);
+    gate.message_bit = BIT_MESSAGE_PASCAL;
+    let pass = service(&mut model, &mut transport, &gate, &mut []).unwrap();
+    assert_eq!(pass.pending, BIT_MESSAGE_PASCAL);
+}
