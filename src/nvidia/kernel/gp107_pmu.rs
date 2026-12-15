@@ -3334,6 +3334,12 @@ impl ClockHardware {
             for &(reg, value) in gp10x_mclk_p0::p40_seq::P40_INIT_WRITES.iter() {
                 io.write_register(reg, value)?;
             }
+            // W84/W85: the vendor writes the DRAMPLL GO (`0x132000 = 0x98010000`, the P8 value with
+            // bit 1 cleared) once, immediately before the up-phase SEQ command. Our P40_INIT_WRITES
+            // carries the PLL trigger (0x137300) but omits this GO, so add it here and note it (02f7).
+            io.write_register(0x0013_2000, 0x9801_0000)?;
+            let drampll = io.register(0x0013_2000).unwrap_or(0xffff_ffff);
+            io.note(0x4c47_02f7, drampll);
             let n1 = self.write_seq_words(|w| {
                 if w.len() < gp10x_mclk_p0::p40_seq::P40_SEQ_INIT.len() {
                     return None;
