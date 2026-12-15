@@ -3151,9 +3151,10 @@ impl ClockHardware {
         let plain_rpc = shape == gp10x_mclk_p0::SeqRpcShape::P40_STOCK
             && unsafe { nv_rs_p40_plain_rpc() };
         if plain_rpc {
-            // 02f6: 1 = plain execute_on with LEGACY (W79), 2 = plain execute_on with the P40's own
-            // shape byte0=0x01/out=0x30 (W81). The latter is the combination no window has tested.
-            io.note(0x4c47_02f6, 2);
+            // W79: upstream #476/#1580 submit SEQ through execute_on + build_seq_rpc (LEGACY shape).
+            // The 0x40 that originally pushed us onto the element shape was our own halted() stub
+            // (A92), so the plain path was never fairly retried. Note the choice so the window shows it.
+            io.note(0x4c47_02f6, 1);
         }
         if shape == gp10x_mclk_p0::SeqRpcShape::P40_STOCK && !plain_rpc {
             let mut reply = [0u8; 0x20];
@@ -3166,11 +3167,8 @@ impl ClockHardware {
             }
             return Ok(status);
         }
-        // W81: the P40's own shape is (byte0=0x01, out_bytes=0x30). W79 tested the plain path with
-        // LEGACY (byte0=0, out=0) and it still halted; this tests the *untested* combination — the
-        // P40's own request shape through the normal execute_on path, script at SEQ_SURFACE_OFFSET.
         let effective = if plain_rpc {
-            gp10x_mclk_p0::SeqRpcShape::P40_STOCK
+            gp10x_mclk_p0::SeqRpcShape::LEGACY
         } else {
             shape
         };
