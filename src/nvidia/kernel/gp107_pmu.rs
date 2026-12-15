@@ -4298,6 +4298,16 @@ impl pmu_fbq::Io for PmuIo<'_, '_> {
             let value = self.register(0x0010_a000 + index * 4).unwrap_or(0xffff_ffff);
             self.note(0x4c47_0400 + index, value);
         }
+        // W88/W89: the firmware's command-dispatch table lives in DMEM at 0x206c (20-byte entries);
+        // an empty entry for our command type makes 0x2704 return 0 and the main loop exit (A153).
+        // Dump the table region at the halt through the falcon DMEM window (DATA_INDEX 0x10a1c0,
+        // DATA 0x10a1c4) - read-only, and the falcon is stopped so the state is stable.
+        for index in 0..40u32 {
+            let addr = 0x2060 + index * 4;
+            let _ = self.write_register(0x0010_a1c0, addr);
+            let value = self.register(0x0010_a1c4).unwrap_or(0xffff_ffff);
+            self.note(0x4c47_0480 + index, value);
+        }
         Err(INVALID_STATE)
     }
 }
