@@ -4302,8 +4302,11 @@ impl pmu_fbq::Io for PmuIo<'_, '_> {
         // an empty entry for our command type makes 0x2704 return 0 and the main loop exit (A153).
         // Dump the table region at the halt through the falcon DMEM window (DATA_INDEX 0x10a1c0,
         // DATA 0x10a1c4) - read-only, and the falcon is stopped so the state is stable.
-        for index in 0..40u32 {
-            let addr = 0x2060 + index * 4;
+        // W91a: the full 16 x 20-byte table spans 0x206c..0x21ac; the first dump covered only
+        // 0x2060..0x2100 (entries 0..7) and the one known writer (0xed88) lands at 0x2134..0x2138
+        // (entry 10). Dump 0x2000..0x2200 (128 words, codes 0x4c47_0480..0x4c47_04ff).
+        for index in 0..128u32 {
+            let addr = 0x2000 + index * 4;
             let _ = self.write_register(0x0010_a1c0, addr);
             let value = self.register(0x0010_a1c4).unwrap_or(0xffff_ffff);
             self.note(0x4c47_0480 + index, value);
