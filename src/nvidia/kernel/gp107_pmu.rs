@@ -4311,6 +4311,14 @@ impl pmu_fbq::Io for PmuIo<'_, '_> {
             let value = self.register(0x0010_a1c4).unwrap_or(0xffff_ffff);
             self.note(0x4c47_0480 + index, value);
         }
+        // W94: the second 16-entry table at 0x24a6 (6-byte records) plus the 0x2488 structure beside
+        // it have never been observed; dump 0x2400..0x2600 (128 words) into a second code block.
+        for index in 0..128u32 {
+            let addr = 0x2400 + index * 4;
+            let _ = self.write_register(0x0010_a1c0, addr);
+            let value = self.register(0x0010_a1c4).unwrap_or(0xffff_ffff);
+            self.note(0x4c47_0500 + index, value);
+        }
         Err(INVALID_STATE)
     }
 }
