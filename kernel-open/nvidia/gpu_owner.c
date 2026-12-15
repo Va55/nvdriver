@@ -180,6 +180,14 @@ module_param(p40_plain_rpc, bool, 0644);
 MODULE_PARM_DESC(p40_plain_rpc, "Submit the P40 MCLK script with the plain SEQ RPC instead of the run-script element");
 bool nv_rs_p40_plain_rpc(void) { return READ_ONCE(p40_plain_rpc); }
 
+/* W96: shim test — write non-zero w0 into the firmware's DMEM command table (0x206c, 16 x 20-byte
+ * entries) before the SEQ submit, to test whether w0 = "registered" is the halting gate (A160). */
+static bool mclk_dmem_shim;
+module_param(mclk_dmem_shim, bool, 0644);
+MODULE_PARM_DESC(mclk_dmem_shim, "Write w0=1 into all 16 DMEM command-table entries before the P40 SEQ submit");
+bool nv_rs_mclk_dmem_shim(void) { return READ_ONCE(mclk_dmem_shim); }
+
+
 u32 nv_rs_gp10x_mclk_p0(void) { return READ_ONCE(gp10x_mclk_p0); }
 u32 nv_rs_gp10x_mclk_p0_gen(void)
 {

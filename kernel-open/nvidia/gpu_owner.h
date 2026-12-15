@@ -97,6 +97,7 @@ bool nv_rs_runtime_is_current(struct nv_rs_pci *pci);
 bool nv_rs_gp107_runtime_quarantined(struct nv_rs_pci *pci);
 u32 nv_rs_scan_element(void);
 bool nv_rs_p40_plain_rpc(void);
+bool nv_rs_mclk_dmem_shim(void);
 bool nv_rs_gp107_pmu_runtime_clock_control(void);
 unsigned int nv_rs_gp102_events(void);
 void nv_rs_runtime_set_clock_available(struct nv_rs_pci *pci, bool available);

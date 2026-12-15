@@ -99,6 +99,7 @@ unsafe extern "C" {
     fn nv_rs_gp10x_mclk_p0_gen() -> u32;
     fn nv_rs_scan_element() -> u32;
     fn nv_rs_p40_plain_rpc() -> bool;
+    fn nv_rs_mclk_dmem_shim() -> bool;
     fn nv_rs_fan_dry_run_log(
         pci: *mut c_void, pci_id: u32, pwm_cfg0: u32, therm_ref: u32, class_id: u8,
         surface_offset: u32, data: *const u8, len: usize,
@@ -3340,6 +3341,20 @@ impl ClockHardware {
             io.write_register(0x0013_2000, 0x9801_0000)?;
             let drampll = io.register(0x0013_2000).unwrap_or(0xffff_ffff);
             io.note(0x4c47_02f7, drampll);
+            // W96 shim (A160): the firmware's dispatch gate reads w0 of the DMEM table entry at
+            // 0x206c + idx*20; every w0 is zero at the halt. Set w0=1 for all 16 entries through
+            // the falcon DMEM window (DATA_INDEX 0x10a1c0 with WRITE_AUTOINCR bit 24, DATA
+            // 0x10a1c4) and note one read-back, to test whether w0 is the missing registration.
+            if unsafe { nv_rs_mclk_dmem_shim() } {
+                for entry in 0..16u32 {
+                    let addr = 0x206c + entry * 20;
+                    let _ = io.write_register(0x0010_a1c0, addr | (1 << 24));
+                    let _ = io.write_register(0x0010_a1c4, 1);
+                }
+                let _ = io.write_register(0x0010_a1c0, 0x206c);
+                let back = io.register(0x0010_a1c4).unwrap_or(0xffff_ffff);
+                io.note(0x4c47_0580, back);
+            }
             let n1 = self.write_seq_words(|w| {
                 if w.len() < gp10x_mclk_p0::p40_seq::P40_SEQ_INIT.len() {
                     return None;
