@@ -4334,6 +4334,48 @@ impl pmu_fbq::Io for PmuIo<'_, '_> {
             let value = self.register(0x0010_a1c4).unwrap_or(0xffff_ffff);
             self.note(0x4c47_0500 + index, value);
         }
+        // W104 (read-only): W103a located the new refusal inside firmware function file-0x5ee5.
+        // Its first check dereferences the element's u32 at bytes 4-7 as a heap handle P and
+        // requires D[P+8] == P + 0xc - a self-describing node the boot dance (or queue setup)
+        // must have built: stock's three commands (P = 0x34) validate D[0x3c] == 0x40, while our
+        // 0x720 demands D[0x728] == 0x72c. The rest of the function dispatches element byte 1
+        // through a runtime table at DMEM 0xdf1 -> vtable 0x1318 (global 0x1178 nearby); nothing
+        // in the image writes them. Dump the fixed regions and walk one pointer chain (g =
+        // D[0x1178], o = D[g+4]) so the data names the structures for us. DMEM is 64 KiB; bogus
+        // pointers are refused. No writes, no behaviour change - pure observation.
+        for (base, first, count) in [
+            (0x0d80u32, 0x4c47_0600u32, 64u32),
+            (0x1100, 0x4c47_0640, 64),
+            (0x1300, 0x4c47_0680, 64),
+            (0x0600, 0x4c47_06c0, 64),
+            (0x0000, 0x4c47_0750, 16),
+        ] {
+            for index in 0..count {
+                let _ = self.write_register(0x0010_a1c0, base + index * 4);
+                let value = self.register(0x0010_a1c4).unwrap_or(0xffff_ffff);
+                self.note(first + index, value);
+            }
+        }
+        let _ = self.write_register(0x0010_a1c0, 0x1178);
+        let g = self.register(0x0010_a1c4).unwrap_or(0xffff_ffff);
+        self.note(0x4c47_0700, g);
+        if g < 0x0001_0000 {
+            for index in 0..32u32 {
+                let _ = self.write_register(0x0010_a1c0, g + index * 4);
+                let value = self.register(0x0010_a1c4).unwrap_or(0xffff_ffff);
+                self.note(0x4c47_0710 + index, value);
+            }
+            let _ = self.write_register(0x0010_a1c0, g + 4);
+            let o = self.register(0x0010_a1c4).unwrap_or(0xffff_ffff);
+            self.note(0x4c47_0701, o);
+            if o < 0x0001_0000 {
+                for index in 0..32u32 {
+                    let _ = self.write_register(0x0010_a1c0, o + index * 4);
+                    let value = self.register(0x0010_a1c4).unwrap_or(0xffff_ffff);
+                    self.note(0x4c47_0730 + index, value);
+                }
+            }
+        }
         Err(INVALID_STATE)
     }
 }
