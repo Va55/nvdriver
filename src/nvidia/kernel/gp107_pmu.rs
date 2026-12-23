@@ -99,6 +99,7 @@ unsafe extern "C" {
     fn nv_rs_gp10x_mclk_p0_gen() -> u32;
     fn nv_rs_mclk_dmem_shim() -> bool;
     fn nv_rs_mclk_heap_node() -> bool;
+    fn nv_rs_mclk_heap_handle() -> u32;
     fn nv_rs_scan_element() -> u32;
     fn nv_rs_p40_plain_rpc() -> bool;
     fn nv_rs_fan_dry_run_log(
