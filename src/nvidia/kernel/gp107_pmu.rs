@@ -3161,7 +3161,16 @@ impl ClockHardware {
         if shape == gp10x_mclk_p0::SeqRpcShape::P40_STOCK && !plain_rpc {
             let mut reply = [0u8; 0x20];
             io.note(0x4c47_0205, (sequence << 16) | byte_len as u32);
-            let res = transport.execute_run_script(io, pmu_fbq::Queue::High, bytes, &mut reply);
+            let res = transport.execute_run_script(
+                io,
+                pmu_fbq::Queue::High,
+                bytes,
+                match unsafe { nv_rs_mclk_heap_handle() } {
+                    0 => pmu_fbq::RUN_SCRIPT_ELEMENT as u32,
+                    other => other,
+                },
+                &mut reply,
+            );
             io.note(0x4c47_0206, (sequence << 16) | res.unwrap_or_else(|status| status).0);
             let status = res?;
             if status != NvStatus::OK {

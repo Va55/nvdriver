@@ -335,7 +335,7 @@ pub fn run_script_element(index: u8, script: &[u32], out: &mut [u8]) -> Option<u
     out[0] = index;
     out[1] = 0x02;
     out[2] = 0x01;
-    out[4..6].copy_from_slice(&(RUN_SCRIPT_ELEMENT as u16).to_le_bytes());
+    out[4..8].copy_from_slice(&(RUN_SCRIPT_ELEMENT as u32).to_le_bytes());
     let mut i = 0;
     while i < words {
         let w = script[i].to_le_bytes();
@@ -733,6 +733,7 @@ impl Transport {
         io: &mut S,
         queue: Queue,
         script: &[u8],
+        heap: u32,
         reply: &mut [u8],
     ) -> Result<NvStatus, NvStatus> {
         if self.failed {
@@ -780,10 +781,14 @@ impl Transport {
         header[2] = 0x01;
         // The queue dispatcher gates on the u16 at bytes 4-5 (`ld b16 $r11 D[$r3+0x4];
         // size - 8 <= 0x7f8`, firmware file 0x5df1, W102c): left at 0, `0 - 8 = 0xfff8`
-        // fails the check and the falcon exits at 0x5cfb — W77's traced value. The
-        // original submits 0x720 (REA `_nv016035rm` a45c00, W26), so store it
-        // (h4rm0n1c's refusal (1), #1186 #issuecomment-7971187344; W102c).
-        header[4..6].copy_from_slice(&(RUN_SCRIPT_ELEMENT as u16).to_le_bytes());
+        // fails the check and the falcon exits at 0x5cfb — W77's traced value. The original
+        // submits 0x720 (REA `_nv016035rm` a45c00, W26) via its pusher (W103a: the
+        // constructor itself leaves bytes 4-7 zero - the field is heap-handle semantics, not
+        // element size: the next function, file 0x5ee5, validates `D[P+8] == P + 0xc` for the
+        // u32 `P` stored here; h4rm0n1c's refusal (1), #1186 #issuecomment-7971187344).
+        // `heap` = 0 keeps the submit-size; mclk_heap_handle (W106) overrides it with a P
+        // that matches a firmware-built node (0x2e9c/0x2eb0, W105 dumps).
+        header[4..8].copy_from_slice(&heap.to_le_bytes());
         if let Err(error) = io.surface_write(slot, &header) {
             io.note(0x4c47_02c4, error.0);
             return Err(error);
@@ -1104,9 +1109,9 @@ mod run_script_element_tests {
         assert_eq!(el[1], 0x02);
         assert_eq!(el[2], 0x01);
         assert_eq!(
-            u16::from_le_bytes([el[4], el[5]]),
-            RUN_SCRIPT_ELEMENT as u16,
-            "element size sits in header bytes 4-5 (dispatcher gate, W102c)"
+            u32::from_le_bytes([el[4], el[5], el[6], el[7]]),
+            RUN_SCRIPT_ELEMENT as u32,
+            "heap handle sits in header bytes 4-7 (dispatcher gate + 0x5ee5 node check, W103a)"
         );
         let mut rest = [0u8; RUN_SCRIPT_OFFSET - 3];
         rest[1] = RUN_SCRIPT_ELEMENT as u8;

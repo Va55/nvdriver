@@ -196,6 +196,15 @@ module_param(mclk_heap_node, bool, 0644);
 MODULE_PARM_DESC(mclk_heap_node, "Write D[0x728]=0x72c and D[0x3c]=0x40 (heap headers) before the P40 SEQ submit");
 bool nv_rs_mclk_heap_node(void) { return READ_ONCE(mclk_heap_node); }
 
+/* W106: submit with a chosen heap-handle P (element bytes 4-7). W104+W105 dumps show the
+ * check D[P+8] == P+0xc is already satisfied by firmware-built nodes at P = 0x2e9c / 0x2eb0
+ * beside the DMEM byte-1 handler table; live writes do not land while the falcon runs (W105
+ * read-backs 0/0), so we match the node instead of building one. 0 = keep 0x720. */
+static uint mclk_heap_handle;
+module_param(mclk_heap_handle, uint, 0644);
+MODULE_PARM_DESC(mclk_heap_handle, "Heap handle (u32) stored in run-script header bytes 4-7; 0 = default 0x720");
+u32 nv_rs_mclk_heap_handle(void) { return READ_ONCE(mclk_heap_handle); }
+
 
 u32 nv_rs_gp10x_mclk_p0(void) { return READ_ONCE(gp10x_mclk_p0); }
 u32 nv_rs_gp10x_mclk_p0_gen(void)
