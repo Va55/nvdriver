@@ -3535,7 +3535,7 @@ impl ClockHardware {
                 }
                 let mut waited = 0u32;
                 while waited < 1500 {
-                    if unsafe { nv_rs_mclk_release() } {
+                    if waited > 10 && unsafe { nv_rs_mclk_release() } {
                         break;
                     }
                     unsafe { nv_rs_os_busy_us(100_000) };
