@@ -213,6 +213,14 @@ module_param(mclk_heap_seed, bool, 0644);
 MODULE_PARM_DESC(mclk_heap_seed, "Write the D[0x3c]=0x40 heap node into PMU DMEM before releasing the falcon");
 bool nv_rs_mclk_heap_seed(void) { return READ_ONCE(mclk_heap_seed); }
 
+/* W109: plain path with the FULL stock shape (p40_plain_rpc=1 AND this) - submit the
+ * byte0=0x01 request through command_header/execute_on (fire-and-forget publish, surface
+ * reply polling), instead of the W79 LEGACY downgrade. */
+static bool p40_stock_plain;
+module_param(p40_stock_plain, bool, 0644);
+MODULE_PARM_DESC(p40_stock_plain, "Plain execute_on submit with the captured stock request shape (W109)");
+bool nv_rs_p40_stock_plain(void) { return READ_ONCE(p40_stock_plain); }
+
 
 u32 nv_rs_gp10x_mclk_p0(void) { return READ_ONCE(gp10x_mclk_p0); }
 u32 nv_rs_gp10x_mclk_p0_gen(void)

@@ -889,9 +889,16 @@ impl Transport {
         }
         request[0xc..0x10].fill(0);
         request[4] = STATUS_PRESET;
+        // W109: stock 580 sends the P40 SEQ request with byte 0 = 0x01 [T] (W102c capture; the
+        // vendor's own stock-shaped commands - the three we decoded from mmiotrace). The old
+        // short-circuit refused to submit that byte at all (W83a); submit and publish as normal,
+        // then return Ok without the MSGQ wait - the no-callback form answers into the script
+        // surface (progress words at SEQ_SURFACE_OFFSET + 0x728), which the kernel-side caller
+        // polls. The wait's absence must not mark the transport failed.
+        let fire_and_forget = request[0] & 3 == 1;
         match request[0] & 3 {
             0 => {}
-            1 => return Ok(NO_CALLBACK),
+            1 => {}
             _ => return Err(NOT_SUPPORTED),
         }
         let mut timeout = io.timeout_start()?;
@@ -936,6 +943,13 @@ impl Transport {
             // The write may have reached the GPU despite the error.
             self.failed = true;
             return Err(error);
+        }
+        if fire_and_forget {
+            // PUBLISHED (head advanced); no Pending, no MSGQ wait (no one will answer on this
+            // form). The heap allocation stays retained - releasing while firmware may still DMA
+            // the copy would be unsound; release-on-report is a follow-up question.
+            io.note(0x4c47_02fa, 1);
+            return Ok(NvStatus(0));
         }
         self.pending = Some(Pending {
             queue,

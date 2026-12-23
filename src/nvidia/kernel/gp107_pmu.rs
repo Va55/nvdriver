@@ -103,6 +103,7 @@ unsafe extern "C" {
     fn nv_rs_mclk_heap_handle() -> u32;
     fn nv_rs_scan_element() -> u32;
     fn nv_rs_p40_plain_rpc() -> bool;
+    fn nv_rs_p40_stock_plain() -> bool;
     fn nv_rs_fan_dry_run_log(
         pci: *mut c_void, pci_id: u32, pwm_cfg0: u32, therm_ref: u32, class_id: u8,
         surface_offset: u32, data: *const u8, len: usize,
@@ -3193,7 +3194,12 @@ impl ClockHardware {
             }
             return Ok(status);
         }
-        let effective = if plain_rpc {
+        let effective = if plain_rpc && unsafe { nv_rs_p40_stock_plain() } {
+            // W109: plain path with the full stock shape (byte0 0x01, OUT 0x30) - command_header
+            // then emits [0x10] = heap_offset + 0x14 automatically, and STATUS_PRESET already
+            // stamps request+0x04 = 0x1b; all 52 bytes match the captured stock element [T].
+            shape
+        } else if plain_rpc {
             gp10x_mclk_p0::SeqRpcShape::LEGACY
         } else {
             shape
@@ -3215,6 +3221,28 @@ impl ClockHardware {
         io.note(0x4c47_0205, (sequence << 16) | byte_len as u32);
         let res = transport.execute_on(io, pmu_fbq::Queue::High, &mut rpc);
         io.note(0x4c47_0206, (sequence << 16) | res.unwrap_or_else(|status| status).0);
+        if res? == NvStatus(0) && plain_rpc && unsafe { nv_rs_p40_stock_plain() } {
+            // Fire-and-forget published: the vendor's completion instrument is the progress pair
+            // the firmware writes into the script surface at SEQ_SURFACE_OFFSET + 0x728 (W00d
+            // decode [T]; h4rm0n1c's model [E] expects status 0 there). Poll 8x100 ms.
+            let reply = gp10x_mclk_p0::seq_reply_offset(gp10x_mclk_p0::SEQ_SURFACE_OFFSET);
+            let mut words = [0u8; 8];
+            let mut seen = 0u32;
+            for attempt in 0..8u32 {
+                if io.surface_read(reply, &mut words).is_ok() {
+                    let w0 = u32::from_le_bytes([words[0], words[1], words[2], words[3]]);
+                    let w1 = u32::from_le_bytes([words[4], words[5], words[6], words[7]]);
+                    if w0 != 0 || w1 != 0 {
+                        io.note(0x4c47_02fb, w0);
+                        io.note(0x4c47_02fc, w1);
+                        seen = attempt + 1;
+                        break;
+                    }
+                }
+                unsafe { nv_rs_os_busy_us(100_000) };
+            }
+            io.note(0x4c47_02fd, seen);
+        }
         let packed = u32::from(rpc[5]) | (u32::from(rpc[4]) << 8) | ((byte_len as u32) << 16);
         io.note(0x4c47_01dc, packed);
         let status = res?;
@@ -4393,6 +4421,7 @@ impl pmu_fbq::Io for PmuIo<'_, '_> {
             (0x0000, 0x4c47_0750, 16),
             (0x0700, 0x4c47_0760, 64),
             (0x2e00, 0x4c47_07a0, 64),
+            (0x0480, 0x4c47_07e0, 48),
         ] {
             for index in 0..count {
                 let _ = self.write_register(0x0010_a1c0, base + index * 4);
