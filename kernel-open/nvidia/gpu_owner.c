@@ -232,6 +232,11 @@ module_param(mclk_w112, bool, 0644);
 MODULE_PARM_DESC(mclk_w112, "W112 flow: INIT, UP, hold P0 for in-window measurement, DOWN, verify");
 bool nv_rs_mclk_w112(void) { return READ_ONCE(mclk_w112); }
 
+static bool mclk_dance;
+module_param(mclk_dance, bool, 0644);
+MODULE_PARM_DESC(mclk_dance, "Replay the captured stock companion commands around the SEQ trio (W115)");
+bool nv_rs_mclk_dance(void) { return READ_ONCE(mclk_dance); }
+
 
 u32 nv_rs_gp10x_mclk_p0(void) { return READ_ONCE(gp10x_mclk_p0); }
 u32 nv_rs_gp10x_mclk_p0_gen(void)

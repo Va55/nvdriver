@@ -106,6 +106,7 @@ unsafe extern "C" {
     fn nv_rs_p40_stock_plain() -> bool;
     fn nv_rs_mclk_release() -> bool;
     fn nv_rs_mclk_w112() -> bool;
+    fn nv_rs_mclk_dance() -> bool;
     fn nv_rs_fan_dry_run_log(
         pci: *mut c_void, pci_id: u32, pwm_cfg0: u32, therm_ref: u32, class_id: u8,
         surface_offset: u32, data: *const u8, len: usize,
@@ -2208,6 +2209,10 @@ impl Drop for RuntimeClock {
     }
 }
 
+
+// W115 dance staging scratch (.bss; see submit_dance_phase - no runtime zeroing there).
+static mut P40_DANCE_SCRATCH: [u8; gp10x_mclk_p0::DANCE_MAX_REQ_BYTES] = [0u8; gp10x_mclk_p0::DANCE_MAX_REQ_BYTES];
+
 impl ClockHardware {
     fn raise(&mut self, io: &mut PmuIo<'_, '_>, transport: &mut pmu_fbq::Transport) -> Result<(), NvStatus> {
         if self.mclk_restore_failed || self.thermal_guard.is_latched() {
@@ -3132,6 +3137,57 @@ impl ClockHardware {
     }
 
     #[inline(never)]
+    /// W115: replay one phase of the captured stock companion commands (units 0x03/0x0d/0x0e/
+    /// 0x14/0x18 - everything in the trace whose request byte 0 is a form our transport runs;
+    /// VOLT included). Each row reproduces its stock heap size exactly via len = heap - 0x14.
+    /// Per-phase tallies and the PMU halt trace after each phase attribute any refusal.
+    fn submit_dance_phase(
+        &mut self,
+        io: &mut PmuIo<'_, '_>,
+        transport: &mut pmu_fbq::Transport,
+        lo: u8,
+        hi: u8,
+        tag: u32,
+    ) {
+        use pmu_fbq::Io;
+        if !unsafe { nv_rs_mclk_dance() } {
+            return;
+        }
+        let mut tried = 0u32;
+        let mut ok = 0u32;
+        for row in gp10x_mclk_p0::P40_DANCE
+            .iter()
+            .filter(|r| r.stock_seq >= lo && r.stock_seq <= hi)
+        {
+            let len = usize::from(row.heap) - 0x14;
+            if len > gp10x_mclk_p0::DANCE_MAX_REQ_BYTES {
+                continue;
+            }
+            // The request travels through a .bss scratch (zero at load - no memset codegen).
+            // Every row overwrites the first 32 bytes; the captured rows are all zero beyond
+            // them, and the scratch is never written beyond 32, so the tail stays as loaded.
+            // black_box keeps the byte loop out of LLVM's memcpy idiom.
+            let scratch = unsafe { &mut *core::ptr::addr_of_mut!(P40_DANCE_SCRATCH) };
+            for i in 0..32 {
+                scratch[i] = core::hint::black_box((row.req[i >> 2] >> ((i & 3) * 8)) as u8);
+            }
+            let request = &mut scratch[..len];
+            tried += 1;
+            match transport.execute_on(io, pmu_fbq::Queue::High, &mut request[..len]) {
+                Ok(status) if status == NvStatus::OK => ok += 1,
+                other => {
+                    io.note(
+                        0x4c47_08c0 + u32::from(row.stock_seq),
+                        other.map_or_else(|s| s.0, |s| s.0) | (u32::from(row.stock_seq) << 16),
+                    );
+                }
+            }
+        }
+        io.note(tag, (ok << 8) | tried);
+        let halt = io.register(0x0010_a14c).unwrap_or(0xffff_ffff);
+        io.note(tag + 8, halt);
+    }
+
     fn run_seq_words_in(
         seq_buf: &ImageBuffer,
         io: &mut PmuIo<'_, '_>,
@@ -3510,8 +3566,11 @@ impl ClockHardware {
             // 0x0860+(seq-3) through the branch's own sensor+decoder (this arm exports no hwmon
             // yet - the A.12 gap; Q12 source of record is GP100_THERM_SENSOR_REG, A124 decode).
             if unsafe { nv_rs_mclk_w112() } {
+                // W115: stock order = INIT(0f) .. companions 14-1a .. UP(1b) .. 1c-1e .. hold
+                // .. 23-24 .. DOWN(25) .. 26-27. Phases replay only with mclk_dance=1.
                 // W112: UP -> HOLD P0 while the external probe measures (counter snapshot +
                 // quad), released by mclk_release=1 or the 70 s backstop -> DOWN -> verify.
+                self.submit_dance_phase(io, transport, 0x14, 0x1a, 0x4c47_08a0);
                 let n = self.write_seq_words(|w| {
                     let script = &gp10x_mclk_p0::p40_seq::P40_SEQ_UP;
                     if w.len() < script.len() {
@@ -3523,6 +3582,7 @@ impl ClockHardware {
                     Some(script.len())
                 })?;
                 self.run_seq_words(io, transport, n, 3)?;
+                self.submit_dance_phase(io, transport, 0x1c, 0x1e, 0x4c47_08a2);
                 Self::log_mclk_snapshot(io, 102);
                 for (slot, reg) in [
                     (0x4c47_0891u32, 0x0013_73f0u32),
@@ -3549,6 +3609,7 @@ impl ClockHardware {
                 }
                 io.note(0x4c47_0890, waited | (u32::from(unsafe { nv_rs_mclk_release() }) << 16));
                 Self::log_mclk_snapshot(io, 103);
+                self.submit_dance_phase(io, transport, 0x23, 0x24, 0x4c47_08a4);
                 let n = self.write_seq_words(|w| {
                     let script = &gp10x_mclk_p0::p40_seq::P40_SEQ_DOWN;
                     if w.len() < script.len() {
@@ -3560,6 +3621,7 @@ impl ClockHardware {
                     Some(script.len())
                 })?;
                 self.run_seq_words(io, transport, n, 4)?;
+                self.submit_dance_phase(io, transport, 0x26, 0x27, 0x4c47_08a6);
                 unsafe { nv_rs_os_busy_us(200_000) };
                 Self::log_mclk_snapshot(io, 104);
                 for (slot, reg) in [
