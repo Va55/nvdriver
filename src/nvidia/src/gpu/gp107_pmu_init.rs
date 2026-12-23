@@ -57,6 +57,8 @@ pub struct Receipt {
     pub arguments: [u8; pmu_ls_start::ARGUMENT_BYTES],
     pub falcon_value: u16,
     pub build: [[u8; pmu_fbq::BUILD_FIELD_BYTES]; 2],
+    /// W108: protected-port heap seed observations (boundary, PORT_ERROR bits, read-back).
+    pub heap_seed_obs: [u32; 3],
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -108,6 +110,7 @@ pub fn start<S: pmu_ls_start::Io + pmu_fbq::Io>(
         arguments: load.arguments,
         falcon_value: transport.falcon_value(),
         build: transport.build,
+        heap_seed_obs: load.heap_seed_obs,
     })
 }
 
