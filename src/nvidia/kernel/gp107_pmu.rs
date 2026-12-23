@@ -3219,18 +3219,34 @@ impl ClockHardware {
             u32::from(shape.request_byte0) | (u32::from(shape.out_bytes) << 8),
         );
         io.note(0x4c47_0205, (sequence << 16) | byte_len as u32);
+        // W111: the fire-and-forget form answers into the script surface progress pair; clear it
+        // BEFORE publishing so any non-zero read after is THIS submit's, not a stale one (W110
+        // attribution lesson). Proof note per submit: read-back right after zeroing.
+        if plain_rpc && unsafe { nv_rs_p40_stock_plain() } {
+            let reply = gp10x_mclk_p0::seq_reply_offset(gp10x_mclk_p0::SEQ_SURFACE_OFFSET);
+            let _ = io.surface_write(reply, &[0u8; 8]);
+            let mut chk = [0xffu8; 8];
+            let zeroed = io.surface_read(reply, &mut chk).is_ok()
+                && chk[..4] == [0u8; 4];
+            io.note(0x4c47_083c, u32::from(zeroed) | (sequence << 16));
+        }
         let res = transport.execute_on(io, pmu_fbq::Queue::High, &mut rpc);
         io.note(0x4c47_0206, (sequence << 16) | res.unwrap_or_else(|status| status).0);
         if res? == NvStatus(0) && plain_rpc && unsafe { nv_rs_p40_stock_plain() } {
             // Fire-and-forget published: the vendor's completion instrument is the progress pair
             // the firmware writes into the script surface at SEQ_SURFACE_OFFSET + 0x728 (W00d
             // decode [T]; h4rm0n1c's model [E] expects status 0 there). Poll 8x100 ms.
-            // W110: sequence 1 (INIT) keeps the W109 codes; sequence 2 (DOWN) gets its own.
-            let (code_a, code_b, code_when) = if sequence == 2 {
-                (0x4c47_0820u32, 0x4c47_0821, 0x4c47_0822)
-            } else {
-                (0x4c47_02fb, 0x4c47_02fc, 0x4c47_02fd)
+            // W110: sequence 1 (INIT) keeps the W109 codes; DOWN=2; the W111 UP/DOWN cycle maps
+            // one reply-triplet per sequence: 3->0830, 4->0833, 5->0836, 6->0839.
+            let base = match sequence {
+                1 => 0x4c47_02fbu32,
+                2 => 0x4c47_0820,
+                3 => 0x4c47_0830,
+                4 => 0x4c47_0833,
+                5 => 0x4c47_0836,
+                _ => 0x4c47_0839,
             };
+            let (code_a, code_b, code_when) = (base, base + 1, base + 2);
             let reply = gp10x_mclk_p0::seq_reply_offset(gp10x_mclk_p0::SEQ_SURFACE_OFFSET);
             let mut words = [0u8; 8];
             let mut seen = 0u32;
@@ -3486,6 +3502,79 @@ impl ClockHardware {
             io.note(0x4c47_0825, cpuctl);
             let ref_after = io.register(0x0013_2024).unwrap_or(0xffff_ffff);
             io.note(0x4c47_0826, ref_after);
+            // W111: the A.3 UP/DOWN cycle on the executing transport. Each submit: fresh reply
+            // (run_seq_words_in zeroes the progress pair first), then a per-submit state quad at
+            // 0x0840+(seq-3)*4: mux, REF, DRAM coeff, IRQSTAT. Temperature per submit at
+            // 0x0860+(seq-3) through the branch's own sensor+decoder (this arm exports no hwmon
+            // yet - the A.12 gap; Q12 source of record is GP100_THERM_SENSOR_REG, A124 decode).
+            if unsafe { nv_rs_p40_stock_plain() } {
+                let cycle: [(u32, &[u32]); 4] = [
+                    (3, &gp10x_mclk_p0::p40_seq::P40_SEQ_UP),
+                    (4, &gp10x_mclk_p0::p40_seq::P40_SEQ_DOWN),
+                    (5, &gp10x_mclk_p0::p40_seq::P40_SEQ_UP),
+                    (6, &gp10x_mclk_p0::p40_seq::P40_SEQ_DOWN),
+                ];
+                for (seq, script) in cycle {
+                    if transport.has_failed() {
+                        break;
+                    }
+                    let n = match self.write_seq_words(|w| {
+                        if w.len() < script.len() {
+                            return None;
+                        }
+                        for (dst, &src) in w.iter_mut().zip(script.iter()) {
+                            *dst = core::hint::black_box(src);
+                        }
+                        Some(script.len())
+                    }) {
+                        Ok(n) => n,
+                        Err(status) => {
+                            io.note(0x4c47_083e, status.0 | (seq << 16));
+                            break;
+                        }
+                    };
+                    if let Err(status) = self.run_seq_words(io, transport, n, seq) {
+                        io.note(0x4c47_083e, status.0 | (seq << 16));
+                        break;
+                    }
+                    let b = 0x4c47_0840 + (seq - 3) * 4;
+                    let mux = io.register(0x0013_73f0).unwrap_or(0xffff_ffff);
+                    io.note(b, mux);
+                    let refp = io.register(0x0013_2024).unwrap_or(0xffff_ffff);
+                    io.note(b + 1, refp);
+                    let dram = io.register(0x0013_2004).unwrap_or(0xffff_ffff);
+                    io.note(b + 2, dram);
+                    let irq = io.register(0x0010_a008).unwrap_or(0xffff_ffff);
+                    io.note(b + 3, irq);
+                    let temp_c = io
+                        .register(gp10x_mclk_p0::GP100_THERM_SENSOR_REG)
+                        .ok()
+                        .and_then(gp10x_mclk_p0::decode_gp100_temp_c);
+                    io.note(0x4c47_0860 + (seq - 3), temp_c.unwrap_or(0xffff));
+                }
+                // post-cycle bundle (12 words, 0x0870 base) + training status x6 (0x087c..0x0881)
+                for (slot, reg) in [
+                    (0x4c47_0870u32, 0x0013_73f0u32),
+                    (0x4c47_0871, 0x0013_2024),
+                    (0x4c47_0872, 0x0013_2034),
+                    (0x4c47_0873, 0x0013_2000),
+                    (0x4c47_0874, 0x0013_2030),
+                    (0x4c47_0875, 0x0013_73f4),
+                    (0x4c47_0876, 0x0013_7390),
+                    (0x4c47_0877, 0x0000_d638),
+                    (0x4c47_0878, 0x0010_a008),
+                    (0x4c47_0879, 0x0010_a100),
+                    (0x4c47_087a, gp10x_mclk_p0::GP100_THERM_SENSOR_REG),
+                    (0x4c47_087b, 0x0013_2004),
+                ] {
+                    let value = io.register(reg).unwrap_or(0xffff_ffff);
+                    io.note(slot, value);
+                }
+                for fbp in 0..6u32 {
+                    let value = io.register(0x0090_0974 + fbp * 0x4000).unwrap_or(0xffff_ffff);
+                    io.note(0x4c47_087c + fbp, value);
+                }
+            }
             return Ok(());
         }
         io.write_register(0x0013_7300, 0x2000_0103)?;
