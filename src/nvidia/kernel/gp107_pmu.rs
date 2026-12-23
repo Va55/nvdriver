@@ -3225,6 +3225,12 @@ impl ClockHardware {
             // Fire-and-forget published: the vendor's completion instrument is the progress pair
             // the firmware writes into the script surface at SEQ_SURFACE_OFFSET + 0x728 (W00d
             // decode [T]; h4rm0n1c's model [E] expects status 0 there). Poll 8x100 ms.
+            // W110: sequence 1 (INIT) keeps the W109 codes; sequence 2 (DOWN) gets its own.
+            let (code_a, code_b, code_when) = if sequence == 2 {
+                (0x4c47_0820u32, 0x4c47_0821, 0x4c47_0822)
+            } else {
+                (0x4c47_02fb, 0x4c47_02fc, 0x4c47_02fd)
+            };
             let reply = gp10x_mclk_p0::seq_reply_offset(gp10x_mclk_p0::SEQ_SURFACE_OFFSET);
             let mut words = [0u8; 8];
             let mut seen = 0u32;
@@ -3233,15 +3239,15 @@ impl ClockHardware {
                     let w0 = u32::from_le_bytes([words[0], words[1], words[2], words[3]]);
                     let w1 = u32::from_le_bytes([words[4], words[5], words[6], words[7]]);
                     if w0 != 0 || w1 != 0 {
-                        io.note(0x4c47_02fb, w0);
-                        io.note(0x4c47_02fc, w1);
+                        io.note(code_a, w0);
+                        io.note(code_b, w1);
                         seen = attempt + 1;
                         break;
                     }
                 }
                 unsafe { nv_rs_os_busy_us(100_000) };
             }
-            io.note(0x4c47_02fd, seen);
+            io.note(code_when, seen);
         }
         let packed = u32::from(rpc[5]) | (u32::from(rpc[4]) << 8) | ((byte_len as u32) << 16);
         io.note(0x4c47_01dc, packed);
@@ -3436,6 +3442,50 @@ impl ClockHardware {
             })?;
             self.run_seq_words(io, transport, n1, 1)?;
             self.mclk_init_done = true;
+            // W110: state bundle after the EXECUTING INIT (A.3: verify, do not assume) — the
+            // §1.3 bundle registers plus per-FBP training status, and falcon liveness (IRQSTAT
+            // bit 4 clear = NOT halted). Values compared against the [T] P8 column post-window.
+            for (slot, reg) in [
+                (0x0810u32, 0x0013_73f0u32),
+                (0x0811, 0x0013_2024),
+                (0x0812, 0x0013_2034),
+                (0x0813, 0x0013_2000),
+                (0x0814, 0x0013_2030),
+                (0x0815, 0x0013_73f4),
+                (0x0816, 0x0013_7390),
+                (0x0817, 0x0000_d638),
+                (0x0818, 0x0010_a008),
+                (0x0819, 0x0010_a100),
+            ] {
+                let value = io.register(reg).unwrap_or(0xffff_ffff);
+                io.note(slot, value);
+            }
+            for fbp in 0..6u32 {
+                let value = io.register(0x0090_0974 + fbp * 0x4000).unwrap_or(0xffff_ffff);
+                io.note(0x081a + fbp, value);
+            }
+            // DOWN availability (A.3 rung 2): the vendor's park script through the SAME plain
+            // stock shape, sequence 2. Best-effort: a refusal is noted (0823), the window and
+            // the INIT result stand unchanged. No P0 in this window.
+            let n2 = self.write_seq_words(|w| {
+                if w.len() < gp10x_mclk_p0::p40_seq::P40_SEQ_DOWN.len() {
+                    return None;
+                }
+                for (dst, &src) in w.iter_mut().zip(gp10x_mclk_p0::p40_seq::P40_SEQ_DOWN.iter()) {
+                    *dst = core::hint::black_box(src);
+                }
+                Some(gp10x_mclk_p0::p40_seq::P40_SEQ_DOWN.len())
+            })?;
+            if let Err(status) = self.run_seq_words(io, transport, n2, 2) {
+                io.note(0x4c47_0823, status.0);
+            }
+            unsafe { nv_rs_os_busy_us(200_000) };
+            let irq = io.register(0x0010_a008).unwrap_or(0xffff_ffff);
+            io.note(0x4c47_0824, irq);
+            let cpuctl = io.register(0x0010_a100).unwrap_or(0xffff_ffff);
+            io.note(0x4c47_0825, cpuctl);
+            let ref_after = io.register(0x0013_2024).unwrap_or(0xffff_ffff);
+            io.note(0x4c47_0826, ref_after);
             return Ok(());
         }
         io.write_register(0x0013_7300, 0x2000_0103)?;
