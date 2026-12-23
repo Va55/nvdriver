@@ -205,6 +205,14 @@ module_param(mclk_heap_handle, uint, 0644);
 MODULE_PARM_DESC(mclk_heap_handle, "Heap handle (u32) stored in run-script header bytes 4-7; 0 = default 0x720");
 u32 nv_rs_mclk_heap_handle(void) { return READ_ONCE(mclk_heap_handle); }
 
+/* W107: while the PMU falcon is still in reset (before CPUCTL release in pmu_ls_start),
+ * write the stock-shape heap node D[0x3c] = 0x40 through the DMEM window; the file-0x5ee5
+ * validator then accepts P = 0x34 (mclk_heap_handle=0x34). */
+static bool mclk_heap_seed;
+module_param(mclk_heap_seed, bool, 0644);
+MODULE_PARM_DESC(mclk_heap_seed, "Write the D[0x3c]=0x40 heap node into PMU DMEM before releasing the falcon");
+bool nv_rs_mclk_heap_seed(void) { return READ_ONCE(mclk_heap_seed); }
+
 
 u32 nv_rs_gp10x_mclk_p0(void) { return READ_ONCE(gp10x_mclk_p0); }
 u32 nv_rs_gp10x_mclk_p0_gen(void)

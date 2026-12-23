@@ -252,6 +252,7 @@ fn gp107_command_line_matches_stock_falcon_dmem() {
         gcx: false,
         lpwr_gating: false,
         second_surface: false,
+        heap_seed: false,
     };
     let mut model = Model {
         inputs: Some(inputs),
@@ -572,6 +573,7 @@ fn second_surface_is_mapped_between_the_transfer_indices_and_the_boot() {
     }
     let inputs = Inputs {
         second_surface: true,
+        heap_seed: false,
         ..Inputs::traced_v100()
     };
     model.inputs = Some(inputs);

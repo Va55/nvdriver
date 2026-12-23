@@ -201,6 +201,7 @@ fn inputs(framebuffer: Framebuffer) -> pmu_ls_start::Inputs {
         // NVIDIA's GP107 driver reapplies both PMU gating tables after the CPU start.
         lpwr_gating: true,
         second_surface: false,
+        heap_seed: false,
     }
 }
 

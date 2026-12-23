@@ -81,6 +81,7 @@ use nv_rs_core::gpu::{gv100_pmu_tables, rom, rom_bit, rom_descriptors, RuntimeVa
 
 unsafe extern "C" {
     fn nv_rs_os_busy_us(microseconds: u32);
+    fn nv_rs_mclk_heap_seed() -> bool;
     fn nv_rs_pci_bar2_read32(pci: *mut c_void, offset: u64, value: *mut u32) -> i32;
     fn nv_rs_pci_bar2_write32(pci: *mut c_void, offset: u64, value: u32) -> i32;
     #[cfg(not(nv_rs_edu_guest))]
@@ -3333,6 +3334,7 @@ fn pmu_load(io: &mut PmuIo<'_, '_>) -> bool {
         ),
         // The traced board maps one (BAR0 lines 147407-147416).
         second_surface: true,
+        heap_seed: unsafe { nv_rs_mclk_heap_seed() },
     };
     let outcome = pmu_ls_start::load(io, &load);
     let notes = &io.parts.notes;

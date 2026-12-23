@@ -173,6 +173,9 @@ pub struct Inputs {
     /// original-instruction rows; the call order is read from the pseudocode
     /// of _nv051860rm.
     pub second_surface: bool,
+    /// W107: write the stock-shape heap node D[0x3c] = 0x40 into DMEM while the falcon is
+    /// still in reset, before the CPUCTL release (W105 proved live-window writes do not land).
+    pub heap_seed: bool,
 }
 
 impl Inputs {
@@ -192,6 +195,7 @@ impl Inputs {
             gcx: true,
             lpwr_gating: true,
             second_surface: false,
+            heap_seed: false,
         }
     }
 }
@@ -489,6 +493,14 @@ fn boot<S: Io>(io: &mut S, inputs: &Inputs, run: &mut Run) -> Result<NvStatus, N
         &run.arguments,
     )?;
     io.write32(BOOTVEC, inputs.boot_vector)?;
+    if inputs.heap_seed {
+        // W107: seed D[0x3c] = 0x40 through the plain DMEM window addressing (read path proven
+        // since W92) while the CPU is not yet released, so the file-0x5ee5 heap validation
+        // accepts P = 0x34 (mclk_heap_handle). Persistence is verified by the halt dump: code
+        // 0x4c47_075f covers D[0x3c].
+        let _ = io.write32(PMU_BASE + 0x1c0, 0x003c);
+        let _ = io.write32(PMU_BASE + 0x1c4, 0x0040);
+    }
     let value = io.read32(CPUCTL)?;
     io.write32(CPUCTL, value | 2)?;
     let value = io.read32(CPUCTL_ALIAS)?;
