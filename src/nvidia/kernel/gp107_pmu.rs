@@ -97,9 +97,10 @@ pub(super) fn verify_clock_state(
 
 unsafe extern "C" {
     fn nv_rs_gp10x_mclk_p0_gen() -> u32;
+    fn nv_rs_mclk_dmem_shim() -> bool;
+    fn nv_rs_mclk_heap_node() -> bool;
     fn nv_rs_scan_element() -> u32;
     fn nv_rs_p40_plain_rpc() -> bool;
-    fn nv_rs_mclk_dmem_shim() -> bool;
     fn nv_rs_fan_dry_run_log(
         pci: *mut c_void, pci_id: u32, pwm_cfg0: u32, therm_ref: u32, class_id: u8,
         surface_offset: u32, data: *const u8, len: usize,
@@ -3355,6 +3356,18 @@ impl ClockHardware {
                 let back = io.register(0x0010_a1c4).unwrap_or(0xffff_ffff);
                 io.note(0x4c47_0580, back);
             }
+            // W105: seed the heap-block headers the file-0x5ee5 validation demands (D[P+8] == P+0xc,
+            // P = element bytes 4-7 = 0x720; stock-shape P = 0x34 for completeness). Plain window
+            // addressing (the read path is proven since W92; W96's failure used WRITE_AUTOINCR).
+            if unsafe { nv_rs_mclk_heap_node() } {
+                for (node, value) in [(0x0728u32, 0x072cu32), (0x003c, 0x0040)] {
+                    let _ = io.write_register(0x0010_a1c0, node);
+                    let _ = io.write_register(0x0010_a1c4, value);
+                    let _ = io.write_register(0x0010_a1c0, node);
+                    let back = io.register(0x0010_a1c4).unwrap_or(0xffff_ffff);
+                    io.note(0x4c47_0581 + if node == 0x0728 { 0 } else { 1 }, back);
+                }
+            }
             let n1 = self.write_seq_words(|w| {
                 if w.len() < gp10x_mclk_p0::p40_seq::P40_SEQ_INIT.len() {
                     return None;
@@ -4349,6 +4362,8 @@ impl pmu_fbq::Io for PmuIo<'_, '_> {
             (0x1300, 0x4c47_0680, 64),
             (0x0600, 0x4c47_06c0, 64),
             (0x0000, 0x4c47_0750, 16),
+            (0x0700, 0x4c47_0760, 64),
+            (0x2e00, 0x4c47_07a0, 64),
         ] {
             for index in 0..count {
                 let _ = self.write_register(0x0010_a1c0, base + index * 4);

@@ -187,6 +187,15 @@ module_param(mclk_dmem_shim, bool, 0644);
 MODULE_PARM_DESC(mclk_dmem_shim, "Write w0=1 into all 16 DMEM command-table entries before the P40 SEQ submit");
 bool nv_rs_mclk_dmem_shim(void) { return READ_ONCE(mclk_dmem_shim); }
 
+/* W105: build the heap-block header the PMU function file-0x5ee5 validates before byte-1 dispatch:
+ * D[P+8] == P + 0xc with P = the element's u32 at bytes 4-7 (we submit 0x720, so D[0x728] = 0x72c;
+ * also seed the stock-shape P = 0x34 node for completeness). Plain DATA-window writes with
+ * read-back - W96 failed with WRITE_AUTOINCR (bit 24), this variant mirrors the proven read path. */
+static bool mclk_heap_node;
+module_param(mclk_heap_node, bool, 0644);
+MODULE_PARM_DESC(mclk_heap_node, "Write D[0x728]=0x72c and D[0x3c]=0x40 (heap headers) before the P40 SEQ submit");
+bool nv_rs_mclk_heap_node(void) { return READ_ONCE(mclk_heap_node); }
+
 
 u32 nv_rs_gp10x_mclk_p0(void) { return READ_ONCE(gp10x_mclk_p0); }
 u32 nv_rs_gp10x_mclk_p0_gen(void)
