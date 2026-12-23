@@ -3534,12 +3534,18 @@ impl ClockHardware {
                     io.note(slot, value);
                 }
                 let mut waited = 0u32;
-                while waited < 700 {
+                while waited < 1500 {
                     if unsafe { nv_rs_mclk_release() } {
                         break;
                     }
                     unsafe { nv_rs_os_busy_us(100_000) };
                     waited += 1;
+                    // W113: attribution samples DURING the hold - counter + mux every 10 s
+                    // (tag 105..119), so a copy that disagrees with the quads can be placed
+                    // on the state timeline instead of argued about afterwards.
+                    if waited % 100 == 99 {
+                        Self::log_mclk_snapshot(io, 105 + (waited / 100) - 1);
+                    }
                 }
                 io.note(0x4c47_0890, waited | (u32::from(unsafe { nv_rs_mclk_release() }) << 16));
                 Self::log_mclk_snapshot(io, 103);
