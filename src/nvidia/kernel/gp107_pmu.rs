@@ -114,6 +114,15 @@ unsafe extern "C" {
 }
 
 /// `(note, register)` pairs of the error-only MCLK restore fault snapshot.
+/// W108e: protected-port heap-seed observations from bring-up (boundary, PORT_ERROR bits,
+/// read-back). PmuIo instances are per-call, so the Receipt stores them here for the
+/// submit-time notes (bring-up's own emission can fall before a window script's log save).
+static HEAP_SEED_OBS: [core::sync::atomic::AtomicU32; 3] = [
+    core::sync::atomic::AtomicU32::new(0),
+    core::sync::atomic::AtomicU32::new(0),
+    core::sync::atomic::AtomicU32::new(0),
+];
+
 static MCLK_RESTORE_FAULT_REGISTERS: [(u32, u32); 9] = [
     (0x4c47_01e1, 0x0040_0700),
     (0x4c47_01e2, 0x0040_0100),
@@ -1260,7 +1269,6 @@ impl Session {
             tables: tables.bytes(),
             saved_gating: self.gating,
             clock: LinuxClock,
-            heap_obs: [0; 3],
         };
         let result = gp107_pmu_init::start(
             &mut io,
@@ -1271,7 +1279,9 @@ impl Session {
         let result = match &result {
             Ok(receipt) => {
                 io.note(0x4c47_00d1, u32::from(receipt.falcon_value));
-                io.heap_obs = receipt.heap_seed_obs;
+                for (slot, value) in HEAP_SEED_OBS.iter().zip(receipt.heap_seed_obs) {
+                    slot.store(value, core::sync::atomic::Ordering::Relaxed);
+                }
                 io.register_acr_region(&mut self.transport)
                     .and_then(|()| io.bootstrap_sec2(&mut self.transport))
             }
@@ -1303,7 +1313,6 @@ impl Session {
             tables: &[],
             saved_gating: self.gating,
             clock: LinuxClock,
-            heap_obs: [0; 3],
         };
         let baseline = read_clock_state(io.aperture.guard, board.is_gp102())
             .map_err(|status| StartError::Init(errno(status)))?;
@@ -1731,7 +1740,6 @@ impl Session {
             tables: &[],
             saved_gating: self.gating,
             clock: LinuxClock,
-            heap_obs: [0; 3],
         };
         if !clock.data().hardware.gp102 {
             clock.data().hardware.restore(&mut io, &mut self.transport).map_err(errno)?;
@@ -1776,7 +1784,6 @@ impl Session {
             tables: &[],
             saved_gating: self.gating,
             clock: LinuxClock,
-            heap_obs: [0; 3],
         };
         if clock.hardware.gp102 {
             let clearing_owner = match request {
@@ -2031,7 +2038,6 @@ impl Session {
             tables: &[],
             saved_gating: self.gating,
             clock: LinuxClock,
-            heap_obs: [0; 3],
         };
         for (index, falcon) in [pmu_fbq::FALCON_FECS, pmu_fbq::FALCON_GPCCS]
             .into_iter()
@@ -2058,7 +2064,6 @@ impl Session {
             tables: &[],
             saved_gating: self.gating,
             clock: LinuxClock,
-            heap_obs: [0; 3],
         };
         let was_fan_loaded = self.fan_loaded;
         if was_fan_loaded {
@@ -3367,8 +3372,8 @@ impl ClockHardware {
             // 0x10a1c4) and note one read-back, to test whether w0 is the missing registration.
             // W108d: re-emit the seed observations at submit time (bring-up notes can fall
             // between the window script's boot-log save and its dmesg clear).
-            for slot in 0..3u32 {
-                io.note(0x4c47_0584 + slot, io.heap_obs[slot as usize]);
+            for (slot, cell) in HEAP_SEED_OBS.iter().enumerate() {
+                io.note(0x4c47_0584 + slot as u32, cell.load(core::sync::atomic::Ordering::Relaxed));
             }
             if unsafe { nv_rs_mclk_dmem_shim() } {
                 for entry in 0..16u32 {
@@ -3769,8 +3774,6 @@ struct PmuIo<'a, 'b> {
     tables: &'a [u8],
     saved_gating: [u32; GATING_REGISTERS.len()],
     clock: LinuxClock,
-    /// W108: heap seed observations carried from the (pre-clear) bring-up into submit-time notes.
-    heap_obs: [u32; 3],
 }
 
 impl PmuIo<'_, '_> {
