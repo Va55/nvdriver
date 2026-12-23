@@ -221,6 +221,17 @@ module_param(p40_stock_plain, bool, 0644);
 MODULE_PARM_DESC(p40_stock_plain, "Plain execute_on submit with the captured stock request shape (W109)");
 bool nv_rs_p40_stock_plain(void) { return READ_ONCE(p40_stock_plain); }
 
+/* W112: the probe writes 1 to release the P0 hold; the driver also times out (70 s backstop). */
+static bool mclk_release;
+module_param(mclk_release, bool, 0644);
+MODULE_PARM_DESC(mclk_release, "Release the W112 P0 hold (written by the probe; auto-expires)");
+bool nv_rs_mclk_release(void) { return READ_ONCE(mclk_release); }
+
+static bool mclk_w112;
+module_param(mclk_w112, bool, 0644);
+MODULE_PARM_DESC(mclk_w112, "W112 flow: INIT, UP, hold P0 for in-window measurement, DOWN, verify");
+bool nv_rs_mclk_w112(void) { return READ_ONCE(mclk_w112); }
+
 
 u32 nv_rs_gp10x_mclk_p0(void) { return READ_ONCE(gp10x_mclk_p0); }
 u32 nv_rs_gp10x_mclk_p0_gen(void)

@@ -104,6 +104,8 @@ unsafe extern "C" {
     fn nv_rs_scan_element() -> u32;
     fn nv_rs_p40_plain_rpc() -> bool;
     fn nv_rs_p40_stock_plain() -> bool;
+    fn nv_rs_mclk_release() -> bool;
+    fn nv_rs_mclk_w112() -> bool;
     fn nv_rs_fan_dry_run_log(
         pci: *mut c_void, pci_id: u32, pwm_cfg0: u32, therm_ref: u32, class_id: u8,
         surface_offset: u32, data: *const u8, len: usize,
@@ -3507,6 +3509,64 @@ impl ClockHardware {
             // 0x0840+(seq-3)*4: mux, REF, DRAM coeff, IRQSTAT. Temperature per submit at
             // 0x0860+(seq-3) through the branch's own sensor+decoder (this arm exports no hwmon
             // yet - the A.12 gap; Q12 source of record is GP100_THERM_SENSOR_REG, A124 decode).
+            if unsafe { nv_rs_mclk_w112() } {
+                // W112: UP -> HOLD P0 while the external probe measures (counter snapshot +
+                // quad), released by mclk_release=1 or the 70 s backstop -> DOWN -> verify.
+                let n = self.write_seq_words(|w| {
+                    let script = &gp10x_mclk_p0::p40_seq::P40_SEQ_UP;
+                    if w.len() < script.len() {
+                        return None;
+                    }
+                    for (dst, &src) in w.iter_mut().zip(script.iter()) {
+                        *dst = core::hint::black_box(src);
+                    }
+                    Some(script.len())
+                })?;
+                self.run_seq_words(io, transport, n, 3)?;
+                Self::log_mclk_snapshot(io, 102);
+                for (slot, reg) in [
+                    (0x4c47_0891u32, 0x0013_73f0u32),
+                    (0x4c47_0892, 0x0013_2024),
+                    (0x4c47_0893, 0x0013_2004),
+                    (0x4c47_0894, 0x0010_a008),
+                ] {
+                    let value = io.register(reg).unwrap_or(0xffff_ffff);
+                    io.note(slot, value);
+                }
+                let mut waited = 0u32;
+                while waited < 700 {
+                    if unsafe { nv_rs_mclk_release() } {
+                        break;
+                    }
+                    unsafe { nv_rs_os_busy_us(100_000) };
+                    waited += 1;
+                }
+                io.note(0x4c47_0890, waited | (u32::from(unsafe { nv_rs_mclk_release() }) << 16));
+                Self::log_mclk_snapshot(io, 103);
+                let n = self.write_seq_words(|w| {
+                    let script = &gp10x_mclk_p0::p40_seq::P40_SEQ_DOWN;
+                    if w.len() < script.len() {
+                        return None;
+                    }
+                    for (dst, &src) in w.iter_mut().zip(script.iter()) {
+                        *dst = core::hint::black_box(src);
+                    }
+                    Some(script.len())
+                })?;
+                self.run_seq_words(io, transport, n, 4)?;
+                unsafe { nv_rs_os_busy_us(200_000) };
+                Self::log_mclk_snapshot(io, 104);
+                for (slot, reg) in [
+                    (0x4c47_0895u32, 0x0013_73f0u32),
+                    (0x4c47_0896, 0x0013_2024),
+                    (0x4c47_0897, 0x0013_2000),
+                    (0x4c47_0898, 0x0010_a008),
+                ] {
+                    let value = io.register(reg).unwrap_or(0xffff_ffff);
+                    io.note(slot, value);
+                }
+                return Ok(());
+            }
             if unsafe { nv_rs_p40_stock_plain() } {
                 let cycle: [(u32, &[u32]); 4] = [
                     (3, &gp10x_mclk_p0::p40_seq::P40_SEQ_UP),
