@@ -914,10 +914,22 @@ impl Transport {
         if index >= ELEMENTS {
             return Err(INVALID_STATE);
         }
-        let memory = self.memory.as_mut().ok_or(NOT_SUPPORTED)?;
+        let memory = match self.memory.as_mut() {
+            Some(memory) => memory,
+            None => {
+                // W115b: attribution - NOT_SUPPORTED with memory: None means the transport
+                // lost its heap; an Allocation failure means the heap refused THIS size.
+                io.note(0x4c47_08f0, 1);
+                return Err(NOT_SUPPORTED);
+            }
+        };
         let heap_offset = match memory.allocate(heap_bytes as u16) {
             Allocation::Allocated { offset } => u16::try_from(offset).map_err(|_| INVALID_STATE)?,
-            _ => return Err(NOT_SUPPORTED),
+            other => {
+                io.note(0x4c47_08f0, 2 | (heap_bytes as u32) << 16);
+                let _ = other;
+                return Err(NOT_SUPPORTED);
+            }
         };
         let staged =
             command_header_with_scratch(index, heap_offset, sequence, request, scratch_bytes)

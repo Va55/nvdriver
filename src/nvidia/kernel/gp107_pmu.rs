@@ -3153,6 +3153,11 @@ impl ClockHardware {
         if !unsafe { nv_rs_mclk_dance() } {
             return;
         }
+        if transport.has_failed() {
+            // W115b: the replay is diagnostic - it must never cost us the SEQ trio.
+            io.note(0x4c47_08f1, tag);
+            return;
+        }
         let mut tried = 0u32;
         let mut ok = 0u32;
         for row in gp10x_mclk_p0::P40_DANCE
