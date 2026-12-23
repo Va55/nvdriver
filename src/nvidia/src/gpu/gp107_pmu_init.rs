@@ -90,6 +90,10 @@ pub fn start<S: pmu_ls_start::Io + pmu_fbq::Io>(
         return Err(INVALID_STATE);
     }
     let load = pmu_ls_start::load(io, inputs)?;
+    // W108: heap-seed observations (boundary, PORT_ERROR bits, read-back; zeros when off).
+    io.note(0x4c47_0584, load.heap_seed_obs[0]);
+    io.note(0x4c47_0585, load.heap_seed_obs[1]);
+    io.note(0x4c47_0586, load.heap_seed_obs[2]);
     if load.status != NvStatus::OK {
         return Err(load.status);
     }

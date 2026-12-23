@@ -99,6 +99,7 @@ unsafe extern "C" {
     fn nv_rs_gp10x_mclk_p0_gen() -> u32;
     fn nv_rs_mclk_dmem_shim() -> bool;
     fn nv_rs_mclk_heap_node() -> bool;
+    fn nv_rs_mclk_heap_seed() -> bool;
     fn nv_rs_mclk_heap_handle() -> u32;
     fn nv_rs_scan_element() -> u32;
     fn nv_rs_p40_plain_rpc() -> bool;
@@ -201,7 +202,7 @@ fn inputs(framebuffer: Framebuffer) -> pmu_ls_start::Inputs {
         // NVIDIA's GP107 driver reapplies both PMU gating tables after the CPU start.
         lpwr_gating: true,
         second_surface: false,
-        heap_seed: false,
+        heap_seed: unsafe { nv_rs_mclk_heap_seed() },
     }
 }
 

@@ -208,6 +208,8 @@ pub struct Outcome {
     /// The kernel-side object's state word (+80): 0, 1 once the boot began,
     /// 2 after the start.
     pub state: u32,
+    /// W108: heap_seed observations (boundary, PORT_ERROR bits, read-back); zeros if not seeded.
+    pub heap_seed_obs: [u32; 3],
 }
 
 /// The 48-byte argument block written to the end of DMEM.
@@ -443,6 +445,8 @@ struct Run {
     arguments: [u8; ARGUMENT_BYTES],
     state: u32,
     surface_va: u64,
+    /// W108: heap_seed observations - boundary, PORT_ERROR bits, pre-release read-back.
+    heap_seed_obs: [u32; 3],
 }
 
 fn boot<S: Io>(io: &mut S, inputs: &Inputs, run: &mut Run) -> Result<NvStatus, NvStatus> {
@@ -494,12 +498,25 @@ fn boot<S: Io>(io: &mut S, inputs: &Inputs, run: &mut Run) -> Result<NvStatus, N
     )?;
     io.write32(BOOTVEC, inputs.boot_vector)?;
     if inputs.heap_seed {
-        // W107: seed D[0x3c] = 0x40 through the plain DMEM window addressing (read path proven
-        // since W92) while the CPU is not yet released, so the file-0x5ee5 heap validation
-        // accepts P = 0x34 (mclk_heap_handle). Persistence is verified by the halt dump: code
-        // 0x4c47_075f covers D[0x3c].
-        let _ = io.write32(PMU_BASE + 0x1c0, 0x003c);
+        // W108: seed D[0x3c] = 0x40 through the SAME protocol both proven DMEM writers use
+        // (pmu_dmem::write_dmem / falcon_ls_start::dmem_write): index = addr | AUTO_WRITE(bit 24),
+        // plus PROTECTED(bit 28) when boundary <= addr, then DATA write and a PORT_ERROR check.
+        // W96/W105/W107 omitted the protected handling and were silently dropped; reads never
+        // needed it, which is why the dump path works. Done before CPUCTL release; the halt dump
+        // (code 0x4c47_075f = D[0x3c]) is the final arbiter of persistence.
+        let boundary = io.read32(PMU_BASE + 0x268)? << 8;
+        run.heap_seed_obs[0] = boundary;
+        let protected = boundary <= 0x003c;
+        let mut control = 0x003c | (1 << 24);
+        if protected {
+            control |= 1 << 28;
+        }
+        let _ = io.write32(PMU_BASE + 0x1c0, control);
         let _ = io.write32(PMU_BASE + 0x1c4, 0x0040);
+        let port = io.read32(PMU_BASE + 0x1c0)?;
+        run.heap_seed_obs[1] = port & 0xe000_0000;
+        let _ = io.write32(PMU_BASE + 0x1c0, 0x003c | (u32::from(protected) << 28));
+        run.heap_seed_obs[2] = io.read32(PMU_BASE + 0x1c4)?;
     }
     let value = io.read32(CPUCTL)?;
     io.write32(CPUCTL, value | 2)?;
@@ -601,12 +618,14 @@ pub fn load<S: Io>(io: &mut S, inputs: &Inputs) -> Result<Outcome, NvStatus> {
         arguments: [0; ARGUMENT_BYTES],
         state: 0,
         surface_va: 0,
+        heap_seed_obs: [0; 3],
     };
     let status = body(io, inputs, &mut run)?;
     Ok(Outcome {
         status,
         arguments: run.arguments,
         state: run.state,
+        heap_seed_obs: run.heap_seed_obs,
     })
 }
 

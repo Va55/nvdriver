@@ -3342,6 +3342,10 @@ fn pmu_load(io: &mut PmuIo<'_, '_>) -> bool {
         Ok(outcome) => {
             notes.note(NOTE_LOAD_STATUS, outcome.status.0);
             notes.note(NOTE_LOAD_STATE, outcome.state);
+            // W108: protected-port heap seed observations (0 = seed off).
+            notes.note(0x4c47_0584, outcome.heap_seed_obs[0]);
+            notes.note(0x4c47_0585, outcome.heap_seed_obs[1]);
+            notes.note(0x4c47_0586, outcome.heap_seed_obs[2]);
             let word = |at: usize| {
                 u32::from_le_bytes([
                     outcome.arguments[at],
