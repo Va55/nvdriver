@@ -335,6 +335,7 @@ pub fn run_script_element(index: u8, script: &[u32], out: &mut [u8]) -> Option<u
     out[0] = index;
     out[1] = 0x02;
     out[2] = 0x01;
+    out[4..6].copy_from_slice(&(RUN_SCRIPT_ELEMENT as u16).to_le_bytes());
     let mut i = 0;
     while i < words {
         let w = script[i].to_le_bytes();
@@ -777,6 +778,12 @@ impl Transport {
         header[0] = index as u8;
         header[1] = 0x02;
         header[2] = 0x01;
+        // The queue dispatcher gates on the u16 at bytes 4-5 (`ld b16 $r11 D[$r3+0x4];
+        // size - 8 <= 0x7f8`, firmware file 0x5df1, W102c): left at 0, `0 - 8 = 0xfff8`
+        // fails the check and the falcon exits at 0x5cfb — W77's traced value. The
+        // original submits 0x720 (REA `_nv016035rm` a45c00, W26), so store it
+        // (h4rm0n1c's refusal (1), #1186 #issuecomment-7971187344; W102c).
+        header[4..6].copy_from_slice(&(RUN_SCRIPT_ELEMENT as u16).to_le_bytes());
         if let Err(error) = io.surface_write(slot, &header) {
             io.note(0x4c47_02c4, error.0);
             return Err(error);
@@ -1096,7 +1103,15 @@ mod run_script_element_tests {
         assert_eq!(el[0], 0x0c, "queue element index");
         assert_eq!(el[1], 0x02);
         assert_eq!(el[2], 0x01);
-        assert_eq!(&el[3..RUN_SCRIPT_OFFSET], &[0u8; RUN_SCRIPT_OFFSET - 3], "header is zero-filled");
+        assert_eq!(
+            u16::from_le_bytes([el[4], el[5]]),
+            RUN_SCRIPT_ELEMENT as u16,
+            "element size sits in header bytes 4-5 (dispatcher gate, W102c)"
+        );
+        let mut rest = [0u8; RUN_SCRIPT_OFFSET - 3];
+        rest[1] = RUN_SCRIPT_ELEMENT as u8;
+        rest[2] = (RUN_SCRIPT_ELEMENT >> 8) as u8;
+        assert_eq!(&el[3..RUN_SCRIPT_OFFSET], &rest, "header is zero-filled around the size field");
         assert_eq!(
             u32::from_le_bytes([el[0x18], el[0x19], el[0x1a], el[0x1b]]),
             0x0002_0034,
