@@ -3605,6 +3605,24 @@ impl ClockHardware {
                     io.note(0x4c47_08c0 + (*reg & 0xf), after);
                 }
                 Self::write_fbpa_050_all(io, true)?;
+                // W119: read back GDDR5 timing registers that P40_SEQ_UP programs.
+                // Expected P0 values are from the captured P40 stock UP script.
+                // 08d0-08df = actual values read after UP.
+                for (slot, reg) in [
+                    (0x4c47_08d0u32, 0x009a_0248u32),
+                    (0x4c47_08d1, 0x009a_0290),
+                    (0x4c47_08d2, 0x009a_0294),
+                    (0x4c47_08d3, 0x009a_0298),
+                    (0x4c47_08d4, 0x009a_029c),
+                    (0x4c47_08d5, 0x009a_02a0),
+                    (0x4c47_08d6, 0x009a_02a8),
+                    (0x4c47_08d7, 0x009a_02cc),
+                    (0x4c47_08d8, 0x009a_0250),
+                    (0x4c47_08d9, 0x009a_024c),
+                ] {
+                    let v = io.register(reg).unwrap_or(0xffff_ffff);
+                    io.note(slot, v);
+                }
                 Self::log_mclk_snapshot(io, 102);
                 for (slot, reg) in [
                     (0x4c47_0891u32, 0x0013_73f0u32),
