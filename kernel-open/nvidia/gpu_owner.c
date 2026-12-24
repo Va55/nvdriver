@@ -237,6 +237,11 @@ module_param(mclk_dance, bool, 0644);
 MODULE_PARM_DESC(mclk_dance, "Replay the captured stock companion commands around the SEQ trio (W115)");
 bool nv_rs_mclk_dance(void) { return READ_ONCE(mclk_dance); }
 
+static bool p40_surface_dump;
+module_param(p40_surface_dump, bool, 0644);
+MODULE_PARM_DESC(p40_surface_dump, "Dump PMU surface table ranges and exit (W120)");
+bool nv_rs_p40_surface_dump(void) { return READ_ONCE(p40_surface_dump); }
+
 
 u32 nv_rs_gp10x_mclk_p0(void) { return READ_ONCE(gp10x_mclk_p0); }
 u32 nv_rs_gp10x_mclk_p0_gen(void)

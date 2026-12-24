@@ -107,6 +107,7 @@ unsafe extern "C" {
     fn nv_rs_mclk_release() -> bool;
     fn nv_rs_mclk_w112() -> bool;
     fn nv_rs_mclk_dance() -> bool;
+    fn nv_rs_p40_surface_dump() -> bool;
     fn nv_rs_fan_dry_run_log(
         pci: *mut c_void, pci_id: u32, pwm_cfg0: u32, therm_ref: u32, class_id: u8,
         surface_offset: u32, data: *const u8, len: usize,
@@ -4020,6 +4021,37 @@ impl ClockHardware {
         ] {
             let value = io.register(offset).unwrap_or(0xffff_ffff);
             io.note(code, value);
+        }
+        if unsafe { nv_rs_p40_surface_dump() } {
+            use pmu_fbq::Io;
+            // W120g: full dump of VOLT (0x0e) and CLK (0x0d) table ranges.
+            // Ranges 10-12 = VOLT (1-2.5KB), ranges 16,18-21 = small CLK (2-13KB),
+            // range 17 = large CLK (45KB, first 512 bytes only).
+            // Tags: 1000+i*3 = start, 1001+i*3 = byte count, 1002+i*3+word_idx = data words.
+            // For ranges > 128 words, dump only first 128 words to keep dmesg compact.
+            for (i, &(start, end, _name)) in gp10x_mclk_p0::PMU_SURFACE_TABLE_RANGES.iter().enumerate() {
+                let full_len = (end - start) as usize;
+                if full_len == 0 || start >= 0x100_0000 { continue; }
+                // Full dump for small ranges, capped dump for large ones
+                let max_words = (full_len / 4).min(128);
+                let tag = 0x4c47_1000 + (i as u32) * 3;
+                io.note(tag, start);
+                io.note(tag + 1, full_len as u32);
+                // Read in 64-byte chunks to avoid memset on large buffers
+                for chunk_start in (0..max_words).step_by(16) {
+                    let words_this_chunk = 16.min(max_words - chunk_start);
+                    let byte_off = start + chunk_start as u32 * 4;
+                    let mut buf = [0u8; 64];
+                    if io.surface_read(byte_off, &mut buf).is_ok() {
+                        for wi in 0..words_this_chunk {
+                            let off = wi * 4;
+                            let w = u32::from_le_bytes([buf[off], buf[off+1], buf[off+2], buf[off+3]]);
+                            io.note(tag + 2 + chunk_start as u32 + wi as u32, w);
+                        }
+                    }
+                }
+            }
+            io.note(0x4c47_10fd, 1);
         }
         let res = match mode {
             0 => self.restore_mclk_p8(io, transport),

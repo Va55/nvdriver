@@ -1792,6 +1792,35 @@ impl ThermalGuard {
     }
 }
 
+
+/// W120: PMU surface table ranges written by the stock driver during boot.
+/// Offsets are from the start of the PMU surface (BAR3 + 0x8000).
+/// Source: greg-a-atkinson #1186 comment 8003197036.
+pub const PMU_SURFACE_TABLE_RANGES: &[(u32, u32, &str)] = &[
+    (0x1d1130, 0x1d9540, "13/cmd0"),
+    (0x1c0200, 0x1d1130, "13/cmd1"),
+    (0x1a23b0, 0x1c0200, "13/cmd2"),
+    (0x15a2a0, 0x1a23b0, "13/cmd3"),
+    (0x01b6e0, 0x01b8f0, "18/cmd4"),
+    (0x01b0d0, 0x01b6e0, "18/cmd5"),
+    (0x0132b0, 0x01b0d0, "18/cmd6"),
+    (0x0203b0, 0x0235f0, "18/cmd7"),
+    (0x01bcf0, 0x0203b0, "18/cmd8"),
+    (0x043a60, 0x043e70, "0c/cmd9"),
+    (0x1e4b50, 0x1e5360, "0e/cmd25"),
+    (0x1e5770, 0x1e6190, "0e/cmd26"),
+    (0x1e5360, 0x1e5770, "0e/cmd27"),
+    (0x03c4b0, 0x03c8c0, "14/cmd32"),
+    (0x0394b0, 0x03c4b0, "14/cmd33"),
+    (0x03cae0, 0x03dd30, "14/cmd34"),
+    (0x079d30, 0x07cfa0, "0d/cmd37"),
+    (0x07f3f0, 0x08a370, "0d/cmd38"),
+    (0x079500, 0x079d30, "0d/cmd39"),
+    (0x07ebc0, 0x07f3f0, "0d/cmd40"),
+    (0x08a370, 0x09a480, "0d/cmd41"),
+    (0x07cfa0, 0x07ebc0, "0d/cmd44"),
+];
+
 #[cfg(test)]
 mod tests {
     use super::*;
