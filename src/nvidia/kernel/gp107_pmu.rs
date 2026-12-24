@@ -3576,6 +3576,14 @@ impl ClockHardware {
                 // W112: UP -> HOLD P0 while the external probe measures (counter snapshot +
                 // quad), released by mclk_release=1 or the 70 s backstop -> DOWN -> verify.
                 self.submit_dance_phase(io, transport, 0x14, 0x1a, 0x4c47_08a0);
+                // W118: the 1080 Ti path writes FBPA_04XX_SAFE + low-speed FBPA_050 before
+                // every SEQ2. Our P40 path only applies them during INIT. Re-apply here so
+                // any inter-INIT disturbance is corrected. Skip DRAMPLL GO + trigger
+                // (0x132000/0x137300) — P40_SEQ_UP handles those internally.
+                Self::write_fbpa_050_all(io, false)?;
+                for (reg, safe_val) in gp10x_mclk_p0::FBPA_04XX_SAFE.iter() {
+                    io.write_register(*reg, *safe_val)?;
+                }
                 let n = self.write_seq_words(|w| {
                     let script = &gp10x_mclk_p0::p40_seq::P40_SEQ_UP;
                     if w.len() < script.len() {
