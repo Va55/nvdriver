@@ -3588,6 +3588,15 @@ impl ClockHardware {
                 })?;
                 self.run_seq_words(io, transport, n, 3)?;
                 self.submit_dance_phase(io, transport, 0x1c, 0x1e, 0x4c47_08a2);
+                // W117: apply host-side FBPA P0 writes after the PMU UP script
+                for (reg, p0_val) in gp10x_mclk_p0::FBPA_04XX_P0.iter() {
+                    let before = io.register(*reg).unwrap_or(0xffff_ffff);
+                    io.write_register(*reg, *p0_val)?;
+                    let after = io.register(*reg).unwrap_or(0xffff_ffff);
+                    io.note(0x4c47_08b0 + (*reg & 0xf), before);
+                    io.note(0x4c47_08c0 + (*reg & 0xf), after);
+                }
+                Self::write_fbpa_050_all(io, true)?;
                 Self::log_mclk_snapshot(io, 102);
                 for (slot, reg) in [
                     (0x4c47_0891u32, 0x0013_73f0u32),
@@ -3627,6 +3636,10 @@ impl ClockHardware {
                 })?;
                 self.run_seq_words(io, transport, n, 4)?;
                 self.submit_dance_phase(io, transport, 0x26, 0x27, 0x4c47_08a6);
+                Self::write_fbpa_050_all(io, false)?;
+                for (reg, safe_val) in gp10x_mclk_p0::FBPA_04XX_SAFE.iter() {
+                    io.write_register(*reg, *safe_val)?;
+                }
                 unsafe { nv_rs_os_busy_us(200_000) };
                 Self::log_mclk_snapshot(io, 104);
                 for (slot, reg) in [
