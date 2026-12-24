@@ -314,6 +314,11 @@ pub struct DanceRow {
 pub const DANCE_MAX_REQ_BYTES: usize = 0xd8;
 
 pub const P40_DANCE: &[DanceRow] = &[
+    // W121: seq 0x12 (0x0d/0x0a, feature=3, action=2, mask=4) runs BEFORE seq 0x14
+    // and selects the frequency controller. Stock runs it 6ms before 0x14 in the
+    // first clock-change burst. Without it, seq 0x14 (mask=0) operates on zero
+    // controllers -> null pointer -> PMU halt. Source: greg #1186 8025583264.
+    DanceRow { stock_seq: 0x12, heap: 0x0034, req: [0x000a0d00, 0x0000001b, 0, 0, 0x00000003, 0x00000002, 0, 0x00000004] },
     // pre-UP (stock seq 0x14..0x1a, between INIT 0x0f and UP 0x1b)
     DanceRow { stock_seq: 0x14, heap: 0x0034, req: [0x000a0d00, 0x0000001b, 0, 0, 0x00000003, 0x00000002, 0, 0] },
     DanceRow { stock_seq: 0x15, heap: 0x0028, req: [0x00021800, 0x0000001b, 0, 0, 0, 0, 0, 0] },
@@ -3148,6 +3153,6 @@ mod dance_tests {
                 }
             }
         }
-        assert_eq!(P40_DANCE.len(), 14);
+        assert_eq!(P40_DANCE.len(), 15); // W121: +seq 0x12
     }
 }
