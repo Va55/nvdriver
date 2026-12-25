@@ -107,6 +107,9 @@ unsafe extern "C" {
     fn nv_rs_mclk_release() -> bool;
     fn nv_rs_mclk_w112() -> bool;
     fn nv_rs_mclk_dance() -> bool;
+    fn nv_rs_mclk_keep() -> bool;
+    fn nv_rs_mclk_down() -> bool;
+    fn nv_rs_mclk_down_clear();
     fn nv_rs_p40_surface_dump() -> bool;
     fn nv_rs_fan_dry_run_log(
         pci: *mut c_void, pci_id: u32, pwm_cfg0: u32, therm_ref: u32, class_id: u8,
@@ -295,6 +298,8 @@ struct ClockHardware {
     scan_done: bool,
     mclk_init_done: bool,
     mclk_p0_active: bool,
+    /// W145 keep-P0: the P40 dance reached P0 and returned without the hold/DOWN.
+    p40_mclk_held: bool,
     mclk_restore_failed: bool,
     mclk_active_subp0: u8,
     /// Set immediately before the first FBPA/FBIO/SEQ write of an MCLK operation.
@@ -1746,6 +1751,10 @@ impl Session {
             saved_gating: self.gating,
             clock: LinuxClock,
         };
+        if clock.data().hardware.p40_mclk_held {
+            let res = clock.data().hardware.p40_down_held(&mut io, &mut self.transport);
+            io.note(0x4c47_15e4, res.as_ref().map_or_else(|e| 0x8000_0000 | e.0, |_| 0));
+        }
         if !clock.data().hardware.gp102 {
             clock.data().hardware.restore(&mut io, &mut self.transport).map_err(errno)?;
             return BoardGroups::set_vfe_active(&mut io, &mut self.transport, false).map_err(errno);
@@ -1790,6 +1799,10 @@ impl Session {
             saved_gating: self.gating,
             clock: LinuxClock,
         };
+        if request.is_none() && clock.hardware.p40_mclk_held && unsafe { nv_rs_mclk_down() } {
+            let res = clock.hardware.p40_down_held(&mut io, &mut self.transport);
+            io.note(0x4c47_15e3, res.as_ref().map_or_else(|e| 0x8000_0000 | e.0, |_| 0));
+        }
         if clock.hardware.gp102 {
             let clearing_owner = match request {
                 Some([client, handle, flags, _, destroy])
@@ -2181,6 +2194,7 @@ impl RuntimeClock {
             core::ptr::addr_of_mut!((*hardware).scan_done).write(false);
             core::ptr::addr_of_mut!((*hardware).mclk_init_done).write(false);
             core::ptr::addr_of_mut!((*hardware).mclk_p0_active).write(false);
+            core::ptr::addr_of_mut!((*hardware).p40_mclk_held).write(false);
             core::ptr::addr_of_mut!((*hardware).mclk_restore_failed).write(false);
             core::ptr::addr_of_mut!((*hardware).mclk_active_subp0).write(0);
             core::ptr::addr_of_mut!((*hardware).mclk_touched).write(false);
@@ -2213,6 +2227,10 @@ impl Drop for RuntimeClock {
 
 // W115 dance staging scratch (.bss; see submit_dance_phase - no runtime zeroing there).
 static mut P40_DANCE_SCRATCH: [u8; gp10x_mclk_p0::DANCE_MAX_REQ_BYTES] = [0u8; gp10x_mclk_p0::DANCE_MAX_REQ_BYTES];
+
+
+// W126: function-0 request buffer (.bss, zeroed at module load)
+static mut FUNC0_REQ: [u8; 256] = [0u8; 256];
 
 impl ClockHardware {
     fn raise(&mut self, io: &mut PmuIo<'_, '_>, transport: &mut pmu_fbq::Transport) -> Result<(), NvStatus> {
@@ -3142,6 +3160,159 @@ impl ClockHardware {
     /// 0x14/0x18 - everything in the trace whose request byte 0 is a form our transport runs;
     /// VOLT included). Each row reproduces its stock heap size exactly via len = heap - 0x14.
     /// Per-phase tallies and the PMU halt trace after each phase attribute any refusal.
+    /// W126: write CLK tables (groups 3,4,6) + register via 0x0d/0x00.
+    /// Called once before the dance. Uses FUNC0_REQ (.bss, zero at load).
+    fn prepare_dance_tables(
+        io: &mut PmuIo<'_, '_>,
+        transport: &mut pmu_fbq::Transport,
+    ) {
+        use pmu_fbq::Io;
+        if !unsafe { nv_rs_mclk_dance() } { return; }
+        // (table bytes, surface offset, unit, group, request length)
+        // W131: add the three VOLT (unit 0x0e) groups from our capture (W123e dumps).
+        let tables: &[(&[u8], u32, u8, u8, usize)] = &[
+            (include_bytes!("../src/gpu/clk39-table.bin"), 0x0007_9500, 0x0d, 0x03, 0x54),
+            (include_bytes!("../src/gpu/clk40-table.bin"), 0x0007_ebc0, 0x0d, 0x04, 0x54),
+            (include_bytes!("../src/gpu/clk44-table.bin"), 0x0007_cfa0, 0x0d, 0x06, 0xF4),
+            (include_bytes!("../src/gpu/volt25-table.bin"), 0x001e_4b50, 0x0e, 0x13, 0x54),
+            (include_bytes!("../src/gpu/volt26-table.bin"), 0x001e_5770, 0x0e, 0x12, 0x64),
+            (include_bytes!("../src/gpu/volt27-table.bin"), 0x001e_5360, 0x0e, 0x14, 0x34),
+        ];
+        let req = unsafe { &mut *core::ptr::addr_of_mut!(FUNC0_REQ) };
+        // W127f: dump DMEM registry + table metadata
+        io.note(0x4c47_1100, transport.heap_free_bytes());
+        // DMEM 0x2488: registry base (two u32 words)
+        for (slot, addr) in [(0x4c47_1140u32, 0x2488u32), (0x1141, 0x248c), (0x1142, 0x2490), (0x1143, 0x2494), (0x1144, 0x2498)] {
+            let _ = io.write_register(0x0010_a1c0, addr);
+            let val = io.register(0x0010_a1c4).unwrap_or(0xffff_ffff);
+            io.note(slot, val);
+        }
+        // DMEM 0x1320: table metadata (loaded into $r10 by 0x258b)
+        for (slot, addr) in [(0x4c47_1150u32, 0x1320u32), (0x1151, 0x1324)] {
+            let _ = io.write_register(0x0010_a1c0, addr);
+            let val = io.register(0x0010_a1c4).unwrap_or(0xffff_ffff);
+            io.note(slot, val);
+        }
+        for (idx, &(table, surf_off, unit, group, req_len)) in tables.iter().enumerate() {
+            for (chunk_off, chunk) in table.chunks(64).enumerate() {
+                let byte_off = surf_off + chunk_off as u32 * 64;
+                if io.surface_write(byte_off, chunk).is_err() {
+                    io.note(0x4c47_10f0, byte_off | (u32::from(group) << 24));
+                    break;
+                }
+            }
+            io.note(0x4c47_10f1, table.len() as u32 | (u32::from(group) << 24));
+            // W127g: read back first 16 bytes of written table for coherence check
+            let mut rbuf = [0u8; 16];
+            if io.surface_read(surf_off, &mut rbuf).is_ok() {
+                for wi in 0..4 {
+                    let off = wi * 4;
+                    let w = u32::from_le_bytes([rbuf[off], rbuf[off+1], rbuf[off+2], rbuf[off+3]]);
+                    io.note(0x4c47_1500 + idx as u32 * 4 + wi as u32, w);
+                }
+            }
+            // .bss zeroed at module load: bytes 0-256 are already 0.
+            // Only write the non-zero bytes with black_box to prevent memset.
+            req[0] = core::hint::black_box(0x01u8); // W130: fire-and-forget, then drain reply
+            req[1] = core::hint::black_box(unit);
+            req[2] = core::hint::black_box(0x00u8);
+            req[3] = core::hint::black_box(0x00u8);
+            req[4] = core::hint::black_box(0x1bu8);
+            req[0x10] = core::hint::black_box(group);
+            // W127d: fire-and-forget with post-submit delay + halt check
+            let res = transport.execute_on(io, pmu_fbq::Queue::High, &mut req[..req_len]);
+            io.note(0x4c47_10f2 + idx as u32,
+                res.as_ref().map_or_else(|e| 0x8000_0000 | e.0, |s| s.0));
+            unsafe { nv_rs_os_busy_us(2000) };
+            let halt = io.register(0x0010_a14c).unwrap_or(0xffff_ffff);
+            io.note(0x4c47_1110 + idx as u32, halt);
+            // W128 diagnostics (h4rm0n1c 8050693938): status/state of the PMU after each group load.
+            let base = 0x4c47_1400 + idx as u32 * 8;
+            let cpuctl = io.register(0x0010_a100).unwrap_or(0xffff_ffff);
+            io.note(base, cpuctl);
+            let jump_a148 = io.register(0x0010_a148).unwrap_or(0xffff_ffff);
+            io.note(base + 1, jump_a148);
+            io.note(base + 2, halt);
+            // DMEM 0x13e8 / 0x13f4 through the DMEM window
+            let _ = io.write_register(0x0010_a1c0, 0x13e8);
+            let d13e8 = io.register(0x0010_a1c4).unwrap_or(0xffff_ffff);
+            io.note(base + 3, d13e8);
+            let _ = io.write_register(0x0010_a1c0, 0x13f4);
+            let d13f4 = io.register(0x0010_a1c4).unwrap_or(0xffff_ffff);
+            io.note(base + 4, d13f4);
+            // Read back request bytes 4-7 from the last command element (PMU writes 0x10 there).
+            let mut rb = [0u8; 8];
+            let elem = transport.last_element_offset();
+            if io.surface_read(elem + 0x14, &mut rb).is_ok() {
+                let w0 = u32::from_le_bytes([rb[0], rb[1], rb[2], rb[3]]);
+                let w1 = u32::from_le_bytes([rb[4], rb[5], rb[6], rb[7]]);
+                io.note(base + 5, w0);
+                io.note(base + 6, w1);
+            }
+            io.note(base + 7, (req_len as u32) | 0x14 << 16);
+            let drained = transport.drain_messages(io);
+            io.note(0x4c47_1460 + idx as u32, drained);
+            if transport.has_failed() {
+                io.note(0x4c47_10f9, idx as u32);
+                break;
+            }
+        }
+        // W137: stock boot's earlier unit 0x06 setup commands (h4rm0n1c 8058581124,
+        // greg 8003197036 rows 11-12). 06/00 sets D[0x2490] from 0x3ff to 0x1f9
+        // (words: w4=1, w5=0x10, w8=0x1f9, w9=0x1f4); stock sends it with byte0=0x02, so it is
+        // normalized to the waiting form as with the other callback-form rows. 06/19 is an
+        // all-zero 6-word payload.
+        // W138: stock sends 06/00 with byte0=0x02 (callback form); submit in waiting form (0x00).
+        const C0600: [u32; 10] = [0x0000_0600, 0x0000_001b, 0, 0, 0x0000_0001, 0x0000_0010, 0, 0, 0x0000_01f9, 0x0000_01f4];
+        const C0619: [u32; 6] = [0x0019_0600, 0x0000_001b, 0, 0, 0, 0];
+        if !transport.has_failed() {
+            for (words, len, slot) in [
+                (&C0600[..], 40usize, 0x4c47_15d0u32),
+                (&C0619[..], 24usize, 0x4c47_15d2u32),
+            ] {
+                for i in 0..len {
+                    let v = (words[i >> 2] >> ((i & 3) * 8)) as u8;
+                    req[i] = core::hint::black_box(v);
+                }
+                let res = transport.execute_on(io, pmu_fbq::Queue::High, &mut req[..len]);
+                io.note(slot, res.as_ref().map_or_else(|e| 0x8000_0000 | e.0, |s| s.0));
+                unsafe { nv_rs_os_busy_us(2000) };
+                let halt = io.register(0x0010_a14c).unwrap_or(0xffff_ffff);
+                io.note(slot + 1, halt);
+                let _ = transport.drain_messages(io);
+            }
+            for (slot, addr) in [(0x4c47_15d4u32, 0x2490u32), (0x4c47_15d5, 0x248cu32)] {
+                let _ = io.write_register(0x0010_a1c0, addr);
+                let val = io.register(0x0010_a1c4).unwrap_or(0xffff_ffff);
+                io.note(slot, val);
+            }
+        }
+        // W135: stock boot's power-engine registrations (h4rm0n1c 8058581124, text 8058581124).
+        // Unit 0x06 function 0x13, 10-word request: word8 = feature mask, word9 = engine index.
+        // Engine 0 = graphics (0x0124022c), engine 4 = memory system (0x000a44a3).
+        const ENG0: [u32; 10] = [0x0013_0600, 0x0000_001b, 0, 0, 0, 0, 0, 0, 0x0124_022c, 0];
+        const ENG4: [u32; 10] = [0x0013_0600, 0x0000_001b, 0, 0, 0, 0, 0, 0, 0x000a_44a3, 4];
+        if !transport.has_failed() {
+            for (words, slot) in [(&ENG0, 0x4c47_15c0u32), (&ENG4, 0x4c47_15c1u32)] {
+                for i in 0..40usize {
+                    let v = (words[i >> 2] >> ((i & 3) * 8)) as u8;
+                    req[i] = core::hint::black_box(v);
+                }
+                let res = transport.execute_on(io, pmu_fbq::Queue::High, &mut req[..40]);
+                io.note(slot, res.as_ref().map_or_else(|e| 0x8000_0000 | e.0, |s| s.0));
+                unsafe { nv_rs_os_busy_us(2000) };
+                let halt = io.register(0x0010_a14c).unwrap_or(0xffff_ffff);
+                io.note(slot + 2, halt);
+                let _ = transport.drain_messages(io);
+            }
+            for (slot, addr) in [(0x4c47_15c8u32, 0x248cu32), (0x4c47_15c9, 0x2490u32), (0x4c47_15ca, 0x2494u32)] {
+                let _ = io.write_register(0x0010_a1c0, addr);
+                let val = io.register(0x0010_a1c4).unwrap_or(0xffff_ffff);
+                io.note(slot, val);
+            }
+        }
+    }
+
     fn submit_dance_phase(
         &mut self,
         io: &mut PmuIo<'_, '_>,
@@ -3174,8 +3345,21 @@ impl ClockHardware {
             // them, and the scratch is never written beyond 32, so the tail stays as loaded.
             // black_box keeps the byte loop out of LLVM's memcpy idiom.
             let scratch = unsafe { &mut *core::ptr::addr_of_mut!(P40_DANCE_SCRATCH) };
-            for i in 0..32 {
-                scratch[i] = core::hint::black_box((row.req[i >> 2] >> ((i & 3) * 8)) as u8);
+            let words = row.req;
+            for i in 0..len {
+                let v = if i < words.len() * 4 {
+                    (words[i >> 2] >> ((i & 3) * 8)) as u8
+                } else {
+                    0u8
+                };
+                scratch[i] = core::hint::black_box(v);
+            }
+            // W134: stock callback-form rows (request byte 0 bits 0-1 = 2/3: units 0x13/0x11)
+            // are refused by the transport; submit them in the waiting form (0x00) so the
+            // same command reaches the PMU and its reply is consumed on the MSGQ.
+            if scratch[0] & 3 >= 2 {
+                io.note(0x4c47_1580 + u32::from(row.stock_seq), u32::from(scratch[0]));
+                scratch[0] = core::hint::black_box(scratch[0] & !3u8);
             }
             let request = &mut scratch[..len];
             tried += 1;
@@ -3576,7 +3760,8 @@ impl ClockHardware {
                 // .. 23-24 .. DOWN(25) .. 26-27. Phases replay only with mclk_dance=1.
                 // W112: UP -> HOLD P0 while the external probe measures (counter snapshot +
                 // quad), released by mclk_release=1 or the 70 s backstop -> DOWN -> verify.
-                self.submit_dance_phase(io, transport, 0x12, 0x1a, 0x4c47_08a0); // W121: include seq 0x12
+                Self::prepare_dance_tables(io, transport);
+                self.submit_dance_phase(io, transport, 0x12, 0x1a, 0x4c47_08a0); // W121
                 // W118: the 1080 Ti path writes FBPA_04XX_SAFE + low-speed FBPA_050 before
                 // every SEQ2. Our P40 path only applies them during INIT. Re-apply here so
                 // any inter-INIT disturbance is corrected. Skip DRAMPLL GO + trigger
@@ -3596,7 +3781,10 @@ impl ClockHardware {
                     Some(script.len())
                 })?;
                 self.run_seq_words(io, transport, n, 3)?;
-                self.submit_dance_phase(io, transport, 0x1c, 0x1e, 0x4c47_08a2);
+                // W133: UP script (fire-and-forget) leaves a reply in MSGQ; drain before phase B
+                let d_up = transport.drain_messages(io);
+                io.note(0x4c47_1468, d_up);
+                self.submit_dance_phase(io, transport, 0x1c, 0x1f, 0x4c47_08a2);
                 // W117: apply host-side FBPA P0 writes after the PMU UP script
                 for (reg, p0_val) in gp10x_mclk_p0::FBPA_04XX_P0.iter() {
                     let before = io.register(*reg).unwrap_or(0xffff_ffff);
@@ -3634,6 +3822,13 @@ impl ClockHardware {
                     let value = io.register(reg).unwrap_or(0xffff_ffff);
                     io.note(slot, value);
                 }
+                // W145 keep-P0: return after phase B so the runtime-clock worker stays free for
+                // CUDA teardown requests; the P40-correct DOWN runs later via mclk_down / stop.
+                if unsafe { nv_rs_mclk_keep() } {
+                    self.p40_mclk_held = true;
+                    io.note(0x4c47_15e0, 1);
+                    return Ok(());
+                }
                 let mut waited = 0u32;
                 while waited < 1500 {
                     if waited > 10 && unsafe { nv_rs_mclk_release() } {
@@ -3662,7 +3857,10 @@ impl ClockHardware {
                     Some(script.len())
                 })?;
                 self.run_seq_words(io, transport, n, 4)?;
-                self.submit_dance_phase(io, transport, 0x26, 0x27, 0x4c47_08a6);
+                // W133: DOWN script reply drain before phase D
+                let d_down = transport.drain_messages(io);
+                io.note(0x4c47_1469, d_down);
+                self.submit_dance_phase(io, transport, 0x26, 0x29, 0x4c47_08a6);
                 Self::write_fbpa_050_all(io, false)?;
                 for (reg, safe_val) in gp10x_mclk_p0::FBPA_04XX_SAFE.iter() {
                     io.write_register(*reg, *safe_val)?;
@@ -3756,6 +3954,54 @@ impl ClockHardware {
         Self::write_pairs(io, &gp10x_mclk_p0::FBPA_04XX_SAFE)?;
         Self::write_fbpa_050_all(io, false)?;
         self.mclk_init_done = true;
+        Ok(())
+    }
+
+    /// W145: P40-correct DOWN for keep-P0 mode: phase C companions, DOWN script, phase D
+    /// companions, FBPA safe registers; clears the held state and the mclk_down param.
+    #[inline(never)]
+    fn p40_down_held(
+        &mut self,
+        io: &mut PmuIo<'_, '_>,
+        transport: &mut pmu_fbq::Transport,
+    ) -> Result<(), NvStatus> {
+        if !self.p40_mclk_held {
+            return Ok(());
+        }
+        io.note(0x4c47_15e1, 1);
+        self.submit_dance_phase(io, transport, 0x23, 0x24, 0x4c47_08a4);
+        let n = self.write_seq_words(|w| {
+            let script = &gp10x_mclk_p0::p40_seq::P40_SEQ_DOWN;
+            if w.len() < script.len() {
+                return None;
+            }
+            for (dst, &src) in w.iter_mut().zip(script.iter()) {
+                *dst = core::hint::black_box(src);
+            }
+            Some(script.len())
+        })?;
+        self.run_seq_words(io, transport, n, 4)?;
+        let d_down = transport.drain_messages(io);
+        io.note(0x4c47_1469, d_down);
+        self.submit_dance_phase(io, transport, 0x26, 0x29, 0x4c47_08a6);
+        Self::write_fbpa_050_all(io, false)?;
+        for (reg, safe_val) in gp10x_mclk_p0::FBPA_04XX_SAFE.iter() {
+            io.write_register(*reg, *safe_val)?;
+        }
+        unsafe { nv_rs_os_busy_us(200_000) };
+        Self::log_mclk_snapshot(io, 104);
+        for (slot, reg) in [
+            (0x4c47_0895u32, 0x0013_73f0u32),
+            (0x4c47_0896, 0x0013_2024),
+            (0x4c47_0897, 0x0013_2000),
+            (0x4c47_0898, 0x0010_a008),
+        ] {
+            let value = io.register(reg).unwrap_or(0xffff_ffff);
+            io.note(slot, value);
+        }
+        self.p40_mclk_held = false;
+        unsafe { nv_rs_mclk_down_clear() };
+        io.note(0x4c47_15e2, 1);
         Ok(())
     }
 

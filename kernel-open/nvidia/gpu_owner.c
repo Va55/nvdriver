@@ -237,6 +237,19 @@ module_param(mclk_dance, bool, 0644);
 MODULE_PARM_DESC(mclk_dance, "Replay the captured stock companion commands around the SEQ trio (W115)");
 bool nv_rs_mclk_dance(void) { return READ_ONCE(mclk_dance); }
 
+/* W145 keep-P0: after the UP dance return without the hold/DOWN; the P40-correct DOWN runs on
+ * the next tick after mclk_down=1 is written (or at stop). */
+static bool mclk_keep;
+module_param(mclk_keep, bool, 0644);
+MODULE_PARM_DESC(mclk_keep, "W145 keep-P0: return after the UP dance without the hold/DOWN");
+bool nv_rs_mclk_keep(void) { return READ_ONCE(mclk_keep); }
+
+static bool mclk_down;
+module_param(mclk_down, bool, 0644);
+MODULE_PARM_DESC(mclk_down, "W145 keep-P0: run the P40 DOWN on the next tick and clear");
+bool nv_rs_mclk_down(void) { return READ_ONCE(mclk_down); }
+void nv_rs_mclk_down_clear(void) { WRITE_ONCE(mclk_down, false); }
+
 static bool p40_surface_dump;
 module_param(p40_surface_dump, bool, 0644);
 MODULE_PARM_DESC(p40_surface_dump, "Dump PMU surface table ranges and exit (W120)");

@@ -399,6 +399,16 @@ struct Pending {
     done: bool,
 }
 
+/// W128: record the first 24 bytes of a message element (diagnostics).
+fn note_message<S: Io>(io: &mut S, element: &[u8]) {
+    let word = |o: usize| u32::from_le_bytes([element[o], element[o + 1], element[o + 2], element[o + 3]]);
+    let mut i = 0usize;
+    while i < 6 {
+        io.note(0x4c47_11b0 + i as u32, word(i * 4));
+        i += 1;
+    }
+}
+
 pub struct Transport {
     command_heads: [u32; 2],
     memory: Option<CommandMemory>,
@@ -425,6 +435,8 @@ pub struct Transport {
     /// When set, a wait pass that sees the PMU interrupt runs the class's
     /// interrupt service with this gate.
     pub interrupt_entry: Option<pmu_irq_service::Gate>,
+    /// W128: offset of the last command element in the surface (diagnostics).
+    pub last_element_offset: u32,
 }
 
 impl Default for Transport {
@@ -457,6 +469,7 @@ impl Transport {
             rejected_messages: 0,
             detach_pending: false,
             interrupt_entry: None,
+            last_element_offset: 0,
         }
     }
 
@@ -592,12 +605,14 @@ impl Transport {
                 return Ok(());
             }
             if message.unit == 0 {
+                note_message(io, &element);
                 return Err(NOT_SUPPORTED);
             }
             let taken = usize::from(message.bytes).max(4);
             if message.length == 0 && taken > 4 {
                 // The original is done with the element after the header
                 // and takes the body from the element that follows.
+                note_message(io, &element);
                 return Err(NOT_SUPPORTED);
             }
             if taken > 4 {
@@ -610,6 +625,7 @@ impl Transport {
             }
             if usize::from(message.length) + 4 > taken {
                 io.write32(MSGQ_TAIL, position)?;
+                note_message(io, &element);
                 return Err(NOT_SUPPORTED);
             }
             io.write32(MSGQ_TAIL, (position + 1) % ELEMENTS)?;
@@ -626,7 +642,12 @@ impl Transport {
             let (sequence, flags) = (self.message[0x14], self.message[0x15]);
             let pending = match self.pending {
                 Some(pending) if sequence == pending.sequence && !pending.done => pending,
-                _ => return Err(NOT_SUPPORTED),
+                _ => {
+                    let pend = self.pending.map_or(0xffff_ffff, |p2| u32::from(p2.sequence) | (u32::from(p2.done) << 8));
+                    io.note(0x4c47_11b6, pend | (u32::from(sequence) << 16));
+                    note_message(io, &element);
+                    return Err(NOT_SUPPORTED);
+                }
             };
             // With flags bit 1 the original copies 0x10 bytes into a buffer
             // of its own: the caller's request keeps what was posted.
@@ -857,6 +878,30 @@ impl Transport {
         Ok(firmware_status(reply[5]))
     }
 
+    /// W127: largest contiguous free heap space (for diagnostics).
+    pub fn last_element_offset(&self) -> u32 {
+        self.last_element_offset
+    }
+
+    /// W130: consume queued MSGQ entries when no command is pending (diagnostic drain).
+    /// Reply messages that do not match a pending entry are dropped by `receive` (it
+    /// advances the tail) and reported as Err(NOT_SUPPORTED); loop until the queue is empty.
+    pub fn drain_messages<S: Io>(&mut self, io: &mut S) -> u32 {
+        let mut removed = 0u32;
+        let mut buf = [0u8; 0x40];
+        while removed < 32 {
+            match self.receive(io, &mut buf) {
+                Ok(()) => break,
+                Err(_) => removed += 1,
+            }
+        }
+        removed
+    }
+
+    pub fn heap_free_bytes(&self) -> u32 {
+        self.memory.as_ref().map_or(0, |m| m.largest_free_bytes())
+    }
+
     pub fn execute_on<S: Io>(
         &mut self,
         io: &mut S,
@@ -931,6 +976,7 @@ impl Transport {
                 return Err(NOT_SUPPORTED);
             }
         };
+        self.last_element_offset = queue.offset() + index * COMMAND_ELEMENT;
         let staged =
             command_header_with_scratch(index, heap_offset, sequence, request, scratch_bytes)
                 .ok_or(INVALID_STATE)
@@ -976,11 +1022,16 @@ impl Transport {
         // shorter buffer.
         let waited = self.wait_reply(io, request, &mut timeout, None);
         let retired = self.pending.take().is_some_and(|pending| pending.done);
+        io.note(0x4c47_02c2, match &waited { Ok(s) => s.0, Err(e) => e.0 });
+        io.note(0x4c47_02cd, u32::from(retired));
         let status = waited.inspect_err(|_| self.failed |= !retired)?;
         if status != NvStatus::OK {
             // The original cancels the sequence and keeps the PMU's memory.
             self.failed = true;
             return Ok(status);
+        }
+        if request.len() > 5 {
+            io.note(0x4c47_02c3, u32::from(request[5]));
         }
         Ok(match firmware_status(request[5]) {
             NvStatus(0x2a) => NOT_SUPPORTED,
