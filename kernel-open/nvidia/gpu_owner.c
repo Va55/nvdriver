@@ -326,6 +326,10 @@ static unsigned int gp10x_boost3 = 0;
 module_param(gp10x_boost3, uint, 0444);
 MODULE_PARM_DESC(gp10x_boost3, "GP102 (10de:1b06) GPU Boost 3.0 PMU VFE + INA3221 power/thermal-bounded core boost (0=off/rated 1582MHz, 1=enabled; overridable per-BDF via gp10x_boost3_map)");
 u32 nv_rs_gp10x_boost3(void) { return READ_ONCE(gp10x_boost3); }
+static unsigned int gp10x_p40_static_sm_mhz = 0;
+module_param(gp10x_p40_static_sm_mhz, uint, 0444);
+MODULE_PARM_DESC(gp10x_p40_static_sm_mhz, "Tesla P40 (10de:1b38) opt-in static SM boost in MHz (0=off/rated BaseOnly 1303MHz; 1531=select the VBIOS turbo_boost_clock row, GPC2 3062MHz; other nonzero values refuse the runtime clock)");
+u32 nv_rs_gp10x_p40_static_sm_mhz(void) { return READ_ONCE(gp10x_p40_static_sm_mhz); }
 static char gp10x_boost3_map[256] = "";
 module_param_string(gp10x_boost3_map, gp10x_boost3_map, sizeof(gp10x_boost3_map), 0444);
 MODULE_PARM_DESC(gp10x_boost3_map, "Optional per-PCI-BDF GP102 Boost 3.0 overrides, e.g. '0000:01:00.0=1,02:00.0=0' (absent entry uses gp10x_boost3)");

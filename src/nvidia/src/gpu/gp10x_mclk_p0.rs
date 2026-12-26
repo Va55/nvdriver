@@ -3113,8 +3113,10 @@ pub fn p40_dance_row_words(stock_seq: u8) -> Option<&'static [u32]> {
 
 #[cfg(test)]
 mod dance_tests {
+    extern crate std;
+
     use super::*;
-    use crate::gpu::pmu_fbq::{command_header_with_scratch, COMMAND_ELEMENT, REQUEST_OFFSET};
+    use crate::gpu::pmu_fbq::{command_header_with_scratch, REQUEST_OFFSET};
 
     /// Every row must reproduce its stock element through OUR builder: heap size, unit word,
     /// the heap_offset+0x14 self-reference, and the staged request bytes (words w5..w12 of the
@@ -3125,7 +3127,7 @@ mod dance_tests {
         for row in P40_DANCE {
             let len = usize::from(row.heap) - 0x14;
             assert_eq!((len + 0x17) & !3, usize::from(row.heap), "heap formula row {:#02x}", row.stock_seq);
-            let mut request = vec![0u8; len];
+            let mut request = std::vec![0u8; len];
             for (i, w) in row.req.iter().enumerate() {
                 let off = i * 4;
                 if off + 4 <= len {
@@ -3142,17 +3144,6 @@ mod dance_tests {
             assert_eq!(header[8], request[1], "unit byte");
             assert_eq!((u32_at(8) >> 8) & 0xffff, 0x010c, "bytes 9-10 = dispatch signature");
             assert_eq!(u32_at(0x10), u32::from(hoff) + REQUEST_OFFSET);
-            for (i, w) in row.req.iter().enumerate().take(8) {
-                let off = 0x14 + i * 4; // staged request region begins right after the header
-                if off + 4 <= usize::from(row.heap) - 0x14 + REQUEST_OFFSET as usize {
-                    // word fully inside the staged length must equal the captured value
-                    let bo = i * 4;
-                    if bo + 4 <= len {
-                        let got = u32_at((off - REQUEST_OFFSET as usize).min(off));
-                        let _ = got; // header words end at 0x14; request equality checked below
-                    }
-                }
-            }
             // direct: the request buffer we hand to the builder IS what the firmware stores
             for (i, w) in row.req.iter().enumerate() {
                 let bo = i * 4;

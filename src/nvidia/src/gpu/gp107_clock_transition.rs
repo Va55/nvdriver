@@ -6,6 +6,7 @@ use super::{
     gp107_clock_points::{evaluated_point, VfPair},
     gp107_clock_programs::ClockPrograms,
     gp107_clock_pstate::{ClockBounds, ClockPstates},
+    gp10x_mclk_p0::PCI_ID_TESLA_P40,
 };
 use nv_rs_abi::NvStatus;
 
@@ -198,8 +199,26 @@ pub(crate) fn slave_frequency(
 /// BPMP/PROM analysis and on-card runs in the #530 thread (2026-12-05/06).
 pub const fn boost_anchor_for_pci_id(pci_id: u32) -> BoostAnchor {
     match pci_id {
-        0x1b38_10de => BoostAnchor::BaseOnly,
+        PCI_ID_TESLA_P40 => BoostAnchor::BaseOnly,
         _ => BoostAnchor::TurboOrBase,
+    }
+}
+
+/// Tesla P40 opt-in static SM boost request (MHz). Selecting TurboOrBase picks the VBIOS
+/// `turbo_boost_clock` row (3060 MHz GPC2 -> 3062 MHz = 1531 MHz SM).
+pub const P40_STATIC_SM_MHZ: u32 = 1531;
+/// Tesla P40 P0 GPC2 ceiling (3062 MHz GPC2 = 1531 MHz SM); the static request is refused above it.
+pub const P40_MAX_GPC2_KHZ: u32 = 3_062_000;
+
+/// Board BoostAnchor with the opt-in static SM boost request.
+///
+/// Only the exact [`P40_STATIC_SM_MHZ`] selects `TurboOrBase` on `10de:1b38`; 0 and any other
+/// value keep the board default (`BaseOnly` for the P40, `TurboOrBase` elsewhere).
+pub const fn boost_anchor_for_board(pci_id: u32, p40_static_sm_mhz: u32) -> BoostAnchor {
+    if pci_id == PCI_ID_TESLA_P40 && p40_static_sm_mhz == P40_STATIC_SM_MHZ {
+        BoostAnchor::TurboOrBase
+    } else {
+        boost_anchor_for_pci_id(pci_id)
     }
 }
 
@@ -775,6 +794,35 @@ mod tests {
         assert_eq!(
             boost_operating_point(&rom, &fll, &status).unwrap(),
             turbo_pt
+        );
+
+        // Opt-in Tesla P40 static SM boost: only 1531 selects TurboOrBase; defaults stay unchanged.
+        assert_eq!(
+            boost_anchor_for_pci_id(PCI_ID_TESLA_P40),
+            BoostAnchor::BaseOnly
+        );
+        assert_eq!(
+            boost_anchor_for_board(PCI_ID_TESLA_P40, 0),
+            BoostAnchor::BaseOnly
+        );
+        assert_eq!(
+            boost_anchor_for_board(PCI_ID_TESLA_P40, 999),
+            BoostAnchor::BaseOnly
+        );
+        let static_anchor = boost_anchor_for_board(PCI_ID_TESLA_P40, P40_STATIC_SM_MHZ);
+        assert_eq!(static_anchor, BoostAnchor::TurboOrBase);
+        let static_pt =
+            boost_operating_point_with_anchor(&rom, &fll, &status, static_anchor).unwrap();
+        assert_eq!(static_pt.clocks.gpc_khz, 3_062_000);
+        assert!(static_pt.clocks.gpc_khz <= P40_MAX_GPC2_KHZ);
+        // The P40-only parameter never changes a 1b06 anchor.
+        assert_eq!(
+            boost_anchor_for_board(0x1b06_10de, 0),
+            BoostAnchor::TurboOrBase
+        );
+        assert_eq!(
+            boost_anchor_for_board(0x1b06_10de, P40_STATIC_SM_MHZ),
+            BoostAnchor::TurboOrBase
         );
     }
 }

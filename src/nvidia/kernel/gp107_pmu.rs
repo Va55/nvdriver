@@ -116,6 +116,7 @@ unsafe extern "C" {
         surface_offset: u32, data: *const u8, len: usize,
     );
     fn nv_rs_gp10x_thermal_trip_c() -> u32;
+    fn nv_rs_gp10x_p40_static_sm_mhz() -> u32;
     fn nv_rs_gp10x_boost3_consume_inject_fault(expected: u32) -> bool;
     fn nv_rs_runtime_set_fast_tick(pci: *mut c_void, fast: bool);
     fn nv_rs_os_busy_us(microseconds: u32);
@@ -841,10 +842,22 @@ impl BoardGroups {
         status: &[u8],
     ) -> Result<OperatingPoint, NvStatus> {
         let pci_id = io.register(gp10x_mclk_p0::PCI_CONFIG_MIRROR)?;
-        let anchor = gp107_clock_transition::boost_anchor_for_pci_id(pci_id);
+        let p40_static_sm_mhz = unsafe { nv_rs_gp10x_p40_static_sm_mhz() };
+        if pci_id == gp10x_mclk_p0::PCI_ID_TESLA_P40 && p40_static_sm_mhz != 0 {
+            io.note(0x4c47_01c8, p40_static_sm_mhz);
+        }
+        let anchor = gp107_clock_transition::boost_anchor_for_board(pci_id, p40_static_sm_mhz);
         io.note(0x4c47_01bf, u32::from(anchor as u8));
         let point =
             gp107_clock_transition::boost_operating_point_with_anchor(rom, fll, status, anchor)?;
+        if pci_id == gp10x_mclk_p0::PCI_ID_TESLA_P40
+            && p40_static_sm_mhz != 0
+            && (p40_static_sm_mhz != gp107_clock_transition::P40_STATIC_SM_MHZ
+                || point.clocks.gpc_khz > gp107_clock_transition::P40_MAX_GPC2_KHZ)
+        {
+            io.note(0x4c47_01c9, point.clocks.gpc_khz);
+            return Err(NvStatus::NOT_SUPPORTED);
+        }
         io.note(0x4c47_01a1, point.clocks.gpc_khz);
         io.note(0x4c47_01a2, point.clocks.xbar_khz);
         io.note(0x4c47_01a3, point.clocks.sys_khz);
