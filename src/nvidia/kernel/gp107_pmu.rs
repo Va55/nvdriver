@@ -1902,6 +1902,12 @@ impl Session {
         if clock.data().hardware.p40_mclk_held {
             let res = clock.data().hardware.p40_down_held(&mut io, &mut self.transport);
             io.note(0x4c47_15e4, res.as_ref().map_or_else(|e| 0x8000_0000 | e.0, |_| 0));
+            if res.is_err() {
+                // Fail closed at stop: DRAM may still be at P0 and the next driver must
+                // not inherit it. teardown_last_resort will verify P8 before lowering
+                // the rail or fail the stop.
+                clock.data().hardware.mclk_restore_failed = true;
+            }
         }
         if !clock.data().hardware.gp102 {
             clock.data().hardware.restore(&mut io, &mut self.transport).map_err(errno)?;
@@ -4303,8 +4309,11 @@ impl ClockHardware {
                 Self::write_pcie_8b900(io, true)?;
                 self.submit_dance_phase(io, transport, 0x19, 0x1a, 0x4c47_08a1); // W148
                 // W193 (greg 8098948782): stock changes the PCIe link speed right after
-                // the 0e/02 row (0x1a), before the SAFE pairs and the UP script.
-                Self::set_pcie_link_gen(io, true)?;
+                // the 0e/02 row (0x1a), before the SAFE pairs and the UP script. Link
+                // training is independent of DRAM: note a failure but still run the UP.
+                if let Err(err) = Self::set_pcie_link_gen(io, true) {
+                    io.note(0x4c47_0e32, err.0);
+                }
                 // W118/W193: stock applies the SAFE pairs before the UP script (the
                 // low-speed 900050 was already written before 0x19). Re-apply here so
                 // any inter-INIT disturbance is corrected.
@@ -4408,7 +4417,9 @@ impl ClockHardware {
                 Self::write_fbpa_050_all(io, false)?;
                 Self::write_pcie_8b900(io, false)?;
                 self.submit_dance_phase(io, transport, 0x23, 0x24, 0x4c47_08a4);
-                Self::set_pcie_link_gen(io, false)?;
+                if let Err(err) = Self::set_pcie_link_gen(io, false) {
+                    io.note(0x4c47_0e32, err.0);
+                }
                 for (reg, safe_val) in gp10x_mclk_p0::FBPA_04XX_SAFE.iter() {
                     io.write_register(*reg, *safe_val)?;
                 }
@@ -4427,10 +4438,13 @@ impl ClockHardware {
                 // W133: DOWN script reply drain before phase D
                 let d_down = transport.drain_messages(io);
                 io.note(0x4c47_1469, d_down);
-                // W193 (greg 8098948782): stock writes the SAFE pairs and low-speed 900050
-                // after the DOWN script, before phase D; nothing at the end of phase D.
-                for (reg, safe_val) in gp10x_mclk_p0::FBPA_04XX_SAFE.iter() {
-                    io.write_register(*reg, *safe_val)?;
+                // W193 (greg 8098948782): stock writes the SAFE pairs twice and then the
+                // low-speed 900050 after the DOWN script, before phase D; nothing at the
+                // end of phase D.
+                for _ in 0..2 {
+                    for (reg, safe_val) in gp10x_mclk_p0::FBPA_04XX_SAFE.iter() {
+                        io.write_register(*reg, *safe_val)?;
+                    }
                 }
                 Self::write_fbpa_050_all(io, false)?;
                 self.submit_dance_phase(io, transport, 0x26, 0x29, 0x4c47_08a6);
@@ -4550,7 +4564,9 @@ impl ClockHardware {
         Self::write_fbpa_050_all(io, false)?;
         Self::write_pcie_8b900(io, false)?;
         self.submit_dance_phase(io, transport, 0x23, 0x24, 0x4c47_08a4);
-        Self::set_pcie_link_gen(io, false)?;
+        if let Err(err) = Self::set_pcie_link_gen(io, false) {
+            io.note(0x4c47_0e32, err.0);
+        }
         for (reg, safe_val) in gp10x_mclk_p0::FBPA_04XX_SAFE.iter() {
             io.write_register(*reg, *safe_val)?;
         }
@@ -4568,10 +4584,12 @@ impl ClockHardware {
         self.run_seq_words(io, transport, n, 4)?;
         let d_down = transport.drain_messages(io);
         io.note(0x4c47_1469, d_down);
-        // W193 (greg 8098948782): SAFE pairs and low-speed 900050 after the DOWN script,
-        // before phase D; nothing at the end of phase D.
-        for (reg, safe_val) in gp10x_mclk_p0::FBPA_04XX_SAFE.iter() {
-            io.write_register(*reg, *safe_val)?;
+        // W193 (greg 8098948782): SAFE pairs twice and low-speed 900050 after the DOWN
+        // script, before phase D; nothing at the end of phase D.
+        for _ in 0..2 {
+            for (reg, safe_val) in gp10x_mclk_p0::FBPA_04XX_SAFE.iter() {
+                io.write_register(*reg, *safe_val)?;
+            }
         }
         Self::write_fbpa_050_all(io, false)?;
         self.submit_dance_phase(io, transport, 0x26, 0x29, 0x4c47_08a6);
@@ -4607,9 +4625,10 @@ impl ClockHardware {
         if self.mclk_p0_active {
             return Ok(());
         }
-        // W193 (greg 8098948782): mode 3 calls the P40 init and then the 1080 Ti
-        // P8->P0 SEQ2/restore; refuse it on P40. P40 runs through mode 2 + mclk_w112
-        // + mclk_dance + mclk_keep and the P40 scripts.
+        // W193/W194 (greg 8100551452): mode 3 would run the P40 init and then the 1080 Ti
+        // P8->P0 SEQ2/restore; refuse it on P40 before touching memory. The caller rolls
+        // back the core boost as well; P40 runs through mode 2 + mclk_w112 + mclk_dance
+        // + mclk_keep and the P40 scripts.
         if self.mclk_p40 {
             io.note(0x4c47_01df, NvStatus::NOT_SUPPORTED.0);
             return Err(NvStatus::NOT_SUPPORTED);
