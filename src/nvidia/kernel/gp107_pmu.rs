@@ -291,6 +291,9 @@ struct ClockHardware {
     rom: Option<ImageBuffer>,
     vid: gp107_voltage::ThermalVid,
     baseline: OperatingPoint,
+    /// Pre-runtime hardware state captured by `apply_runtime_clock` before the P0 dance/raise;
+    /// final runtime stop restores FLL/VID to this so the baseline snapshot matches.
+    initial: OperatingPoint,
     peak: OperatingPoint,
     current: OperatingPoint,
     highest_target: u32,
@@ -1825,6 +1828,11 @@ impl Session {
         }
         let latched_before = clock.data().hardware.mclk_restore_failed;
         let restored = clock.data().hardware.restore(&mut io, &mut self.transport);
+        let restored = if restored.is_ok() {
+            clock.data().hardware.restore_initial(&mut io, &mut self.transport)
+        } else {
+            restored
+        };
         let pci = io.aperture.guard.pci_token();
         crate::rmapi_node::gp10x_publish_power_volt(pci, 0, 0, 0, None);
         crate::rmapi_node::gp10x_clear_vid_calibration(pci);
@@ -2234,6 +2242,7 @@ impl RuntimeClock {
             core::ptr::addr_of_mut!((*hardware).rom).write(rom_image);
             core::ptr::addr_of_mut!((*hardware).vid).write(vid);
             core::ptr::addr_of_mut!((*hardware).baseline).write(baseline);
+            core::ptr::addr_of_mut!((*hardware).initial).write(baseline);
             core::ptr::addr_of_mut!((*hardware).peak).write(peak);
             core::ptr::addr_of_mut!((*hardware).current).write(baseline);
             core::ptr::addr_of_mut!((*hardware).highest_target).write(highest_target);
@@ -2465,6 +2474,63 @@ impl ClockHardware {
 }
 
 impl ClockHardware {
+    /// Final-stop restore to the pre-runtime hardware point (`initial`): lower FLL clocks and
+    /// the logic rail back to what `apply_runtime_clock` observed before the P0 dance/raise,
+    /// so the firmware baseline snapshot verifies again even when the card started in P8.
+    #[inline(never)]
+    fn restore_initial(
+        &mut self,
+        io: &mut PmuIo<'_, '_>,
+        transport: &mut pmu_fbq::Transport,
+    ) -> Result<(), NvStatus> {
+        unsafe { nv_rs_runtime_set_fast_tick(io.aperture.guard.pci_token(), false) };
+        self.thermal_guard.reset_context();
+        if let Some(b3) = self.boost3.as_mut() {
+            b3.gov.reset();
+            b3.fast_tick_on = false;
+            b3.inject_transition_56 = false;
+        }
+        if self.mclk_restore_failed {
+            return Err(INVALID_STATE);
+        }
+        if transport.has_failed() {
+            io.note(0x4c47_01be, INVALID_STATE.0);
+            return Err(INVALID_STATE);
+        }
+        let initial = self.initial;
+        let fll = self.fll.bytes();
+        let vid = &self.vid;
+        let (_, actual_uv) = BoardGroups::read_vid(io, vid)?;
+        let clocks = BoardGroups::read_fll_requests(io, fll, self.gp102)?;
+        if clocks == initial.clocks && actual_uv == initial.rail.target_uv {
+            self.current = initial;
+            self.raised = false;
+            self.clock_changed = false;
+            self.voltage_changed = false;
+            self.p40_static_boost_active = false;
+            return Ok(());
+        }
+        let packet: &mut [u8; gp107_clock_transition::REQUEST_BYTES] =
+            self.packet.bytes_mut().try_into().map_err(|_| INVALID_STATE)?;
+        BoardGroups::set_fll_requests(io, transport, fll, initial, false, packet)?;
+        io.note(0x4c47_01ae, 1);
+        let duty = BoardGroups::set_verified_voltage(
+            io,
+            transport,
+            vid,
+            initial.rail,
+            packet,
+            self.gp102,
+        )?;
+        io.note(0x4c47_01a8, duty);
+        self.current = initial;
+        self.raised = false;
+        self.clock_changed = false;
+        self.voltage_changed = false;
+        self.p40_static_boost_active = false;
+        Ok(())
+    }
+
     fn restore_gp102(&mut self, io: &mut PmuIo<'_, '_>, transport: &mut pmu_fbq::Transport) -> Result<(), NvStatus> {
         unsafe { nv_rs_runtime_set_fast_tick(io.aperture.guard.pci_token(), false) };
         self.thermal_guard.reset_context();
@@ -4423,7 +4489,7 @@ impl ClockHardware {
                     }
                 }
                 io.note(0x4c47_0249, down_res);
-                if let Err(err) = self.restore(io, transport) {
+                if let Err(err) = self.restore_initial(io, transport) {
                     io.note(0x4c47_024a, err.0);
                 }
                 self.p40_static_boost_active = false;
