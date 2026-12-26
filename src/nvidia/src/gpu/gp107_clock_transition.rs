@@ -170,6 +170,45 @@ fn point_at_or_above(
     chosen.ok_or(NvStatus::NOT_SUPPORTED)
 }
 
+/// Pick the highest evaluated point on a domain at or below `ceiling_mhz` (and at or above
+/// `floor_mhz`), breaking ties by lower voltage. Used as a safe ceiling fallback for the P40
+/// static boost when the live VFE curve has no point in the requested..ceiling window.
+fn point_at_or_below(
+    domains: &ClockDomains<'_>,
+    programs: &ClockPrograms<'_>,
+    status: &[u8],
+    domain_index: u8,
+    ceiling_mhz: u16,
+    floor_mhz: u16,
+) -> Result<(u8, VfPair), NvStatus> {
+    let (first, last) = domains
+        .domains()
+        .find(|domain| domain.index == domain_index)
+        .and_then(|domain| domain.program_range)
+        .ok_or(NvStatus::NOT_SUPPORTED)?;
+    let mut chosen = None;
+    programs.visit_vf_programs(domains, LUT_POINTS, |program| {
+        if !(first..=last).contains(&program.program_index) {
+            return Ok(());
+        }
+        for index in program.first..=program.last {
+            let point = evaluated_point(status, usize::from(index))?;
+            if point.frequency_mhz <= ceiling_mhz
+                && point.frequency_mhz >= floor_mhz
+                && chosen.is_none_or(|(_, old): (u8, VfPair)| {
+                    point.frequency_mhz > old.frequency_mhz
+                        || (point.frequency_mhz == old.frequency_mhz
+                            && point.voltage_uv < old.voltage_uv)
+                })
+            {
+                chosen = Some((program.program_index, point));
+            }
+        }
+        Ok(())
+    })?;
+    chosen.ok_or(NvStatus::NOT_SUPPORTED)
+}
+
 pub(crate) fn slave_frequency(
     fll: &[u8],
     mask: u32,
@@ -253,6 +292,29 @@ pub fn boost_operating_point_diag(
     status: &[u8],
     anchor: BoostAnchor,
 ) -> Result<OperatingPoint, (NvStatus, u8)> {
+    boost_operating_point_inner(rom, fll, status, anchor, false)
+}
+
+/// Tesla P40 opt-in static SM boost selection. When the live VFE curve has no GPC point in
+/// `[requested, gpc.max_mhz]` (observed: 3037 MHz at 875 mV then 3088 MHz at 881.25 mV with a
+/// 3062 MHz ceiling), select the highest GPC point at or below the P0 ceiling instead of
+/// refusing the whole boost start. The resulting point is still subject to the P40 ceiling
+/// checks in the PMU operating-point gate.
+pub fn boost_operating_point_p40_static_diag(
+    rom: &[u8],
+    fll: &[u8],
+    status: &[u8],
+) -> Result<OperatingPoint, (NvStatus, u8)> {
+    boost_operating_point_inner(rom, fll, status, BoostAnchor::TurboOrBase, true)
+}
+
+fn boost_operating_point_inner(
+    rom: &[u8],
+    fll: &[u8],
+    status: &[u8],
+    anchor: BoostAnchor,
+    ceiling_fallback: bool,
+) -> Result<OperatingPoint, (NvStatus, u8)> {
     let pstates = ClockPstates::from_rom(rom).map_err(|e| (e, 1))?;
     let boost = match anchor {
         BoostAnchor::TurboOrBase => pstates
@@ -275,9 +337,23 @@ pub fn boost_operating_point_diag(
     let gpc_point =
         point_at_or_above(&domains, &programs, status, GPC_DOMAIN, requested_mhz)
             .map_err(|e| (e, 8))?;
-    if gpc_point.1.frequency_mhz > gpc.max_mhz {
-        return Err((NvStatus::NOT_SUPPORTED, 9));
-    }
+    let gpc_point = if gpc_point.1.frequency_mhz > gpc.max_mhz {
+        if ceiling_fallback {
+            point_at_or_below(
+                &domains,
+                &programs,
+                status,
+                GPC_DOMAIN,
+                gpc.max_mhz,
+                gpc.min_mhz,
+            )
+            .map_err(|e| (e, 9))?
+        } else {
+            return Err((NvStatus::NOT_SUPPORTED, 9));
+        }
+    } else {
+        gpc_point
+    };
     // The logic-rail floor also covers the independent video and memory
     // clock programs in NVIDIA's GP107 active descriptor.
     let memory = active.clocks[usize::from(MEMORY_DOMAIN)].nominal_mhz;
@@ -836,6 +912,28 @@ mod tests {
             boost_operating_point_with_anchor(&rom, &fll, &status, static_anchor).unwrap();
         assert_eq!(static_pt.clocks.gpc_khz, 3_062_000);
         assert!(static_pt.clocks.gpc_khz <= P40_MAX_GPC2_KHZ);
+
+        // Simulate the W154 curve: top point 3038 -> shifted 3088 (above the 3062 ceiling);
+        // the strict parser refuses stage 9, while the P40 static selector floors to 3038.
+        let mut shifted = status.clone();
+        for i in 0..usize::from(LUT_POINTS) {
+            let off = 0x110 + i * 0xa0;
+            let mhz = (1088u32 + (i as u32) * 25).min(3062) as u16;
+            if mhz == 3062 {
+                shifted[off + 12..off + 14].copy_from_slice(&3088u16.to_le_bytes());
+                shifted[off + 16..off + 20].copy_from_slice(&881_250u32.to_le_bytes());
+            } else if mhz == 3038 {
+                shifted[off + 16..off + 20].copy_from_slice(&875_000u32.to_le_bytes());
+            }
+        }
+        assert_eq!(
+            boost_operating_point_diag(&rom, &fll, &shifted, BoostAnchor::TurboOrBase),
+            Err((NvStatus::NOT_SUPPORTED, 9))
+        );
+        let floored = boost_operating_point_p40_static_diag(&rom, &fll, &shifted).unwrap();
+        assert_eq!(floored.clocks.gpc_khz, 3_038_000);
+        assert!(floored.clocks.gpc_khz <= P40_MAX_GPC2_KHZ);
+        assert_eq!(floored.rail.target_uv, 875_000);
         // The P40-only parameter never changes a 1b06 anchor.
         assert_eq!(
             boost_anchor_for_board(0x1b06_10de, 0),

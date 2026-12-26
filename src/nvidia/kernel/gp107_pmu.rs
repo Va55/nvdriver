@@ -863,9 +863,14 @@ impl BoardGroups {
         }
         let anchor = gp107_clock_transition::boost_anchor_for_board(pci_id, p40_static_sm_mhz);
         io.note(0x4c47_01bf, u32::from(anchor as u8));
-        let point = match gp107_clock_transition::boost_operating_point_diag(
-            rom, fll, status, anchor,
-        ) {
+        let selected = if pci_id == gp10x_mclk_p0::PCI_ID_TESLA_P40
+            && p40_static_sm_mhz == gp107_clock_transition::P40_STATIC_SM_MHZ
+        {
+            gp107_clock_transition::boost_operating_point_p40_static_diag(rom, fll, status)
+        } else {
+            gp107_clock_transition::boost_operating_point_diag(rom, fll, status, anchor)
+        };
+        let point = match selected {
             Ok(point) => point,
             Err((error, stage)) => {
                 io.note(0x4c47_01f7, error.0 | (u32::from(stage) << 16));
