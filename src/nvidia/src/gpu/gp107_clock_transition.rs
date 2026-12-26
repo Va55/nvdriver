@@ -296,10 +296,12 @@ pub fn boost_operating_point_diag(
 }
 
 /// Tesla P40 opt-in static SM boost selection. When the live VFE curve has no GPC point in
-/// `[requested, gpc.max_mhz]` (observed: 3037 MHz at 875 mV then 3088 MHz at 881.25 mV with a
-/// 3062 MHz ceiling), select the highest GPC point at or below the P0 ceiling instead of
-/// refusing the whole boost start. The resulting point is still subject to the P40 ceiling
-/// checks in the PMU operating-point gate.
+/// `[requested, gpc.max_mhz]` (observed warm curve: 3037 MHz at 875 mV then 3088 MHz at
+/// 881.25 mV with a 3062 MHz ceiling), select the highest GPC point at or below the P0 ceiling
+/// instead of refusing the whole boost start. If that floor sits on the 875 mV cap and the
+/// 3062 MHz ceiling is within the same half VFE step (the cold curve evaluates 3062 MHz at
+/// 875 mV), recover the ceiling point within the cap. The resulting point is still subject to
+/// the P40 ceiling checks in the PMU operating-point gate.
 pub fn boost_operating_point_p40_static_diag(
     rom: &[u8],
     fll: &[u8],
@@ -339,7 +341,7 @@ fn boost_operating_point_inner(
             .map_err(|e| (e, 8))?;
     let gpc_point = if gpc_point.1.frequency_mhz > gpc.max_mhz {
         if ceiling_fallback {
-            point_at_or_below(
+            let floor = point_at_or_below(
                 &domains,
                 &programs,
                 status,
@@ -347,7 +349,36 @@ fn boost_operating_point_inner(
                 gpc.max_mhz,
                 gpc.min_mhz,
             )
-            .map_err(|e| (e, 9))?
+            .map_err(|e| (e, 9))?;
+            // The live VFE curve is temperature-dependent: at <=36 C the 875 mV
+            // point evaluates to 3062 MHz, while at >=37 C it drops to 3037 MHz
+            // and the next point is 3088 MHz at 881.25 mV (above the P40 static
+            // voltage ceiling). Stock keeps the cold-evaluated 3062 MHz point.
+            // Recover the VBIOS P0 ceiling within the 875 mV cap only when the
+            // next VFE point is close enough (at most the same half-step) and
+            // the floor sits on the voltage cap; otherwise keep the safe floor.
+            let target_mhz = gpc.max_mhz;
+            let target_khz = u32::from(target_mhz) * 1000;
+            let floor_mhz = u32::from(floor.1.frequency_mhz);
+            let above_mhz = u32::from(gpc_point.1.frequency_mhz);
+            let within_half_step = target_mhz >= requested_mhz
+                && target_khz <= P40_MAX_GPC2_KHZ
+                && u32::from(target_mhz) >= floor_mhz
+                && u32::from(target_mhz) - floor_mhz <= above_mhz - u32::from(target_mhz);
+            if floor.1.voltage_uv == P40_STATIC_MAX_UV
+                && floor.1.frequency_mhz < requested_mhz
+                && within_half_step
+            {
+                (
+                    floor.0,
+                    VfPair {
+                        frequency_mhz: target_mhz,
+                        voltage_uv: floor.1.voltage_uv,
+                    },
+                )
+            } else {
+                floor
+            }
         } else {
             return Err((NvStatus::NOT_SUPPORTED, 9));
         }
@@ -913,8 +944,10 @@ mod tests {
         assert_eq!(static_pt.clocks.gpc_khz, 3_062_000);
         assert!(static_pt.clocks.gpc_khz <= P40_MAX_GPC2_KHZ);
 
-        // Simulate the W154 curve: top point 3038 -> shifted 3088 (above the 3062 ceiling);
-        // the strict parser refuses stage 9, while the P40 static selector floors to 3038.
+        // Simulate the warm VFE curve: the 3038 MHz/875 mV point is the highest
+        // under the ceiling and the next point is 3088 MHz/881.25 mV. The strict
+        // parser refuses stage 9; the P40 static selector recovers the VBIOS P0
+        // ceiling 3062 MHz within the 875 mV cap (stock's cold-curve point).
         let mut shifted = status.clone();
         for i in 0..usize::from(LUT_POINTS) {
             let off = 0x110 + i * 0xa0;
@@ -930,10 +963,26 @@ mod tests {
             boost_operating_point_diag(&rom, &fll, &shifted, BoostAnchor::TurboOrBase),
             Err((NvStatus::NOT_SUPPORTED, 9))
         );
-        let floored = boost_operating_point_p40_static_diag(&rom, &fll, &shifted).unwrap();
-        assert_eq!(floored.clocks.gpc_khz, 3_038_000);
-        assert!(floored.clocks.gpc_khz <= P40_MAX_GPC2_KHZ);
-        assert_eq!(floored.rail.target_uv, 875_000);
+        let recovered = boost_operating_point_p40_static_diag(&rom, &fll, &shifted).unwrap();
+        assert_eq!(recovered.clocks.gpc_khz, 3_062_000);
+        assert!(recovered.clocks.gpc_khz <= P40_MAX_GPC2_KHZ);
+        assert_eq!(recovered.rail.target_uv, 875_000);
+
+        // If the floor point is well below the ceiling (more than half of the
+        // next VFE step away), keep the safe floor instead of forcing 3062 MHz.
+        let mut far = shifted.clone();
+        for i in 0..usize::from(LUT_POINTS) {
+            let off = 0x110 + i * 0xa0;
+            let mhz = (1088u32 + (i as u32) * 25).min(3062) as u16;
+            if mhz == 3013 || mhz == 3038 {
+                far[off + 12..off + 14].copy_from_slice(&3012u16.to_le_bytes());
+                far[off + 16..off + 20].copy_from_slice(&875_000u32.to_le_bytes());
+            }
+        }
+        let safe_floor = boost_operating_point_p40_static_diag(&rom, &fll, &far).unwrap();
+        assert_eq!(safe_floor.clocks.gpc_khz, 3_012_000);
+        assert!(safe_floor.clocks.gpc_khz <= P40_MAX_GPC2_KHZ);
+        assert_eq!(safe_floor.rail.target_uv, 875_000);
         // The P40-only parameter never changes a 1b06 anchor.
         assert_eq!(
             boost_anchor_for_board(0x1b06_10de, 0),
