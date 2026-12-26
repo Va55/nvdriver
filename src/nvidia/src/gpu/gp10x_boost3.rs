@@ -642,7 +642,7 @@ fn parse_rated_power_mw(rom: &[u8], perf: &[u8]) -> Result<u32, Boost3Refusal> {
         .filter(|&p| p != 0)
         .ok_or(Boost3Refusal::PowerPolicyTable)? as usize;
     let tbl = rom.get(ptr..).ok_or(Boost3Refusal::PowerPolicyTable)?;
-    if tbl.len() < 38 || tbl[0] != 0x30 || tbl[1] < 38 || tbl[2] < 46 || tbl[3] == 0 {
+    if tbl.len() < 37 || tbl[0] != 0x30 || tbl[1] < 37 || tbl[2] < 46 || tbl[3] == 0 {
         return Err(Boost3Refusal::PowerPolicyTable);
     }
     let hsz = usize::from(tbl[1]);
@@ -814,6 +814,28 @@ impl Boost3VbiosConfig {
             thermal_target_c,
             ina3221,
         })
+    }
+}
+
+/// Tesla P40 power telemetry inputs from BIT `P`: the 37-byte Power Policy v3.0
+/// header (rated 250 W) and the INA3221 description used by PMGR class 0x28.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct P40PowerConfig {
+    pub rated_power_mw: u32,
+    pub ina3221: Ina3221Config,
+}
+
+impl P40PowerConfig {
+    pub fn from_rom(rom: &[u8]) -> Result<Self, Boost3Refusal> {
+        let bit = rom_bit::locate(rom, 0).map_err(|_| Boost3Refusal::BitOrPerfToken)?;
+        if bit.status != NvStatus::OK {
+            return Err(Boost3Refusal::BitOrPerfToken);
+        }
+        let perf = gp107_voltage::token_v2(rom, bit.offset, rom_bit::BitTokenId::Perf)
+            .map_err(|_| Boost3Refusal::BitOrPerfToken)?;
+        let rated_power_mw = parse_rated_power_mw(rom, perf)?;
+        let ina3221 = parse_ina3221_vbios(rom, perf)?;
+        Ok(Self { rated_power_mw, ina3221 })
     }
 }
 
@@ -2082,6 +2104,21 @@ mod tests {
             Boost3VbiosConfig::from_rom(&bad_sh, 0x1320_00a1, PCI_ID_GTX_1080_TI),
             Err(Boost3Refusal::Ina3221Vbios)
         );
+    }
+
+    #[test]
+    fn p40_power_config_accepts_37_byte_power_policy_header() {
+        let mut rom = make_synthetic_gp102_rom(0, 250_000, 84, 5);
+        // P40 Power Policy v3.0 header is 37 bytes: move the sole entry down one byte.
+        let src = 0x0500 + 38;
+        let dst = 0x0500 + 37;
+        rom.copy_within(src..src + 46, dst);
+        rom[0x0501] = 37;
+        let cfg = P40PowerConfig::from_rom(&rom).unwrap();
+        assert_eq!(cfg.rated_power_mw, 250_000);
+        assert_eq!(cfg.ina3221.port, 2);
+        assert_eq!(cfg.ina3221.addr_7bit, 0x40);
+        assert_eq!(cfg.ina3221.shunt_mohm, [5, 5, 5]);
     }
 
     #[test]

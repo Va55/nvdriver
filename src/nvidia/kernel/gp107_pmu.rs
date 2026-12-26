@@ -17,8 +17,9 @@ use nv_rs_core::gpu::gp107_pmu_init::Framebuffer;
 use nv_rs_core::gpu::{
     gp107_clock_control, gp107_clock_domains, gp107_clock_fll, gp107_clock_points,
     gp107_clock_programs, gp107_clock_pstate, gp107_clock_thermal, gp107_clock_transition,
-    gp107_clock_vfe, gp107_clock_vin, gp107_pmu_init, gp107_voltage, gp10x_boost3, gp10x_fan, gp10x_mclk_p0, gr_level, pmu_bar2,
-    pmu_events, pmu_fbq, pmu_irq_service, pmu_level, pmu_ls_start, pmu_unload, pmu_volt,
+    gp107_clock_vfe, gp107_clock_vin, gp107_pmu_init, gp107_voltage, gp10x_boost3, gp10x_fan,
+    gp10x_mclk_p0, gr_level, pmgr_i2c, pmu_bar2, pmu_events, pmu_fbq, pmu_irq_service,
+    pmu_level, pmu_ls_start, pmu_unload, pmu_volt,
 };
 
 use super::{
@@ -329,6 +330,7 @@ struct ClockHardware {
     thermal_last_sample_ns: u64,
     boost_tick_last_ns: u64,
     boost3: Option<Boost3Box>,
+    p40_power: Option<P40PowerBox>,
 }
 
 struct Boost3Box {
@@ -392,6 +394,49 @@ impl Drop for Boost3Box {
             core::ptr::drop_in_place(self.storage.ptr.as_ptr().cast::<Boost3State>());
         }
     }
+}
+
+struct P40PowerBox {
+    storage: ImageBuffer,
+}
+
+impl P40PowerBox {
+    fn new(cfg: gp10x_boost3::P40PowerConfig) -> Result<Self, NvStatus> {
+        let storage = ImageBuffer::allocate(core::mem::size_of::<P40PowerState>())
+            .map_err(|_| NvStatus::INSUFFICIENT_RESOURCES)?;
+        let ptr = storage.ptr.as_ptr().cast::<P40PowerState>();
+        unsafe {
+            core::ptr::addr_of_mut!((*ptr).cfg).write(cfg);
+            core::ptr::addr_of_mut!((*ptr).phase).write(0);
+            core::ptr::addr_of_mut!((*ptr).last_poll_ns).write(0);
+        }
+        Ok(Self { storage })
+    }
+}
+
+impl core::ops::Deref for P40PowerBox {
+    type Target = P40PowerState;
+    fn deref(&self) -> &Self::Target {
+        unsafe { &*self.storage.ptr.as_ptr().cast::<P40PowerState>() }
+    }
+}
+
+impl core::ops::DerefMut for P40PowerBox {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        unsafe { &mut *self.storage.ptr.as_ptr().cast::<P40PowerState>() }
+    }
+}
+
+impl Drop for P40PowerBox {
+    fn drop(&mut self) {
+        unsafe { core::ptr::drop_in_place(self.storage.ptr.as_ptr().cast::<P40PowerState>()); }
+    }
+}
+
+struct P40PowerState {
+    cfg: gp10x_boost3::P40PowerConfig,
+    phase: u8, // 0 = waiting for P0, 1 = ready, 2 = failed/disabled
+    last_poll_ns: u64,
 }
 
 struct Boost3State {
@@ -1626,6 +1671,32 @@ impl Session {
     }
 
     #[inline(never)]
+    fn try_init_p40_power(
+        io: &mut PmuIo<'_, '_>,
+        rom: &[u8],
+    ) -> Result<Option<P40PowerBox>, NvStatus> {
+        let pci_id = io.register(gp10x_mclk_p0::PCI_CONFIG_MIRROR)?;
+        if pci_id != gp10x_mclk_p0::PCI_ID_TESLA_P40 {
+            return Ok(None);
+        }
+        let cfg = match gp10x_boost3::P40PowerConfig::from_rom(rom) {
+            Ok(cfg) => cfg,
+            Err(reason) => {
+                io.note(0x4c47_02b0, reason as u32);
+                return Ok(None);
+            }
+        };
+        io.note(0x4c47_02b2, cfg.rated_power_mw);
+        match P40PowerBox::new(cfg) {
+            Ok(power) => Ok(Some(power)),
+            Err(err) => {
+                io.note(0x4c47_02b0, 0x8000_0000 | err.0);
+                Ok(None)
+            }
+        }
+    }
+
+    #[inline(never)]
     fn try_init_boost3(
         io: &mut PmuIo<'_, '_>,
         transport: &mut pmu_fbq::Transport,
@@ -1797,8 +1868,13 @@ impl Session {
         let levels = gp107_clock_pstate::ClockPstates::from_rom(tables.rom)?;
         io.note(0x4c47_01be, 7);
         let boost3 = if board.gp102 { Self::try_init_boost3(io, transport, tables, status, point, initial_uv)? } else { None };
+        let p40_power = if board.gp102 && boost3.is_none() {
+            Self::try_init_p40_power(io, tables.rom)?
+        } else {
+            None
+        };
         io.note(0x4c47_01be, 8);
-        let clock = RuntimeClock::allocate(tables.fll, tables.rom, vid, baseline, point, levels.highest_target(), board.gp102, boost3);
+        let clock = RuntimeClock::allocate(tables.fll, tables.rom, vid, baseline, point, levels.highest_target(), board.gp102, boost3, p40_power);
         if board.gp102 {
             let pci = io.aperture.guard.pci_token();
             if clock.is_ok() {
@@ -1965,6 +2041,7 @@ impl Session {
             result
         } else {
             policy.hardware.service_boost3(policy.io, policy.transport);
+            policy.hardware.service_p40_power(policy.io, policy.transport);
             let fast_tick = policy.hardware.boost3_fast_tick();
             let now = if policy.hardware.gp102 { policy.io.clock.monotonic_ns() } else { 0 };
             let run_boost_tick = if !fast_tick {
@@ -2222,6 +2299,7 @@ impl RuntimeClock {
         highest_target: u32,
         gp102: bool,
         boost3: Option<Boost3Box>,
+        p40_power: Option<P40PowerBox>,
     ) -> Result<Self, NvStatus> {
         let allocation =
             |bytes| ImageBuffer::allocate(bytes).map_err(|_| NvStatus::INSUFFICIENT_RESOURCES);
@@ -2284,6 +2362,7 @@ impl RuntimeClock {
             core::ptr::addr_of_mut!((*hardware).thermal_last_sample_ns).write(0);
             core::ptr::addr_of_mut!((*hardware).boost_tick_last_ns).write(0);
             core::ptr::addr_of_mut!((*hardware).boost3).write(boost3);
+            core::ptr::addr_of_mut!((*hardware).p40_power).write(p40_power);
             core::ptr::addr_of_mut!((*data).boost).write(gp107_boost::State::default());
             core::ptr::addr_of_mut!((*data).owners).write(KernelVec::new());
         }
@@ -2587,6 +2666,23 @@ impl ClockHardware {
             let (io_ref, transport_ref, _, _, _) = ctx;
             self.current = self.baseline;
             self.p40_static_boost_active = false;
+            if let Some(p) = self.p40_power.as_mut() {
+                if p.phase == 1 {
+                    let cfg = p.cfg;
+                    let idle_mw = if !transport_ref.has_failed() {
+                        Self::query_p40_pmu_i2c(io_ref, transport_ref, cfg, false).unwrap_or(0)
+                    } else {
+                        0
+                    };
+                    crate::rmapi_node::gp10x_publish_power_volt(
+                        pci,
+                        baseline.rail.target_uv,
+                        idle_mw,
+                        cfg.rated_power_mw,
+                        Some(baseline.clocks.gpc_khz / 2000),
+                    );
+                }
+            }
             if let Some(b3) = self.boost3.as_mut() {
                 let idle_mw = if !transport_ref.has_failed() {
                     Session::query_pmgr_power_mw(
@@ -2870,6 +2966,162 @@ impl ClockHardware {
         ladder
             .populate_from_curve(rom, fll, vf_bytes, rated_point, delta, vrel)
             .map(|_| ())
+    }
+
+    fn p40_put_u16(out: &mut [u8; 0x20], off: usize, v: u16) {
+        let [lo, hi] = v.to_le_bytes();
+        out[off] = core::hint::black_box(lo);
+        out[off + 1] = core::hint::black_box(hi);
+    }
+
+    fn p40_put_u32(out: &mut [u8; 0x20], off: usize, v: u32) {
+        let [a, b, c, d] = v.to_le_bytes();
+        out[off] = core::hint::black_box(a);
+        out[off + 1] = core::hint::black_box(b);
+        out[off + 2] = core::hint::black_box(c);
+        out[off + 3] = core::hint::black_box(d);
+    }
+
+    fn p40_pmu_i2c_read_reg16(
+        io: &mut PmuIo<'_, '_>,
+        transport: &mut pmu_fbq::Transport,
+        port: u32,
+        addr_7bit: u8,
+        reg: u8,
+    ) -> Result<u16, NvStatus> {
+        use pmu_fbq::{Io, Queue};
+        const UNIT_I2C: u8 = 0x01;
+        const FUNC_I2C_RX_QUEUE: u8 = 0x01;
+        const SURFACE_I2C_OFFSET: u32 = 0x1_b8f0;
+        let mut req = [0u8; 0x20];
+        req[1] = UNIT_I2C;
+        req[2] = FUNC_I2C_RX_QUEUE;
+        Self::p40_put_u16(&mut req, 0x10, u16::from(addr_7bit) << 1);
+        Self::p40_put_u16(&mut req, 0x12, 2);
+        // RX flags: base 0x0f | index length 1 (<<5) | HW flavor 0x100 |
+        // 100 kHz (0x600) | port << 12.
+        Self::p40_put_u32(&mut req, 0x14, 0x720 | 0x0f | ((port & 0x1f) << 12));
+        req[0x18] = reg;
+        let status = transport.execute_with_scratch(io, Queue::Low, &mut req, 4)?;
+        if status != NvStatus::OK {
+            return Err(status);
+        }
+        let mut raw = [0u8; 4];
+        io.surface_read(SURFACE_I2C_OFFSET, &mut raw)?;
+        Ok(u16::from_be_bytes([raw[0], raw[1]]))
+    }
+
+    fn query_p40_pmu_i2c(
+        io: &mut PmuIo<'_, '_>,
+        transport: &mut pmu_fbq::Transport,
+        cfg: gp10x_boost3::P40PowerConfig,
+        log: bool,
+    ) -> Result<u32, NvStatus> {
+        let port = cfg.ina3221.port;
+        let addr = cfg.ina3221.addr_7bit;
+        let mut read = |io: &mut PmuIo<'_, '_>, reg: u8| {
+            Self::p40_pmu_i2c_read_reg16(io, transport, port, addr, reg)
+        };
+        let mfg = read(io, pmgr_i2c::INA3221_REG_MFG_ID)?;
+        let die = read(io, pmgr_i2c::INA3221_REG_DIE_ID)?;
+        if log {
+            io.note(0x4c47_02b3, (u32::from(mfg) << 16) | u32::from(die));
+        }
+        if mfg != pmgr_i2c::INA3221_MFG_ID_TI || die != pmgr_i2c::INA3221_DIE_ID_3221 {
+            return Err(INVALID_STATE);
+        }
+        let pairs = [
+            (pmgr_i2c::INA3221_REG_CH1_SHUNT, pmgr_i2c::INA3221_REG_CH1_BUS),
+            (pmgr_i2c::INA3221_REG_CH2_SHUNT, pmgr_i2c::INA3221_REG_CH2_BUS),
+            (pmgr_i2c::INA3221_REG_CH3_SHUNT, pmgr_i2c::INA3221_REG_CH3_BUS),
+        ];
+        let mut total = 0u32;
+        let mut active = false;
+        for (ch, &(shunt_reg, bus_reg)) in pairs.iter().enumerate() {
+            let mohm = cfg.ina3221.shunt_mohm[ch];
+            if mohm == 0 {
+                continue;
+            }
+            active = true;
+            let shunt = read(io, shunt_reg)?;
+            let bus = read(io, bus_reg)?;
+            let bus_mv = u64::from(bus >> 3) * 8;
+            if !(9_000..=15_000).contains(&bus_mv) {
+                return Err(INVALID_STATE);
+            }
+            total = total.saturating_add(pmgr_i2c::ina3221_channel_mw(shunt, bus, mohm));
+        }
+        if !active || !(5_000..=500_000).contains(&total) {
+            return Err(INVALID_STATE);
+        }
+        if log {
+            io.note(0x4c47_02b1, total);
+        }
+        Ok(total)
+    }
+
+    fn service_p40_power(
+        &mut self,
+        io: &mut PmuIo<'_, '_>,
+        transport: &mut pmu_fbq::Transport,
+    ) {
+        if self.mclk_restore_failed || transport.has_failed() {
+            return;
+        }
+        let current = self.current;
+        let p0_ready = self.p40_mclk_held || self.mclk_p0_active;
+        let now = io.clock.monotonic_ns();
+        let Some(p) = self.p40_power.as_mut() else {
+            return;
+        };
+        if p.phase == 2 {
+            return;
+        }
+        if p.phase == 0 {
+            if !p0_ready {
+                return;
+            }
+            let cfg = p.cfg;
+            match Self::query_p40_pmu_i2c(io, transport, cfg, true) {
+                Ok(mw) => {
+                    p.phase = 1;
+                    p.last_poll_ns = now;
+                    let pci = io.aperture.guard.pci_token();
+                    crate::rmapi_node::gp10x_publish_power_volt(
+                        pci,
+                        current.rail.target_uv,
+                        mw,
+                        cfg.rated_power_mw,
+                        Some(current.clocks.gpc_khz / 2000),
+                    );
+                }
+                Err(err) => {
+                    p.phase = 2;
+                    io.note(0x4c47_02b0, 0x8000_0000 | err.0);
+                }
+            }
+            return;
+        }
+        if p.last_poll_ns != 0
+            && now.wrapping_sub(p.last_poll_ns) < gp10x_boost3::BOOST3_CURVE_REFRESH_NS
+        {
+            return;
+        }
+        p.last_poll_ns = now;
+        let cfg = p.cfg;
+        let mw = Self::query_p40_pmu_i2c(io, transport, cfg, false).unwrap_or(0);
+        if transport.has_failed() {
+            p.phase = 2;
+            return;
+        }
+        let pci = io.aperture.guard.pci_token();
+        crate::rmapi_node::gp10x_publish_power_volt(
+            pci,
+            current.rail.target_uv,
+            mw,
+            cfg.rated_power_mw,
+            Some(current.clocks.gpc_khz / 2000),
+        );
     }
 
     #[inline(never)]

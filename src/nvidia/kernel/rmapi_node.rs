@@ -2124,8 +2124,8 @@ pub(crate) unsafe fn update_live_telemetry(
         // GP102 boot0 (0x132000a1) and `decode_nafll_khz` scales it the GP10x way, so the only
         // reason it was excluded before was the device-ID test — which left hwmon's
         // `gpc_clock_mhz` empty, i.e. no way to prove a clock change (JOURNAL W18).
-        let boost3_scope = (f.boot0 >> 20) & 0x1ff == 0x132 && f.pci_device_id == 0x1b06_10de;
-        let nafll_scope = live_telemetry_scope(f);
+        let telemetry_scope = live_telemetry_scope(f);
+        let nafll_scope = telemetry_scope;
         let read_nafll_khz = |reg: u64| -> Option<u32> {
             let boot0 = if nafll_scope { f.boot0 } else { 0 };
             nv_rs_core::gpu::gp107_clock_fll::decode_nafll_khz(boot0, rd(reg))
@@ -2185,7 +2185,7 @@ pub(crate) unsafe fn update_live_telemetry(
                 }
             }
         }
-        let cached = if boost3_scope {
+        let cached = if telemetry_scope {
             GP10X_TELEMETRY.snapshot(gpu_id)
         } else {
             nv_rs_core::gpu::gp10x_boost3::Gp10xTelemetrySnapshot::default()
@@ -2205,7 +2205,7 @@ pub(crate) unsafe fn update_live_telemetry(
                 raw_duty,
             )
             .unwrap_or(0);
-        } else if boost3_scope {
+        } else if telemetry_scope {
             if (500_000..=1_200_000).contains(&cached.volt_uv) {
                 f.live_volt_uv = cached.volt_uv;
             } else if cached.boost3_active {
@@ -2228,7 +2228,7 @@ pub(crate) unsafe fn update_live_telemetry(
         };
         let eff_power_mw =
             hw_power_mw.or_else(|| (cached.power_mw != 0).then_some(cached.power_mw));
-        if let Some(mw) = eff_power_mw.filter(|mw| ((if boost3_scope { 5_000 } else { 10_000 })..=350_000).contains(mw)) {
+        if let Some(mw) = eff_power_mw.filter(|mw| ((if telemetry_scope { 5_000 } else { 10_000 })..=350_000).contains(mw)) {
             f.live_power_mw = mw;
         } else {
             f.live_power_mw = 0;
@@ -2268,7 +2268,7 @@ pub(crate) unsafe fn update_live_telemetry(
                 f.live_gpu_util_pct,
                 f.live_mem_util_pct,
             );
-            if boost3_scope {
+            if telemetry_scope {
                 nv_rs_hwmon_update_gp10x_telemetry(gpu_id, f.live_power_mw, f.live_volt_uv, f.live_gpc_khz / 1000);
             }
             nv_rs_hwmon_update_pwm(gpu_id, fan_pwm.map_or(-1, i32::from));
