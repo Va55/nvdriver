@@ -3292,17 +3292,37 @@ impl ClockHardware {
         // Engine 0 = graphics (0x0124022c), engine 4 = memory system (0x000a44a3).
         const ENG0: [u32; 10] = [0x0013_0600, 0x0000_001b, 0, 0, 0, 0, 0, 0, 0x0124_022c, 0];
         const ENG4: [u32; 10] = [0x0013_0600, 0x0000_001b, 0, 0, 0, 0, 0, 0, 0x000a_44a3, 4];
+        // W146: stock also sends 03/09 after each 06/13, then 06/01 and 06/20 (h4rm0n1c
+        // 8064949251). 03/06 is not sent (its buffer address is allocated by stock's driver).
+        // W149 (h4rm0n1c 8066386187): 03/06 sets the power-gating wait times; send each row
+        // after the 06/13 of the same index and before its 03/09 (before 06/13 stops the PMU).
+        const C0306A: [u32; 9] = [0x0006_0300, 0x0000_001b, 0, 0, 0x0000_0000, 0x0000_d2f0, 0x202f_bf00, 0, 0];
+        const C0306B: [u32; 9] = [0x0006_0300, 0x0000_001b, 0, 0, 0x0000_0004, 0x0000_d2f0, 0x202f_bf00, 0, 0];
+        const C0309A: [u32; 6] = [0x0009_0300, 0x0000_001b, 0, 0, 0x0124_022c, 0];
+        const C0309B: [u32; 6] = [0x0009_0300, 0x0000_001b, 0, 0, 0x000a_04a3, 4];
+        const C0601: [u32; 14] = [0x0001_0600, 0x0000_001b, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
+        const C0620: [u32; 7] = [0x0020_0600, 0x0000_001b, 0, 0, 0, 0, 0];
         if !transport.has_failed() {
-            for (words, slot) in [(&ENG0, 0x4c47_15c0u32), (&ENG4, 0x4c47_15c1u32)] {
-                for i in 0..40usize {
+            let steps: [(&[u32], usize, u32, u32); 8] = [
+                (&ENG0[..], 40, 0x4c47_15c0, 0x4c47_15c2),
+                (&C0306A[..], 36, 0x4c47_15b8, 0x4c47_15b9),
+                (&C0309A[..], 24, 0x4c47_15b0, 0x4c47_15b1),
+                (&ENG4[..], 40, 0x4c47_15c1, 0x4c47_15c3),
+                (&C0306B[..], 36, 0x4c47_15ba, 0x4c47_15bb),
+                (&C0309B[..], 24, 0x4c47_15b2, 0x4c47_15b3),
+                (&C0601[..], 56, 0x4c47_15b4, 0x4c47_15b5),
+                (&C0620[..], 28, 0x4c47_15b6, 0x4c47_15b7),
+            ];
+            for (words, len, slot, halt_slot) in steps {
+                for i in 0..len {
                     let v = (words[i >> 2] >> ((i & 3) * 8)) as u8;
                     req[i] = core::hint::black_box(v);
                 }
-                let res = transport.execute_on(io, pmu_fbq::Queue::High, &mut req[..40]);
+                let res = transport.execute_on(io, pmu_fbq::Queue::High, &mut req[..len]);
                 io.note(slot, res.as_ref().map_or_else(|e| 0x8000_0000 | e.0, |s| s.0));
                 unsafe { nv_rs_os_busy_us(2000) };
                 let halt = io.register(0x0010_a14c).unwrap_or(0xffff_ffff);
-                io.note(slot + 2, halt);
+                io.note(halt_slot, halt);
                 let _ = transport.drain_messages(io);
             }
             for (slot, addr) in [(0x4c47_15c8u32, 0x248cu32), (0x4c47_15c9, 0x2490u32), (0x4c47_15ca, 0x2494u32)] {
@@ -3376,6 +3396,43 @@ impl ClockHardware {
         io.note(tag, (ok << 8) | tried);
         let halt = io.register(0x0010_a14c).unwrap_or(0xffff_ffff);
         io.note(tag + 8, halt);
+    }
+
+    /// W146: submit one captured row again by stock sequence number (outside the phase
+    /// filter); callback-form byte0 is normalized to the waiting form as in submit_dance_phase.
+    #[inline(never)]
+    fn submit_extra_row(
+        &mut self,
+        io: &mut PmuIo<'_, '_>,
+        transport: &mut pmu_fbq::Transport,
+        seq: u8,
+        slot: u32,
+    ) {
+        use pmu_fbq::Io;
+        if !unsafe { nv_rs_mclk_dance() } {
+            return;
+        }
+        if transport.has_failed() {
+            return;
+        }
+        let Some(words) = gp10x_mclk_p0::p40_dance_row_words(seq) else {
+            io.note(slot, 0xffff_fffe);
+            return;
+        };
+        let len = (words.len() * 4).min(gp10x_mclk_p0::DANCE_MAX_REQ_BYTES);
+        let scratch = unsafe { &mut *core::ptr::addr_of_mut!(P40_DANCE_SCRATCH) };
+        for i in 0..len {
+            let v = (words[i >> 2] >> ((i & 3) * 8)) as u8;
+            scratch[i] = core::hint::black_box(v);
+        }
+        if scratch[0] & 3 >= 2 {
+            scratch[0] = core::hint::black_box(scratch[0] & !3u8);
+        }
+        let request = &mut scratch[..len];
+        let res = transport.execute_on(io, pmu_fbq::Queue::High, &mut request[..len]);
+        io.note(slot, res.as_ref().map_or_else(|e| 0x8000_0000 | e.0, |s| s.0));
+        let halt = io.register(0x0010_a14c).unwrap_or(0xffff_ffff);
+        io.note(slot + 8, halt);
     }
 
     fn run_seq_words_in(
@@ -3512,6 +3569,27 @@ impl ClockHardware {
                 unsafe { nv_rs_os_busy_us(100_000) };
             }
             io.note(code_when, seen);
+            // W146 (h4rm0n1c 8064949251): the script result word is written over request byte
+            // 0x14 (must be 0; UP failure bits 0x3000 PLL/clock, 0x0fff training; DOWN 0x40/0x3f).
+            let elem = transport.last_element_offset();
+            let mut sig = [0u8; 12];
+            let (sig_c, sig_10, sig_word) = if io.surface_read(elem + 0x14 + 0x0c, &mut sig).is_ok() {
+                (
+                    u32::from_le_bytes([sig[0], sig[1], sig[2], sig[3]]),
+                    u32::from_le_bytes([sig[4], sig[5], sig[6], sig[7]]),
+                    u32::from_le_bytes([sig[8], sig[9], sig[10], sig[11]]),
+                )
+            } else {
+                (0xffff_ffff, 0xffff_ffff, 0xffff_ffff)
+            };
+            io.note(0x4c47_0f00 + sequence, sig_word);
+            io.note(0x4c47_0f40 + sequence * 2, sig_c);
+            io.note(0x4c47_0f41 + sequence * 2, sig_10);
+            // Stock also reads the per-FBP training status after the script.
+            for fbp in 0..6u32 {
+                let st = io.register(0x0090_0974 + fbp * 0x4000).unwrap_or(0xffff_ffff);
+                io.note(0x4c47_0f10 + sequence * 8 + fbp, st);
+            }
         }
         let packed = u32::from(rpc[5]) | (u32::from(rpc[4]) << 8) | ((byte_len as u32) << 16);
         io.note(0x4c47_01dc, packed);
@@ -3562,6 +3640,14 @@ impl ClockHardware {
             io.write_register(reg, gp10x_mclk_p0::fbpa_050_rmw(cur, high_speed))?;
         }
         Ok(())
+    }
+
+    /// W149 (h4rm0n1c 8066386187): 0x8b900 is a PCIe link setting; stock keeps bits 0-25 and
+    /// sets bits 26-31 from the VBIOS table (0xabff0000 at P0, 0x53ff0000 at P8).
+    fn write_pcie_8b900(io: &mut PmuIo<'_, '_>, p0: bool) -> Result<(), NvStatus> {
+        let cur = io.register(0x0008_b900)?;
+        let target: u32 = if p0 { 0xabff_0000 } else { 0x53ff_0000 };
+        io.write_register(0x0008_b900, (cur & 0x03ff_ffff) | (target & 0xfc00_0000))
     }
 
     #[inline(never)]
@@ -3761,7 +3847,12 @@ impl ClockHardware {
                 // W112: UP -> HOLD P0 while the external probe measures (counter snapshot +
                 // quad), released by mclk_release=1 or the 70 s backstop -> DOWN -> verify.
                 Self::prepare_dance_tables(io, transport);
-                self.submit_dance_phase(io, transport, 0x12, 0x1a, 0x4c47_08a0); // W121
+                // W148 (greg 8065923499): stock writes low-speed 900050 + 0x8b900=0xabff0000
+                // right before the phase A 0d/0b row (seq 0x19); split phase A there.
+                self.submit_dance_phase(io, transport, 0x12, 0x18, 0x4c47_08a0); // W121/W148
+                Self::write_fbpa_050_all(io, false)?;
+                Self::write_pcie_8b900(io, true)?;
+                self.submit_dance_phase(io, transport, 0x19, 0x1a, 0x4c47_08a1); // W148
                 // W118: the 1080 Ti path writes FBPA_04XX_SAFE + low-speed FBPA_050 before
                 // every SEQ2. Our P40 path only applies them during INIT. Re-apply here so
                 // any inter-INIT disturbance is corrected. Skip DRAMPLL GO + trigger
@@ -3770,6 +3861,9 @@ impl ClockHardware {
                 for (reg, safe_val) in gp10x_mclk_p0::FBPA_04XX_SAFE.iter() {
                     io.write_register(*reg, *safe_val)?;
                 }
+                // W146: stock host writes before the UP script (values already held).
+                io.write_register(0x0013_7300, 0x2000_0103)?;
+                io.write_register(0x0013_2000, 0x9801_0000)?;
                 let n = self.write_seq_words(|w| {
                     let script = &gp10x_mclk_p0::p40_seq::P40_SEQ_UP;
                     if w.len() < script.len() {
@@ -3784,8 +3878,8 @@ impl ClockHardware {
                 // W133: UP script (fire-and-forget) leaves a reply in MSGQ; drain before phase B
                 let d_up = transport.drain_messages(io);
                 io.note(0x4c47_1468, d_up);
-                self.submit_dance_phase(io, transport, 0x1c, 0x1f, 0x4c47_08a2);
-                // W117: apply host-side FBPA P0 writes after the PMU UP script
+                // W146 (h4rm0n1c 8064949251): stock writes the P0 FBPA pairs before the first
+                // 03/09 of phase B, then 900050 high-speed right after that first 03/09.
                 for (reg, p0_val) in gp10x_mclk_p0::FBPA_04XX_P0.iter() {
                     let before = io.register(*reg).unwrap_or(0xffff_ffff);
                     io.write_register(*reg, *p0_val)?;
@@ -3793,7 +3887,16 @@ impl ClockHardware {
                     io.note(0x4c47_08b0 + (*reg & 0xf), before);
                     io.note(0x4c47_08c0 + (*reg & 0xf), after);
                 }
+                self.submit_dance_phase(io, transport, 0x1c, 0x1c, 0x4c47_08a2);
                 Self::write_fbpa_050_all(io, true)?;
+                self.submit_dance_phase(io, transport, 0x1d, 0x1f, 0x4c47_08a3);
+                // W146: stock ends the UP change with a second 11/02, 0d/0a 3 2 0 4 and 13/0a
+                // (turns the frequency controllers back on).
+                // W148: 0x20 (second 11/02) and 0x22 (13/0a at P0) use stock's own words
+                // (greg 8065923499), not copies of 0x1f / 0x13.
+                self.submit_extra_row(io, transport, 0x20, 0x4c47_0e00);
+                self.submit_extra_row(io, transport, 0x12, 0x4c47_0e01);
+                self.submit_extra_row(io, transport, 0x22, 0x4c47_0e02);
                 // W119: read back GDDR5 timing registers that P40_SEQ_UP programs.
                 // Expected P0 values are from the captured P40 stock UP script.
                 // 08d0-08df = actual values read after UP.
@@ -3845,7 +3948,18 @@ impl ClockHardware {
                 }
                 io.note(0x4c47_0890, waited | (u32::from(unsafe { nv_rs_mclk_release() }) << 16));
                 Self::log_mclk_snapshot(io, 103);
+                // W146: stock starts the DOWN change with 0d/0a 3 0 0 4 then 0e/05, and writes
+                // the low-speed FBPA_050 + SAFE pairs + 137300=20000103 before the DOWN script.
+                self.submit_extra_row(io, transport, 0x17, 0x4c47_0e10);
+                self.submit_extra_row(io, transport, 0x18, 0x4c47_0e11);
+                // W148 (greg 8065923499): low-speed 900050 + 0x8b900=0x53ff0000 go right
+                // before the phase C 0d/0b row (seq 0x23), not before the DOWN script.
+                Self::write_fbpa_050_all(io, false)?;
                 self.submit_dance_phase(io, transport, 0x23, 0x24, 0x4c47_08a4);
+                for (reg, safe_val) in gp10x_mclk_p0::FBPA_04XX_SAFE.iter() {
+                    io.write_register(*reg, *safe_val)?;
+                }
+                io.write_register(0x0013_7300, 0x2000_0103)?;
                 let n = self.write_seq_words(|w| {
                     let script = &gp10x_mclk_p0::p40_seq::P40_SEQ_DOWN;
                     if w.len() < script.len() {
@@ -3861,7 +3975,11 @@ impl ClockHardware {
                 let d_down = transport.drain_messages(io);
                 io.note(0x4c47_1469, d_down);
                 self.submit_dance_phase(io, transport, 0x26, 0x29, 0x4c47_08a6);
+                // W146: stock ends the DOWN change with 0d/0a 3 2 0 4 then 13/0a.
+                self.submit_extra_row(io, transport, 0x12, 0x4c47_0e20);
+                self.submit_extra_row(io, transport, 0x13, 0x4c47_0e21);
                 Self::write_fbpa_050_all(io, false)?;
+                Self::write_pcie_8b900(io, false)?;
                 for (reg, safe_val) in gp10x_mclk_p0::FBPA_04XX_SAFE.iter() {
                     io.write_register(*reg, *safe_val)?;
                 }
@@ -3969,7 +4087,16 @@ impl ClockHardware {
             return Ok(());
         }
         io.note(0x4c47_15e1, 1);
+        // W146: stock starts the DOWN change with 0d/0a 3 0 0 4 then 0e/05, and writes the
+        // low-speed FBPA_050 + SAFE pairs + 137300=20000103 before the DOWN script.
+        self.submit_extra_row(io, transport, 0x17, 0x4c47_0e10);
+        self.submit_extra_row(io, transport, 0x18, 0x4c47_0e11);
+        Self::write_fbpa_050_all(io, false)?;
         self.submit_dance_phase(io, transport, 0x23, 0x24, 0x4c47_08a4);
+        for (reg, safe_val) in gp10x_mclk_p0::FBPA_04XX_SAFE.iter() {
+            io.write_register(*reg, *safe_val)?;
+        }
+        io.write_register(0x0013_7300, 0x2000_0103)?;
         let n = self.write_seq_words(|w| {
             let script = &gp10x_mclk_p0::p40_seq::P40_SEQ_DOWN;
             if w.len() < script.len() {
@@ -3984,7 +4111,11 @@ impl ClockHardware {
         let d_down = transport.drain_messages(io);
         io.note(0x4c47_1469, d_down);
         self.submit_dance_phase(io, transport, 0x26, 0x29, 0x4c47_08a6);
+        // W146: stock ends the DOWN change with 0d/0a 3 2 0 4 then 13/0a.
+        self.submit_extra_row(io, transport, 0x12, 0x4c47_0e20);
+        self.submit_extra_row(io, transport, 0x13, 0x4c47_0e21);
         Self::write_fbpa_050_all(io, false)?;
+        Self::write_pcie_8b900(io, false)?;
         for (reg, safe_val) in gp10x_mclk_p0::FBPA_04XX_SAFE.iter() {
             io.write_register(*reg, *safe_val)?;
         }
