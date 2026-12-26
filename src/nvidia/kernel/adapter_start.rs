@@ -1993,18 +1993,32 @@ pub(crate) fn effective_force_pcie_gen(pci: *mut core::ffi::c_void) -> u32 {
 
 /// Applies the opt-in `force_pcie_gen` / `force_pcie_gen_map` override (#168), clamping to both
 /// the GPU's `device_max` and the upstream root port / bridge `PCI_EXP_LNKCAP` max speed.
-/// Returns `Some((before, target, after))` if a link speed transition was attempted and succeeded.
+/// Returns `Ok(Some((before, target, after)))` if a link speed transition was attempted and
+/// succeeded, `Ok(None)` when no override was attempted or a failed attempt rolled back cleanly,
+/// and `Err(errno)` when restoring the upstream bridge target, the endpoint target or rollback
+/// strobe, or the XVE link-speed control hold failed, when the bridge target did not read back
+/// restored, when a failed PEX command left the link away from its pre-attempt baseline or its
+/// command register busy/unreadable, or after a retrain error. On Pascal (`pex_fallback`), a
+/// config-mirror retrain that leaves the link below `target` is followed by the PEX
+/// link-training command (`_nv017105`), which is what actually switches the GP102 PHY: the
+/// config-mirror retrain alone leaves this board at its boot Gen1. The core helper owns
+/// rollback across both stages, so a failed PEX attempt restores the original upstream target
+/// and retries the control-word restore instead of returning the pre-PEX speed.
 #[inline(never)]
 pub(crate) fn apply_opt_in_pcie_gen_override<R: nv_rs_core::gpu::registers::RegisterIo>(
     pci: *mut core::ffi::c_void,
     io: &mut R,
     device_max: nv_rs_core::gpu::pcie_bif::PcieSpeed,
-    delay_us: impl FnMut(u32),
-) -> Option<(
-    nv_rs_core::gpu::pcie_bif::PcieSpeed,
-    nv_rs_core::gpu::pcie_bif::PcieSpeed,
-    nv_rs_core::gpu::pcie_bif::PcieSpeed,
-)> {
+    pex_fallback: bool,
+    mut delay_us: impl FnMut(u32),
+) -> Result<
+    Option<(
+        nv_rs_core::gpu::pcie_bif::PcieSpeed,
+        nv_rs_core::gpu::pcie_bif::PcieSpeed,
+        nv_rs_core::gpu::pcie_bif::PcieSpeed,
+    )>,
+    i32,
+> {
     let req_gen = effective_force_pcie_gen(pci);
     let upstream_raw = unsafe { nv_rs_pci_upstream_max_gen(pci) };
     nv_rs_core::gpu::pcie_bif::apply_pcie_gen_override_with_upstream(
@@ -2013,9 +2027,28 @@ pub(crate) fn apply_opt_in_pcie_gen_override<R: nv_rs_core::gpu::registers::Regi
         upstream_raw,
         || unsafe { nv_rs_pci_upstream_get_target_gen(pci) },
         |target_gen| unsafe { nv_rs_pci_upstream_set_target_gen(pci, target_gen) },
+        pex_fallback,
         io,
-        delay_us,
+        &mut delay_us,
     )
+    .map_err(|error| match error {
+        nv_rs_core::gpu::pcie_bif::PcieOverrideError::UpstreamTarget(errno) => {
+            if errno < 0 { errno } else { -5 }
+        }
+        nv_rs_core::gpu::pcie_bif::PcieOverrideError::LinkSpeedControl(status) => {
+            status_errno(status)
+        }
+        nv_rs_core::gpu::pcie_bif::PcieOverrideError::EndpointTarget { retrain, .. } => {
+            status_errno(retrain)
+        }
+        nv_rs_core::gpu::pcie_bif::PcieOverrideError::LinkChanged { .. } => -5,
+        nv_rs_core::gpu::pcie_bif::PcieOverrideError::LinkStatusUnreadable(status) => {
+            status_errno(status)
+        }
+        nv_rs_core::gpu::pcie_bif::PcieOverrideError::PexTrainingUnconfirmed(status) => {
+            status_errno(status)
+        }
+    })
 }
 
 #[inline(never)]
@@ -2038,12 +2071,13 @@ fn run_first_open_stages(
         let pci = lease.pci_token();
         if effective_force_pcie_gen(pci) >= 2 {
             let mut guard = unsafe { lease.lock_register_io() }?;
-            let _ = apply_opt_in_pcie_gen_override(
+            apply_opt_in_pcie_gen_override(
                 pci,
                 &mut guard,
                 nv_rs_core::gpu::pcie_bif::PcieSpeed::Gen3,
+                false,
                 |us| unsafe { nv_rs_os_busy_us(us) },
-            );
+            )?;
         }
     }
     // Level 4+ needs the firmware container (level 4 can run cold-POST Devinit
@@ -3207,12 +3241,13 @@ fn boot_maxwell_pascal_pre_gsp_inner(
     let userd_eligible =
         nv_rs_core::mmu::vram::legacy_userd_eligible(probed_vram_bytes.is_some(), eligible_bytes);
     // Opt-in PCIe link-speed override (Gen1->Gen2/Gen3 for P104-100/P106-100/CMP 100-100, #168).
-    let _ = apply_opt_in_pcie_gen_override(
+    apply_opt_in_pcie_gen_override(
         pci,
         &mut guard,
         nv_rs_core::gpu::pcie_bif::PcieSpeed::Gen3,
+        profile.id.is_pascal(),
         |us| unsafe { nv_rs_os_busy_us(us) },
-    );
+    )?;
     // Opt-in GP100 (Tesla P100 / CMP 100-100) HBM2 clock override (default 0=stock, #1 #170).
     // Any pending baseline from an earlier failed restore or unverified tune lives in `KernelGpu`
     // (outliving this call) and MUST be restored before any new tuning or ACR/FECS bring-up.
@@ -5104,7 +5139,7 @@ mod pm_verify_tests {
             assert_eq!(module_pins() + 1, pins_before_retry, "production PMU retry must release exactly the retired record pin");
             assert_eq!(guard.retained_gv100_p0(), None, "production PMU retry must not import stale P0 state");
             assert_eq!(guard.retained_gv100_pmu_volt(), None, "production PMU retry must not import stale voltage state");
-            assert_eq!(guard.retained_gv100_idle_pcie_gen(), None, "production PMU retry must not import stale PCIe state");
+            assert_eq!(guard.retained_idle_pcie_gen(), None, "production PMU retry must not import stale PCIe state");
         }
         assert_eq!(module_pins(), 0);
 
@@ -5135,7 +5170,7 @@ mod pm_verify_tests {
             assert_eq!(module_pins(), pins_before_late_reserve, "fresh reservation must balance the retired slot pin");
             assert_eq!(guard.retained_gv100_p0(), None, "production reservation must not import stale P0 state");
             assert_eq!(guard.retained_gv100_pmu_volt(), None, "production reservation must not import stale voltage state");
-            assert_eq!(guard.retained_gv100_idle_pcie_gen(), None, "production reservation must not import stale PCIe state");
+            assert_eq!(guard.retained_idle_pcie_gen(), None, "production reservation must not import stale PCIe state");
             guard.release_clean_gv100_recovery_slot();
             assert_eq!(module_pins() + 1, pins_before_late_reserve);
         }
@@ -5253,5 +5288,275 @@ mod pm_verify_tests {
         );
         assert_eq!(failed, Some(None));
         assert!(!held.get());
+    }
+}
+#[cfg(test)]
+mod pcie_gen_override_tests {
+    use super::apply_opt_in_pcie_gen_override;
+    use nv_rs_abi::NvStatus;
+    use nv_rs_core::gpu::pcie_bif::{
+        NV_XVE_LINK_CONTROL_STATUS, NV_XVE_LINK_CONTROL_STATUS_2, NV_XVE_LINK_SPEED_CONTROL,
+        NV_XVE_PEX_LINK_CONTROL, PcieSpeed,
+    };
+    use nv_rs_core::gpu::registers::RegisterIo;
+
+    /// Config-mirror retrain leaves the link at Gen1; only the PEX link-training command
+    /// switches it, as on the GP102 board.
+    struct MockRetrainPex {
+        lcs: u32,
+        lcs2: u32,
+        link_control: u32,
+        pex: u32,
+        fail_link_control_read: bool,
+    }
+
+    impl RegisterIo for MockRetrainPex {
+        fn read32(&mut self, offset: u32) -> Result<u32, NvStatus> {
+            if offset == NV_XVE_LINK_SPEED_CONTROL && self.fail_link_control_read {
+                return Err(NvStatus(0x21));
+            }
+            Ok(match offset {
+                NV_XVE_LINK_CONTROL_STATUS => self.lcs,
+                NV_XVE_LINK_CONTROL_STATUS_2 => self.lcs2,
+                NV_XVE_LINK_SPEED_CONTROL => self.link_control,
+                NV_XVE_PEX_LINK_CONTROL => self.pex,
+                _ => 0,
+            })
+        }
+        fn write32(&mut self, offset: u32, value: u32) -> Result<(), NvStatus> {
+            match offset {
+                NV_XVE_LINK_CONTROL_STATUS => self.lcs = value,
+                NV_XVE_LINK_CONTROL_STATUS_2 => self.lcs2 = value,
+                NV_XVE_LINK_SPEED_CONTROL => self.link_control = value,
+                NV_XVE_PEX_LINK_CONTROL => {
+                    self.pex = value;
+                    if value & 15 == 1 {
+                        let generation = 3 - ((value >> 18) & 0x3);
+                        self.lcs = (self.lcs & !(0xf << 16)) | (generation << 16);
+                        self.pex = value & !31;
+                    }
+                }
+                _ => {}
+            }
+            Ok(())
+        }
+    }
+
+    fn mock() -> MockRetrainPex {
+        MockRetrainPex {
+            lcs: (16 << 20) | (1 << 16),
+            lcs2: 1,
+            link_control: 0x0064_0003,
+            pex: 0x8008_5800,
+            fail_link_control_read: false,
+        }
+    }
+
+    /// Second `NV_XVE_LINK_SPEED_CONTROL` write (the restore) fails.
+    struct FailingPexRestore {
+        inner: MockRetrainPex,
+        speed_writes: u8,
+    }
+
+    impl RegisterIo for FailingPexRestore {
+        fn read32(&mut self, offset: u32) -> Result<u32, NvStatus> {
+            self.inner.read32(offset)
+        }
+        fn write32(&mut self, offset: u32, value: u32) -> Result<(), NvStatus> {
+            if offset == NV_XVE_LINK_SPEED_CONTROL {
+                self.speed_writes += 1;
+                if self.speed_writes > 1 {
+                    return Err(NvStatus(0x20)); // injected write failure
+                }
+            }
+            self.inner.write32(offset, value)
+        }
+    }
+
+    #[test]
+    fn pex_fallback_failure_does_not_report_the_pre_pex_speed() {
+        let mut io = FailingPexRestore {
+            inner: mock(),
+            speed_writes: 0,
+        };
+        let res = apply_opt_in_pcie_gen_override(
+            core::ptr::null_mut(),
+            &mut io,
+            PcieSpeed::Gen3,
+            true,
+            |_| {},
+        );
+        assert_eq!(
+            res,
+            Err(-5),
+            "a failed hold restore is surfaced instead of a stale pre-PEX success"
+        );
+    }
+
+    #[test]
+    fn pex_fallback_trains_the_link_when_the_config_mirror_retrain_does_not() {
+        let mut with_pex = mock();
+        let res = apply_opt_in_pcie_gen_override(
+            core::ptr::null_mut(),
+            &mut with_pex,
+            PcieSpeed::Gen3,
+            true,
+            |_| {},
+        );
+        assert_eq!(
+            res,
+            Ok(Some((PcieSpeed::Gen1, PcieSpeed::Gen3, PcieSpeed::Gen3)))
+        );
+        assert_eq!(with_pex.link_control, 0x0064_0003, "hold bit restored");
+
+        let mut without_pex = mock();
+        let res = apply_opt_in_pcie_gen_override(
+            core::ptr::null_mut(),
+            &mut without_pex,
+            PcieSpeed::Gen3,
+            false,
+            |_| {},
+        );
+        assert_eq!(
+            res,
+            Ok(Some((PcieSpeed::Gen1, PcieSpeed::Gen3, PcieSpeed::Gen1))),
+            "non-Pascal paths keep the config-mirror result"
+        );
+    }
+
+    struct PexPollFailAfterTrigger {
+        lcs: u32,
+        lcs2: u32,
+        link_control: u32,
+        pex: u32,
+        fail_pex_read: bool,
+    }
+
+    impl RegisterIo for PexPollFailAfterTrigger {
+        fn read32(&mut self, offset: u32) -> Result<u32, NvStatus> {
+            match offset {
+                NV_XVE_LINK_CONTROL_STATUS => Ok(self.lcs),
+                NV_XVE_LINK_CONTROL_STATUS_2 => Ok(self.lcs2),
+                NV_XVE_LINK_SPEED_CONTROL => Ok(self.link_control),
+                NV_XVE_PEX_LINK_CONTROL => {
+                    if self.fail_pex_read {
+                        Err(NvStatus(0x65))
+                    } else {
+                        Ok(self.pex)
+                    }
+                }
+                _ => Ok(0),
+            }
+        }
+        fn write32(&mut self, offset: u32, value: u32) -> Result<(), NvStatus> {
+            match offset {
+                NV_XVE_LINK_CONTROL_STATUS => self.lcs = value,
+                NV_XVE_LINK_CONTROL_STATUS_2 => self.lcs2 = value,
+                NV_XVE_LINK_SPEED_CONTROL => self.link_control = value,
+                NV_XVE_PEX_LINK_CONTROL => {
+                    self.pex = value;
+                    if value & 15 == 1 {
+                        self.lcs = (self.lcs & !(0xf << 16)) | (3 << 16);
+                        self.fail_pex_read = true;
+                        self.pex = value & !31;
+                    }
+                }
+                _ => {}
+            }
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn failed_pex_command_that_changed_the_link_fails_startup() {
+        let mut io = PexPollFailAfterTrigger {
+            lcs: (16 << 20) | (1 << 16),
+            lcs2: 1,
+            link_control: 0x0064_0003,
+            pex: 0x8008_5800,
+            fail_pex_read: false,
+        };
+        assert_eq!(
+            apply_opt_in_pcie_gen_override(
+                core::ptr::null_mut(),
+                &mut io,
+                PcieSpeed::Gen3,
+                true,
+                |_| {},
+            ),
+            Err(-5)
+        );
+        assert_eq!(io.link_control, 0x0064_0003, "hold bit restored");
+        assert_eq!((io.lcs >> 16) & 0xf, 3, "PEX trigger moved the link");
+    }
+
+    #[test]
+    fn ga10x_volta_override_at_target_tolerates_an_unreadable_hold_register() {
+        let mut io = mock();
+        io.lcs = (16 << 20) | (3 << 16);
+        io.fail_link_control_read = true;
+        assert_eq!(
+            apply_opt_in_pcie_gen_override(
+                core::ptr::null_mut(),
+                &mut io,
+                PcieSpeed::Gen3,
+                false,
+                |_| {},
+            ),
+            Ok(Some((PcieSpeed::Gen3, PcieSpeed::Gen3, PcieSpeed::Gen3)))
+        );
+    }
+
+    struct EndpointRestoreFailRegs {
+        lcs: u32,
+        lcs2: u32,
+        lcs2_writes: u32,
+    }
+
+    impl RegisterIo for EndpointRestoreFailRegs {
+        fn read32(&mut self, offset: u32) -> Result<u32, NvStatus> {
+            match offset {
+                NV_XVE_LINK_CONTROL_STATUS => Ok(self.lcs),
+                NV_XVE_LINK_CONTROL_STATUS_2 => Ok(self.lcs2),
+                _ => Ok(0),
+            }
+        }
+        fn write32(&mut self, offset: u32, value: u32) -> Result<(), NvStatus> {
+            match offset {
+                NV_XVE_LINK_CONTROL_STATUS => self.lcs = value,
+                NV_XVE_LINK_CONTROL_STATUS_2 => {
+                    self.lcs2_writes += 1;
+                    if self.lcs2_writes >= 2 {
+                        return Err(NvStatus(0x51));
+                    }
+                    self.lcs2 = value;
+                }
+                _ => {}
+            }
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn endpoint_rollback_failure_is_mapped_with_the_original_retrain_error() {
+        let mut io = EndpointRestoreFailRegs {
+            lcs: 1 << 27 | (16 << 20) | (1 << 16),
+            lcs2: 1,
+            lcs2_writes: 0,
+        };
+        // The rollback write fails with 0x51 (-12 through status_errno); the
+        // original retrain timeout (0x65, -5) must be the reported errno.
+        assert_eq!(
+            apply_opt_in_pcie_gen_override(
+                core::ptr::null_mut(),
+                &mut io,
+                PcieSpeed::Gen3,
+                false,
+                |_| {},
+            ),
+            Err(-5)
+        );
+        assert_eq!(io.lcs2_writes, 2);
+        assert_eq!(io.lcs2 & 0xf, 3, "raised target remains");
     }
 }

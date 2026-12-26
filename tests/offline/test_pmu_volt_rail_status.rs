@@ -261,9 +261,9 @@ impl Reg {
 
     fn clear_retained_gv100_p0(&mut self) {}
 
-    fn retain_gv100_idle_pcie_gen(&mut self, _: nv_rs_core::gpu::pcie_bif::PcieSpeed) {}
+    fn retain_idle_pcie_gen(&mut self, _: nv_rs_core::gpu::pcie_bif::PcieSpeed) {}
 
-    fn clear_retained_gv100_idle_pcie_gen(&mut self) {}
+    fn clear_retained_idle_pcie_gen(&mut self) {}
 
     fn clear_retained_gv100_pmu_volt(&mut self) {
         self.retained_volt.clear();
@@ -631,6 +631,7 @@ fn runtime_hbm_temperature(regs: &mut Reg) -> Option<u8> {
 fn step_idle_pcie_speed(
     _: &mut Reg,
     _: nv_rs_core::gpu::pcie_bif::PcieSpeed,
+    _: bool,
     _: bool,
 ) -> Result<
     (nv_rs_core::gpu::pcie_bif::PcieSpeed, nv_rs_core::gpu::pcie_bif::PcieSpeed),

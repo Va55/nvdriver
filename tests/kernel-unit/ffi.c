@@ -11,15 +11,6 @@
 #include <string.h>
 
 /* Minimal no-op adapters for the first-open stage fixture. */
-u32 nv_rs_pci_upstream_max_gen(void *pci) { (void)pci; return 3; }
-u32 nv_rs_pci_upstream_get_target_gen(void *pci) { (void)pci; return 0; }
-int nv_rs_pci_upstream_set_target_gen(void *pci, u32 gen) { (void)pci; (void)gen; return 0; }
-bool nv_rs_pci_bdf(void *pci, uint16_t *domain, uint8_t *bus, uint8_t *dev, uint8_t *func)
-{
-    (void)pci; *domain = 0; *bus = 0; *dev = 0; *func = 0; return true;
-}
-u32 nv_rs_force_pcie_gen(void) { return 0; }
-size_t nv_rs_force_pcie_gen_map_copy(uint8_t *out, size_t cap) { (void)out; (void)cap; return 0; }
 bool nv_rs_bringup_bar1(void) { return false; }
 bool nv_rs_runtime_engines(void) { return false; }
 bool nv_rs_nvlink_enabled(void) { return false; }
@@ -455,6 +446,39 @@ void nv_rs_nvlink_hshub_log(u32, u32, u32, u32, u32, u32) {}
 bool nv_rs_os_capable_admin(void) { return false; }
 bool nv_rs_os_capable_nice(void) { return false; }
 void nv_rs_os_sleep_us(u32 us) { fixture_clock_advance((u64)us * 1000); }
+/* Fixed PCIe generation override fixture for apply_opt_in_pcie_gen_override. */
+u32 nv_rs_force_pcie_gen(void) { return 3; }
+size_t nv_rs_force_pcie_gen_map_copy(uint8_t *out, size_t cap)
+{
+    (void)out;
+    (void)cap;
+    return 0;
+}
+bool nv_rs_pci_bdf(void *pci, uint16_t *domain, uint8_t *bus, uint8_t *dev, uint8_t *func)
+{
+    (void)pci;
+    (void)domain;
+    (void)bus;
+    (void)dev;
+    (void)func;
+    return false;
+}
+u32 nv_rs_pci_upstream_max_gen(void *pci)
+{
+    (void)pci;
+    return 3;
+}
+u32 nv_rs_pci_upstream_get_target_gen(void *pci)
+{
+    (void)pci;
+    return 1;
+}
+int nv_rs_pci_upstream_set_target_gen(void *pci, u32 target_gen)
+{
+    (void)pci;
+    (void)target_gen;
+    return 0;
+}
 u32 nv_rs_os_tgid(void) { return (u32)getpid(); }
 static int nv_rs_test_tgid_sentinel;
 void *nv_rs_rmapi_current_tgid(bool retain)

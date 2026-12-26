@@ -4308,11 +4308,12 @@ fn run_runtime_engines(
                                                                     regs,
                                                                     nv_rs_core::gpu::pcie_bif::PcieSpeed::Gen1,
                                                                     true,
+                                                                    false,
                                                                 ) {
                                                                     Ok((before, after)) if before > after => {
                                                                         tick_aux.saved_idle_pcie_gen =
                                                                             Some(before);
-                                                                        regs.retain_gv100_idle_pcie_gen(before);
+                                                                        regs.retain_idle_pcie_gen(before);
                                                                     }
                                                                     Err(Some(prior))
                                                                         if prior
@@ -4323,7 +4324,7 @@ fn run_runtime_engines(
                                                                         // speed so wake/teardown restores it.
                                                                         tick_aux.saved_idle_pcie_gen =
                                                                             Some(prior);
-                                                                        regs.retain_gv100_idle_pcie_gen(prior);
+                                                                        regs.retain_idle_pcie_gen(prior);
                                                                     }
                                                                     _ => {}
                                                                 }
@@ -4343,12 +4344,12 @@ fn run_runtime_engines(
                                                         if let Some(orig_speed) = tick_aux.saved_idle_pcie_gen {
                                                             if let Ok((_, after)) =
                                                                 step_idle_pcie_speed(
-                                                                    regs, orig_speed, false,
+                                                                    regs, orig_speed, false, false,
                                                                 )
                                                             {
                                                                 if after >= orig_speed {
                                                                     tick_aux.saved_idle_pcie_gen = None;
-                                                                    regs.clear_retained_gv100_idle_pcie_gen();
+                                                                    regs.clear_retained_idle_pcie_gen();
                                                                 }
                                                             }
                                                         }
@@ -4562,11 +4563,11 @@ fn run_runtime_engines(
                                         #[cfg(not(nv_rs_edu_guest))]
                                         if let Some(orig_speed) = tick_aux.saved_idle_pcie_gen {
                                             if let Ok((_, after)) =
-                                                step_idle_pcie_speed(regs, orig_speed, false)
+                                                step_idle_pcie_speed(regs, orig_speed, false, false)
                                             {
                                                 if after >= orig_speed {
                                                     tick_aux.saved_idle_pcie_gen = None;
-                                                    regs.clear_retained_gv100_idle_pcie_gen();
+                                                    regs.clear_retained_idle_pcie_gen();
                                                 }
                                             }
                                         }
@@ -5302,7 +5303,7 @@ fn runtime_init_tick_aux(
         crate::rmapi_node::gpu_default_power_limit_mw(init_gpu_id, [0x140, 0, 0], xve_id);
     let live_mclk_khz = hbm_session.current_khz;
     let last_req_gpc = effective_v100_p0_gpc_ndiv(io.registers.pci_token(), vbios_vf);
-    let saved_idle_pcie_gen = io.registers.retained_gv100_idle_pcie_gen();
+    let saved_idle_pcie_gen = io.registers.retained_idle_pcie_gen();
     // Stock's sum is 0 after GPU init (stock divergence SD-136); ours starts with the governor.
     crate::rmapi_node::reset_live_power_cap_time(init_gpu_id);
     let aux = field!(io, tick_aux).write(TickAux {
@@ -5949,11 +5950,39 @@ fn runtime_apply_idle_boost(regs: &mut LockedGpuRegisters, target_ndiv: u16) -> 
 }
 
 #[cfg(not(nv_rs_edu_guest))]
+fn idle_pcie_pex_fallback(
+    before: nv_rs_core::gpu::pcie_bif::PcieSpeed,
+    after: nv_rs_core::gpu::pcie_bif::PcieSpeed,
+    target: nv_rs_core::gpu::pcie_bif::PcieSpeed,
+    fallback: impl FnOnce() -> Result<
+        nv_rs_core::gpu::pcie_bif::PcieSpeed,
+        nv_rs_abi::NvStatus,
+    >,
+) -> Result<
+    (
+        nv_rs_core::gpu::pcie_bif::PcieSpeed,
+        nv_rs_core::gpu::pcie_bif::PcieSpeed,
+    ),
+    Option<nv_rs_core::gpu::pcie_bif::PcieSpeed>,
+> {
+    if after == target {
+        return Ok((before, after));
+    }
+    match fallback() {
+        Ok(observed) => Ok((before, observed)),
+        // The PEX command may have moved the link before failing its status
+        // read or control restore: keep `before` as the restoration target.
+        Err(_) => Err(Some(before)),
+    }
+}
+
+#[cfg(not(nv_rs_edu_guest))]
 #[inline(never)]
-fn step_idle_pcie_speed(
+pub(crate) fn step_idle_pcie_speed(
     regs: &mut LockedGpuRegisters,
     target: nv_rs_core::gpu::pcie_bif::PcieSpeed,
     require_gen2_upstream: bool,
+    pex_fallback: bool,
 ) -> Result<
     (
         nv_rs_core::gpu::pcie_bif::PcieSpeed,
@@ -5972,10 +6001,58 @@ fn step_idle_pcie_speed(
         upstream_raw,
         nv_rs_core::gpu::pcie_bif::PcieSpeed::Gen3,
     );
-    bif.transition_link_speed_with_retrain_tracked(regs, target, upstream_max, |us| unsafe {
-        nv_rs_os_busy_us(us)
-    })
-    .map_err(|(_, prior)| prior)
+    let (before, after) =
+        bif.transition_link_speed_with_retrain_tracked(regs, target, upstream_max, |us| {
+            // SAFETY: `nv_rs_os_busy_us` only busy-waits for `us` microseconds and
+            // takes no pointer or lock contract.
+            unsafe { nv_rs_os_busy_us(us) }
+        })
+        .map_err(|(_, prior)| prior)?;
+    if pex_fallback {
+        // The config-mirror retrain alone does not move the GP102 PHY; stock's
+        // `_nv017105` PEX link-training command does (same fallback as the
+        // active-link override in adapter_start.rs).
+        return idle_pcie_pex_fallback(before, after, target, || {
+            bif.force_link_speed_with_pex(regs, target, |us| {
+                // SAFETY: `nv_rs_os_busy_us` only busy-waits for `us` microseconds
+                // and takes no pointer or lock contract.
+                unsafe { nv_rs_os_busy_us(us) }
+            })
+        });
+    }
+    Ok((before, after))
+}
+
+#[cfg(all(test, not(nv_rs_edu_guest)))]
+mod idle_pcie_fallback_tests {
+    use super::idle_pcie_pex_fallback;
+    use nv_rs_core::gpu::pcie_bif::PcieSpeed;
+
+    #[test]
+    fn pex_fallback_failure_keeps_the_prior_link_as_restoration_target() {
+        // The retrain left Gen3 unchanged and the PEX attempt may have moved the
+        // link to Gen1 before failing: report `before`, not the stale `after`.
+        assert_eq!(
+            idle_pcie_pex_fallback(PcieSpeed::Gen3, PcieSpeed::Gen3, PcieSpeed::Gen1, || {
+                Err(nv_rs_abi::NvStatus(0x56))
+            }),
+            Err(Some(PcieSpeed::Gen3))
+        );
+        // A successful fallback reports the observed speed.
+        assert_eq!(
+            idle_pcie_pex_fallback(PcieSpeed::Gen3, PcieSpeed::Gen3, PcieSpeed::Gen1, || {
+                Ok(PcieSpeed::Gen1)
+            }),
+            Ok((PcieSpeed::Gen3, PcieSpeed::Gen1))
+        );
+        // A retrain that already reached the target does not run the fallback.
+        assert_eq!(
+            idle_pcie_pex_fallback(PcieSpeed::Gen3, PcieSpeed::Gen1, PcieSpeed::Gen1, || {
+                unreachable!()
+            }),
+            Ok((PcieSpeed::Gen3, PcieSpeed::Gen1))
+        );
+    }
 }
 
 #[cfg(not(nv_rs_edu_guest))]
@@ -5993,17 +6070,17 @@ fn teardown_idle_pcie_gen(
             unsafe { nv_rs_os_busy_us(10_000) };
         }
         if matches!(
-            step_idle_pcie_speed(regs, orig_speed, false),
+            step_idle_pcie_speed(regs, orig_speed, false, false),
             Ok((_, after)) if after >= orig_speed
         ) {
             *saved = None;
-            regs.clear_retained_gv100_idle_pcie_gen();
+            regs.clear_retained_idle_pcie_gen();
             return;
         }
     }
     // Preserve the retained target on `KernelGpu` for the next open or PCI removal retry,
     // and emit an explicit diagnostic note so the unconfirmed restore is never silent.
-    regs.retain_gv100_idle_pcie_gen(orig_speed);
+    regs.retain_idle_pcie_gen(orig_speed);
     notes.note(0x5043_0001, orig_speed as u32);
 }
 

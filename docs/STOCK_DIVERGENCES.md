@@ -1700,6 +1700,16 @@ Existing entries keep their original numbers.
 - **Code**: `src/nvidia/src/rmapi/providers/bif.rs` (`pex_lane_counters`, comment `stock divergence SD-63`).
 - **Status**: Open.
 
+### SD-64 — The compact PEX link-speed helper omits the `_nv017105` XV_0 force/restore and `gpu_4de5` write
+
+- **Stock**: 580.178.04 `_nv017105` link-speed sequence forces and restores the `NV_XVE_PRIV_XV_0` bits 7/8 controls around the link change and writes `0x137450 = 3` when `gpu_4de5` is present.
+- **nvdriver**: `PcieBifState::force_link_speed_with_pex` drives `NV_XVE_LINK_SPEED_CONTROL` bit 2 (hold) and the `NV_XVE_PEX_LINK_CONTROL` training protocol and attempts to restore the control word on every path, but omits the `NV_XVE_PRIV_XV_0` bits 7/8 force/restore and the `0x137450 = 3` write. Restoration is not a guarantee: a failed restore write returns its error and leaves bit 2 set, the override caller retries clearing it once, and a retry that still fails is reported as `PcieOverrideError::LinkSpeedControl` with the hold pending for the next call to clear before touching the link.
+- **Why**: The XV_0 controls are already at the required setting on the target board and this compact helper has no BIF policy callbacks to restore them; `gpu_4de5` is absent on the path that calls it.
+- **Stock's likely reason (guess)**: The full load-time `_nv017105` sequence owns BIF policy callbacks and the `pGPU->gpu_4de5` gate, while a standalone link override has neither.
+- **Suspect it when**: A link-speed override fails to train or leaves the link at the previous generation on a board whose XV_0 controls are not already set or whose `gpu_4de5` state differs.
+- **Code**: `src/nvidia/src/gpu/pcie_bif.rs` (`force_link_speed_with_pex`, comment `stock divergence SD-64`).
+- **Status**: Open.
+
 ### SD-69: a PCIe counter that cannot be read is an error, not OK
 
 - **Stock:** `_nv057449rm` (580.178.04, `0x20801813`) reads each requested counter through `_nv017519rm` and
