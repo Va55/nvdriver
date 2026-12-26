@@ -930,7 +930,7 @@ impl Backend for KernelUvmBackend {
         if st != status::OK {
             return Ok(st);
         }
-        let Some((is_video, mem_gpu_id, token_or_vram, size, obj_pte_kind)) =
+        let Some((is_video, mem_gpu_id, token_or_vram, size, obj_pte_kind, mem_gpu_cacheable)) =
             (unsafe { rmapi_node::lookup_memory(memory.client, memory.object) })
         else {
             return Ok(status::INVALID_ARGUMENT);
@@ -948,6 +948,11 @@ impl Backend for KernelUvmBackend {
             attributes.caching_type,
             pte_is_video,
         );
+        // RM external PTE builder: caching_type DEFAULT uses the memory
+        // descriptor's GPU cache attribute (gpu_cacheable -> cached).
+        if !is_video && attributes.caching_type == 0 {
+            cached = mem_gpu_cacheable;
+        }
         if is_peer_vram {
             // Peer VRAM (`NV_MMU_VER2_PTE_APERTURE_PEER_MEMORY`): uncached in local L2 (`VOL=1`).
             // Preserve `ReadWriteAtomic` (`ATOMIC_DISABLE=0`) over NVLink 2.0 peers (`uvm_volta_mmu.c:178-251`),
