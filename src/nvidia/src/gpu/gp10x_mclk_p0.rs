@@ -1573,6 +1573,9 @@ pub const THERMAL_RERAISE_TRIP_LIMIT: u32 = 2;
 /// 87/90 chosen in `p40-profile` commit `c0036d8`.
 pub const THERMAL_P40_SOFT_C: u32 = 87;
 pub const THERMAL_P40_HARD_C: u32 = 90;
+/// Static P40 SM boost thermal trip (VBIOS BIT P thermal type-0 entry 83 C; experts 2026-12-26
+/// recommended an immediate driver-side trip at 83 C with margin below the 87/90 MCLK limits).
+pub const THERMAL_P40_STATIC_TRIP_C: u32 = 83;
 
 /// `(soft, hard)` MCLK thermal limits for a board.
 pub const fn thermal_limits(board: MclkBoard) -> (u32, u32) {
@@ -1699,6 +1702,16 @@ impl ThermalGuard {
     /// latches stay in force across context boundaries.
     pub fn reset_context(&mut self) {
         self.context_soft_trips = 0;
+        self.mclk_p0_before_trip = false;
+    }
+
+    /// Latches the guard and denies further P0/boost until reload; used by the immediate
+    /// static P40 boost thermal trip and by unreadable-sensor / hard-limit paths.
+    pub fn force_latch(&mut self) {
+        self.latched = true;
+        self.p0_denied = true;
+        self.over_limit_streak = 0;
+        self.cooldown_streak = 0;
         self.mclk_p0_before_trip = false;
     }
 
@@ -3103,6 +3116,22 @@ mod tests {
         );
         assert!(!g3.p0_denied());
         assert!(!g3.should_reraise_mclk_p0(ACTIVE_P8_CHECK));
+    }
+
+    #[test]
+    fn static_p40_trip_constant_and_force_latch() {
+        assert_eq!(THERMAL_P40_STATIC_TRIP_C, 83);
+        assert!(THERMAL_P40_STATIC_TRIP_C < THERMAL_P40_SOFT_C);
+        let mut g = ThermalGuard::new();
+        g.force_latch();
+        assert!(g.is_latched());
+        assert!(g.p0_denied());
+        assert_eq!(
+            g.step_context(Some(40), false, true, 0),
+            ThermalAction::None
+        );
+        g.reset_context();
+        assert!(g.is_latched() && g.p0_denied());
     }
 }
 

@@ -90,6 +90,16 @@ pub(super) fn verify_clock_state(
 ) -> Result<(), NvStatus> {
     let observed = read_clock_state(guard, state.gp102)?;
     if !gp107_clock_fll::clock_state_matches(&state.words, &observed.words, state.gp102) {
+        let pci = guard.pci_token();
+        for index in 0..state.words.len() {
+            if state.words[index] != observed.words[index] {
+                unsafe {
+                    nv_rs_bringup_note(pci, 0x4c47_01f4, index as u32);
+                    nv_rs_bringup_note(pci, 0x4c47_01f5, state.words[index]);
+                    nv_rs_bringup_note(pci, 0x4c47_01f6, observed.words[index]);
+                }
+            }
+        }
         return Err(INVALID_STATE);
     }
     Ok(())
@@ -301,6 +311,8 @@ struct ClockHardware {
     mclk_p0_active: bool,
     /// W145 keep-P0: the P40 dance reached P0 and returned without the hold/DOWN.
     p40_mclk_held: bool,
+    /// W150: the opt-in Tesla P40 static boost operating point is raised (thermal trip at 83 C).
+    p40_static_boost_active: bool,
     mclk_restore_failed: bool,
     mclk_active_subp0: u8,
     /// Set immediately before the first FBPA/FBIO/SEQ write of an MCLK operation.
@@ -848,21 +860,60 @@ impl BoardGroups {
         }
         let anchor = gp107_clock_transition::boost_anchor_for_board(pci_id, p40_static_sm_mhz);
         io.note(0x4c47_01bf, u32::from(anchor as u8));
-        let point =
-            gp107_clock_transition::boost_operating_point_with_anchor(rom, fll, status, anchor)?;
-        if pci_id == gp10x_mclk_p0::PCI_ID_TESLA_P40
-            && p40_static_sm_mhz != 0
-            && (p40_static_sm_mhz != gp107_clock_transition::P40_STATIC_SM_MHZ
-                || point.clocks.gpc_khz > gp107_clock_transition::P40_MAX_GPC2_KHZ)
-        {
-            io.note(0x4c47_01c9, point.clocks.gpc_khz);
-            return Err(NvStatus::NOT_SUPPORTED);
-        }
+        let point = match gp107_clock_transition::boost_operating_point_diag(
+            rom, fll, status, anchor,
+        ) {
+            Ok(point) => point,
+            Err((error, stage)) => {
+                io.note(0x4c47_01f7, error.0 | (u32::from(stage) << 16));
+                match gp107_clock_pstate::ClockPstates::from_rom(rom) {
+                    Ok(pstates) => {
+                        let base = pstates
+                            .boost_clock(0)
+                            .map_or(0, |b| u32::from(b.frequency_mhz));
+                        let turbo = pstates
+                            .turbo_boost_clock(0)
+                            .map_or(0, |b| u32::from(b.frequency_mhz));
+                        io.note(0x4c47_01f8, base | (turbo << 16));
+                    }
+                    Err(parse) => io.note(0x4c47_01f8, 0x8000_0000 | parse.0),
+                }
+                let count = status
+                    .get(4..6)
+                    .map_or(0, |b| u16::from_le_bytes([b[0], b[1]]));
+                let mut valid = 0u32;
+                let mut max_mhz = 0u32;
+                let mut min_mhz = 0xffffu32;
+                for index in 0..usize::from(count) {
+                    if let Ok(point) = gp107_clock_points::evaluated_point(status, index) {
+                        valid += 1;
+                        let mhz = u32::from(point.frequency_mhz);
+                        io.note(0x4c47_01fc, (index as u32) | (mhz << 16));
+                        io.note(0x4c47_01fd, point.voltage_uv);
+                        max_mhz = max_mhz.max(mhz);
+                        min_mhz = min_mhz.min(mhz);
+                    }
+                }
+                io.note(0x4c47_01f9, valid);
+                io.note(0x4c47_01fa, max_mhz);
+                io.note(0x4c47_01fb, min_mhz.min(0xffff));
+                return Err(error);
+            }
+        };
         io.note(0x4c47_01a1, point.clocks.gpc_khz);
         io.note(0x4c47_01a2, point.clocks.xbar_khz);
         io.note(0x4c47_01a3, point.clocks.sys_khz);
         io.note(0x4c47_01a4, point.rail.target_uv);
         io.note(0x4c47_01a5, point.rail.minimum_uv);
+        if pci_id == gp10x_mclk_p0::PCI_ID_TESLA_P40
+            && p40_static_sm_mhz != 0
+            && (p40_static_sm_mhz != gp107_clock_transition::P40_STATIC_SM_MHZ
+                || point.clocks.gpc_khz > gp107_clock_transition::P40_MAX_GPC2_KHZ
+                || point.rail.target_uv > gp107_clock_transition::P40_STATIC_MAX_UV)
+        {
+            io.note(0x4c47_01c9, point.clocks.gpc_khz);
+            return Err(NvStatus::NOT_SUPPORTED);
+        }
         Ok(point)
     }
 
@@ -2208,6 +2259,7 @@ impl RuntimeClock {
             core::ptr::addr_of_mut!((*hardware).mclk_init_done).write(false);
             core::ptr::addr_of_mut!((*hardware).mclk_p0_active).write(false);
             core::ptr::addr_of_mut!((*hardware).p40_mclk_held).write(false);
+            core::ptr::addr_of_mut!((*hardware).p40_static_boost_active).write(false);
             core::ptr::addr_of_mut!((*hardware).mclk_restore_failed).write(false);
             core::ptr::addr_of_mut!((*hardware).mclk_active_subp0).write(0);
             core::ptr::addr_of_mut!((*hardware).mclk_touched).write(false);
@@ -2253,6 +2305,12 @@ impl ClockHardware {
         if self.raised {
             return Ok(());
         }
+        self.p40_static_boost_active = false;
+        let p40_static_requested = self.gp102
+            && io.register(gp10x_mclk_p0::PCI_CONFIG_MIRROR)?
+                == gp10x_mclk_p0::PCI_ID_TESLA_P40
+            && unsafe { nv_rs_gp10x_p40_static_sm_mhz() }
+                == gp107_clock_transition::P40_STATIC_SM_MHZ;
         self.restore(io, transport)?;
         // Decide the MCLK scope from register reads alone, before the rail or any clock moves:
         // a board outside the observed scope boosts its core clocks and leaves DRAM at P8.
@@ -2311,6 +2369,8 @@ impl ClockHardware {
                 return Err(error);
             }
         }
+        self.p40_static_boost_active =
+            p40_static_requested && self.peak.clocks.gpc_khz > self.baseline.clocks.gpc_khz;
         self.raised = true;
         self.current = self.peak;
         if let Some(b3) = self.boost3.as_mut() {
@@ -2455,6 +2515,7 @@ impl ClockHardware {
         if res.is_ok() {
             let (io_ref, transport_ref, _, _, _) = ctx;
             self.current = self.baseline;
+            self.p40_static_boost_active = false;
             if let Some(b3) = self.boost3.as_mut() {
                 let idle_mw = if !transport_ref.has_failed() {
                     Session::query_pmgr_power_mw(
@@ -4321,6 +4382,7 @@ impl ClockHardware {
         let active = crate::adapter_start::effective_gp10x_mclk_p0(pci) != 0
             || crate::adapter_start::effective_gp10x_boost3(pci) != 0
             || self.mclk_p0_active
+            || self.p40_static_boost_active
             || self.boost3.is_some()
             || self.thermal_guard.p0_denied();
         if !active
@@ -4343,6 +4405,31 @@ impl ClockHardware {
             .ok()
             .and_then(gp10x_mclk_p0::decode_gp100_temp_c);
         let trip_override_c = unsafe { nv_rs_gp10x_thermal_trip_c() };
+        if self.p40_static_boost_active {
+            let trip_c = if trip_override_c != 0
+                && trip_override_c < gp10x_mclk_p0::THERMAL_P40_STATIC_TRIP_C
+            {
+                trip_override_c
+            } else {
+                gp10x_mclk_p0::THERMAL_P40_STATIC_TRIP_C
+            };
+            if temp_c.is_none_or(|c| c >= trip_c) {
+                io.note(0x4c47_0248, temp_c.unwrap_or(0xffff));
+                self.thermal_guard.force_latch();
+                let mut down_res = 0u32;
+                if self.p40_mclk_held {
+                    if let Err(err) = self.p40_down_held(io, transport) {
+                        down_res = 0x8000_0000 | err.0;
+                    }
+                }
+                io.note(0x4c47_0249, down_res);
+                if let Err(err) = self.restore(io, transport) {
+                    io.note(0x4c47_024a, err.0);
+                }
+                self.p40_static_boost_active = false;
+                return;
+            }
+        }
         match self.thermal_guard.step_context(
             temp_c,
             self.mclk_p0_active,
