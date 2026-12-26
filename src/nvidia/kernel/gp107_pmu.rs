@@ -3795,6 +3795,51 @@ impl ClockHardware {
         io.write_register(0x0008_b900, (cur & 0x03ff_ffff) | (target & 0xfc00_0000))
     }
 
+    /// Stock 580.178.04 P40 PCIe link-speed flip around the MCLK change (trace 175591.7486
+    /// Gen1->Gen3 on UP; 175633.0746 Gen3->Gen1 on DOWN): set bit 2 of 0x8b8c0, program target
+    /// speed in 0x8c040 (bit 19 clear = Gen3, set = Gen1), trigger with bit 0, poll clear, and
+    /// restore 0x8b8c0. Without this the card stays at Gen1 x16 after the P0 dance.
+    #[inline(never)]
+    fn set_pcie_link_gen(io: &mut PmuIo<'_, '_>, gen3: bool) -> Result<(), NvStatus> {
+        const LINK_STATUS: u32 = 0x0008_8088;
+        const LINK_CTRL: u32 = 0x0008_b8c0;
+        const LINK_CFG: u32 = 0x0008_c040;
+        let before = io.register(LINK_STATUS)?;
+        let want = if gen3 { 3 } else { 1 };
+        if ((before >> 16) & 0xf) == want {
+            io.note(0x4c47_0e30, ((before >> 16) & 0xf) | (want << 8));
+            return Ok(());
+        }
+        let saved = io.register(LINK_CTRL)?;
+        io.write_register(LINK_CTRL, saved | 4)?;
+        let cur = io.register(LINK_CFG)?;
+        let target = if gen3 { cur & !0x0008_0000 } else { cur | 0x0008_0000 };
+        io.write_register(LINK_CFG, target)?;
+        let _ = io.register(LINK_CFG)?;
+        io.write_register(LINK_CFG, target | 1)?;
+        let mut trained = false;
+        for _ in 0..200 {
+            let value = io.register(LINK_CFG)?;
+            if (value & 1) == 0 {
+                trained = true;
+                break;
+            }
+            unsafe { nv_rs_os_busy_us(500) };
+        }
+        let after = io.register(LINK_STATUS)?;
+        io.write_register(LINK_CTRL, saved)?;
+        let got = (after >> 16) & 0xf;
+        io.note(0x4c47_0e30, ((before >> 16) & 0xf) | (got << 8) | ((want as u32) << 16));
+        io.note(0x4c47_0e31, if trained { 1 } else { 0 });
+        if !trained && got != want {
+            return Err(NvStatus::NOT_SUPPORTED);
+        }
+        if got != want {
+            return Err(NvStatus::NOT_SUPPORTED);
+        }
+        Ok(())
+    }
+
     #[inline(never)]
     fn write_pairs(io: &mut PmuIo<'_, '_>, pairs: &[(u32, u32)]) -> Result<(), NvStatus> {
         for &(reg, val) in pairs {
@@ -4023,6 +4068,7 @@ impl ClockHardware {
                 // W133: UP script (fire-and-forget) leaves a reply in MSGQ; drain before phase B
                 let d_up = transport.drain_messages(io);
                 io.note(0x4c47_1468, d_up);
+                Self::set_pcie_link_gen(io, true)?;
                 // W146 (h4rm0n1c 8064949251): stock writes the P0 FBPA pairs before the first
                 // 03/09 of phase B, then 900050 high-speed right after that first 03/09.
                 for (reg, p0_val) in gp10x_mclk_p0::FBPA_04XX_P0.iter() {
@@ -4119,6 +4165,7 @@ impl ClockHardware {
                 // W133: DOWN script reply drain before phase D
                 let d_down = transport.drain_messages(io);
                 io.note(0x4c47_1469, d_down);
+                Self::set_pcie_link_gen(io, false)?;
                 self.submit_dance_phase(io, transport, 0x26, 0x29, 0x4c47_08a6);
                 // W146: stock ends the DOWN change with 0d/0a 3 2 0 4 then 13/0a.
                 self.submit_extra_row(io, transport, 0x12, 0x4c47_0e20);
