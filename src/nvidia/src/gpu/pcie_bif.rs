@@ -32,6 +32,9 @@ const PEX_COMMAND_MASK: u32 = 31;
 /// timeout interval of 200 polls at 500 µs each).
 const PEX_TRAIN_POLL_BUDGET: u32 = 200;
 const PEX_POLL_DELAY_US: u32 = 500;
+/// `NV_ERR_TIMEOUT` reported when a PEX command or link-training poll does
+/// not complete.
+const PEX_LINK_TRAIN_TIMEOUT: NvStatus = NvStatus(0x65);
 
 /// Reads the PEX link-training command register and rejects PRI/bus-loss words
 /// before they can be treated as an idle command or folded into a write.
@@ -47,7 +50,7 @@ fn read_pex_link_control(io: &mut impl RegisterIo) -> Result<u32, NvStatus> {
 /// before accepting a matching-speed result or clearing a retained restore target.
 fn confirm_pex_idle(io: &mut impl RegisterIo) -> Result<(), NvStatus> {
     if read_pex_link_control(io)? & PEX_COMMAND_MASK != 0 {
-        return Err(NvStatus(0x65)); // NV_ERR_TIMEOUT
+        return Err(PEX_LINK_TRAIN_TIMEOUT); // NV_ERR_TIMEOUT
     }
     Ok(())
 }
@@ -235,8 +238,12 @@ pub enum PcieOverrideError {
     LinkSpeedControl(NvStatus),
     /// Restoring the endpoint `NV_XVE_LINK_CONTROL_STATUS_2` target after a
     /// retrain error or a failed PEX fallback, or issuing its rollback retrain
-    /// strobe, failed. `retrain` keeps the original retrain/PEX error;
-    /// `rollback` is the failed endpoint restoration.
+    /// strobe, failed. The variant is only returned when the rollback itself
+    /// failed: `retrain` keeps the original retrain/PEX or triggering late
+    /// status (diagnostic), while `rollback` is the failed endpoint restoration
+    /// (the primary status callers should map). When upstream restoration also
+    /// fails, [`PcieOverrideError::UpstreamTarget`] takes precedence and this
+    /// variant is not returned.
     EndpointTarget {
         retrain: NvStatus,
         rollback: NvStatus,
@@ -288,6 +295,11 @@ pub enum PcieOverrideError {
 ///   restored (or an already-at-target transition), `Ok(None)` when no override was
 ///   attempted or a failed attempt rolled back cleanly, and `Err(..)` when a required
 ///   restoration or baseline verification failed.
+/// - Any failure after the endpoint or upstream target was written (including late
+///   PEX idle/link-status/hold-clear failures) attempts to restore the upstream
+///   target, the endpoint target with a retrain strobe, and the link-speed control
+///   hold before returning. A PEX fallback that completes below `effective` is not
+///   rolled back: the observed lower speed is returned in the `Ok(Some(..))` tuple.
 pub fn apply_pcie_gen_override_with_upstream<R: RegisterIo>(
     req_gen: u32,
     device_max: PcieSpeed,
@@ -370,18 +382,41 @@ pub fn apply_pcie_gen_override_with_upstream<R: RegisterIo>(
     };
     match bif.force_link_speed_with_retrain_checked(io, requested, upstream_max, &mut delay_us) {
         Ok(outcome) => {
-            let after = if pex_fallback && outcome.after >= effective {
+            let mut after = outcome.after;
+            if pex_fallback && outcome.after >= effective {
                 // A pending PEX command can still complete and move the link
                 // after the mirror retrain reached the target: confirm it is
                 // idle and resample before reporting the transition.
-                confirm_pex_idle(io).map_err(PcieOverrideError::PexTrainingUnconfirmed)?;
-                match bif.read_link_status(io) {
-                    Ok(status) => status.speed,
-                    Err(status) => return Err(PcieOverrideError::LinkStatusUnreadable(status)),
+                if let Err(status) = confirm_pex_idle(io) {
+                    return rollback_override_targets(
+                        io,
+                        &bif,
+                        before,
+                        outcome.saved_lcs2,
+                        pex_fallback,
+                        status,
+                        &mut restore_upstream,
+                        &mut delay_us,
+                    )
+                    .map(|()| None);
                 }
-            } else {
-                outcome.after
-            };
+                match bif.read_link_status(io) {
+                    Ok(status) => after = status.speed,
+                    Err(status) => {
+                        return rollback_override_targets(
+                            io,
+                            &bif,
+                            before,
+                            outcome.saved_lcs2,
+                            pex_fallback,
+                            status,
+                            &mut restore_upstream,
+                            &mut delay_us,
+                        )
+                        .map(|()| None);
+                    }
+                }
+            }
             // `outcome.before` is the helper's entry sample; the outer `before`
             // stays the function-entry baseline the failed-fallback cleanup
             // below verifies against, so keep the two samples apart.
@@ -390,12 +425,31 @@ pub fn apply_pcie_gen_override_with_upstream<R: RegisterIo>(
                 // A previous PEX attempt may have left the link-speed hold bit
                 // pending; clear a readable hold before reporting the mirror
                 // success instead of leaving the obligation for a later call.
-                clear_pending_link_speed_control_hold(io)?;
+                if let Err(error) = clear_pending_link_speed_control_hold(io) {
+                    let late_status = override_error_status(&error);
+                    return rollback_override_targets(
+                        io,
+                        &bif,
+                        before,
+                        outcome.saved_lcs2,
+                        pex_fallback,
+                        late_status,
+                        &mut restore_upstream,
+                        &mut delay_us,
+                    )
+                    .map(|()| None);
+                }
                 return Ok(Some((helper_before, effective, after)));
             }
             match bif.force_link_speed_with_pex(io, effective, &mut delay_us) {
                 Ok(observed) => Ok(Some((helper_before, effective, observed))),
                 Err(pex_error) => {
+                    // Deliberately no retrain strobe on this path: the PEX engine
+                    // reported an error, so restore the saved endpoint target
+                    // without strobing, clear the hold, and report LinkChanged if
+                    // the link moved. The rollback path above now confirms PEX
+                    // idle before strobing; unifying this arm still needs hardware
+                    // evidence and is a #2180 follow-up.
                     let upstream = restore_upstream();
                     // The config-mirror retrain raised the endpoint target to
                     // `effective`; restore the target it replaced so a failed
@@ -466,6 +520,102 @@ pub fn apply_pcie_gen_override_with_upstream<R: RegisterIo>(
                 }
             }
         }
+    }
+}
+
+/// Writes the saved endpoint target word without triggering a retrain.
+fn write_endpoint_target<R: RegisterIo>(io: &mut R, saved_lcs2: u32) -> Result<(), NvStatus> {
+    io.write32(NV_XVE_LINK_CONTROL_STATUS_2, saved_lcs2)
+}
+
+/// Triggers an endpoint retrain and waits for link training to settle. Returns
+/// the first register or training timeout.
+fn retrain_endpoint_link<R: RegisterIo>(
+    io: &mut R,
+    delay_us: &mut impl FnMut(u32),
+) -> Result<(), NvStatus> {
+    let cur1 = io.read32(NV_XVE_LINK_CONTROL_STATUS)?;
+    if super::bar0_poll::is_pri_fault_word(cur1) {
+        return Err(super::stage::GPU_IS_LOST);
+    }
+    io.write32(NV_XVE_LINK_CONTROL_STATUS, cur1 | LINK_CTRL_RETRAIN_BIT)?;
+    PcieBifState::wait_for_link_training_clear(io, delay_us)
+}
+
+/// Restores the upstream and endpoint targets, clears a pending hold, confirms
+/// PEX idle when applicable, retrains the endpoint only after idle is confirmed,
+/// and verifies the link returned to `before`.
+fn rollback_override_targets<R: RegisterIo>(
+    io: &mut R,
+    bif: &PcieBifState,
+    before: PcieSpeed,
+    saved_lcs2: Option<u32>,
+    pex_fallback: bool,
+    late_status: NvStatus,
+    restore_upstream: &mut impl FnMut() -> Result<(), i32>,
+    delay_us: &mut impl FnMut(u32),
+) -> Result<(), PcieOverrideError> {
+    // Restore the bridge and endpoint targets even when PEX has not been
+    // confirmed idle: leaving both targets raised is worse. Do not issue the
+    // endpoint retrain strobe until the PEX command register is confirmed
+    // idle (or PEX fallback was not used), so a busy PEX command is never
+    // raced by a retrain. The final idle and speed checks below gate the clean
+    // rollback result.
+    let upstream = restore_upstream();
+    let endpoint = match saved_lcs2 {
+        Some(saved) => write_endpoint_target(io, saved),
+        None => Ok(()),
+    };
+    let hold = clear_pending_link_speed_control_hold(io);
+    let pex_idle = if pex_fallback {
+        confirm_pex_idle(io)
+    } else {
+        Ok(())
+    };
+    let retrain = if saved_lcs2.is_some() && endpoint.is_ok() && pex_idle.is_ok() {
+        retrain_endpoint_link(io, delay_us)
+    } else {
+        Ok(())
+    };
+    if let Err(status) = upstream {
+        return Err(PcieOverrideError::UpstreamTarget(status));
+    }
+    if let Err(status) = endpoint {
+        return Err(PcieOverrideError::EndpointTarget {
+            retrain: late_status,
+            rollback: status,
+        });
+    }
+    if let Err(status) = retrain {
+        return Err(PcieOverrideError::EndpointTarget {
+            retrain: late_status,
+            rollback: status,
+        });
+    }
+    hold?;
+    pex_idle.map_err(PcieOverrideError::PexTrainingUnconfirmed)?;
+    match bif.read_link_status(io) {
+        Ok(status) if status.speed == before => Ok(()),
+        Ok(status) => Err(PcieOverrideError::LinkChanged {
+            before,
+            observed: status.speed,
+        }),
+        Err(status) => Err(PcieOverrideError::LinkStatusUnreadable(status)),
+    }
+}
+
+/// Maps a rollback error to the diagnostic `late_status` used when a late
+/// hold-clear failure triggers rollback. Caller-facing errno mapping lives in
+/// `adapter_start::apply_opt_in_pcie_gen_override`.
+fn override_error_status(error: &PcieOverrideError) -> NvStatus {
+    match *error {
+        PcieOverrideError::UpstreamTarget(_) | PcieOverrideError::LinkChanged { .. } => {
+            PEX_LINK_TRAIN_TIMEOUT
+        }
+        PcieOverrideError::LinkSpeedControl(status)
+        | PcieOverrideError::LinkStatusUnreadable(status)
+        | PcieOverrideError::PexTrainingUnconfirmed(status) => status,
+        PcieOverrideError::EndpointTarget { rollback, .. } => rollback,
     }
 }
 
@@ -570,7 +720,7 @@ impl PcieBifState {
                 initial = read_pex_link_control(io)?;
             }
             if initial & PEX_COMMAND_MASK != 0 {
-                return Err(NvStatus(0x65)); // NV_ERR_TIMEOUT
+                return Err(PEX_LINK_TRAIN_TIMEOUT); // NV_ERR_TIMEOUT
             }
             let width = match self.read_link_status(io)?.width {
                 1 => 7,
@@ -593,7 +743,7 @@ impl PcieBifState {
                 delay_us(PEX_POLL_DELAY_US);
             }
             if !accepted {
-                return Err(NvStatus(0x65)); // NV_ERR_TIMEOUT
+                return Err(PEX_LINK_TRAIN_TIMEOUT); // NV_ERR_TIMEOUT
             }
             // Stock clears bits[3:0] only before setting the trigger bit (gv100_link.rs).
             let trigger = (command & !15) | 1;
@@ -628,7 +778,7 @@ impl PcieBifState {
                 // The shared poll budget ran out with the command still busy:
                 // the sampled speed is not a completed observation, and the
                 // command word must not be rewritten while it is busy.
-                return Err(NvStatus(0x65));
+                return Err(PEX_LINK_TRAIN_TIMEOUT);
             }
             if observed != target {
                 let value = read_pex_link_control(io)?;
@@ -675,7 +825,7 @@ impl PcieBifState {
             }
             delay_us(500);
         }
-        Err(NvStatus(0x65)) // NV_ERR_TIMEOUT
+        Err(PEX_LINK_TRAIN_TIMEOUT) // NV_ERR_TIMEOUT
     }
 
     fn retrain_to_effective_speed(
@@ -1121,7 +1271,7 @@ mod tests {
         assert_eq!(
             res,
             Err(PcieOverrideError::EndpointTarget {
-                retrain: NvStatus(0x65),
+                retrain: PEX_LINK_TRAIN_TIMEOUT,
                 rollback: NvStatus(0x20),
             })
         );
@@ -1142,7 +1292,7 @@ mod tests {
         };
         assert_eq!(
             bif.force_link_speed_with_retrain(&mut raw, PcieSpeed::Gen3, PcieSpeed::Gen3, |_| {}),
-            Err(NvStatus(0x65))
+            Err(PEX_LINK_TRAIN_TIMEOUT)
         );
         assert_eq!(raw.inner.lcs2, 0xa1);
         assert_eq!(raw.retrain_strobes, 2);
@@ -1305,7 +1455,7 @@ mod tests {
         };
         assert_eq!(
             bif.force_link_speed_with_retrain(&mut stuck, PcieSpeed::Gen3, PcieSpeed::Gen3, |_| {}),
-            Err(NvStatus(0x65))
+            Err(PEX_LINK_TRAIN_TIMEOUT)
         );
         assert_eq!(stuck.lcs2 & 0xf, 1);
     }
@@ -1613,7 +1763,7 @@ mod tests {
         assert_eq!(retried.link_control, 0x0064_0003);
         assert_eq!(retried.speed_control_writes, 2);
 
-        // A persistently failing cleanup propagates before the retrain starts.
+        // A persistently failing cleanup restores the targets and propagates the hold error.
         let mut failing = LinkSpeedHoldRegs {
             lcs: (16 << 20) | (1 << 16),
             lcs2: 1,
@@ -1639,10 +1789,18 @@ mod tests {
         assert_eq!(failing.link_control & 4, 4, "hold bit remains pending");
         assert_eq!(
             failing.lcs2 & 0xf,
-            3,
-            "the mirror retrain completed before cleanup"
+            1,
+            "late cleanup failure rolls the endpoint target back"
         );
-        assert_eq!(failing.speed_control_writes, 2);
+        assert_eq!(
+            (failing.lcs >> 16) & 0xf,
+            1,
+            "late cleanup failure retrains the link back to baseline"
+        );
+        assert_eq!(
+            failing.speed_control_writes, 4,
+            "cleanup and its rollback retry"
+        )
     }
 
     #[test]
@@ -1672,7 +1830,9 @@ mod tests {
         );
         assert_eq!(
             res,
-            Err(PcieOverrideError::PexTrainingUnconfirmed(NvStatus(0x65))),
+            Err(PcieOverrideError::PexTrainingUnconfirmed(
+                PEX_LINK_TRAIN_TIMEOUT
+            )),
             "an unreadable PEX command register cannot confirm a clean rollback"
         );
         assert_eq!(bridge_tls, 1, "PEX failure restores the upstream target");
@@ -1706,7 +1866,9 @@ mod tests {
         );
         assert_eq!(
             res,
-            Err(PcieOverrideError::PexTrainingUnconfirmed(NvStatus(0x65)))
+            Err(PcieOverrideError::PexTrainingUnconfirmed(
+                PEX_LINK_TRAIN_TIMEOUT
+            ))
         );
         assert_eq!(bridge_tls, 1, "PEX failure restores the upstream target");
         assert_eq!(
@@ -1905,6 +2067,425 @@ mod tests {
         assert_eq!(regs.inner.link_control, 0x0064_0003, "hold restored");
     }
 
+    struct LateLinkStatusRegs {
+        lcs: u32,
+        lcs2: u32,
+        link_control: u32,
+        pex: u32,
+        lcs_reads: u32,
+        fail_lcs_read_at: u32,
+        fail_lcs2_restore: bool,
+        lcs2_writes: u32,
+    }
+
+    impl LateLinkStatusRegs {
+        fn new() -> Self {
+            Self {
+                lcs: (16 << 20) | (1 << 16),
+                lcs2: 1,
+                link_control: 0x0064_0003,
+                pex: 0,
+                lcs_reads: 0,
+                fail_lcs_read_at: 0,
+                fail_lcs2_restore: false,
+                lcs2_writes: 0,
+            }
+        }
+    }
+
+    impl RegisterIo for LateLinkStatusRegs {
+        fn read32(&mut self, offset: u32) -> Result<u32, NvStatus> {
+            match offset {
+                NV_XVE_LINK_CONTROL_STATUS => {
+                    self.lcs_reads += 1;
+                    if self.lcs_reads == self.fail_lcs_read_at {
+                        return Err(NvStatus(0x20));
+                    }
+                    Ok(self.lcs)
+                }
+                NV_XVE_LINK_CONTROL_STATUS_2 => Ok(self.lcs2),
+                NV_XVE_LINK_SPEED_CONTROL => Ok(self.link_control),
+                NV_XVE_PEX_LINK_CONTROL => Ok(self.pex),
+                _ => Ok(0),
+            }
+        }
+        fn write32(&mut self, offset: u32, value: u32) -> Result<(), NvStatus> {
+            match offset {
+                NV_XVE_LINK_CONTROL_STATUS => {
+                    if value & LINK_CTRL_RETRAIN_BIT != 0 {
+                        self.lcs = (self.lcs & !(0xf << 16)) | ((self.lcs2 & 0xf) << 16);
+                    } else {
+                        self.lcs = value;
+                    }
+                }
+                NV_XVE_LINK_CONTROL_STATUS_2 => {
+                    self.lcs2_writes += 1;
+                    if self.fail_lcs2_restore && self.lcs2_writes >= 2 {
+                        return Err(NvStatus(0x1f));
+                    }
+                    self.lcs2 = value;
+                }
+                NV_XVE_LINK_SPEED_CONTROL => self.link_control = value,
+                NV_XVE_PEX_LINK_CONTROL => self.pex = value,
+                _ => {}
+            }
+            Ok(())
+        }
+    }
+
+    struct DegradedEntryRegs {
+        lcs: u32,
+        lcs2: u32,
+        link_control: u32,
+        pex: u32,
+        pex_reads: u32,
+    }
+
+    impl DegradedEntryRegs {
+        fn new() -> Self {
+            Self {
+                lcs: (16 << 20) | (1 << 16),
+                lcs2: 3,
+                link_control: 0x0064_0003,
+                pex: 0,
+                pex_reads: 0,
+            }
+        }
+    }
+
+    impl RegisterIo for DegradedEntryRegs {
+        fn read32(&mut self, offset: u32) -> Result<u32, NvStatus> {
+            Ok(match offset {
+                NV_XVE_LINK_CONTROL_STATUS => self.lcs,
+                NV_XVE_LINK_CONTROL_STATUS_2 => self.lcs2,
+                NV_XVE_LINK_SPEED_CONTROL => self.link_control,
+                NV_XVE_PEX_LINK_CONTROL => {
+                    self.pex_reads += 1;
+                    if self.pex_reads == 1 {
+                        self.pex | 1
+                    } else {
+                        self.pex
+                    }
+                }
+                _ => 0,
+            })
+        }
+        fn write32(&mut self, offset: u32, value: u32) -> Result<(), NvStatus> {
+            match offset {
+                NV_XVE_LINK_CONTROL_STATUS => {
+                    if value & LINK_CTRL_RETRAIN_BIT != 0 {
+                        self.lcs = (self.lcs & !(0xf << 16)) | ((self.lcs2 & 0xf) << 16);
+                    } else {
+                        self.lcs = value;
+                    }
+                }
+                NV_XVE_LINK_CONTROL_STATUS_2 => self.lcs2 = value,
+                NV_XVE_LINK_SPEED_CONTROL => self.link_control = value,
+                NV_XVE_PEX_LINK_CONTROL => self.pex = value,
+                _ => {}
+            }
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn late_pex_idle_failure_rolls_back_targets_and_retrain_to_baseline() {
+        struct LateBusyPexOnce {
+            lcs: u32,
+            lcs2: u32,
+            link_control: u32,
+            pex: u32,
+            pex_reads: u32,
+            fail_lcs2_restore: bool,
+            lcs2_writes: u32,
+        }
+        impl RegisterIo for LateBusyPexOnce {
+            fn read32(&mut self, offset: u32) -> Result<u32, NvStatus> {
+                Ok(match offset {
+                    NV_XVE_LINK_CONTROL_STATUS => self.lcs,
+                    NV_XVE_LINK_CONTROL_STATUS_2 => self.lcs2,
+                    NV_XVE_LINK_SPEED_CONTROL => self.link_control,
+                    NV_XVE_PEX_LINK_CONTROL => {
+                        self.pex_reads += 1;
+                        if self.pex_reads == 1 {
+                            self.pex | 1
+                        } else {
+                            self.pex
+                        }
+                    }
+                    _ => 0,
+                })
+            }
+            fn write32(&mut self, offset: u32, value: u32) -> Result<(), NvStatus> {
+                match offset {
+                    NV_XVE_LINK_CONTROL_STATUS => {
+                        if value & LINK_CTRL_RETRAIN_BIT != 0 {
+                            self.lcs = (self.lcs & !(0xf << 16)) | ((self.lcs2 & 0xf) << 16);
+                        } else {
+                            self.lcs = value;
+                        }
+                    }
+                    NV_XVE_LINK_CONTROL_STATUS_2 => {
+                        self.lcs2_writes += 1;
+                        if self.fail_lcs2_restore && self.lcs2_writes >= 2 {
+                            return Err(NvStatus(0x1f));
+                        }
+                        self.lcs2 = value;
+                    }
+                    NV_XVE_LINK_SPEED_CONTROL => self.link_control = value,
+                    NV_XVE_PEX_LINK_CONTROL => self.pex = value,
+                    _ => {}
+                }
+                Ok(())
+            }
+        }
+        let mut regs = LateBusyPexOnce {
+            lcs: (16 << 20) | (1 << 16),
+            lcs2: 1,
+            link_control: 0x0064_0003,
+            pex: 0,
+            pex_reads: 0,
+            fail_lcs2_restore: false,
+            lcs2_writes: 0,
+        };
+        let mut bridge_tls = 1u32;
+        let res = apply_pcie_gen_override_with_upstream(
+            3,
+            PcieSpeed::Gen3,
+            3,
+            || 1,
+            |v| {
+                bridge_tls = v;
+                0
+            },
+            true,
+            &mut regs,
+            |_| {},
+        );
+        assert_eq!(res, Ok(None));
+        assert_eq!(bridge_tls, 1, "late failure restores the bridge target");
+        assert_eq!(
+            regs.lcs2 & 0xf,
+            1,
+            "late failure restores the endpoint target"
+        );
+        assert_eq!((regs.lcs >> 16) & 0xf, 1, "late failure retrains the link");
+        assert_eq!(regs.pex_reads, 2, "late idle check and rollback check ran");
+
+        let mut fail_restore = LateBusyPexOnce {
+            lcs: (16 << 20) | (1 << 16),
+            lcs2: 1,
+            link_control: 0x0064_0003,
+            pex: 0,
+            pex_reads: 0,
+            fail_lcs2_restore: true,
+            lcs2_writes: 0,
+        };
+        let mut fail_bridge = 1u32;
+        let res = apply_pcie_gen_override_with_upstream(
+            3,
+            PcieSpeed::Gen3,
+            3,
+            || 1,
+            |v| {
+                fail_bridge = v;
+                0
+            },
+            true,
+            &mut fail_restore,
+            |_| {},
+        );
+        assert_eq!(
+            res,
+            Err(PcieOverrideError::EndpointTarget {
+                retrain: PEX_LINK_TRAIN_TIMEOUT,
+                rollback: NvStatus(0x1f),
+            })
+        );
+        assert_eq!(fail_bridge, 1, "bridge target still restored");
+        assert_eq!(fail_restore.lcs2 & 0xf, 3, "raised endpoint target remains");
+    }
+
+    #[test]
+    fn pex_shortfall_reports_observed_speed_without_rollback() {
+        let mut regs = MockPexRegs::new((16 << 20) | (1 << 16), 0x0064_0003);
+        regs.lcs2 = 1;
+        regs.train_speed = false;
+        let mut bridge_tls = 1u32;
+        let res = apply_pcie_gen_override_with_upstream(
+            3,
+            PcieSpeed::Gen3,
+            3,
+            || 1,
+            |v| {
+                bridge_tls = v;
+                0
+            },
+            true,
+            &mut regs,
+            |_| {},
+        );
+        assert_eq!(
+            res,
+            Ok(Some((PcieSpeed::Gen1, PcieSpeed::Gen3, PcieSpeed::Gen1))),
+            "a PEX shortfall keeps the observed lower speed in the success tuple"
+        );
+        assert_eq!(
+            bridge_tls, 3,
+            "shortfall does not roll the bridge target back"
+        );
+        assert_eq!(
+            regs.lcs2 & 0xf,
+            3,
+            "shortfall does not restore the endpoint target"
+        );
+        assert_eq!(regs.lcs2_writes, 1, "only the mirror retrain writes LCS2");
+        assert_eq!(
+            regs.link_control, 0x0064_0003,
+            "the PEX helper still restores the hold word"
+        );
+    }
+
+    #[test]
+    fn late_link_status_read_failure_rolls_back_to_baseline() {
+        let mut regs = LateLinkStatusRegs::new();
+        regs.fail_lcs_read_at = 6;
+        let mut bridge_tls = 1u32;
+        let res = apply_pcie_gen_override_with_upstream(
+            3,
+            PcieSpeed::Gen3,
+            3,
+            || 1,
+            |v| {
+                bridge_tls = v;
+                0
+            },
+            true,
+            &mut regs,
+            |_| {},
+        );
+        assert_eq!(res, Ok(None));
+        assert_eq!(bridge_tls, 1, "rollback restores the bridge target");
+        assert_eq!(regs.lcs2 & 0xf, 1, "rollback restores the endpoint target");
+        assert_eq!((regs.lcs >> 16) & 0xf, 1, "rollback retrains to baseline");
+        assert_eq!(regs.lcs2_writes, 2, "mirror and rollback target writes");
+    }
+
+    #[test]
+    fn rollback_reports_rollback_status_and_still_restores_after_upstream_failure() {
+        // Endpoint restore failure: the API exposes the rollback status, not the
+        // original late read failure.
+        let mut regs = LateLinkStatusRegs::new();
+        regs.fail_lcs_read_at = 6;
+        regs.fail_lcs2_restore = true;
+        let mut bridge_tls = 1u32;
+        let res = apply_pcie_gen_override_with_upstream(
+            3,
+            PcieSpeed::Gen3,
+            3,
+            || 1,
+            |v| {
+                bridge_tls = v;
+                0
+            },
+            true,
+            &mut regs,
+            |_| {},
+        );
+        assert_eq!(
+            res,
+            Err(PcieOverrideError::EndpointTarget {
+                retrain: NvStatus(0x20),
+                rollback: NvStatus(0x1f),
+            })
+        );
+        assert_eq!(
+            override_error_status(&res.unwrap_err()),
+            NvStatus(0x1f),
+            "callers see the rollback failure, not the original late status"
+        );
+        assert_eq!(bridge_tls, 1, "bridge target still restored");
+        assert_eq!(
+            regs.lcs2_writes, 2,
+            "the failed rollback write was attempted"
+        );
+
+        // Upstream restore failure with simultaneous endpoint restore failure:
+        // upstream priority wins, but the endpoint restore was still attempted.
+        let mut both = LateLinkStatusRegs::new();
+        both.fail_lcs_read_at = 6;
+        both.fail_lcs2_restore = true;
+        let mut upstream_reads = 0u32;
+        let res = apply_pcie_gen_override_with_upstream(
+            3,
+            PcieSpeed::Gen3,
+            3,
+            || {
+                upstream_reads += 1;
+                if upstream_reads == 1 {
+                    1
+                } else {
+                    3
+                }
+            },
+            |_v| 0,
+            true,
+            &mut both,
+            |_| {},
+        );
+        assert_eq!(res, Err(PcieOverrideError::UpstreamTarget(-5)));
+        assert_eq!(
+            both.lcs2_writes, 2,
+            "endpoint restore ran despite upstream failure"
+        );
+        assert_eq!(
+            both.lcs2 & 0xf,
+            3,
+            "failed endpoint restore leaves its target"
+        );
+    }
+
+    #[test]
+    fn degraded_entry_with_stale_lcs2_target_reports_link_changed_after_rollback() {
+        // Entry link is Gen1 while LCS2 already targets Gen3. Rollback restores
+        // the saved target and retrains up, so the final baseline check reports
+        // LinkChanged instead of silently accepting the different speed.
+        let mut regs = DegradedEntryRegs::new();
+        let mut bridge_tls = 1u32;
+        let res = apply_pcie_gen_override_with_upstream(
+            3,
+            PcieSpeed::Gen3,
+            3,
+            || 1,
+            |v| {
+                bridge_tls = v;
+                0
+            },
+            true,
+            &mut regs,
+            |_| {},
+        );
+        assert_eq!(
+            res,
+            Err(PcieOverrideError::LinkChanged {
+                before: PcieSpeed::Gen1,
+                observed: PcieSpeed::Gen3,
+            })
+        );
+        assert_eq!(bridge_tls, 1, "bridge target restored");
+        assert_eq!(regs.lcs2 & 0xf, 3, "saved LCS2 target restored");
+        assert_eq!(regs.pex_reads, 2, "late idle check and rollback check ran");
+    }
+
+    #[test]
+    fn override_error_status_prefers_rollback_status_for_endpoint_target() {
+        let err = PcieOverrideError::EndpointTarget {
+            retrain: PEX_LINK_TRAIN_TIMEOUT,
+            rollback: NvStatus(0x1f),
+        };
+        assert_eq!(override_error_status(&err), NvStatus(0x1f));
+    }
+
     #[test]
     fn pex_fallback_success_retains_upstream_target() {
         let mut regs = MockPexRegs::new((16 << 20) | (1 << 16), 0x0064_0003);
@@ -1943,7 +2524,7 @@ mod tests {
                 PcieSpeed::Gen3,
                 |_| {},
             ),
-            Err((NvStatus(0x65), Some(PcieSpeed::Gen3)))
+            Err((PEX_LINK_TRAIN_TIMEOUT, Some(PcieSpeed::Gen3)))
         );
         regs.pex &= !PEX_COMMAND_MASK;
         assert_eq!(
@@ -2081,7 +2662,7 @@ mod tests {
                 PcieSpeed::Gen3,
                 |_| {},
             ),
-            Err((NvStatus(0x65), Some(PcieSpeed::Gen1)))
+            Err((PEX_LINK_TRAIN_TIMEOUT, Some(PcieSpeed::Gen1)))
         );
         assert_eq!(
             regs.lcs_writes, 1,
@@ -2211,7 +2792,7 @@ mod tests {
             PcieSpeed::Gen3,
             |_| {},
         );
-        assert_eq!(res, Err((NvStatus(0x65), Some(PcieSpeed::Gen3))));
+        assert_eq!(res, Err((PEX_LINK_TRAIN_TIMEOUT, Some(PcieSpeed::Gen3))));
 
         // 2. If LCS2 restore write fails during rollback, do NOT issue a second retrain strobe.
         struct RestoreFailRegs {
@@ -2288,6 +2869,9 @@ mod tests {
         trigger_busy_reads: u32,
         /// Whether a trigger trains the link to the commanded generation.
         train_speed: bool,
+        /// LCS2 writes made and whether the second (rollback) write fails.
+        lcs2_writes: u32,
+        fail_lcs2_restore: bool,
     }
 
     impl MockPexRegs {
@@ -2302,6 +2886,8 @@ mod tests {
                 busy_reads: 0,
                 trigger_busy_reads: 0,
                 train_speed: true,
+                lcs2_writes: 0,
+                fail_lcs2_restore: false,
             }
         }
     }
@@ -2329,7 +2915,13 @@ mod tests {
         fn write32(&mut self, offset: u32, value: u32) -> Result<(), NvStatus> {
             match offset {
                 NV_XVE_LINK_CONTROL_STATUS => self.lcs = value,
-                NV_XVE_LINK_CONTROL_STATUS_2 => self.lcs2 = value,
+                NV_XVE_LINK_CONTROL_STATUS_2 => {
+                    self.lcs2_writes += 1;
+                    if self.fail_lcs2_restore && self.lcs2_writes >= 2 {
+                        return Err(NvStatus(0x1f));
+                    }
+                    self.lcs2 = value;
+                }
                 NV_XVE_LINK_SPEED_CONTROL => self.link_control = value,
                 NV_XVE_PEX_LINK_CONTROL => {
                     self.pex = value;
@@ -2465,7 +3057,7 @@ mod tests {
         let mut delays = 0u32;
         assert_eq!(
             bif.force_link_speed_with_pex(&mut regs, PcieSpeed::Gen3, |_| delays += 1),
-            Err(NvStatus(0x65))
+            Err(PEX_LINK_TRAIN_TIMEOUT)
         );
         assert_eq!(delays, 200);
         assert_eq!(regs.trigger_writes, 0, "no trigger without an idle command");
@@ -2482,7 +3074,7 @@ mod tests {
         let mut delays = 0u32;
         assert_eq!(
             bif.force_link_speed_with_pex(&mut regs, PcieSpeed::Gen3, |_| delays += 1),
-            Err(NvStatus(0x65))
+            Err(PEX_LINK_TRAIN_TIMEOUT)
         );
         assert_eq!(regs.command_writes, 200);
         assert_eq!(
@@ -2606,7 +3198,7 @@ mod tests {
                 NV_XVE_PEX_LINK_CONTROL => {
                     self.pex_reads += 1;
                     if self.pex_reads >= 2 {
-                        return Err(NvStatus(0x65));
+                        return Err(PEX_LINK_TRAIN_TIMEOUT);
                     }
                     self.inner.read32(offset)
                 }
@@ -2649,7 +3241,9 @@ mod tests {
         );
         assert_eq!(
             res,
-            Err(PcieOverrideError::PexTrainingUnconfirmed(NvStatus(0x65)))
+            Err(PcieOverrideError::PexTrainingUnconfirmed(
+                PEX_LINK_TRAIN_TIMEOUT
+            ))
         );
         assert!(
             !regs.lcs2_written,
@@ -2686,7 +3280,7 @@ mod tests {
                         // The fallback's accepted-command readback never matches
                         // the command write, so the attempt errors out before
                         // any training trigger; every other read is idle.
-                        return Err(NvStatus(0x65));
+                        return Err(PEX_LINK_TRAIN_TIMEOUT);
                     }
                     self.inner.read32(offset)
                 }
@@ -2754,7 +3348,9 @@ mod tests {
         );
         assert_eq!(
             res,
-            Err(PcieOverrideError::PexTrainingUnconfirmed(NvStatus(0x65)))
+            Err(PcieOverrideError::PexTrainingUnconfirmed(
+                PEX_LINK_TRAIN_TIMEOUT
+            ))
         );
         assert_eq!(bridge_tls, 1, "upstream target restored");
         assert_eq!(regs.link_control, 0x0064_0003, "hold restored");
@@ -2824,7 +3420,7 @@ mod tests {
     impl RegisterIo for FailingSpeedControl {
         fn read32(&mut self, offset: u32) -> Result<u32, NvStatus> {
             if offset == NV_XVE_PEX_LINK_CONTROL && self.fail_pex_read {
-                return Err(NvStatus(0x65));
+                return Err(PEX_LINK_TRAIN_TIMEOUT);
             }
             self.inner.read32(offset)
         }
@@ -2866,7 +3462,7 @@ mod tests {
         let mut delays = 0u32;
         assert_eq!(
             bif.force_link_speed_with_pex(&mut regs, PcieSpeed::Gen3, |_| delays += 1),
-            Err(NvStatus(0x65)),
+            Err(PEX_LINK_TRAIN_TIMEOUT),
             "a busy command when the shared poll budget expires is a timeout"
         );
         assert_eq!(delays, PEX_TRAIN_POLL_BUDGET, "one shared poll deadline");
@@ -3228,7 +3824,9 @@ mod tests {
         );
         assert_eq!(
             res,
-            Err(PcieOverrideError::PexTrainingUnconfirmed(NvStatus(0x65)))
+            Err(PcieOverrideError::PexTrainingUnconfirmed(
+                PEX_LINK_TRAIN_TIMEOUT
+            ))
         );
         assert_eq!(bridge_tls, 1, "no bridge raise on a matching-speed retry");
         assert_eq!(writes, 0);
@@ -3282,11 +3880,19 @@ mod tests {
         );
         assert_eq!(
             res,
-            Err(PcieOverrideError::PexTrainingUnconfirmed(NvStatus(0x65)))
+            Err(PcieOverrideError::PexTrainingUnconfirmed(
+                PEX_LINK_TRAIN_TIMEOUT
+            ))
         );
         assert_eq!(
-            bridge_tls, 3,
-            "the trained link keeps its raised bridge target"
+            bridge_tls, 1,
+            "a late PEX idle failure rolls the bridge target back"
+        );
+        assert_eq!(regs.lcs2 & 0xf, 1, "the endpoint target is restored");
+        assert_eq!(
+            (regs.lcs >> 16) & 0xf,
+            3,
+            "a busy PEX skips the rollback retrain strobe, leaving the mirror result"
         );
 
         // A clean mirror rollback must also confirm the PEX command is idle.
@@ -3308,7 +3914,9 @@ mod tests {
         );
         assert_eq!(
             clean_res,
-            Err(PcieOverrideError::PexTrainingUnconfirmed(NvStatus(0x65)))
+            Err(PcieOverrideError::PexTrainingUnconfirmed(
+                PEX_LINK_TRAIN_TIMEOUT
+            ))
         );
         assert_eq!(clean_bridge, 1);
     }

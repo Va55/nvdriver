@@ -2699,6 +2699,29 @@ static RETAINED_GV100_RECOVERY: RetainedGv100Table =
 /// that target, so removal must not report a retained GV100 recovery slot.
 const PCIE_RESTORE_INCOMPLETE: i32 = -121;
 
+/// Return code for `nv_rs_gpu_retry_gv100_p0_restore` from the remaining
+/// recovery state. A durable GV100 handoff (`rem_pcie`) keeps the historic
+/// `-5` code; `-121` is only for a per-GPU target that was not retained.
+/// The only caller (`kernel-open/nvidia/gpu_owner.c`) checks only for a
+/// nonzero code and logs it, so the `-5`/`-11`/`-121` precedence does not
+/// select different recovery actions there.
+fn removal_recovery_status(
+    rem_p0: bool,
+    rem_volt: bool,
+    rem_pcie: bool,
+    pcie_pending: bool,
+) -> i32 {
+    if rem_p0 || rem_pcie {
+        -5
+    } else if rem_volt {
+        -11
+    } else if pcie_pending {
+        PCIE_RESTORE_INCOMPLETE
+    } else {
+        0
+    }
+}
+
 fn real_gv100_module_get() -> bool {
     // Refuse GV100 tuning/recovery pins until nvidia_rs_init has committed past its
     // final fallible step so an init-error unwind cannot discard an unrestored baseline.
@@ -3675,7 +3698,8 @@ fn retire_waiting_gp104_recovery_after_verified_reset_with_hooks(
 ///
 /// Returns:
 /// - `0` when no GV100 P0, PMU VOLT, or idle PCIe recovery remains pending;
-/// - `-5` (`-EIO`) when GV100 P0 restoration remained `Incomplete` (baseline handed off);
+/// - `-5` (`-EIO`) when GV100 P0 restoration remained `Incomplete` or a GV100 PCIe
+///   target was handed off to the durable recovery table;
 /// - `-11` (`-EAGAIN`) when P0 clocks are restored but a raised PMU VOLT override still
 ///   awaits a live PMU session to step voltage back down (rollback record handed off);
 /// - `-121` (`-EREMOTEIO`) when only a per-GPU idle PCIe link restore remained
@@ -3748,15 +3772,12 @@ pub unsafe extern "C" fn nv_rs_gpu_retry_gv100_p0_restore(storage: *mut KernelGp
                 rem_pcie,
             );
         }
-        if rem_p0.is_some() {
-            -5
-        } else if rem_volt.is_some() {
-            -11
-        } else if pcie_pending {
-            PCIE_RESTORE_INCOMPLETE
-        } else {
-            0
-        }
+        removal_recovery_status(
+            rem_p0.is_some(),
+            rem_volt.is_some(),
+            rem_pcie.is_some(),
+            pcie_pending,
+        )
     }
 }
 
@@ -4182,6 +4203,16 @@ pub(crate) fn gp104_recovery_table() -> std::sync::MutexGuard<'static, ()> {
 #[cfg(test)]
 mod pm_tests {
     use super::*;
+
+    #[test]
+    fn removal_status_preserves_gv100_handoff_and_reserves_121_for_per_gpu_pcie() {
+        assert_eq!(removal_recovery_status(true, false, false, false), -5);
+        assert_eq!(removal_recovery_status(false, false, true, true), -5);
+        assert_eq!(removal_recovery_status(false, true, true, true), -5);
+        assert_eq!(removal_recovery_status(false, true, false, false), -11);
+        assert_eq!(removal_recovery_status(false, false, false, true), -121);
+        assert_eq!(removal_recovery_status(false, false, false, false), 0);
+    }
 
     #[cfg(feature = "host")]
     #[test]

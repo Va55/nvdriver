@@ -5977,6 +5977,16 @@ fn idle_pcie_pex_fallback(
 }
 
 #[cfg(not(nv_rs_edu_guest))]
+fn clamp_idle_pcie_target(
+    target: nv_rs_core::gpu::pcie_bif::PcieSpeed,
+    upstream_max: nv_rs_core::gpu::pcie_bif::PcieSpeed,
+) -> nv_rs_core::gpu::pcie_bif::PcieSpeed {
+    target
+        .min(upstream_max)
+        .min(nv_rs_core::gpu::pcie_bif::PcieSpeed::Gen3)
+}
+
+#[cfg(not(nv_rs_edu_guest))]
 #[inline(never)]
 pub(crate) fn step_idle_pcie_speed(
     regs: &mut LockedGpuRegisters,
@@ -6001,6 +6011,7 @@ pub(crate) fn step_idle_pcie_speed(
         upstream_raw,
         nv_rs_core::gpu::pcie_bif::PcieSpeed::Gen3,
     );
+    let target = clamp_idle_pcie_target(target, upstream_max);
     let (before, after) =
         bif.transition_link_speed_with_retrain_tracked(regs, target, upstream_max, |us| {
             // SAFETY: `nv_rs_os_busy_us` only busy-waits for `us` microseconds and
@@ -6025,8 +6036,15 @@ pub(crate) fn step_idle_pcie_speed(
 
 #[cfg(all(test, not(nv_rs_edu_guest)))]
 mod idle_pcie_fallback_tests {
-    use super::idle_pcie_pex_fallback;
+    use super::{clamp_idle_pcie_target, idle_pcie_pex_fallback};
     use nv_rs_core::gpu::pcie_bif::PcieSpeed;
+
+    #[test]
+    fn idle_pcie_target_is_clamped_to_upstream_and_pex_range() {
+        assert_eq!(clamp_idle_pcie_target(PcieSpeed::Gen3, PcieSpeed::Gen2), PcieSpeed::Gen2);
+        assert_eq!(clamp_idle_pcie_target(PcieSpeed::Gen2, PcieSpeed::Gen3), PcieSpeed::Gen2);
+        assert_eq!(clamp_idle_pcie_target(PcieSpeed::Gen4, PcieSpeed::Gen4), PcieSpeed::Gen3);
+    }
 
     #[test]
     fn pex_fallback_failure_keeps_the_prior_link_as_restoration_target() {

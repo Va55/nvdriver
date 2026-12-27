@@ -2038,8 +2038,8 @@ pub(crate) fn apply_opt_in_pcie_gen_override<R: nv_rs_core::gpu::registers::Regi
         nv_rs_core::gpu::pcie_bif::PcieOverrideError::LinkSpeedControl(status) => {
             status_errno(status)
         }
-        nv_rs_core::gpu::pcie_bif::PcieOverrideError::EndpointTarget { retrain, .. } => {
-            status_errno(retrain)
+        nv_rs_core::gpu::pcie_bif::PcieOverrideError::EndpointTarget { rollback, .. } => {
+            status_errno(rollback)
         }
         nv_rs_core::gpu::pcie_bif::PcieOverrideError::LinkChanged { .. } => -5,
         nv_rs_core::gpu::pcie_bif::PcieOverrideError::LinkStatusUnreadable(status) => {
@@ -2136,6 +2136,17 @@ const NOTE_KEPLER_VRAM_LO: u32 = 0x4c47_0009;
 const NOTE_KEPLER_VRAM_HI: u32 = 0x4c47_000a;
 /// `0x100ce0` on a legacy board that is refused because no memory size was measured.
 const NOTE_LEGACY_NO_VRAM: u32 = 0x4c47_0020;
+/// PCIe override completed below the requested clamped generation
+/// (value: observed generation in bits 7:0, requested target in bits 15:8).
+const NOTE_LEGACY_PCIE_SHORTFALL: u32 = 0x4c47_0025;
+
+/// Packs requested and observed generation for `NOTE_LEGACY_PCIE_SHORTFALL`.
+fn pcie_shortfall_note_value(
+    target: nv_rs_core::gpu::pcie_bif::PcieSpeed,
+    observed: nv_rs_core::gpu::pcie_bif::PcieSpeed,
+) -> u32 {
+    ((target as u32) << 8) | observed as u32
+}
 
 const LEGACY_ACR_MAX_IMAGE: usize = 24_576;
 
@@ -3241,13 +3252,34 @@ fn boot_maxwell_pascal_pre_gsp_inner(
     let userd_eligible =
         nv_rs_core::mmu::vram::legacy_userd_eligible(probed_vram_bytes.is_some(), eligible_bytes);
     // Opt-in PCIe link-speed override (Gen1->Gen2/Gen3 for P104-100/P106-100/CMP 100-100, #168).
-    apply_opt_in_pcie_gen_override(
+    match apply_opt_in_pcie_gen_override(
         pci,
         &mut guard,
         nv_rs_core::gpu::pcie_bif::PcieSpeed::Gen3,
         profile.id.is_pascal(),
         |us| unsafe { nv_rs_os_busy_us(us) },
-    )?;
+    ) {
+        Err(errno) => {
+            // The override error returns before the tuning blocks below; still retry any
+            // retained memory baseline so repeated opens do not leave it pending forever.
+            restore_retained_memory_baselines(lease, pci, &mut guard);
+            return Err(errno);
+        }
+        Ok(Some((_, target, observed))) if observed < target => {
+            // A PEX fallback that completed below the clamped target keeps the
+            // achieved speed; surface the shortfall instead of hiding it or
+            // retraining back down to the boot generation.
+            // SAFETY: `pci` is the live token of `lease`.
+            unsafe {
+                nv_rs_bringup_note(
+                    pci,
+                    NOTE_LEGACY_PCIE_SHORTFALL,
+                    pcie_shortfall_note_value(target, observed),
+                );
+            }
+        }
+        _ => {}
+    }
     // Opt-in GP100 (Tesla P100 / CMP 100-100) HBM2 clock override (default 0=stock, #1 #170).
     // Any pending baseline from an earlier failed restore or unverified tune lives in `KernelGpu`
     // (outliving this call) and MUST be restored before any new tuning or ACR/FECS bring-up.
@@ -4487,6 +4519,24 @@ mod pm_verify_tests {
             [(true, true, -5), (true, false, -19), (false, true, -5)]
         {
             let gpu = GpuFixture::new_with_boot(DevinitProgress::Fresh, 0, 0x1370_0000);
+            // SAFETY: the fixture exclusively owns this test register map. The
+            // synthetic PCIe fixture has no real link, so seed a settled Gen3
+            // link before the override runs; this test exercises interrupt
+            // cleanup, not PCIe training.
+            unsafe {
+                fixture_mmio_set(
+                    u64::from(nv_rs_core::gpu::pcie_bif::NV_XVE_LINK_CONTROL_STATUS),
+                    (16 << 20) | (3 << 16),
+                );
+                fixture_mmio_set(
+                    u64::from(nv_rs_core::gpu::pcie_bif::NV_XVE_LINK_CONTROL_STATUS_2),
+                    3,
+                );
+                fixture_mmio_set(
+                    u64::from(nv_rs_core::gpu::pcie_bif::NV_XVE_LINK_SPEED_CONTROL),
+                    0x0064_0003,
+                );
+            }
             if fail_ctx_size {
                 // SAFETY: the fixture exclusively owns this test register map.
                 unsafe {
@@ -5292,7 +5342,7 @@ mod pm_verify_tests {
 }
 #[cfg(test)]
 mod pcie_gen_override_tests {
-    use super::apply_opt_in_pcie_gen_override;
+    use super::{apply_opt_in_pcie_gen_override, pcie_shortfall_note_value};
     use nv_rs_abi::NvStatus;
     use nv_rs_core::gpu::pcie_bif::{
         NV_XVE_LINK_CONTROL_STATUS, NV_XVE_LINK_CONTROL_STATUS_2, NV_XVE_LINK_SPEED_CONTROL,
@@ -5371,6 +5421,14 @@ mod pcie_gen_override_tests {
             }
             self.inner.write32(offset, value)
         }
+    }
+
+    #[test]
+    fn shortfall_note_packs_requested_and_observed_generation() {
+        assert_eq!(
+            pcie_shortfall_note_value(PcieSpeed::Gen3, PcieSpeed::Gen2),
+            0x0302
+        );
     }
 
     #[test]
@@ -5538,14 +5596,14 @@ mod pcie_gen_override_tests {
     }
 
     #[test]
-    fn endpoint_rollback_failure_is_mapped_with_the_original_retrain_error() {
+    fn endpoint_rollback_failure_is_mapped_with_the_rollback_error() {
         let mut io = EndpointRestoreFailRegs {
             lcs: 1 << 27 | (16 << 20) | (1 << 16),
             lcs2: 1,
             lcs2_writes: 0,
         };
-        // The rollback write fails with 0x51 (-12 through status_errno); the
-        // original retrain timeout (0x65, -5) must be the reported errno.
+        // The rollback write fails with 0x51 (-12 through status_errno); it is
+        // the primary failure and must be reported instead of the retrain timeout.
         assert_eq!(
             apply_opt_in_pcie_gen_override(
                 core::ptr::null_mut(),
@@ -5554,7 +5612,7 @@ mod pcie_gen_override_tests {
                 false,
                 |_| {},
             ),
-            Err(-5)
+            Err(-12)
         );
         assert_eq!(io.lcs2_writes, 2);
         assert_eq!(io.lcs2 & 0xf, 3, "raised target remains");
