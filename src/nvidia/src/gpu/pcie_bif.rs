@@ -14223,32 +14223,58 @@ mod pex_tests {
             lcs: u32,
             lcs2: u32,
             link_control: u32,
+            lcs_reads: u32,
             pex_reads: u32,
+            retrain_writes: u32,
+            lcs2_writes: u32,
+            late_fault_armed: bool,
+            late_fault_seen: bool,
+            late_fault_after_pex_read: u32,
+            late_fault_at_lcs_read: u32,
             control_writes: u32,
         }
         impl RegisterIo for RollbackHoldPrecedenceRegs {
             fn read32(&mut self, offset: u32) -> Result<u32, NvStatus> {
                 match offset {
-                    NV_XVE_LINK_CONTROL_STATUS => Ok(self.lcs),
+                    NV_XVE_LINK_CONTROL_STATUS => {
+                        self.lcs_reads += 1;
+                        if self.late_fault_armed {
+                            self.late_fault_armed = false;
+                            self.late_fault_seen = true;
+                            self.late_fault_at_lcs_read = self.lcs_reads;
+                            return Err(NvStatus(0x20));
+                        }
+                        Ok(self.lcs)
+                    }
                     NV_XVE_LINK_CONTROL_STATUS_2 => Ok(self.lcs2),
                     NV_XVE_LINK_SPEED_CONTROL => Ok(self.link_control),
                     NV_XVE_PEX_LINK_CONTROL => {
                         self.pex_reads += 1;
-                        // First idle check passes; the post-retrain check reports busy.
-                        if self.pex_reads == 2 {
-                            Ok(1)
-                        } else {
-                            Ok(0)
+                        // Every idle check succeeds; arm the late fault on the
+                        // post-retrain idle check so the following settled
+                        // link-status read fails.
+                        if !self.late_fault_seen
+                            && !self.late_fault_armed
+                            && self.lcs2_writes >= 1
+                            && self.retrain_writes >= 1
+                        {
+                            self.late_fault_armed = true;
+                            self.late_fault_after_pex_read = self.pex_reads;
                         }
+                        Ok(0)
                     }
                     _ => Ok(0),
                 }
             }
             fn write32(&mut self, offset: u32, value: u32) -> Result<(), NvStatus> {
                 match offset {
-                    NV_XVE_LINK_CONTROL_STATUS_2 => self.lcs2 = value,
+                    NV_XVE_LINK_CONTROL_STATUS_2 => {
+                        self.lcs2_writes += 1;
+                        self.lcs2 = value;
+                    }
                     NV_XVE_LINK_CONTROL_STATUS => {
                         if value & LINK_CTRL_RETRAIN_BIT != 0 {
+                            self.retrain_writes += 1;
                             let generation = self.lcs2 & 0xf;
                             self.lcs = (16 << 20) | (generation << 16);
                         } else {
@@ -14269,7 +14295,14 @@ mod pex_tests {
             lcs: (16 << 20) | (1 << 16),
             lcs2: 1,
             link_control: 0x0064_0003 | 4,
+            lcs_reads: 0,
             pex_reads: 0,
+            retrain_writes: 0,
+            lcs2_writes: 0,
+            late_fault_armed: false,
+            late_fault_seen: false,
+            late_fault_after_pex_read: 0,
+            late_fault_at_lcs_read: 0,
             control_writes: 0,
         };
         let mut pending = None;
@@ -14292,6 +14325,15 @@ mod pex_tests {
             |_| {},
         );
         assert_eq!(res, Err(PcieOverrideError::UpstreamTarget(-22)));
+        assert!(regs.late_fault_seen, "late link-status fault fired");
+        assert_eq!(
+            regs.late_fault_after_pex_read, 2,
+            "fault follows the post-retrain PEX idle check"
+        );
+        assert_eq!(
+            regs.late_fault_at_lcs_read, 6,
+            "fault targets the post-retrain settled link-status read"
+        );
         let state = pending.expect("rollback error must retain pending state");
         assert!(
             state.hold_written,
