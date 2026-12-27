@@ -2010,6 +2010,35 @@ pub(crate) fn apply_opt_in_pcie_gen_override<R: nv_rs_core::gpu::registers::Regi
     io: &mut R,
     device_max: nv_rs_core::gpu::pcie_bif::PcieSpeed,
     pex_fallback: bool,
+    delay_us: impl FnMut(u32),
+) -> Result<
+    Option<(
+        nv_rs_core::gpu::pcie_bif::PcieSpeed,
+        nv_rs_core::gpu::pcie_bif::PcieSpeed,
+        nv_rs_core::gpu::pcie_bif::PcieSpeed,
+    )>,
+    i32,
+> {
+    let mut cleanup_pending = false;
+    apply_opt_in_pcie_gen_override_with_cleanup(
+        pci,
+        io,
+        device_max,
+        pex_fallback,
+        &mut cleanup_pending,
+        delay_us,
+    )
+}
+
+#[inline(never)]
+pub(crate) fn apply_opt_in_pcie_gen_override_with_cleanup<
+    R: nv_rs_core::gpu::registers::RegisterIo,
+>(
+    pci: *mut core::ffi::c_void,
+    io: &mut R,
+    device_max: nv_rs_core::gpu::pcie_bif::PcieSpeed,
+    pex_fallback: bool,
+    cleanup_pending: &mut bool,
     mut delay_us: impl FnMut(u32),
 ) -> Result<
     Option<(
@@ -2021,16 +2050,14 @@ pub(crate) fn apply_opt_in_pcie_gen_override<R: nv_rs_core::gpu::registers::Regi
 > {
     let req_gen = effective_force_pcie_gen(pci);
     let upstream_raw = unsafe { nv_rs_pci_upstream_max_gen(pci) };
-    nv_rs_core::gpu::pcie_bif::apply_pcie_gen_override_with_upstream_checked(
+    nv_rs_core::gpu::pcie_bif::apply_pcie_gen_override_with_upstream_checked_state(
         req_gen,
         device_max,
         upstream_raw,
-        || {
-            let raw = unsafe { nv_rs_pci_upstream_get_target_gen(pci) };
-            if raw < 0 { 0 } else { raw as u32 }
-        },
+        || unsafe { nv_rs_pci_upstream_get_target_gen(pci) },
         |target_gen| unsafe { nv_rs_pci_upstream_set_target_gen(pci, target_gen) },
         pex_fallback,
+        cleanup_pending,
         io,
         &mut delay_us,
     )
@@ -2074,13 +2101,17 @@ fn run_first_open_stages(
         let pci = lease.pci_token();
         if effective_force_pcie_gen(pci) >= 2 {
             let mut guard = unsafe { lease.lock_register_io() }?;
-            apply_opt_in_pcie_gen_override(
+            let mut cleanup_pending = guard.pcie_override_cleanup_pending();
+            let result = apply_opt_in_pcie_gen_override_with_cleanup(
                 pci,
                 &mut guard,
                 nv_rs_core::gpu::pcie_bif::PcieSpeed::Gen3,
                 false,
+                &mut cleanup_pending,
                 |us| unsafe { nv_rs_os_busy_us(us) },
-            )?;
+            );
+            guard.set_pcie_override_cleanup_pending(cleanup_pending);
+            result?;
         }
     }
     // Level 4+ needs the firmware container (level 4 can run cold-POST Devinit
@@ -3292,13 +3323,17 @@ fn boot_maxwell_pascal_pre_gsp_inner(
         }
     };
     // Opt-in PCIe link-speed override (Gen1->Gen2/Gen3 for P104-100/P106-100/CMP 100-100, #168).
-    match apply_opt_in_pcie_gen_override(
+    let mut cleanup_pending = guard.pcie_override_cleanup_pending();
+    let override_result = apply_opt_in_pcie_gen_override_with_cleanup(
         pci,
         &mut guard,
         nv_rs_core::gpu::pcie_bif::PcieSpeed::Gen3,
         profile.id.is_pascal(),
+        &mut cleanup_pending,
         |us| unsafe { nv_rs_os_busy_us(us) },
-    ) {
+    );
+    guard.set_pcie_override_cleanup_pending(cleanup_pending);
+    match override_result {
         Err(errno) => {
             // The override error returns before the tuning blocks below; still retry any
             // retained memory baseline so repeated opens do not leave it pending forever.
@@ -5690,19 +5725,31 @@ mod pcie_gen_override_tests {
         lcs: u32,
         lcs2: u32,
         lcs2_writes: u32,
+        strobe_written: bool,
     }
 
     impl RegisterIo for EndpointRestoreFailRegs {
         fn read32(&mut self, offset: u32) -> Result<u32, NvStatus> {
             match offset {
-                NV_XVE_LINK_CONTROL_STATUS => Ok(self.lcs),
+                NV_XVE_LINK_CONTROL_STATUS => {
+                    if self.strobe_written {
+                        Ok(self.lcs | nv_rs_core::gpu::pcie_bif::LINK_STATUS_TRAINING_BIT)
+                    } else {
+                        Ok(self.lcs)
+                    }
+                }
                 NV_XVE_LINK_CONTROL_STATUS_2 => Ok(self.lcs2),
                 _ => Ok(0),
             }
         }
         fn write32(&mut self, offset: u32, value: u32) -> Result<(), NvStatus> {
             match offset {
-                NV_XVE_LINK_CONTROL_STATUS => self.lcs = value,
+                NV_XVE_LINK_CONTROL_STATUS => {
+                    if value & nv_rs_core::gpu::pcie_bif::LINK_CTRL_RETRAIN_BIT != 0 {
+                        self.strobe_written = true;
+                    }
+                    self.lcs = value;
+                }
                 NV_XVE_LINK_CONTROL_STATUS_2 => {
                     self.lcs2_writes += 1;
                     if self.lcs2_writes >= 2 {
@@ -5719,9 +5766,10 @@ mod pcie_gen_override_tests {
     #[test]
     fn endpoint_rollback_failure_is_mapped_with_the_rollback_error() {
         let mut io = EndpointRestoreFailRegs {
-            lcs: 1 << 27 | (16 << 20) | (1 << 16),
+            lcs: (16 << 20) | (1 << 16),
             lcs2: 1,
             lcs2_writes: 0,
+            strobe_written: false,
         };
         // The rollback write fails with 0x51 (-12 through status_errno); it is
         // the primary failure and must be reported instead of the retrain timeout.

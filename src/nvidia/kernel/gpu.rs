@@ -381,6 +381,9 @@ pub struct KernelGpu {
     retained_gv100_p0: Cell<Option<nv_rs_core::gpu::gv100_p0_boost::SavedP0State>>,
     retained_gv100_pmu_volt: Cell<Option<PendingPmuVoltRestore>>,
     retained_idle_pcie_gen: Cell<Option<nv_rs_core::gpu::pcie_bif::PcieSpeed>>,
+    // Set while a failed or interrupted opt-in PCIe override may still owe PEX
+    // command-idle / link-speed-hold cleanup on a later open.
+    pcie_override_cleanup_pending: Cell<bool>,
 }
 
 /// Exact `nv_pm_action_t` values from 580.178.04 `rm_power_management` (`0x6ee4bd0`)
@@ -1769,6 +1772,16 @@ impl LockedGpuRegisters {
             sync_durable_gv100_recovery(gpu);
         }
     }
+    pub(crate) fn pcie_override_cleanup_pending(&self) -> bool {
+        unsafe { (*self.registers.gpu.raw.as_ptr()).pcie_override_cleanup_pending.get() }
+    }
+    pub(crate) fn set_pcie_override_cleanup_pending(&mut self, pending: bool) {
+        unsafe {
+            (*self.registers.gpu.raw.as_ptr())
+                .pcie_override_cleanup_pending
+                .set(pending);
+        }
+    }
     pub(crate) fn probe_inputs(&self) -> Result<(PciIdentity, BootRegisters), i32> {
         Ok((
             self.registers.gpu.pci_identity()?,
@@ -1977,6 +1990,7 @@ impl KernelGpu {
                 retained_gv100_p0: Cell::new(None),
                 retained_gv100_pmu_volt: Cell::new(None),
                 retained_idle_pcie_gen: Cell::new(None),
+                pcie_override_cleanup_pending: Cell::new(false),
             })
         }
     }
@@ -2191,6 +2205,10 @@ impl KernelGpu {
             ptr::write(
                 ptr::addr_of_mut!((*storage).retained_idle_pcie_gen),
                 self.retained_idle_pcie_gen,
+            );
+            ptr::write(
+                ptr::addr_of_mut!((*storage).pcie_override_cleanup_pending),
+                self.pcie_override_cleanup_pending,
             );
         }
     }
