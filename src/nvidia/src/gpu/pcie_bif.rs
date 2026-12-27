@@ -285,6 +285,10 @@ pub enum PcieOverrideError {
 /// Applies an opt-in PCIe link-speed override with upstream bridge coordination:
 /// - Validates `req_gen` in `u32` before narrowing (rejecting out-of-range values like `258`).
 /// - Clamps to `min(device_max, upstream_max)`.
+/// - On Pascal (`pex_fallback`), a no-op request still confirms any prior PEX
+///   command is idle before returning `Ok(None)`. The below-target retry confirms
+///   idle and resamples the baseline before raising targets; if that pending
+///   command already reached `effective`, it is accepted without a new target write.
 /// - Saves the upstream bridge's original `PCI_EXP_LNKCTL2_TLS` before raising it, raising it
 ///   only when the saved target is a valid generation in `1..=5`, and restores the saved
 ///   upstream target if link retraining or the Pascal PEX fallback fails, retrying the restore
@@ -329,7 +333,15 @@ pub fn apply_pcie_gen_override_with_upstream<R: RegisterIo>(
     io: &mut R,
     mut delay_us: impl FnMut(u32),
 ) -> Result<Option<(PcieSpeed, PcieSpeed, PcieSpeed)>, PcieOverrideError> {
-    let Some(requested) = PcieSpeed::from_u32(req_gen) else {
+    let requested = PcieSpeed::from_u32(req_gen);
+    if pex_fallback && !matches!(requested, Some(speed) if speed >= PcieSpeed::Gen2) {
+        // A previous Pascal override attempt may have left PEX busy even though
+        // this open requests no transition. Verify idle before accepting the
+        // no-op so an unfinished command cannot move the link during later
+        // adapter initialization.
+        confirm_pex_idle(io).map_err(PcieOverrideError::PexTrainingUnconfirmed)?;
+    }
+    let Some(requested) = requested else {
         return Ok(None);
     };
     if requested < PcieSpeed::Gen2 {
@@ -338,6 +350,11 @@ pub fn apply_pcie_gen_override_with_upstream<R: RegisterIo>(
     let upstream_max = resolve_upstream_max_speed(upstream_raw, device_max);
     let effective = requested.min(device_max).min(upstream_max);
     if effective < PcieSpeed::Gen2 {
+        if pex_fallback {
+            // Same pending-PEX guard when the upstream/device clamp leaves no
+            // effective transition to request.
+            confirm_pex_idle(io).map_err(PcieOverrideError::PexTrainingUnconfirmed)?;
+        }
         return Ok(None);
     }
     let bif = PcieBifState::new(device_max);
@@ -375,8 +392,20 @@ pub fn apply_pcie_gen_override_with_upstream<R: RegisterIo>(
     if pex_fallback && !pex_idle_confirmed {
         // A previous PEX attempt that timed out can still own the link while a
         // retry samples a speed below the target. Confirm it has settled before
-        // raising the bridge target or strobing the mirror retrain.
+        // raising the bridge target or strobing the mirror retrain, then
+        // resample the baseline that rollback comparisons use.
         confirm_pex_idle(io).map_err(PcieOverrideError::PexTrainingUnconfirmed)?;
+        let settled = bif
+            .read_link_status(io)
+            .map_err(PcieOverrideError::LinkStatusUnreadable)?
+            .speed;
+        if settled >= effective {
+            // The pending command already reached the target; accept it without
+            // raising the bridge or strobing a retrain, clearing a readable hold.
+            clear_pending_link_speed_control_hold(io)?;
+            return Ok(Some((before, effective, settled)));
+        }
+        before = settled;
     }
     let prev_upstream = get_upstream_tls();
     // Raising a bridge whose current target could not be read could leave it
@@ -961,8 +990,10 @@ impl PcieBifState {
 
     /// Transitions the PCIe link in EITHER direction (`Gen3 -> Gen1` on P8 idle or
     /// `Gen1 -> Gen3` on wake, `#397`), clamping to `min(self.max_speed, upstream_max)`.
-    /// Also returns the single baseline speed read on entry (`Some(before)`) when a
-    /// subsequent step fails so callers never lose the restoration baseline.
+    /// Confirms the PEX command register is idle before strobing a retrain and
+    /// resamples after each idle confirmation. Also returns the single baseline
+    /// speed read on entry (`Some(before)`) when a subsequent step fails so callers
+    /// never lose the restoration baseline.
     pub fn transition_link_speed_with_retrain_tracked(
         &self,
         io: &mut impl RegisterIo,
@@ -996,12 +1027,12 @@ impl PcieBifState {
         // accepting the matching-speed result, retraining, or reporting the
         // saved target as restored.
         restore_link_speed_control_hold(io).map_err(|st| (st, Some(before)))?;
+        // A previous PEX command left busy by a timeout can still complete and
+        // move the link after this readback. Confirm it is idle before either
+        // accepting a matching-speed result or raising the endpoint target and
+        // strobing the mirror retrain.
+        confirm_pex_idle(io).map_err(|st| (st, Some(before)))?;
         if before == effective {
-            // A previous PEX command left busy by a timeout can still complete
-            // and move the link after this matching-speed readback: confirm it
-            // is idle and re-sample the negotiated speed before reporting the
-            // link already restored.
-            confirm_pex_idle(io).map_err(|st| (st, Some(before)))?;
             let settled = self
                 .read_link_status(io)
                 .map_err(|st| (st, Some(before)))?
@@ -2796,6 +2827,7 @@ mod tests {
         struct PendingGen1Completion {
             lcs: u32,
             lcs2: u32,
+            pex_reads: u32,
             completed: bool,
         }
         impl RegisterIo for PendingGen1Completion {
@@ -2805,7 +2837,8 @@ mod tests {
                     NV_XVE_LINK_CONTROL_STATUS_2 => Ok(self.lcs2),
                     NV_XVE_LINK_SPEED_CONTROL => Ok(0),
                     NV_XVE_PEX_LINK_CONTROL => {
-                        if !self.completed {
+                        self.pex_reads += 1;
+                        if self.pex_reads == 2 && !self.completed {
                             // A timed-out Gen1 PEX command completes after the mirror
                             // retrain reached Gen3 and lowers the link.
                             self.completed = true;
@@ -2836,6 +2869,7 @@ mod tests {
         let mut regs = PendingGen1Completion {
             lcs: (16 << 20) | (1 << 16),
             lcs2: 1,
+            pex_reads: 0,
             completed: false,
         };
         assert_eq!(
@@ -2849,6 +2883,7 @@ mod tests {
             "a pending PEX completion after the mirror retrain must be re-sampled"
         );
         assert!(regs.completed);
+        assert_eq!(regs.pex_reads, 2, "pre- and post-retrain idle checks ran");
     }
 
     #[test]
@@ -3208,7 +3243,7 @@ mod tests {
     fn failed_pex_command_that_changed_the_link_fails_the_override() {
         let mut regs = FaultPexRegs {
             inner: MockPexRegs::new((16 << 20) | (1 << 16), 0x0064_0003),
-            fail_at: 18,
+            fail_at: 19,
             calls: 0,
         };
         let mut bridge_tls = 1u32;
@@ -3240,7 +3275,7 @@ mod tests {
     fn failed_pex_command_that_kept_the_link_at_baseline_rolls_back_cleanly() {
         let mut regs = FaultPexRegs {
             inner: MockPexRegs::new((16 << 20) | (1 << 16), 0x0064_0003),
-            fail_at: 18,
+            fail_at: 19,
             calls: 0,
         };
         regs.inner.train_speed = false;
@@ -3267,7 +3302,7 @@ mod tests {
     fn failed_pex_fallback_restores_the_endpoint_target_the_retrain_replaced() {
         let mut regs = FaultPexRegs {
             inner: MockPexRegs::new((16 << 20) | (1 << 16), 0x0064_0003),
-            fail_at: 18,
+            fail_at: 19,
             calls: 0,
         };
         regs.inner.lcs2 = 1;
@@ -3299,7 +3334,8 @@ mod tests {
         inner: MockPexRegs,
         lcs_reads: u32,
         lcs2_written: bool,
-        pex_reads: u32,
+        pex_cmd_written: bool,
+        pex_fail: bool,
     }
 
     impl RegisterIo for StaleEntrySpeedRegs {
@@ -3307,17 +3343,12 @@ mod tests {
             match offset {
                 NV_XVE_LINK_CONTROL_STATUS => {
                     self.lcs_reads += 1;
-                    // Outer entry, helper entry, then post-PEX-idle resample.
-                    let speed = match self.lcs_reads {
-                        1 => 1,
-                        2 => 3,
-                        _ => 1,
-                    };
+                    // Entry, below-target resample, stale helper entry, post-mirror resample.
+                    let speed = if self.lcs_reads == 3 { 3 } else { 1 };
                     Ok((16 << 20) | (speed << 16))
                 }
                 NV_XVE_PEX_LINK_CONTROL => {
-                    self.pex_reads += 1;
-                    if self.pex_reads >= 2 {
+                    if self.pex_fail {
                         return Err(PEX_LINK_TRAIN_TIMEOUT);
                     }
                     self.inner.read32(offset)
@@ -3328,6 +3359,10 @@ mod tests {
         fn write32(&mut self, offset: u32, value: u32) -> Result<(), NvStatus> {
             if offset == NV_XVE_LINK_CONTROL_STATUS_2 {
                 self.lcs2_written = true;
+            }
+            if offset == NV_XVE_PEX_LINK_CONTROL {
+                self.pex_cmd_written = true;
+                self.pex_fail = true;
             }
             self.inner.write32(offset, value)
         }
@@ -3343,7 +3378,8 @@ mod tests {
             inner: MockPexRegs::new((16 << 20) | (1 << 16), 0x0064_0003),
             lcs_reads: 0,
             lcs2_written: false,
-            pex_reads: 0,
+            pex_cmd_written: false,
+            pex_fail: false,
         };
         let mut bridge_tls = 1u32;
         let res = apply_pcie_gen_override_with_upstream(
@@ -3365,6 +3401,7 @@ mod tests {
                 PEX_LINK_TRAIN_TIMEOUT
             ))
         );
+        assert!(regs.pex_cmd_written, "PEX fallback must be entered");
         assert!(
             !regs.lcs2_written,
             "the unchanged endpoint target is never rewritten"
@@ -3373,15 +3410,14 @@ mod tests {
         assert_eq!(bridge_tls, 1, "upstream target restored");
     }
 
-    /// Like `StaleEntrySpeedRegs`, but the PEX attempt fails after its speed
-    /// command was accepted yet before any training trigger, and the cleanup
-    /// reads succeed: the command register stays idle after the failed
-    /// trigger, so the cleanup can compare the final link speed against the
-    /// outer entry baseline.
+    /// Like `StaleEntrySpeedRegs`, but the PEX fallback fails once at its
+    /// command readback and the cleanup reads succeed: the unchanged Gen1 link
+    /// is compared against the refreshed outer baseline.
     struct StaleEntrySpeedRetryRegs {
         inner: MockPexRegs,
         lcs_reads: u32,
-        pex_reads: u32,
+        pex_cmd_written: bool,
+        pex_fail: bool,
     }
 
     impl RegisterIo for StaleEntrySpeedRetryRegs {
@@ -3389,17 +3425,13 @@ mod tests {
             match offset {
                 NV_XVE_LINK_CONTROL_STATUS => {
                     self.lcs_reads += 1;
-                    // Outer entry, then the helper entry: the helper samples a
-                    // stale Gen3 while the link itself never leaves Gen1.
-                    let speed = if self.lcs_reads == 2 { 3 } else { 1 };
+                    // Entry, below-target resample, stale helper entry, post-mirror resample.
+                    let speed = if self.lcs_reads == 3 { 3 } else { 1 };
                     Ok((16 << 20) | (speed << 16))
                 }
                 NV_XVE_PEX_LINK_CONTROL => {
-                    self.pex_reads += 1;
-                    if self.pex_reads == 2 {
-                        // The fallback's accepted-command readback never matches
-                        // the command write, so the attempt errors out before
-                        // any training trigger; every other read is idle.
+                    if self.pex_fail {
+                        self.pex_fail = false;
                         return Err(PEX_LINK_TRAIN_TIMEOUT);
                     }
                     self.inner.read32(offset)
@@ -3408,6 +3440,10 @@ mod tests {
             }
         }
         fn write32(&mut self, offset: u32, value: u32) -> Result<(), NvStatus> {
+            if offset == NV_XVE_PEX_LINK_CONTROL {
+                self.pex_cmd_written = true;
+                self.pex_fail = true;
+            }
             self.inner.write32(offset, value)
         }
     }
@@ -3423,7 +3459,8 @@ mod tests {
         let mut regs = StaleEntrySpeedRetryRegs {
             inner: MockPexRegs::new((16 << 20) | (1 << 16), 0x0064_0003),
             lcs_reads: 0,
-            pex_reads: 0,
+            pex_cmd_written: false,
+            pex_fail: false,
         };
         let mut bridge_tls = 1u32;
         let res = apply_pcie_gen_override_with_upstream(
@@ -3440,8 +3477,341 @@ mod tests {
             |_| {},
         );
         assert_eq!(res, Ok(None));
+        assert!(regs.pex_cmd_written, "PEX fallback must be entered");
         assert_eq!(regs.inner.link_control, 0x0064_0003, "hold restored");
         assert_eq!(bridge_tls, 1, "upstream target restored");
+    }
+
+    #[test]
+    fn pending_pex_target_during_below_target_idle_check_is_accepted() {
+        struct PendingTargetRegs {
+            lcs_reads: u32,
+            pex_reads: u32,
+            lcs2_writes: u32,
+            link_control: u32,
+        }
+        impl RegisterIo for PendingTargetRegs {
+            fn read32(&mut self, offset: u32) -> Result<u32, NvStatus> {
+                match offset {
+                    NV_XVE_LINK_CONTROL_STATUS => {
+                        self.lcs_reads += 1;
+                        let speed = if self.lcs_reads == 1 { 1 } else { 3 };
+                        Ok((16 << 20) | (speed << 16))
+                    }
+                    NV_XVE_LINK_CONTROL_STATUS_2 => Ok(1),
+                    NV_XVE_LINK_SPEED_CONTROL => Ok(self.link_control),
+                    NV_XVE_PEX_LINK_CONTROL => {
+                        self.pex_reads += 1;
+                        Ok(0)
+                    }
+                    _ => Ok(0),
+                }
+            }
+            fn write32(&mut self, offset: u32, value: u32) -> Result<(), NvStatus> {
+                match offset {
+                    NV_XVE_LINK_CONTROL_STATUS_2 => self.lcs2_writes += 1,
+                    NV_XVE_LINK_SPEED_CONTROL => self.link_control = value,
+                    _ => {}
+                }
+                Ok(())
+            }
+        }
+        let mut regs = PendingTargetRegs {
+            lcs_reads: 0,
+            pex_reads: 0,
+            lcs2_writes: 0,
+            link_control: 0x0064_0003,
+        };
+        let mut set_calls = 0u32;
+        let res = apply_pcie_gen_override_with_upstream(
+            3,
+            PcieSpeed::Gen3,
+            3,
+            || 1,
+            |_v| {
+                set_calls += 1;
+                0
+            },
+            true,
+            &mut regs,
+            |_| {},
+        );
+        assert_eq!(
+            res,
+            Ok(Some((PcieSpeed::Gen1, PcieSpeed::Gen3, PcieSpeed::Gen3))),
+            "a pending PEX command that reaches the target during the idle check is accepted"
+        );
+        assert_eq!(set_calls, 0, "the bridge target is never raised");
+        assert_eq!(regs.lcs2_writes, 0, "the endpoint target is never written");
+        assert_eq!(regs.pex_reads, 1);
+        assert_eq!(regs.lcs_reads, 2, "entry and post-idle resample reads");
+    }
+
+    #[test]
+    fn baseline_resample_after_idle_confirm_refreshes_rollback_baseline() {
+        struct RefreshBaselineRegs {
+            lcs_reads: u32,
+            pex_fail: bool,
+            pex_cmd_written: bool,
+            lcs2_writes: u32,
+            link_control: u32,
+        }
+        impl RegisterIo for RefreshBaselineRegs {
+            fn read32(&mut self, offset: u32) -> Result<u32, NvStatus> {
+                match offset {
+                    NV_XVE_LINK_CONTROL_STATUS => {
+                        self.lcs_reads += 1;
+                        let speed = match self.lcs_reads {
+                            1 => 1,
+                            2 => 2,
+                            3 => 3,
+                            _ => 2,
+                        };
+                        Ok((16 << 20) | (speed << 16))
+                    }
+                    NV_XVE_LINK_CONTROL_STATUS_2 => Ok(1),
+                    NV_XVE_LINK_SPEED_CONTROL => Ok(self.link_control),
+                    NV_XVE_PEX_LINK_CONTROL => {
+                        if self.pex_fail {
+                            self.pex_fail = false;
+                            return Err(PEX_LINK_TRAIN_TIMEOUT);
+                        }
+                        Ok(0)
+                    }
+                    _ => Ok(0),
+                }
+            }
+            fn write32(&mut self, offset: u32, value: u32) -> Result<(), NvStatus> {
+                match offset {
+                    NV_XVE_LINK_CONTROL_STATUS_2 => self.lcs2_writes += 1,
+                    NV_XVE_LINK_SPEED_CONTROL => self.link_control = value,
+                    NV_XVE_PEX_LINK_CONTROL => {
+                        self.pex_cmd_written = true;
+                        self.pex_fail = true;
+                    }
+                    _ => {}
+                }
+                Ok(())
+            }
+        }
+        let mut regs = RefreshBaselineRegs {
+            lcs_reads: 0,
+            pex_fail: false,
+            pex_cmd_written: false,
+            lcs2_writes: 0,
+            link_control: 0x0064_0003,
+        };
+        let mut bridge_tls = 1u32;
+        let res = apply_pcie_gen_override_with_upstream(
+            3,
+            PcieSpeed::Gen3,
+            3,
+            || 1,
+            |v| {
+                bridge_tls = v;
+                0
+            },
+            true,
+            &mut regs,
+            |_| {},
+        );
+        assert_eq!(
+            res,
+            Ok(None),
+            "rollback compares against the resampled Gen2 baseline, not stale entry Gen1"
+        );
+        assert!(regs.pex_cmd_written, "PEX fallback must be entered");
+        assert_eq!(regs.lcs2_writes, 0);
+        assert_eq!(regs.link_control, 0x0064_0003);
+        assert_eq!(bridge_tls, 1, "upstream target restored");
+    }
+
+    #[test]
+    fn transition_with_busy_pex_fails_before_strobing() {
+        struct BusyPexTransitionRegs {
+            lcs: u32,
+            lcs2_writes: u32,
+            retrain_writes: u32,
+        }
+        impl RegisterIo for BusyPexTransitionRegs {
+            fn read32(&mut self, offset: u32) -> Result<u32, NvStatus> {
+                match offset {
+                    NV_XVE_LINK_CONTROL_STATUS => Ok(self.lcs),
+                    NV_XVE_LINK_CONTROL_STATUS_2 => Ok(1),
+                    NV_XVE_LINK_SPEED_CONTROL => Ok(0x0064_0003),
+                    NV_XVE_PEX_LINK_CONTROL => Ok(1),
+                    _ => Ok(0),
+                }
+            }
+            fn write32(&mut self, offset: u32, value: u32) -> Result<(), NvStatus> {
+                match offset {
+                    NV_XVE_LINK_CONTROL_STATUS_2 => self.lcs2_writes += 1,
+                    NV_XVE_LINK_CONTROL_STATUS => {
+                        if value & LINK_CTRL_RETRAIN_BIT != 0 {
+                            self.retrain_writes += 1;
+                        }
+                        self.lcs = value;
+                    }
+                    _ => {}
+                }
+                Ok(())
+            }
+        }
+        let bif = PcieBifState::new(PcieSpeed::Gen3);
+        let mut regs = BusyPexTransitionRegs {
+            lcs: (16 << 20) | (1 << 16),
+            lcs2_writes: 0,
+            retrain_writes: 0,
+        };
+        assert_eq!(
+            bif.transition_link_speed_with_retrain_tracked(
+                &mut regs,
+                PcieSpeed::Gen3,
+                PcieSpeed::Gen3,
+                |_| {},
+            ),
+            Err((PEX_LINK_TRAIN_TIMEOUT, Some(PcieSpeed::Gen1)))
+        );
+        assert_eq!(
+            regs.lcs2_writes, 0,
+            "no endpoint target write while PEX is busy"
+        );
+        assert_eq!(
+            regs.retrain_writes, 0,
+            "no retrain strobe while PEX is busy"
+        );
+    }
+
+    #[test]
+    fn no_override_request_checks_pending_pex_on_pascal() {
+        struct PendingPexRegs {
+            pex: u32,
+            pex_reads: u32,
+            lcs2_writes: u32,
+        }
+        impl RegisterIo for PendingPexRegs {
+            fn read32(&mut self, offset: u32) -> Result<u32, NvStatus> {
+                match offset {
+                    NV_XVE_LINK_CONTROL_STATUS => Ok((16 << 20) | (1 << 16)),
+                    NV_XVE_LINK_CONTROL_STATUS_2 => Ok(1),
+                    NV_XVE_LINK_SPEED_CONTROL => Ok(0x0064_0003),
+                    NV_XVE_PEX_LINK_CONTROL => {
+                        self.pex_reads += 1;
+                        Ok(self.pex)
+                    }
+                    _ => Ok(0),
+                }
+            }
+            fn write32(&mut self, offset: u32, value: u32) -> Result<(), NvStatus> {
+                if offset == NV_XVE_LINK_CONTROL_STATUS_2 {
+                    self.lcs2_writes += 1;
+                }
+                let _ = value;
+                Ok(())
+            }
+        }
+        let mut set_calls = 0u32;
+        let mut idle = PendingPexRegs {
+            pex: 0,
+            pex_reads: 0,
+            lcs2_writes: 0,
+        };
+        assert_eq!(
+            apply_pcie_gen_override_with_upstream(
+                0,
+                PcieSpeed::Gen3,
+                3,
+                || 1,
+                |_| {
+                    set_calls += 1;
+                    0
+                },
+                true,
+                &mut idle,
+                |_| {},
+            ),
+            Ok(None)
+        );
+        assert_eq!(idle.pex_reads, 1, "Pascal no-op still checks pending PEX");
+        assert_eq!(idle.lcs2_writes, 0);
+        assert_eq!(set_calls, 0);
+
+        let mut busy = PendingPexRegs {
+            pex: 1,
+            pex_reads: 0,
+            lcs2_writes: 0,
+        };
+        assert_eq!(
+            apply_pcie_gen_override_with_upstream(
+                0,
+                PcieSpeed::Gen3,
+                3,
+                || 1,
+                |_| {
+                    set_calls += 1;
+                    0
+                },
+                true,
+                &mut busy,
+                |_| {},
+            ),
+            Err(PcieOverrideError::PexTrainingUnconfirmed(
+                PEX_LINK_TRAIN_TIMEOUT
+            ))
+        );
+        assert_eq!(busy.pex_reads, 1);
+        assert_eq!(busy.lcs2_writes, 0);
+        assert_eq!(set_calls, 0);
+
+        let mut non_pascal = PendingPexRegs {
+            pex: 1,
+            pex_reads: 0,
+            lcs2_writes: 0,
+        };
+        assert_eq!(
+            apply_pcie_gen_override_with_upstream(
+                0,
+                PcieSpeed::Gen3,
+                3,
+                || 1,
+                |_| {
+                    set_calls += 1;
+                    0
+                },
+                false,
+                &mut non_pascal,
+                |_| {},
+            ),
+            Ok(None)
+        );
+        assert_eq!(non_pascal.pex_reads, 0, "non-Pascal no-op reads no PEX");
+
+        let mut clamped = PendingPexRegs {
+            pex: 1,
+            pex_reads: 0,
+            lcs2_writes: 0,
+        };
+        assert_eq!(
+            apply_pcie_gen_override_with_upstream(
+                3,
+                PcieSpeed::Gen1,
+                3,
+                || 1,
+                |_| {
+                    set_calls += 1;
+                    0
+                },
+                true,
+                &mut clamped,
+                |_| {},
+            ),
+            Err(PcieOverrideError::PexTrainingUnconfirmed(
+                PEX_LINK_TRAIN_TIMEOUT
+            ))
+        );
+        assert_eq!(clamped.pex_reads, 1);
+        assert_eq!(clamped.lcs2_writes, 0);
+        assert_eq!(set_calls, 0);
     }
 
     #[test]
