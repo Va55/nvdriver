@@ -626,15 +626,120 @@ pub struct PcieOverridePending {
     pub hold_written: bool,
 }
 
+/// Recovers the retained negotiated baseline before restoring the saved
+/// endpoint target. A mirror retrain is attempted first; when it leaves the
+/// link off-baseline and `pending.pex_fallback` is set, a bounded PEX recovery
+/// attempt restores the baseline on Pascal PHYs where the mirror alone is inert.
+/// The saved endpoint target is restored without another retrain only after the
+/// baseline is confirmed.
+fn recover_pending_pcie_baseline<R: RegisterIo>(
+    io: &mut R,
+    pending: &mut PcieOverridePending,
+    delay_us: &mut impl FnMut(u32),
+) -> Result<(), PcieOverrideError> {
+    let bif = PcieBifState::new(PcieSpeed::Gen3);
+    let saved_target = pending.saved_endpoint_lcs2;
+    let mut mirror_failure: Option<NvStatus> = None;
+    if let Some(saved) = saved_target {
+        let temporary = (saved & !0xf) | ((pending.baseline as u32) & 0xf);
+        write_xve_link_ctrl2(io, temporary).map_err(|status| {
+            PcieOverrideError::EndpointTarget {
+                retrain: status,
+                rollback: status,
+            }
+        })?;
+        match retrain_endpoint_link(io, delay_us) {
+            Ok(()) => {
+                let status = bif
+                    .read_settled_link_status_pex(io, delay_us)
+                    .map_err(PcieOverrideError::LinkStatusUnreadable)?;
+                if status.speed == pending.baseline {
+                    write_endpoint_target(io, saved).map_err(|status| {
+                        PcieOverrideError::EndpointTarget {
+                            retrain: status,
+                            rollback: status,
+                        }
+                    })?;
+                    return Ok(());
+                }
+            }
+            Err(status) => mirror_failure = Some(status),
+        }
+    }
+    if pending.pex_fallback
+        && matches!(
+            pending.baseline,
+            PcieSpeed::Gen1 | PcieSpeed::Gen2 | PcieSpeed::Gen3
+        )
+    {
+        let (pex_result, hold_pending) =
+            bif.force_link_speed_with_pex_tracked(io, pending.baseline, delay_us);
+        if hold_pending {
+            pending.hold_written = true;
+            match restore_link_speed_control_hold(io) {
+                Ok(_) => pending.hold_written = false,
+                Err(error) => return Err(PcieOverrideError::LinkSpeedControl(error)),
+            }
+        } else {
+            pending.hold_written = false;
+        }
+        match pex_result {
+            Ok(observed) => {
+                confirm_pex_idle(io).map_err(PcieOverrideError::PexTrainingUnconfirmed)?;
+                if observed != pending.baseline {
+                    return Err(PcieOverrideError::LinkChanged {
+                        before: pending.baseline,
+                        observed,
+                    });
+                }
+                if let Some(saved) = saved_target {
+                    write_endpoint_target(io, saved).map_err(|status| {
+                        PcieOverrideError::EndpointTarget {
+                            retrain: status,
+                            rollback: status,
+                        }
+                    })?;
+                }
+                return Ok(());
+            }
+            Err(status) => {
+                if let Some(mirror) = mirror_failure {
+                    return Err(PcieOverrideError::EndpointTarget {
+                        retrain: mirror,
+                        rollback: status,
+                    });
+                }
+                return Err(PcieOverrideError::EndpointTarget {
+                    retrain: status,
+                    rollback: status,
+                });
+            }
+        }
+    }
+    if let Some(status) = mirror_failure {
+        return Err(PcieOverrideError::EndpointTarget {
+            retrain: status,
+            rollback: status,
+        });
+    }
+    let status = bif
+        .read_settled_link_status_pex(io, delay_us)
+        .map_err(PcieOverrideError::LinkStatusUnreadable)?;
+    Err(PcieOverrideError::LinkChanged {
+        before: pending.baseline,
+        observed: status.speed,
+    })
+}
+
 /// Completes a retained override rollback/cleanup obligation on a later open:
-/// restores the upstream bridge and endpoint targets, clears a pending hold
-/// (strictly only when a hold write was actually left pending; tolerantly
-/// otherwise), confirms PEX idle when applicable, then verifies the settled
-/// baseline speed and re-strobes the restored endpoint target at most once if
-/// needed. Returns `Err` with the obligation still pending on failure.
+/// restores the upstream bridge target, confirms PEX idle when applicable,
+/// clears the pending hold (strictly only when a hold write was actually left
+/// pending; tolerantly otherwise), recovers the retained baseline before
+/// restoring the saved endpoint target, and returns `Err` with the obligation
+/// still pending on failure.
 fn finish_pending_pcie_override_restore<R: RegisterIo>(
     io: &mut R,
-    pending: &PcieOverridePending,
+    pending: &mut PcieOverridePending,
     get_upstream_tls: &mut impl FnMut() -> i32,
     set_upstream_tls: &mut impl FnMut(u32) -> i32,
     delay_us: &mut impl FnMut(u32),
@@ -654,51 +759,39 @@ fn finish_pending_pcie_override_restore<R: RegisterIo>(
             return Err(PcieOverrideError::UpstreamTarget(last));
         }
     }
-    if let Some(saved_lcs2) = pending.saved_endpoint_lcs2 {
-        write_endpoint_target(io, saved_lcs2).map_err(|status| {
-            PcieOverrideError::EndpointTarget {
-                retrain: status,
-                rollback: status,
-            }
-        })?;
-    }
     if pending.pex_fallback {
         confirm_pex_idle(io).map_err(PcieOverrideError::PexTrainingUnconfirmed)?;
     }
     if pending.hold_written {
         clear_known_pending_link_speed_control_hold(io)?;
-    } else {
-        clear_pending_link_speed_control_hold(io)?;
+    } else if let Err(error) = clear_pending_link_speed_control_hold(io) {
+        pending.hold_written = true;
+        return Err(error);
     }
     let bif = PcieBifState::new(PcieSpeed::Gen3);
     let status = bif
         .read_settled_link_status_pex(io, delay_us)
         .map_err(PcieOverrideError::LinkStatusUnreadable)?;
     if status.speed == pending.baseline {
+        if let Some(saved) = pending.saved_endpoint_lcs2 {
+            write_endpoint_target(io, saved).map_err(|status| {
+                PcieOverrideError::EndpointTarget {
+                    retrain: status,
+                    rollback: status,
+                }
+            })?;
+        }
         return Ok(());
     }
-    if pending.saved_endpoint_lcs2.is_some() {
-        retrain_endpoint_link(io, delay_us).map_err(|status| {
-            PcieOverrideError::EndpointTarget {
-                retrain: status,
-                rollback: status,
-            }
-        })?;
-        let settled = bif
-            .read_settled_link_status_pex(io, delay_us)
-            .map_err(PcieOverrideError::LinkStatusUnreadable)?;
-        if settled.speed == pending.baseline {
-            return Ok(());
+    let result = recover_pending_pcie_baseline(io, pending, delay_us);
+    if result.is_err() {
+        if let Some(saved) = pending.saved_endpoint_lcs2 {
+            // Best-effort restore of the saved target while retaining it in
+            // `pending` for a later verified retry.
+            let _ = write_endpoint_target(io, saved);
         }
-        return Err(PcieOverrideError::LinkChanged {
-            before: pending.baseline,
-            observed: settled.speed,
-        });
     }
-    Err(PcieOverrideError::LinkChanged {
-        before: pending.baseline,
-        observed: status.speed,
-    })
+    result
 }
 
 /// Applies an opt-in PCIe link-speed override with upstream bridge coordination,
@@ -732,15 +825,20 @@ pub fn apply_pcie_gen_override_with_upstream_checked_state<R: RegisterIo>(
     io: &mut R,
     mut delay_us: impl FnMut(u32),
 ) -> Result<Option<(PcieSpeed, PcieSpeed, PcieSpeed)>, PcieOverrideError> {
-    if let Some(state) = *pending {
-        finish_pending_pcie_override_restore(
+    if let Some(mut state) = *pending {
+        match finish_pending_pcie_override_restore(
             io,
-            &state,
+            &mut state,
             &mut get_upstream_tls,
             &mut set_upstream_tls,
             &mut delay_us,
-        )?;
-        *pending = None;
+        ) {
+            Ok(()) => *pending = None,
+            Err(error) => {
+                *pending = Some(state);
+                return Err(error);
+            }
+        }
     }
     let requested = PcieSpeed::from_u32(req_gen);
     if !matches!(requested, Some(speed) if speed >= PcieSpeed::Gen2) {
@@ -856,6 +954,7 @@ pub fn apply_pcie_gen_override_with_upstream_checked_state<R: RegisterIo>(
             let mut after = outcome.after;
             if pex_fallback && outcome.after >= effective {
                 if let Err(status) = confirm_pex_idle(io) {
+                    let mut hold_unresolved = false;
                     let rollback = rollback_override_targets(
                         io,
                         &bif,
@@ -864,6 +963,7 @@ pub fn apply_pcie_gen_override_with_upstream_checked_state<R: RegisterIo>(
                         pex_fallback,
                         status,
                         false,
+                        &mut hold_unresolved,
                         &mut restore_upstream,
                         &mut delay_us,
                     );
@@ -873,10 +973,7 @@ pub fn apply_pcie_gen_override_with_upstream_checked_state<R: RegisterIo>(
                             Ok(None)
                         }
                         Err(error) => {
-                            *pending = Some(make_pending(
-                                outcome.saved_lcs2,
-                                matches!(error, PcieOverrideError::LinkSpeedControl(_)),
-                            ));
+                            *pending = Some(make_pending(outcome.saved_lcs2, hold_unresolved));
                             Err(error)
                         }
                     };
@@ -884,6 +981,7 @@ pub fn apply_pcie_gen_override_with_upstream_checked_state<R: RegisterIo>(
                 match bif.read_settled_link_status_pex(io, &mut delay_us) {
                     Ok(status) => after = status.speed,
                     Err(status) => {
+                        let mut hold_unresolved = false;
                         let rollback = rollback_override_targets(
                             io,
                             &bif,
@@ -892,6 +990,7 @@ pub fn apply_pcie_gen_override_with_upstream_checked_state<R: RegisterIo>(
                             pex_fallback,
                             status,
                             false,
+                            &mut hold_unresolved,
                             &mut restore_upstream,
                             &mut delay_us,
                         );
@@ -915,6 +1014,7 @@ pub fn apply_pcie_gen_override_with_upstream_checked_state<R: RegisterIo>(
             if !pex_fallback || after >= effective {
                 if let Err(error) = clear_pending_link_speed_control_hold(io) {
                     let late_status = override_error_status(&error);
+                    let mut hold_unresolved = false;
                     let rollback = rollback_override_targets(
                         io,
                         &bif,
@@ -923,6 +1023,7 @@ pub fn apply_pcie_gen_override_with_upstream_checked_state<R: RegisterIo>(
                         pex_fallback,
                         late_status,
                         true,
+                        &mut hold_unresolved,
                         &mut restore_upstream,
                         &mut delay_us,
                     );
@@ -932,10 +1033,7 @@ pub fn apply_pcie_gen_override_with_upstream_checked_state<R: RegisterIo>(
                             Ok(None)
                         }
                         Err(error) => {
-                            *pending = Some(make_pending(
-                                outcome.saved_lcs2,
-                                matches!(error, PcieOverrideError::LinkSpeedControl(_)),
-                            ));
+                            *pending = Some(make_pending(outcome.saved_lcs2, hold_unresolved));
                             Err(error)
                         }
                     };
@@ -1112,6 +1210,7 @@ fn rollback_override_targets<R: RegisterIo>(
     pex_fallback: bool,
     late_status: NvStatus,
     hold_known_pending: bool,
+    hold_unresolved: &mut bool,
     restore_upstream: &mut impl FnMut() -> Result<(), i32>,
     delay_us: &mut impl FnMut(u32),
 ) -> Result<(), PcieOverrideError> {
@@ -1125,16 +1224,20 @@ fn rollback_override_targets<R: RegisterIo>(
     } else {
         clear_pending_link_speed_control_hold(io)
     };
+    if hold.is_err() {
+        *hold_unresolved = true;
+    }
     let pex_idle = if pex_fallback {
         confirm_pex_idle(io)
     } else {
         Ok(())
     };
-    let retrain = if saved_lcs2.is_some() && endpoint.is_ok() && pex_idle.is_ok() {
-        retrain_endpoint_link(io, delay_us)
-    } else {
-        Ok(())
-    };
+    let retrain =
+        if saved_lcs2.is_some() && endpoint.is_ok() && pex_idle.is_ok() && upstream.is_ok() {
+            retrain_endpoint_link(io, delay_us)
+        } else {
+            Ok(())
+        };
     if let Err(status) = upstream {
         return Err(PcieOverrideError::UpstreamTarget(status));
     }
@@ -3002,9 +3105,13 @@ impl PcieBifState {
         if !matches!(target, PcieSpeed::Gen1 | PcieSpeed::Gen2 | PcieSpeed::Gen3) {
             return (Err(NvStatus(0x1f)), false); // NV_ERR_INVALID_ARGUMENT
         }
-        let saved = match restore_link_speed_control_hold(io) {
-            Ok(saved) => saved,
+        let current = match read_link_speed_control(io) {
+            Ok(current) => current,
             Err(error) => return (Err(error), false),
+        };
+        let saved = match clear_link_speed_control_hold(io, current) {
+            Ok(saved) => saved,
+            Err(error) => return (Err(error), (current & 4) != 0),
         };
         let result = (|| -> Result<PcieSpeed, NvStatus> {
             io.write32(NV_XVE_LINK_SPEED_CONTROL, saved | 4)?;
@@ -13971,5 +14078,145 @@ mod pex_tests {
             "recovery strobe restored baseline"
         );
         assert_eq!(regs.pex_reads, 2, "initial and retry PEX idle checks");
+    }
+
+    #[test]
+    fn pending_pascal_recovery_uses_pex_when_mirror_is_inert() {
+        let mut regs = MockPexRegs::new((16 << 20) | (3 << 16), 0x0064_0003);
+        regs.lcs2 = 1;
+        let mut pending = Some(PcieOverridePending {
+            saved_endpoint_lcs2: Some(1),
+            saved_upstream_tls: None,
+            baseline: PcieSpeed::Gen1,
+            pex_fallback: true,
+            hold_written: false,
+        });
+        let res = apply_pcie_gen_override_with_upstream_checked_state(
+            0,
+            PcieSpeed::Gen3,
+            3,
+            || 1,
+            |_| 0,
+            true,
+            &mut pending,
+            &mut regs,
+            |_| {},
+        );
+        assert_eq!(res, Ok(None));
+        assert!(pending.is_none());
+        assert_eq!((regs.lcs >> 16) & 0xf, 1, "PEX restored Gen1 baseline");
+        assert_eq!(regs.trigger_writes, 1, "PEX fallback was used");
+        assert_eq!(regs.lcs2 & 0xf, 1, "saved target restored after baseline");
+    }
+
+    #[test]
+    fn pending_recovery_programs_baseline_before_restoring_saved_target() {
+        struct MirrorTargetRegs {
+            lcs: u32,
+            lcs2: u32,
+            link_control: u32,
+            strobe_writes: u32,
+            lcs2_writes: u32,
+        }
+        impl RegisterIo for MirrorTargetRegs {
+            fn read32(&mut self, offset: u32) -> Result<u32, NvStatus> {
+                match offset {
+                    NV_XVE_LINK_CONTROL_STATUS => Ok(self.lcs),
+                    NV_XVE_LINK_CONTROL_STATUS_2 => Ok(self.lcs2),
+                    NV_XVE_LINK_SPEED_CONTROL => Ok(self.link_control),
+                    _ => Ok(0),
+                }
+            }
+            fn write32(&mut self, offset: u32, value: u32) -> Result<(), NvStatus> {
+                match offset {
+                    NV_XVE_LINK_CONTROL_STATUS_2 => {
+                        self.lcs2_writes += 1;
+                        self.lcs2 = value;
+                    }
+                    NV_XVE_LINK_CONTROL_STATUS if value & LINK_CTRL_RETRAIN_BIT != 0 => {
+                        self.strobe_writes += 1;
+                        let generation = self.lcs2 & 0xf;
+                        self.lcs = (16 << 20) | (generation << 16);
+                    }
+                    _ => {}
+                }
+                Ok(())
+            }
+        }
+        let mut regs = MirrorTargetRegs {
+            lcs: (16 << 20) | (3 << 16),
+            lcs2: 3,
+            link_control: 0x0064_0003,
+            strobe_writes: 0,
+            lcs2_writes: 0,
+        };
+        let mut pending = Some(PcieOverridePending {
+            saved_endpoint_lcs2: Some(3),
+            saved_upstream_tls: None,
+            baseline: PcieSpeed::Gen1,
+            pex_fallback: false,
+            hold_written: false,
+        });
+        let res = apply_pcie_gen_override_with_upstream_checked_state(
+            0,
+            PcieSpeed::Gen3,
+            3,
+            || 1,
+            |_| 0,
+            false,
+            &mut pending,
+            &mut regs,
+            |_| {},
+        );
+        assert_eq!(res, Ok(None));
+        assert!(pending.is_none());
+        assert_eq!(regs.lcs2_writes, 2, "temporary baseline then saved target");
+        assert_eq!(
+            regs.strobe_writes, 1,
+            "no retrain after restoring saved target"
+        );
+        assert_eq!((regs.lcs >> 16) & 0xf, 1, "link recovered to baseline");
+        assert_eq!(regs.lcs2 & 0xf, 3, "saved endpoint target restored");
+    }
+
+    #[test]
+    fn force_pex_tracks_hold_obligation_after_entry_clear_write_failure() {
+        struct HoldClearFailRegs {
+            control_writes: u32,
+            pex_reads: u32,
+        }
+        impl RegisterIo for HoldClearFailRegs {
+            fn read32(&mut self, offset: u32) -> Result<u32, NvStatus> {
+                match offset {
+                    NV_XVE_LINK_SPEED_CONTROL => Ok(0x0064_0003 | 4),
+                    NV_XVE_PEX_LINK_CONTROL => {
+                        self.pex_reads += 1;
+                        Ok(0)
+                    }
+                    _ => Ok(0),
+                }
+            }
+            fn write32(&mut self, offset: u32, _value: u32) -> Result<(), NvStatus> {
+                if offset == NV_XVE_LINK_SPEED_CONTROL {
+                    self.control_writes += 1;
+                    return Err(NvStatus(0x20));
+                }
+                Ok(())
+            }
+        }
+        let mut regs = HoldClearFailRegs {
+            control_writes: 0,
+            pex_reads: 0,
+        };
+        let bif = PcieBifState::new(PcieSpeed::Gen3);
+        let (result, hold_pending) =
+            bif.force_link_speed_with_pex_tracked(&mut regs, PcieSpeed::Gen3, |_| {});
+        assert_eq!(result, Err(NvStatus(0x20)));
+        assert!(
+            hold_pending,
+            "observed set hold with failed clear must remain a known obligation"
+        );
+        assert_eq!(regs.control_writes, 1);
+        assert_eq!(regs.pex_reads, 0, "no PEX command issued before hold clear");
     }
 }
