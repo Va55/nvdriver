@@ -1000,10 +1000,7 @@ pub fn apply_pcie_gen_override_with_upstream_checked_state<R: RegisterIo>(
                                 Ok(None)
                             }
                             Err(error) => {
-                                *pending = Some(make_pending(
-                                    outcome.saved_lcs2,
-                                    matches!(error, PcieOverrideError::LinkSpeedControl(_)),
-                                ));
+                                *pending = Some(make_pending(outcome.saved_lcs2, hold_unresolved));
                                 Err(error)
                             }
                         };
@@ -14218,5 +14215,138 @@ mod pex_tests {
         );
         assert_eq!(regs.control_writes, 1);
         assert_eq!(regs.pex_reads, 0, "no PEX command issued before hold clear");
+    }
+
+    #[test]
+    fn unresolved_hold_survives_upstream_error_and_strictly_blocks_retry() {
+        struct RollbackHoldPrecedenceRegs {
+            lcs: u32,
+            lcs2: u32,
+            link_control: u32,
+            pex_reads: u32,
+            control_writes: u32,
+        }
+        impl RegisterIo for RollbackHoldPrecedenceRegs {
+            fn read32(&mut self, offset: u32) -> Result<u32, NvStatus> {
+                match offset {
+                    NV_XVE_LINK_CONTROL_STATUS => Ok(self.lcs),
+                    NV_XVE_LINK_CONTROL_STATUS_2 => Ok(self.lcs2),
+                    NV_XVE_LINK_SPEED_CONTROL => Ok(self.link_control),
+                    NV_XVE_PEX_LINK_CONTROL => {
+                        self.pex_reads += 1;
+                        // First idle check passes; the post-retrain check reports busy.
+                        if self.pex_reads == 2 {
+                            Ok(1)
+                        } else {
+                            Ok(0)
+                        }
+                    }
+                    _ => Ok(0),
+                }
+            }
+            fn write32(&mut self, offset: u32, value: u32) -> Result<(), NvStatus> {
+                match offset {
+                    NV_XVE_LINK_CONTROL_STATUS_2 => self.lcs2 = value,
+                    NV_XVE_LINK_CONTROL_STATUS => {
+                        if value & LINK_CTRL_RETRAIN_BIT != 0 {
+                            let generation = self.lcs2 & 0xf;
+                            self.lcs = (16 << 20) | (generation << 16);
+                        } else {
+                            self.lcs = value;
+                        }
+                    }
+                    NV_XVE_LINK_SPEED_CONTROL => {
+                        self.control_writes += 1;
+                        return Err(NvStatus(0x20));
+                    }
+                    _ => {}
+                }
+                Ok(())
+            }
+        }
+        let bridge_tls = core::cell::Cell::new(1u32);
+        let mut regs = RollbackHoldPrecedenceRegs {
+            lcs: (16 << 20) | (1 << 16),
+            lcs2: 1,
+            link_control: 0x0064_0003 | 4,
+            pex_reads: 0,
+            control_writes: 0,
+        };
+        let mut pending = None;
+        let res = apply_pcie_gen_override_with_upstream_checked_state(
+            3,
+            PcieSpeed::Gen3,
+            3,
+            || bridge_tls.get() as i32,
+            |v| {
+                if v == 3 {
+                    bridge_tls.set(v);
+                    0
+                } else {
+                    -22
+                }
+            },
+            true,
+            &mut pending,
+            &mut regs,
+            |_| {},
+        );
+        assert_eq!(res, Err(PcieOverrideError::UpstreamTarget(-22)));
+        let state = pending.expect("rollback error must retain pending state");
+        assert!(
+            state.hold_written,
+            "unresolved hold must survive error precedence"
+        );
+        assert_eq!(state.saved_endpoint_lcs2, Some(1));
+        assert_eq!(state.saved_upstream_tls, Some(1));
+        assert_eq!(state.baseline, PcieSpeed::Gen1);
+        assert!(state.pex_fallback);
+
+        struct UnreadableHoldRetryRegs {
+            control_writes: u32,
+        }
+        impl RegisterIo for UnreadableHoldRetryRegs {
+            fn read32(&mut self, offset: u32) -> Result<u32, NvStatus> {
+                match offset {
+                    NV_XVE_LINK_CONTROL_STATUS => Ok((16 << 20) | (1 << 16)),
+                    NV_XVE_LINK_CONTROL_STATUS_2 => Ok(1),
+                    NV_XVE_LINK_SPEED_CONTROL => Err(NvStatus(0x21)),
+                    NV_XVE_PEX_LINK_CONTROL => Ok(0),
+                    _ => Ok(0),
+                }
+            }
+            fn write32(&mut self, offset: u32, _value: u32) -> Result<(), NvStatus> {
+                if offset == NV_XVE_LINK_SPEED_CONTROL {
+                    self.control_writes += 1;
+                }
+                Ok(())
+            }
+        }
+        let mut retry_regs = UnreadableHoldRetryRegs { control_writes: 0 };
+        let res = apply_pcie_gen_override_with_upstream_checked_state(
+            0,
+            PcieSpeed::Gen3,
+            3,
+            || bridge_tls.get() as i32,
+            |v| {
+                bridge_tls.set(v);
+                0
+            },
+            true,
+            &mut pending,
+            &mut retry_regs,
+            |_| {},
+        );
+        assert_eq!(
+            res,
+            Err(PcieOverrideError::LinkSpeedControl(NvStatus(0x21)))
+        );
+        assert!(pending.is_some(), "unreadable known hold must stay pending");
+        assert!(
+            pending.unwrap().hold_written,
+            "retry must not downgrade the known hold to tolerant cleanup"
+        );
+        assert_eq!(retry_regs.control_writes, 0);
+        assert_eq!(bridge_tls.get(), 1, "upstream target restored before hold");
     }
 }
