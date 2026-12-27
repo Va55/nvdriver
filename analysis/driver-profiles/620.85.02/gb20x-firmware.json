@@ -1,0 +1,1 @@
+{"bootloader":"nvidia/gb202/gsp/bootloader-620.85.02.bin","fmc":"nvidia/gb202/gsp/fmc-620.85.02.bin","note":"Extracted from the 620.85.02 open kernel module (tools/extract_gsp_boot_ucode.py --chip gb202 --suffix 620.85.02). Without it GB20x boots this GMCAPI profile with the 580 FMC, which cannot read the 256-byte FMC arguments (GSP-FMC mbox0 0x1c)."}

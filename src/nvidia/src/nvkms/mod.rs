@@ -527,7 +527,9 @@ impl SurfaceRegistry {
         if plane0_size == 0 || (plane0_offset & 1023) != 0 || plane0_offset >= plane0_size {
             return Err(EINVAL);
         }
-        if plane0_pitch == 0 || (layout == 1 && (plane0_pitch & 255) != 0) {
+        // R580 ValidatePlaneProperties checks byte coverage for pitch-linear
+        // surfaces. Scanout restrictions belong to the selected display channel.
+        if plane0_pitch == 0 {
             return Err(EINVAL);
         }
         // Validate pixel row fits byte pitch and complete plane extent fits plane0_size.
@@ -1332,7 +1334,7 @@ pub const fn validate_query_dpy_static_data(
     Ok(())
 }
 
-/// Validates `NVKMS_IOCTL_QUERY_DPY_DYNAMIC_DATA` (`cmd = 6`, 37,160 bytes).
+/// Validates `NVKMS_IOCTL_QUERY_DPY_DYNAMIC_DATA` (`cmd = 6`, 37,160 bytes on 580, 37,168 on 620).
 pub const fn validate_query_dpy_dynamic_data(
     address: u64,
     size: u32,
@@ -1344,7 +1346,7 @@ pub const fn validate_query_dpy_dynamic_data(
     let expected = if abi_620 { 37_168 } else { 37_160 };
     if check_addr_and_size(address, size, expected).is_err()
         || device_handle == 0
-        || disp_handle == 0
+        || (!abi_620 && disp_handle == 0)
         || dpy_id == 0
     {
         return Err(EINVAL);
@@ -1352,7 +1354,7 @@ pub const fn validate_query_dpy_dynamic_data(
     Ok(())
 }
 
-/// Validates `NVKMS_IOCTL_VALIDATE_MODE_INDEX` (`cmd = 7`, 720 bytes).
+/// Validates `NVKMS_IOCTL_VALIDATE_MODE_INDEX` (`cmd = 7`, 720 bytes on 580, 736 on 620).
 pub const fn validate_mode_index(
     address: u64,
     size: u32,
@@ -1364,7 +1366,7 @@ pub const fn validate_mode_index(
     let expected = if abi_620 { 736 } else { 720 };
     if check_addr_and_size(address, size, expected).is_err()
         || device_handle == 0
-        || disp_handle == 0
+        || (!abi_620 && disp_handle == 0)
         || dpy_id == 0
     {
         return Err(EINVAL);
@@ -1934,6 +1936,22 @@ mod tests {
     }
 
     #[test]
+    fn register_pitch_linear_surface_checks_extent_without_scanout_alignment() {
+        let mut reg = SurfaceRegistry::new();
+        // 3440 pixels at four bytes each. The stride is 64-byte aligned but not 256.
+        let stride = 3440 * 4;
+        let size = 1024 + u64::from(stride) * 1440;
+        let mut register =
+            |pitch, bytes| reg.register(1, 10, 0, true, 3, 1024, pitch, bytes, 3440, 1440, 1, 4);
+        assert_eq!(register(0, size), Err(EINVAL));
+        assert_eq!(register(stride - 1, size), Err(EINVAL));
+        assert_eq!(register(stride, size - 1), Err(EINVAL));
+        assert_eq!(register(stride + 1, size), Err(EINVAL));
+        assert!(register(stride, size).is_ok());
+        assert!(register(stride + 1, size + 1440).is_ok());
+    }
+
+    #[test]
     fn test_register_surface() {
         let mut reg = SurfaceRegistry::new();
         // Reject use_fd == false, bad alignment, bad pitch, bad format, undersized extent
@@ -2347,6 +2365,29 @@ mod tests {
         );
         assert_eq!(
             validate_query_dpy_dynamic_data(0x1000, 37_156, false, 1, 1, 1),
+            Err(EINVAL)
+        );
+    }
+
+    #[test]
+    fn dpy_queries_only_require_a_disp_handle_on_580() {
+        for (size, validate) in [
+            (
+                37_168,
+                validate_query_dpy_dynamic_data as fn(_, _, _, _, _, _) -> _,
+            ),
+            (736, validate_mode_index),
+        ] {
+            assert_eq!(validate(0x1000, size, true, 1, 0, 1), Ok(()));
+            assert_eq!(validate(0x1000, size, true, 1, 0, 0), Err(EINVAL));
+            assert_eq!(validate(0x1000, size, true, 0, 0, 1), Err(EINVAL));
+        }
+        assert_eq!(
+            validate_query_dpy_dynamic_data(0x1000, 37_160, false, 1, 0, 1),
+            Err(EINVAL)
+        );
+        assert_eq!(
+            validate_mode_index(0x1000, 720, false, 1, 0, 1),
             Err(EINVAL)
         );
     }

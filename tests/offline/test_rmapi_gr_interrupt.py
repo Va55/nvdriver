@@ -30,6 +30,12 @@ mod tests {
 
 /* PCI_READER */
 
+// The methods that go by class have their own tests.
+fn gv100_trapped_class(_: &mut LiveEngine, _: u32) {}
+fn serve_gv100_sw_method(_: &mut LiveEngine, _: u32, _: u32, _: ()) -> Result<Option<bool>, NvStatus> {
+    Ok(None)
+}
+
 struct Pci {
     status: VecDeque<Option<u32>>,
     accesses: Vec<(char, u64, u32)>,

@@ -34,7 +34,7 @@ class VulkanSelectionTests(unittest.TestCase):
             check=True,
         )
 
-    def check_selection(self, devices, expected, *, minor=128, error="matched DRM node", **environment):
+    def check_selection(self, devices, expected, *, minor=128, family=0, graphics=False, error="matched DRM node", **environment):
         run = subprocess.run(
             [self.probe, str(minor), *devices], capture_output=True, text=True, timeout=5,
             env=environment, cwd=self.probe.parent,
@@ -47,6 +47,8 @@ class VulkanSelectionTests(unittest.TestCase):
         else:
             self.assertEqual(run.returncode, 0, output)
             self.assertIn(f"CREATE_DEVICE {expected}\n", output)
+            self.assertIn(f"QUEUE_FAMILY {family}\n", output)
+            self.assertIn(f"VK_QUEUE family={family} graphics={int(graphics)}\n", output)
         self.assertNotIn("UNSUPPORTED_QUERY", output)
         self.assertNotIn("INELIGIBLE_IDENTITY_QUERY", output)
 
@@ -61,6 +63,21 @@ class VulkanSelectionTests(unittest.TestCase):
 
     def test_target_after_eighth_device(self):
         self.check_selection(["unknown"] * 8 + ["render"], "render")
+
+    def test_prefer_first_graphics_and_compute_family_even_past_sixteen(self):
+        for layout, family in (("CBBC", 1), ("C" + "T" * 15 + "B", 16), ("0CB", 2)):
+            with self.subTest(layout=layout):
+                self.check_selection(["render"], "render", family=family, graphics=True, QUEUE_FAMILIES=layout)
+
+    def test_first_usable_compute_fallback(self):
+        for layout, family in (("GCC", 1), ("T" * 16 + "C", 16), ("0C", 1)):
+            with self.subTest(layout=layout):
+                self.check_selection(["render"], "render", family=family, QUEUE_FAMILIES=layout)
+
+    def test_no_usable_compute_queue(self):
+        for layout in ("", "GT", "0"):
+            with self.subTest(layout=layout):
+                self.check_selection(["render"], None, error="No compute queue family", QUEUE_FAMILIES=layout)
 
     def test_list_grows_between_count_and_fill(self):
         self.check_selection(["unknown", "render"], "render", GROW_DEVICES="1")

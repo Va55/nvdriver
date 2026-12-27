@@ -416,8 +416,21 @@ static void *mt_worker(void *arg_v) {
     a->ok = 1;
 
 cleanup:
-    cu->cuEventDestroy(ev);
-    cu->cuStreamDestroy(stream);
+    {
+        CUresult ev_rc = cu->cuEventDestroy(ev);
+        CUresult st_rc = cu->cuStreamDestroy(stream);
+        if (a->ok) {
+            if (ev_rc != 0) {
+                a->ok = 0;
+                a->failed_rc = ev_rc;
+                snprintf(a->fail_step, sizeof(a->fail_step), "cuEventDestroy");
+            } else if (st_rc != 0) {
+                a->ok = 0;
+                a->failed_rc = st_rc;
+                snprintf(a->fail_step, sizeof(a->fail_step), "cuStreamDestroy");
+            }
+        }
+    }
     return NULL;
 }
 
@@ -602,6 +615,14 @@ static void *consumer_thread(void *arg_v) {
 #define CTX_XOR_MASK    0x55AA33CCu
 #define CTX_ADD_VAL     0x01020304u
 
+static void record_teardown_error(int *ok, char *err, size_t err_cap,
+                                  const char *step, CUresult rc) {
+    if (rc != 0 && *ok) {
+        *ok = 0;
+        snprintf(err, err_cap, "%s_rc=%d", step, rc);
+    }
+}
+
 int main(void) {
     void *lib = dlopen("libcuda.so.1", RTLD_NOW | RTLD_LOCAL);
     if (!lib) {
@@ -654,6 +675,9 @@ int main(void) {
     int prod_cons_ok = 0;
     uint64_t prod_cons_digest = 0;
     char prod_cons_err[256] = "";
+
+    int primary_cleanup_ok = 0;
+    char primary_cleanup_err[128] = "";
 
     int ctx_cycle_ok = 0;
     int ctx_cycle_count = 0;
@@ -750,10 +774,13 @@ int main(void) {
                     } else {
                         pthread_join(ta, NULL);
                         pthread_join(tb, NULL);
-                        cu.cuStreamSynchronize(pc.stream_a);
-                        if (pc.prod_ok && pc.cons_ok) {
+                        CUresult sync_a_rc = cu.cuStreamSynchronize(pc.stream_a);
+                        if (pc.prod_ok && pc.cons_ok && sync_a_rc == 0) {
                             prod_cons_ok = 1;
                             prod_cons_digest = pc.digest;
+                        } else if (pc.prod_ok && pc.cons_ok) {
+                            snprintf(prod_cons_err, sizeof(prod_cons_err),
+                                     "stream_a_sync_rc=%d", sync_a_rc);
                         } else {
                             snprintf(prod_cons_err, sizeof(prod_cons_err),
                                      "prod_ok=%d(%s:%d) cons_ok=%d(%s:%d)",
@@ -766,22 +793,29 @@ int main(void) {
                 snprintf(prod_cons_err, sizeof(prod_cons_err), "setup_rc=%d", prc);
             }
 
-            if (pc.h_out) cu.cuMemFreeHost(pc.h_out);
-            if (pc.h_in) cu.cuMemFreeHost(pc.h_in);
-            if (pc.d_out) cu.cuMemFree(pc.d_out);
-            if (pc.d_mid) cu.cuMemFree(pc.d_mid);
-            if (pc.d_in) cu.cuMemFree(pc.d_in);
-            if (pc.ev_prod) cu.cuEventDestroy(pc.ev_prod);
-            if (pc.stream_b) cu.cuStreamDestroy(pc.stream_b);
-            if (pc.stream_a) cu.cuStreamDestroy(pc.stream_a);
+            if (pc.h_out) record_teardown_error(&prod_cons_ok, prod_cons_err, sizeof(prod_cons_err), "cuMemFreeHost_out", cu.cuMemFreeHost(pc.h_out));
+            if (pc.h_in) record_teardown_error(&prod_cons_ok, prod_cons_err, sizeof(prod_cons_err), "cuMemFreeHost_in", cu.cuMemFreeHost(pc.h_in));
+            if (pc.d_out) record_teardown_error(&prod_cons_ok, prod_cons_err, sizeof(prod_cons_err), "cuMemFree_out", cu.cuMemFree(pc.d_out));
+            if (pc.d_mid) record_teardown_error(&prod_cons_ok, prod_cons_err, sizeof(prod_cons_err), "cuMemFree_mid", cu.cuMemFree(pc.d_mid));
+            if (pc.d_in) record_teardown_error(&prod_cons_ok, prod_cons_err, sizeof(prod_cons_err), "cuMemFree_in", cu.cuMemFree(pc.d_in));
+            if (pc.ev_prod) record_teardown_error(&prod_cons_ok, prod_cons_err, sizeof(prod_cons_err), "cuEventDestroy", cu.cuEventDestroy(pc.ev_prod));
+            if (pc.stream_b) record_teardown_error(&prod_cons_ok, prod_cons_err, sizeof(prod_cons_err), "cuStreamDestroy_b", cu.cuStreamDestroy(pc.stream_b));
+            if (pc.stream_a) record_teardown_error(&prod_cons_ok, prod_cons_err, sizeof(prod_cons_err), "cuStreamDestroy_a", cu.cuStreamDestroy(pc.stream_a));
             pthread_cond_destroy(&pc.cv);
             pthread_mutex_destroy(&pc.mu);
         } else {
             snprintf(prod_cons_err, sizeof(prod_cons_err), "primary_ctx_setup_rc=%d", rc);
         }
 
-        if (pmod) cu.cuModuleUnload(pmod);
-        if (pctx) cu.cuDevicePrimaryCtxRelease(dev);
+        primary_cleanup_ok = 1;
+        if (pmod) {
+            record_teardown_error(&primary_cleanup_ok, primary_cleanup_err, sizeof(primary_cleanup_err),
+                                  "cuModuleUnload", cu.cuModuleUnload(pmod));
+        }
+        if (pctx) {
+            record_teardown_error(&primary_cleanup_ok, primary_cleanup_err, sizeof(primary_cleanup_err),
+                                  "cuDevicePrimaryCtxRelease", cu.cuDevicePrimaryCtxRelease(dev));
+        }
 
         /* --- Test 3: Repeated Context Create/Destroy Leak Check --- */
         uint32_t *h_check = (uint32_t *)malloc(CTX_ALLOC_BYTES);
@@ -931,7 +965,7 @@ int main(void) {
     }
 
     int passed = (rc_init == 0 && rc_count == 0 && rc_dev == 0 &&
-                  mt_ok && prod_cons_ok && ctx_cycle_ok);
+                  mt_ok && prod_cons_ok && primary_cleanup_ok && ctx_cycle_ok);
 
     printf("{");
     printf("\"passed\":%s,", passed ? "true" : "false");
@@ -962,6 +996,10 @@ int main(void) {
     printf("\"prod_cons_digest\":\"0x%016llx\",", (unsigned long long)prod_cons_digest);
     if (!prod_cons_ok) {
         printf("\"prod_cons_error\":\"%s\",", prod_cons_err);
+    }
+    printf("\"primary_cleanup_ok\":%s,", primary_cleanup_ok ? "true" : "false");
+    if (!primary_cleanup_ok && primary_cleanup_err[0] != '\0') {
+        printf("\"primary_cleanup_error\":\"%s\",", primary_cleanup_err);
     }
     printf("\"ctx_cycle_ok\":%s,", ctx_cycle_ok ? "true" : "false");
     printf("\"ctx_cycle_count\":%d,", ctx_cycle_count);

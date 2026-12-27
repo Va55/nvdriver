@@ -234,9 +234,12 @@ static int worker_launch(int dev_ordinal, uint32_t words, uint32_t seed) {
     if (rc == CUDA_SUCCESS) {
         rc = api.cuMemcpyDtoH(host, d_buf, (size_t)words * sizeof(uint32_t));
     }
-    api.cuMemFree(d_buf);
-    api.cuModuleUnload(mod);
-    api.cuCtxDestroy(ctx);
+    CUresult free_rc = api.cuMemFree(d_buf);
+    CUresult unload_rc = api.cuModuleUnload(mod);
+    CUresult destroy_rc = api.cuCtxDestroy(ctx);
+    if (rc == CUDA_SUCCESS && free_rc != CUDA_SUCCESS) rc = free_rc;
+    if (rc == CUDA_SUCCESS && unload_rc != CUDA_SUCCESS) rc = unload_rc;
+    if (rc == CUDA_SUCCESS && destroy_rc != CUDA_SUCCESS) rc = destroy_rc;
 
     if (rc != CUDA_SUCCESS) {
         free(host);
@@ -574,6 +577,9 @@ int main(int argc, char **argv) {
                 return 1;
             }
             if (pid == 0) {
+                for (int j = 0; j < g; j++) {
+                    close(pipes[j][0]);
+                }
                 close(pipes[g][0]);
                 dup2(pipes[g][1], STDOUT_FILENO);
                 close(pipes[g][1]);

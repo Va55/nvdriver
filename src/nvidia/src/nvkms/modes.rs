@@ -270,6 +270,23 @@ pub const fn validate_mode_timing(
     Ok(())
 }
 
+// A base DTD and DisplayID Type I/VII both describe vertical timing in
+// field lines. Keep the odd total for the half-line in each interlaced
+// field. edid_raster counts both fields when deriving the refresh.
+fn detailed_raster(
+    clock: u32,
+    horizontal: [u32; 4],
+    [active, start, end, total]: [u32; 4],
+    flags: u32,
+) -> NvkmsModeTiming {
+    let vertical = if flags & MODE_FLAG_INTERLACE != 0 {
+        [2 * active, 2 * start, 2 * end, 2 * total + 1]
+    } else {
+        [active, start, end, total]
+    };
+    edid_raster(clock, horizontal, vertical, flags)
+}
+
 /// Decodes an 18-byte EDID Detailed Timing Descriptor (DTD) into `NvkmsModeTiming`.
 pub fn parse_dtd(
     dtd: &[u8],
@@ -313,31 +330,10 @@ pub fn parse_dtd(
         MODE_FLAG_PVSYNC
     };
 
-    let interlaced = (flags & MODE_FLAG_INTERLACE) != 0;
-    let hsync_start = hactive.saturating_add(hsync_off);
-    let hsync_end = hsync_start.saturating_add(hsync_width);
-    let htotal = hactive.saturating_add(hblank);
-    // EDID DTDs encode vertical active/blank/sync in field lines for interlaced modes;
-    // normalize interlaced vertical dimensions to full frame lines (matching drm_edid / NVKMS).
-    let v_scale = if interlaced { 2u32 } else { 1u32 };
-    let vdisplay_frame = vactive.saturating_mul(v_scale);
-    let vsync_start = vdisplay_frame.saturating_add(vsync_off.saturating_mul(v_scale));
-    let vsync_end = vsync_start.saturating_add(vsync_width.saturating_mul(v_scale));
-    let vtotal = vdisplay_frame
-        .saturating_add(vblank.saturating_mul(v_scale))
-        .saturating_add(if interlaced { 1 } else { 0 });
-
+    let hsync_start = hactive + hsync_off;
+    let vsync_start = vactive + vsync_off;
     let timing = NvkmsModeTiming {
-        pixel_clock_khz,
-        hdisplay: hactive,
-        hsync_start,
-        hsync_end,
-        htotal,
-        vdisplay: vdisplay_frame,
-        vsync_start,
-        vsync_end,
-        vtotal,
-        flags,
+        preferred: u8::from(preferred),
         width_mm: if w_mm != 0 { w_mm } else { fallback_w_mm },
         height_mm: if h_mm != 0 { h_mm } else { fallback_h_mm },
         // 580.178.04 _nv003335kms packs both 12-bit DTD dimensions. Its
@@ -349,12 +345,22 @@ pub fn parse_dtd(
             }
             (w, h) => [w as u16, h as u16],
         },
-        // The odd full-frame total includes both half-lines. Count both fields
-        // in the numerator so integer division cannot discard a half-line.
-        refresh_mhz: compute_refresh_mhz(pixel_clock_khz * v_scale, htotal, vtotal),
-        preferred: if preferred { 1 } else { 0 },
-        source: MODE_SOURCE_EDID,
-        pad: [0; 2],
+        ..detailed_raster(
+            pixel_clock_khz,
+            [
+                hactive,
+                hsync_start,
+                hsync_start + hsync_width,
+                hactive + hblank,
+            ],
+            [
+                vactive,
+                vsync_start,
+                vsync_start + vsync_width,
+                vactive + vblank,
+            ],
+            flags,
+        )
     };
     if validate_mode_timing(
         &timing,
@@ -979,8 +985,9 @@ fn displayid_detailed_timing(
     w_mm: u32,
     h_mm: u32,
 ) -> Option<NvkmsModeTiming> {
-    // This path exposes ordinary progressive, non-stereo timings.
-    if d[3] & 0x70 != 0 {
+    // Both R580 DisplayID decoders read the field scan flag from bit 4.
+    // Keep stereo outside this path.
+    if d[3] & 0x60 != 0 {
         return None;
     }
     let word = |lo: u8, hi: u8| u32::from(crate::le::idx::u16(&[lo, hi], 0)) + 1;
@@ -1002,25 +1009,32 @@ fn displayid_detailed_timing(
     } else {
         MODE_FLAG_NVSYNC
     };
+    let scan = if d[3] & 0x10 != 0 {
+        MODE_FLAG_INTERLACE
+    } else {
+        0
+    };
     let timing = NvkmsModeTiming {
-        pixel_clock_khz: clock,
-        hdisplay,
-        hsync_start,
-        hsync_end: hsync_start + word(d[10], d[11]),
-        htotal,
-        vdisplay,
-        vsync_start,
-        vsync_end: vsync_start + word(d[18], d[19]),
-        vtotal,
-        flags: hpol | vpol,
         width_mm: w_mm,
         height_mm: h_mm,
-        image_size_mm: [0; 2],
-        refresh_mhz: compute_refresh_mhz(clock, htotal, vtotal),
         // Type VII revision 2 reuses bit 7 for YCbCr 4:2:0 support.
         preferred: u8::from(revision < 2 && d[3] & 0x80 != 0),
-        source: MODE_SOURCE_EDID,
-        pad: [0; 2],
+        ..detailed_raster(
+            clock,
+            [
+                hdisplay,
+                hsync_start,
+                hsync_start + word(d[10], d[11]),
+                htotal,
+            ],
+            [
+                vdisplay,
+                vsync_start,
+                vsync_start + word(d[18], d[19]),
+                vtotal,
+            ],
+            hpol | vpol | scan,
+        )
     };
     validate_mode_timing(
         &timing,
@@ -2194,6 +2208,38 @@ mod tests {
                 Ok(())
             );
             assert_eq!(validate_mode_index_from_edid(&edid, 1, &mut mode), 1);
+
+            // 580.178.04 Type I and Type VII decode 540-line fields. Both
+            // produce a 1080-line frame and 60,000 mHz at 74.25 MHz.
+            let field = [
+                0x09, 0x22, 0x01, 0x14, 0x7f, 0x07, 0x17, 0x01, 0x57, 0x80, 0x2b, 0x00, 0x1b, 0x02,
+                0x15, 0x00, 0x01, 0x80, 0x04, 0x00,
+            ];
+            let ext = &mut edid[128..];
+            ext[8..28].copy_from_slice(&field);
+            if tag == 0x03 {
+                ext[8..11].copy_from_slice(&[0x00, 0x1d, 0x00]);
+            }
+            ext[28] = checksum(&ext[1..28]);
+            ext[127] = checksum(&ext[..127]);
+            assert_eq!(validate_mode_index_from_edid(&edid, 0, &mut mode), 0);
+            assert_eq!(
+                mode.flags,
+                MODE_FLAG_PHSYNC | MODE_FLAG_PVSYNC | MODE_FLAG_INTERLACE
+            );
+            assert_eq!((mode.pixel_clock_khz, mode.refresh_mhz), (74_250, 60_000));
+            assert_eq!(
+                (mode.vdisplay, mode.vsync_start, mode.vsync_end, mode.vtotal),
+                (1080, 1084, 1094, 1125)
+            );
+            assert_eq!(validate_mode_index_from_edid(&edid, 1, &mut mode), 1);
+
+            let unit = if tag == 0x03 { 10 } else { 1 };
+            for (offset, value) in [(3, 0x34), (3, 0x54), (13, 0x7f), (15, 0x7f)] {
+                let mut invalid = field;
+                invalid[offset] = value;
+                assert!(displayid_detailed_timing(&invalid, unit, revision, 0, 0).is_none());
+            }
         }
     }
 

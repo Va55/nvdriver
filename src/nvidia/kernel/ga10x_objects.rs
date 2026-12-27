@@ -46,10 +46,16 @@ const _: () = assert!(MAX_CHAN <= nv_rs_core::uvm::r620_service::INSTANCE_TABLE_
 const MAX_SHARE: usize = 1024;
 const MAX_VAS: usize = 256;
 const CHID_MIN: usize = 8;
-/// `sizeof(NV_CHANNEL_GROUP_ALLOCATION_PARAMETERS)` in R620+ (`nvos.h:2912-2923`):
-/// `internalFlags` sits at byte offset 28 (`+0x1c`), absent in 20-byte R580 / 28-byte R615 params.
-const TSG_ALLOC_PARAMS_620: usize = 32;
-const TSG_INTERNAL_FLAGS_OFFSET: usize = 28;
+/// Where `NV_CHANNEL_GROUP_ALLOCATION_PARAMETERS` of `bytes` bytes has `internalFlags`: the last word of the struct of
+/// 615 (28 bytes) and of 620 and later (32 bytes, `reserved2` before it). 580's 20 bytes have none. The length is the
+/// release's own (`rmapi::abi::parameter_size`), not the client's; a longer block still has the word where 620 has it.
+const fn tsg_internal_flags(bytes: usize) -> Option<usize> {
+    match bytes {
+        0..28 => None,
+        28..32 => Some(24),
+        32.. => Some(28),
+    }
+}
 /// Counting hash buckets tracking channel-referenced memory handles (`userd_mem` / `err_mem`)
 /// so `channel_using_memory` rejects the 99.9% unattached allocations in O(1).
 const CHAN_MEM_BUCKETS: usize = 1024;
@@ -1910,11 +1916,11 @@ pub(crate) fn tsg_alloc(
         let _ = fw::wr32(params, 0, 0);
         let _ = fw::wr32(params, 4, 0);
     }
-    // Stock `kchangrpapiConstruct` (ogkm-620.73.04 `kernel_channel_group_api.c:124-125`) clears
-    // `internalFlags` (+28 in the 32-byte R620 struct) on every client call so userspace cannot
-    // forge `TSG_ID_VALID` or `GSP_OWNED`, letting GSP-RM assign a free `grpID` from its own pool.
-    if params.len() >= TSG_ALLOC_PARAMS_620 {
-        let _ = fw::wr32(params, TSG_INTERNAL_FLAGS_OFFSET, 0);
+    // Stock `kchangrpapiConstruct` (ogkm 615.71.09 and 620.73.04 `kernel_channel_group_api.c:124-125`) clears
+    // `internalFlags` on every client call so userspace cannot forge `TSG_ID_VALID` or `GSP_OWNED`, letting
+    // GSP-RM assign a free `grpID` from its own pool.
+    if let Some(at) = tsg_internal_flags(params.len()) {
+        let _ = fw::wr32(params, at, 0);
     }
     let st = g.rm_alloc(client, parent, object, 0xa06c, params)?;
     crate::gsp_route::trace(
@@ -6178,7 +6184,19 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn tsg_alloc_clears_client_internal_flags_and_notifier_handles_on_620_params() {
+    fn tsg_alloc_clears_client_internal_flags_and_notifier_handles() {
+        // the sizes of the compiled-in releases: the word is the last of the struct
+        for release in nv_rs_core::profile::PROFILES {
+            let bytes = release.layout.rm.channel_group_alloc_bytes as usize;
+            assert_eq!(tsg_internal_flags(bytes), Some(bytes - 4), "{bytes} bytes");
+        }
+        assert_eq!(tsg_internal_flags(20), None); // 580
+        tsg_alloc_clears_client_fields::<28>(24); // 615
+        tsg_alloc_clears_client_fields::<32>(28); // 620 and later
+        tsg_alloc_clears_client_fields::<36>(28); // longer than any release's struct
+    }
+
+    fn tsg_alloc_clears_client_fields<const BYTES: usize>(internal_flags: usize) {
         use nv_rs_core::gpu::gsp_rpc::{
             RM_ALLOC_HEADER_BYTES as H, RM_CONTROL_HEADER_BYTES as CH,
         };
@@ -6209,7 +6227,7 @@ pub(crate) mod tests {
             |gsp| {
                 let st = crate::ga10x::with_test_control_gpu(gpu_id, gsp, || {
                     let g = crate::ga10x::get(gpu_id).unwrap();
-                    let mut params = [0u8; TSG_ALLOC_PARAMS_620];
+                    let mut params = [0u8; BYTES];
                     fw::wr32(&mut params, 0, 0xdead_0001).unwrap(); // hObjectError
                     fw::wr32(&mut params, 4, 0xdead_0002).unwrap(); // hObjectEccError
                     fw::wr32(&mut params, 8, 0x5c00_0001).unwrap(); // hVASpace
@@ -6217,13 +6235,13 @@ pub(crate) mod tests {
                     // Client-supplied forged internalFlags: TSG_ID=1 | TSG_ID_VALID | GSP_OWNED
                     fw::wr32(
                         &mut params,
-                        TSG_INTERNAL_FLAGS_OFFSET,
+                        internal_flags,
                         1 | TSG_INTERNAL_FLAGS_TSG_ID_VALID | (1 << 17),
                     )
                     .unwrap();
                     tsg_alloc(g, client, device, tsg, &mut params)
                 });
-                (st, gsp.test_cmdq_payload(1, H + TSG_ALLOC_PARAMS_620))
+                (st, gsp.test_cmdq_payload(1, H + BYTES))
             },
         );
         assert_eq!(st, Ok(ST_INSUFFICIENT_RESOURCES));
@@ -6232,13 +6250,13 @@ pub(crate) mod tests {
         assert_eq!(fw::rd32(&sent, 8).unwrap(), tsg);
         assert_eq!(fw::rd32(&sent, 12).unwrap(), 0xa06c);
 
-        let wire = &sent[H..H + TSG_ALLOC_PARAMS_620];
+        let wire = &sent[H..H + BYTES];
         assert_eq!(fw::rd32(wire, 0).unwrap(), 0);
         assert_eq!(fw::rd32(wire, 4).unwrap(), 0);
         assert_eq!(fw::rd32(wire, 8).unwrap(), 0x5c00_0001);
         assert_eq!(fw::rd32(wire, 12).unwrap(), 0x0b);
         assert_eq!(
-            fw::rd32(wire, TSG_INTERNAL_FLAGS_OFFSET).unwrap(),
+            fw::rd32(wire, internal_flags).unwrap(),
             0,
             "client internalFlags must be cleared per kernel_channel_group_api.c:125"
         );

@@ -1979,6 +1979,10 @@ pub trait Resolver {
 pub struct Group {
     pub client: u32,
     pub handle: u32,
+    /// The handle, in the same client, of the group this record is another reference to
+    /// (`RM_DUP_OBJECT`). Such a record has its own notifier and internal children; everything that
+    /// can change is only valid in the record named here.
+    pub copy_of: Option<u32>,
     pub gpu: u32,
     /// `hVASpace` of the request, resolved: `Some` when the group has an address space.
     pub space: Option<u32>,
@@ -2192,6 +2196,8 @@ pub struct Channel {
     /// Teardown could not yet confirm runlist removal because an earlier runlist submission was
     /// still pending; `unbind` and `instance_free` are deferred until recovery completes both.
     pub retire_pending: bool,
+    /// Queued fault-stop recovery Xid for this channel's instance (`None` when idle).
+    pub fault_rc_queued: Option<u32>,
 }
 
 impl Channel {
@@ -2634,6 +2640,11 @@ impl<A: RmAlloc> Table<A> {
             .find(|group| group.client == client && group.handle == handle)
             .copied()
     }
+    /// The handle of the record with the state of the group `handle`, which can be a copy.
+    pub fn group_key(&self, client: u32, handle: u32) -> u32 {
+        let copy = self.group(client, handle).and_then(|group| group.copy_of);
+        copy.unwrap_or(handle)
+    }
     fn group_mut(&mut self, client: u32, handle: u32) -> Option<&mut Group> {
         self.groups
             .iter_mut()
@@ -2785,7 +2796,7 @@ impl<A: RmAlloc> Table<A> {
             .groups
             .iter()
             .flatten()
-            .filter(|group| group.gpu == gpu)
+            .filter(|group| group.gpu == gpu && group.copy_of.is_none())
             .count() as u32;
         // A retired channel keeps the id of its freed group; count each such id once.
         for (index, ch) in self.channels.iter().flatten().filter(retired).enumerate() {
@@ -2899,6 +2910,7 @@ impl<A: RmAlloc> Table<A> {
         self.groups[slot_idx] = Some(Group {
             client: request.client,
             handle: request.handle,
+            copy_of: None,
             gpu: request.gpu,
             space,
             error_notifier: word(params, 0),
@@ -2930,6 +2942,9 @@ impl<A: RmAlloc> Table<A> {
             return;
         };
         let group = slot.take().expect("slot is live");
+        if group.copy_of.is_some() || self.hand_over(group) {
+            return;
+        }
         self.drop_sm_errors((client, handle), u32::MAX);
         // Keep the group's fault method buffers mapped until every unretired
         // member channel has confirmed retirement so CE_SHIM cannot fault or
@@ -2943,6 +2958,38 @@ impl<A: RmAlloc> Table<A> {
             engine.method_buffers_free(group.gpu, group.id);
             engine.method_buffers_reuse(group.gpu, group.method_buffers);
         }
+    }
+
+    /// The handle of the group `gone` was freed, and before it its channels and shares. If another
+    /// handle still refers to the group, its record takes the state over (the reference count of
+    /// `kchangrpapiDestruct_IMPL`).
+    fn hand_over(&mut self, gone: Group) -> bool {
+        let old = (gone.client, gone.handle);
+        let copies = self.groups.iter_mut().flatten();
+        let mut copies =
+            copies.filter(|group| (group.client, group.copy_of) == (old.0, Some(old.1)));
+        let Some(heir) = copies.next() else {
+            return false;
+        };
+        *heir = Group {
+            handle: heir.handle,
+            copy_of: None,
+            error_notifier: heir.error_notifier,
+            context: heir.context,
+            graphics_context: heir.graphics_context,
+            // The legacy shares went with the handle: the next channel without a share makes new ones.
+            legacy: false,
+            legacy_shares: [0; 2],
+            ..gone
+        };
+        let new = heir.handle;
+        copies.for_each(|group| group.copy_of = Some(new));
+        for kept in self.sm_errors.iter_mut().flatten() {
+            if kept.group == old {
+                kept.group.1 = new;
+            }
+        }
+        true
     }
 
     /// `kctxshareInitCommon_IMPL`: the subcontext id of a share with these flags.
@@ -2972,6 +3019,10 @@ impl<A: RmAlloc> Table<A> {
         let Some(group) = self.group(request.client, request.parent) else {
             return status::INVALID_OBJECT_HANDLE;
         };
+        if group.copy_of.is_some() {
+            // stock divergence SD-3312: only the first handle takes shares and channels.
+            return status::NOT_SUPPORTED;
+        }
         let (space_handle, flags, requested) = (
             word(request.params, 0),
             word(request.params, 4),
@@ -3207,6 +3258,10 @@ impl<A: RmAlloc> Table<A> {
             cleanup_rm_group(self, engine);
             return status::INVALID_STATE;
         };
+        if group.copy_of.is_some() {
+            // stock divergence SD-3312, as in `share_alloc`.
+            return status::NOT_SUPPORTED;
+        }
         let notifier = match Self::notifier(
             resolver,
             request.client,
@@ -3620,6 +3675,7 @@ impl<A: RmAlloc> Table<A> {
             rm_group,
             group_id: group.id,
             retire_pending: false,
+            fault_rc_queued: None,
         });
         if group.in_use && !flag_3b0 {
             // `_nv019338rm` step 5: a channel that joins a group in use is scheduled by
@@ -5484,6 +5540,45 @@ impl<A: RmAlloc> Table<A> {
         self.live_instance_tsg(gpu, instance_address).is_some()
     }
 
+    /// Visits one enabled live channel per uncovered group on `gpu`, marking it with `Some(xid)`.
+    pub fn each_running_group(&mut self, gpu: u32, xid: u32, visit: &mut dyn FnMut(u64) -> bool) {
+        let live = |c: &Channel| Self::is_live_rc_channel(c, gpu, c.instance.address);
+        for idx in 0..self.channels.len() {
+            let Some((cl, gr, inst)) = self.channels.as_slice()[idx]
+                .as_ref()
+                .filter(|c| c.enabled && live(c))
+                .map(|c| (c.client, c.group, c.instance.address))
+            else {
+                continue;
+            };
+            let covered = self.channels.iter().enumerate().any(|(i, s)| {
+                s.as_ref().is_some_and(|o| {
+                    live(o)
+                        && (o.client, o.group) == (cl, gr)
+                        && (o.fault_rc_queued.is_some() || (o.enabled && i < idx))
+                })
+            });
+            if !covered
+                && visit(inst)
+                && let Some(ch) = self.channels.as_mut_slice()[idx].as_mut()
+            {
+                ch.fault_rc_queued = Some(xid);
+            }
+        }
+    }
+
+    /// Clears `fault_rc_queued` on the live channel matching `(gpu, instance_address, xid)`.
+    pub fn clear_fault_rc_queued(&mut self, gpu: u32, instance_address: u64, xid: u32) -> bool {
+        let mut live = self.channels.iter_mut().flatten();
+        let Some(ch) = live.find(|c| {
+            Self::is_live_rc_channel(c, gpu, instance_address) && c.fault_rc_queued == Some(xid)
+        }) else {
+            return false;
+        };
+        ch.fault_rc_queued = None;
+        true
+    }
+
     /// Hardware id of the TSG that [`Self::has_live_instance`] found.
     pub fn live_instance_tsg(&self, gpu: u32, instance_address: u64) -> Option<u32> {
         self.channels.iter().flatten().find_map(|ch| {
@@ -5582,6 +5677,7 @@ impl<A: RmAlloc> Table<A> {
                 {
                     let chid = ch.id;
                     ch.enable_staged = false;
+                    ch.fault_rc_queued = None;
                     ch.disables = ch.disables.saturating_add(1);
                     if ch.on_runlist || ch.runlist_removal_state != 0 {
                         needs_runlist_removal = true;
@@ -5932,7 +6028,7 @@ impl<A: RmAlloc> Table<A> {
         } else {
             client
         };
-        let handle = word(params, 16);
+        let handle = self.group_key(target_client, word(params, 16));
         let entry_count = word(params, 40) as usize;
         if entry_count == 0 || entry_count > PROMOTE_MAX_ENTRIES {
             return status::INVALID_ARGUMENT;
@@ -6023,7 +6119,7 @@ impl<A: RmAlloc> Table<A> {
         } else {
             client
         };
-        let handle = word(params, 16);
+        let handle = self.group_key(target_client, word(params, 16));
         let ch_index = if let Some(idx) = self
             .channels
             .iter()
@@ -6167,7 +6263,7 @@ impl<A: RmAlloc> Table<A> {
             .groups
             .iter()
             .flatten()
-            .find(|group| group.gpu == gpu && group.id == group_id)
+            .find(|group| group.gpu == gpu && group.id == group_id && group.copy_of.is_none())
             .map(|group| (group.client, group.handle));
         let members = || {
             owner
@@ -7152,6 +7248,7 @@ mod unit_tests {
             table.groups[g_slot] = Some(Group {
                 client,
                 handle: shared_group_handle,
+                copy_of: None,
                 gpu: 0,
                 space: None,
                 error_notifier: 0,
@@ -7219,6 +7316,7 @@ mod unit_tests {
                 context_bound: false,
                 rm_group: 0,
                 retire_pending: false,
+                fault_rc_queued: None,
             });
         }
 
@@ -7489,6 +7587,7 @@ mod unit_tests {
         table.groups[g_slot] = Some(Group {
             client,
             handle: group,
+            copy_of: None,
             gpu: 0,
             space: None,
             error_notifier: 0,
@@ -7556,6 +7655,7 @@ mod unit_tests {
             context_bound: false,
             rm_group: 0,
             retire_pending: false,
+            fault_rc_queued: None,
         });
     }
 
@@ -7806,6 +7906,7 @@ mod unit_tests {
             context_bound: false,
             rm_group: 0,
             retire_pending: false,
+            fault_rc_queued: None,
         });
 
         eng2.fail_submit = None;
@@ -7978,6 +8079,7 @@ mod unit_tests {
             table.groups[g_slot] = Some(Group {
                 client,
                 handle: group,
+                copy_of: None,
                 gpu: 0,
                 space: None,
                 error_notifier: 0,
@@ -8045,6 +8147,7 @@ mod unit_tests {
                 context_bound: false,
                 rm_group: 0,
                 retire_pending: false,
+                fault_rc_queued: None,
             });
         }
 
@@ -8229,6 +8332,7 @@ mod unit_tests {
         table.groups[g_slot] = Some(Group {
             client,
             handle: group,
+            copy_of: None,
             gpu: 0,
             space: None,
             error_notifier: 0,
@@ -8296,6 +8400,7 @@ mod unit_tests {
             context_bound: false,
             rm_group: 0,
             retire_pending: false,
+            fault_rc_queued: None,
         });
 
         // 1. Ordinary rebuild hits the pending-runlist guard (returns 0x65).
@@ -8379,6 +8484,7 @@ mod unit_tests {
             context_bound: false,
             rm_group: 0,
             retire_pending: false,
+            fault_rc_queued: None,
         });
         eng.pending_blocked = true;
         eng.wait_clears_pending = true;
@@ -8623,6 +8729,7 @@ mod unit_tests {
         table.groups[g_slot] = Some(Group {
             client,
             handle: group,
+            copy_of: None,
             gpu: 0,
             space: None,
             error_notifier: 0,
@@ -8734,6 +8841,7 @@ mod unit_tests {
             context_bound: false,
             rm_group: 0,
             retire_pending: false,
+            fault_rc_queued: None,
         });
         let c2 = table.channels.alloc_slot().unwrap();
         table.channels[c2] = Some(Channel {
@@ -8782,6 +8890,7 @@ mod unit_tests {
             context_bound: false,
             rm_group: 0,
             retire_pending: false,
+            fault_rc_queued: None,
         });
 
         let mut eng = PendingRecoveryEngine {
@@ -8842,6 +8951,7 @@ mod unit_tests {
             table.groups[g_slot] = Some(Group {
                 client,
                 handle: group,
+                copy_of: None,
                 gpu: 0,
                 space: None,
                 error_notifier: 0,
@@ -8909,6 +9019,7 @@ mod unit_tests {
                     context_bound: true,
                     rm_group: 0,
                     retire_pending: false,
+                    fault_rc_queued: None,
                     roots: None,
                 });
             }
@@ -9220,5 +9331,43 @@ mod unit_tests {
             table.channels.iter().flatten().any(|ch| ch.id == 6),
         ];
         assert_eq!(remaining, [true, false]);
+    }
+
+    #[test]
+    fn each_running_group_visits_one_enabled_channel_per_group_on_gpu() {
+        let mut t = Table::new();
+        let rows = [
+            (0x10, 0x11, 0x1000, 0, true, false),
+            (0x10, 0x12, 0x2000, 0, true, false),
+            (0x20, 0x21, 0x3000, 0, true, false),
+            (0x30, 0x31, 0x4000, 0, false, false),
+            (0x40, 0x41, 0x5000, 0, true, true),
+            (0x50, 0x51, 0x6000, 1, true, false),
+        ];
+        for (g, c, inst, gpu, en, ret) in rows {
+            seed_group_and_channel(&mut t, 1, g, c);
+            let ch = t.channel_mut(1, c).unwrap();
+            (ch.instance.address, ch.gpu, ch.enabled, ch.retire_pending) = (inst, gpu, en, ret);
+        }
+        let run = |t: &mut Table, ok| {
+            let (mut seen, mut n) = ([0u64; 4], 0);
+            t.each_running_group(0, 62, &mut |a| {
+                (seen[n], n) = (a, n + 1);
+                ok
+            });
+            (seen, n)
+        };
+        assert_eq!(run(&mut t, false), ([0x1000, 0x3000, 0, 0], 2));
+        assert_eq!(
+            (run(&mut t, true), run(&mut t, true).1),
+            (([0x1000, 0x3000, 0, 0], 2), 0)
+        );
+        t.mark_stopped(1, 0x11);
+        assert!(!t.clear_fault_rc_queued(0, 0x1000, 13) && run(&mut t, true).1 == 0);
+        assert!(t.clear_fault_rc_queued(0, 0x1000, 62));
+        assert_eq!(
+            (run(&mut t, true), run(&mut t, true).1),
+            (([0x2000, 0, 0, 0], 1), 0)
+        );
     }
 }

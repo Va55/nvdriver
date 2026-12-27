@@ -10,7 +10,38 @@
 #include "linux/types.h"
 #include <string.h>
 
-/* Minimal no-op adapters for the first-open stage fixture. */
+/* PCIe override fixture: real kernel fixtures disable the override via a
+ * per-BDF map entry; the adapter's direct unit tests pass a null PCI token and
+ * use the global Gen3 request and upstream baseline 1. */
+u32 nv_rs_pci_upstream_max_gen(void *pci) { (void)pci; return 3; }
+int nv_rs_pci_upstream_get_target_gen(void *pci)
+{
+    return pci ? 0 : 1;
+}
+int nv_rs_pci_upstream_set_target_gen(void *pci, u32 gen)
+{
+    (void)pci;
+    if (gen < 1 || gen > 5)
+        return -EINVAL;
+    return 0;
+}
+bool nv_rs_pci_bdf(void *pci, uint16_t *domain, uint8_t *bus, uint8_t *dev, uint8_t *func)
+{
+    *domain = 0; *bus = 0; *dev = 0; *func = 0;
+    return pci != NULL;
+}
+u32 nv_rs_force_pcie_gen(void) { return 3; }
+size_t nv_rs_force_pcie_gen_map_copy(uint8_t *out, size_t cap)
+{
+    static const char map_override[] = "0000:00:00.0=0";
+    size_t n = sizeof(map_override) - 1;
+    if (out && cap > 0) {
+        size_t copy = n < cap ? n : cap;
+        memcpy(out, map_override, copy);
+        return copy;
+    }
+    return 0;
+}
 bool nv_rs_bringup_bar1(void) { return false; }
 bool nv_rs_runtime_engines(void) { return false; }
 bool nv_rs_nvlink_enabled(void) { return false; }
@@ -302,7 +333,11 @@ u64 fixture_ga10x_error_code(void)
     return ga10x_error_code;
 }
 bool nv_rs_ga10x_gsp_enabled(void) { return true; }
-bool nv_rs_ga10x_events_enabled(void) { return false; }
+/* While set, GA10x events are on and the hard interrupt's register accesses go to this model of a test. */
+typedef int (*fixture_irq_regs_fn)(void *pci, u64 offset, u32 *value, bool write);
+static fixture_irq_regs_fn irq_regs;
+void fixture_irq_regs(fixture_irq_regs_fn model) { irq_regs = model; }
+bool nv_rs_ga10x_events_enabled(void) { return irq_regs != NULL; }
 bool nv_rs_uvm_kchan_enabled(void) { return false; }
 static pthread_mutex_t uvm_kchan_lock[8] = {
     PTHREAD_MUTEX_INITIALIZER, PTHREAD_MUTEX_INITIALIZER, PTHREAD_MUTEX_INITIALIZER, PTHREAD_MUTEX_INITIALIZER,
@@ -446,39 +481,6 @@ void nv_rs_nvlink_hshub_log(u32, u32, u32, u32, u32, u32) {}
 bool nv_rs_os_capable_admin(void) { return false; }
 bool nv_rs_os_capable_nice(void) { return false; }
 void nv_rs_os_sleep_us(u32 us) { fixture_clock_advance((u64)us * 1000); }
-/* Fixed PCIe generation override fixture for apply_opt_in_pcie_gen_override. */
-u32 nv_rs_force_pcie_gen(void) { return 3; }
-size_t nv_rs_force_pcie_gen_map_copy(uint8_t *out, size_t cap)
-{
-    (void)out;
-    (void)cap;
-    return 0;
-}
-bool nv_rs_pci_bdf(void *pci, uint16_t *domain, uint8_t *bus, uint8_t *dev, uint8_t *func)
-{
-    (void)pci;
-    (void)domain;
-    (void)bus;
-    (void)dev;
-    (void)func;
-    return false;
-}
-u32 nv_rs_pci_upstream_max_gen(void *pci)
-{
-    (void)pci;
-    return 3;
-}
-u32 nv_rs_pci_upstream_get_target_gen(void *pci)
-{
-    (void)pci;
-    return 1;
-}
-int nv_rs_pci_upstream_set_target_gen(void *pci, u32 target_gen)
-{
-    (void)pci;
-    (void)target_gen;
-    return 0;
-}
 u32 nv_rs_os_tgid(void) { return (u32)getpid(); }
 static int nv_rs_test_tgid_sentinel;
 void *nv_rs_rmapi_current_tgid(bool retain)
@@ -1197,8 +1199,19 @@ int nv_rs_irq_prepare(void *pci, u32 allowed, u32 max_vectors, const struct nv_r
         *out = &fixture_gp102_irq_sentinel;
     return fixture_gp102_irq_prepare_rc;
 }
-int nv_rs_irq_arm(void *irq)
+/* The interrupt as a test with a model (`irq_regs`) binds and arms it; the test is the interrupt. */
+struct fixture_irq_ops { int (*mask)(void *); int (*unmask)(void *); u32 (*top)(void *, u32); void (*thread)(void *, u32); };
+static const struct fixture_irq_ops *irq_ops;
+static void *irq_ctx;
+int nv_rs_irq_bind(void *irq, const struct nv_rs_irq_ops *ops, void *ctx)
+{ (void)irq; if (!irq_regs) abort(); irq_ops = (const void *)ops; irq_ctx = ctx; return 0; }
+int nv_rs_irq_quiesce(void *irq) { (void)irq; if (!irq_regs) abort(); return irq_ops->mask(irq_ctx); }
+u32 fixture_irq_top(void) { return irq_ops->top(irq_ctx, 0); }
+void fixture_irq_thread(void) { irq_ops->thread(irq_ctx, 0); }
+int nv_rs_irq_arm_with(void *irq, int (*bound)(void *), int (*unmask)(void *))
 {
+    if (irq_regs)
+        return (unmask && bound == irq_ops->unmask ? unmask : irq_ops->unmask)(irq_ctx);
     if (!fixture_gp102_irq_on) {
         fputs("unexpected kernel call: nv_rs_irq_arm\n", stderr);
         abort();
@@ -1214,7 +1227,7 @@ int nv_rs_irq_arm(void *irq)
     }
     return 0;
 }
-UNEXPECTED_KERNEL_CALL(int, nv_rs_irq_bind, void *, const struct nv_rs_irq_ops *, void *)
+int nv_rs_irq_arm(void *irq) { return nv_rs_irq_arm_with(irq, NULL, NULL); }
 int nv_rs_irq_close(void *irq)
 {
     if (!fixture_gp102_irq_on) {
@@ -1241,7 +1254,6 @@ int nv_rs_irq_close_lost(void *irq)
     fixture_gp102_irq_closes_lost++;
     return fixture_gp102_irq_close_rc;
 }
-UNEXPECTED_KERNEL_CALL(int, nv_rs_irq_quiesce, void *)
 UNEXPECTED_KERNEL_CALL(u64, nv_rs_os_cpu_clock, u32)
 UNEXPECTED_KERNEL_CALL(int, nv_rs_pci_bar1_map, void *, u64, u64)
 UNEXPECTED_KERNEL_CALL(int, nv_rs_pci_bar1_read32, void *, u64, u32 *)
@@ -1494,6 +1506,8 @@ int nv_rs_ga10x_bar0_fill32(void *pci, u64 offset, u32 value, u32 count)
 }
 int nv_rs_pci_read32_irq(void *pci, u64 offset, u32 *value)
 {
+    if (irq_regs)
+        return irq_regs(pci, offset, value, false);
     if (gsp_regs_refuse(pci) || !gsp_regs_on) {
         fputs("unexpected kernel call: nv_rs_pci_read32_irq\n", stderr);
         abort();
@@ -1520,6 +1534,8 @@ void nv_rs_pci_mmu_invalidate_unlock(void *pci)
 }
 int nv_rs_pci_write32_irq(void *pci, u64 offset, u32 value)
 {
+    if (irq_regs)
+        return irq_regs(pci, offset, &value, true);
     if (gsp_regs_refuse(pci))
         abort();
     if (gsp_regs_removed(pci))

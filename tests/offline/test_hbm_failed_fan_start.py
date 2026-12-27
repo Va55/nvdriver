@@ -43,6 +43,19 @@ class HbmFailedFanStartTests(unittest.TestCase):
             test_args=("--test-threads=1",),
         )
 
+    def test_slot_reservation_and_reuse(self):
+        source = (ROOT / "src/nvidia/kernel/rmapi_node.rs").read_text(encoding="utf-8")
+        start = source.index("struct HbmInstabilitySlot")
+        end = source.index("#[inline]\npub(crate) fn take_hbm_instability_reasons", start)
+        fixture = Path(__file__).with_name("test_hbm_slot.rs").read_text(encoding="utf-8")
+        helpers = [item(source, marker) for marker in (
+            'pub unsafe extern "C" fn nv_rs_rmapi_hbm_slot_reclaim(',
+            "pub(crate) fn hbm_clock_unknown(",
+            "pub(crate) fn set_hbm_clock_unknown(",
+        )]
+        compile_and_run(fixture.replace("/* SLOTS */", source[start:end] + "\n".join(helpers)),
+                        "hbm_slot", test_args=("--test-threads=1",))
+
     def test_the_published_state_ends_also_when_the_runtime_did_not_start(self):
         runtime = item(BRINGUP_RS.read_text(encoding="utf-8"), "fn run_runtime_engines(")
         start = runtime.index("if ce_ready {")

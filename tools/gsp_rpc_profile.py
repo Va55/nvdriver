@@ -462,7 +462,14 @@ def main() -> int:
     if a.base:
         want = render_base(json.loads(BASE_JSON.read_text()))
         import subprocess
-        r = subprocess.run(["rustfmt", "--edition", "2021"], input=want, capture_output=True, text=True)
+        r = subprocess.run(
+            ["rustfmt", "--edition", "2021"],
+            input=want,
+            capture_output=True,
+            text=True,
+            check=False,
+            timeout=60,
+        )
         if r.returncode != 0:
             die("rustfmt: " + r.stderr)
         want = r.stdout

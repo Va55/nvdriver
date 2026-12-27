@@ -619,10 +619,10 @@ static int cb_display(void *user, CUVIDPARSERDISPINFO_L *disp) {
         return 0;
     }
     r = g_cuMemcpyDtoH(host, dptr, buf_sz);
-    st->p_unmapFrame(st->dec, dptr);
-    if (r != 0) {
+    CUresult unmap_rc = st->p_unmapFrame(st->dec, dptr);
+    if (r != 0 || unmap_rc != 0) {
         free(host);
-        st->last_err = r;
+        st->last_err = r ? r : unmap_rc;
         return 0;
     }
     if (st->width != FRAME_W || st->height != FRAME_H || !matches_synthetic_frame(host, pitch, st->disp_count)) {
@@ -927,6 +927,7 @@ int main(int argc, char **argv) {
     dst.expected_codec = cuvid_codec;
     dst.yuv_hash = fnv1a_init();
     int parser_create_rc = -1, parse_rc = -1, parse_eos_rc = -1;
+    int parser_destroy_rc = -1, decoder_destroy_rc = -1, lock_destroy_rc = -1;
 
     if (libcuvid && bs_data && bs_len > 0) {
         fn_cuvidCtxLockCreate p_lockCreate = (fn_cuvidCtxLockCreate)dlsym(libcuvid, "cuvidCtxLockCreate");
@@ -968,31 +969,34 @@ int main(int argc, char **argv) {
                 pkt.flags = CUVID_PKT_ENDOFSTREAM;
                 parse_eos_rc = p_parseData(parser, &pkt);
 
-                p_destroyParser(parser);
+                parser_destroy_rc = p_destroyParser(parser);
             }
-            if (dst.dec && p_destroyDec) p_destroyDec(dst.dec);
-            p_lockDestroy(dst.lock);
+            if (dst.dec) decoder_destroy_rc = p_destroyDec(dst.dec);
+            lock_destroy_rc = p_lockDestroy(dst.lock);
         }
     }
+    free(bs_data);
+    CUresult context_destroy_rc = p_cuCtxDestroy(ctx);
     if (parser_create_rc != 0 || parse_rc != 0 || parse_eos_rc != 0 ||
+        parser_destroy_rc != 0 || decoder_destroy_rc != 0 || lock_destroy_rc != 0 || context_destroy_rc != 0 ||
         dst.last_err != 0 || dst.dec_count != (int)NUM_FRAMES || dst.disp_count != (int)NUM_FRAMES) {
         passed = 0;
     }
 
-    free(bs_data);
-    p_cuCtxDestroy(ctx);
-
     printf("{\"passed\":%s,\"codec\":\"%s\",\"device\":\"%s\",\"pci_bdf\":\"%s\",\"selection\":\"%s\","
+           "\"context_destroy_rc\":%d,"
            "\"nvenc\":{\"open_rc\":%u,\"preset_rc\":%u,\"init_rc\":%u,\"inbuf_rc\":%u,\"bsbuf_rc\":%u,"
            "\"err_rc\":%u,\"frames\":%u,\"bitstream_bytes\":%zu,\"bitstream_hash\":\"%016llx\"},"
            "\"nvdec\":{\"parser_rc\":%d,\"parse_rc\":%d,\"eos_rc\":%d,\"last_err\":%d,"
+           "\"parser_destroy_rc\":%d,\"decoder_destroy_rc\":%d,\"lock_destroy_rc\":%d,"
            "\"seq_count\":%d,\"dec_count\":%d,\"disp_count\":%d,\"w\":%u,\"h\":%u,"
            "\"yuv_bytes\":%llu,\"yuv_hash\":\"%016llx\","
            "\"first_y\":[%u,%u,%u,%u,%u,%u,%u,%u]}}\n",
            passed ? "true" : "false", codec_name, dev_name, observed_bdf, requested_bdf ? "explicit_bdf" : "ordinal_zero",
-           enc_open_rc, enc_preset_rc, enc_init_rc, enc_inbuf_rc, enc_bsbuf_rc,
+           context_destroy_rc, enc_open_rc, enc_preset_rc, enc_init_rc, enc_inbuf_rc, enc_bsbuf_rc,
            enc_err_rc, enc_frames, bs_len, (unsigned long long)bs_hash,
            parser_create_rc, parse_rc, parse_eos_rc, dst.last_err,
+           parser_destroy_rc, decoder_destroy_rc, lock_destroy_rc,
            dst.seq_count, dst.dec_count, dst.disp_count, dst.width, dst.height,
            (unsigned long long)dst.yuv_bytes, (unsigned long long)dst.yuv_hash,
            dst.first_y_sample[0], dst.first_y_sample[1], dst.first_y_sample[2], dst.first_y_sample[3],

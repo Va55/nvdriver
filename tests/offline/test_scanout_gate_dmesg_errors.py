@@ -71,6 +71,7 @@ class TestDmesgErrors(unittest.TestCase):
                 text=True,
                 env=env,
                 check=False,
+                timeout=60,
             )
 
     def assert_counts(

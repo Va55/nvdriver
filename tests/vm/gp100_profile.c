@@ -48,6 +48,10 @@ module_param_named(gp100, vm_gp100, bool, 0400);
 /* Nouveau subdev/fb/gp102.c (gp102_fb_vidmem_size): bits 9:4 << (bits 3:0 + 20). */
 #define MEMORY_SIZE 0x100ce0
 #define MEMORY_SIZE_16G 0x209
+/* Nouveau subdev/devinit/gf100.c (gf100_devinit_preinit): devinit sets bit 1, and a suspend
+ * clears it again. */
+#define DEVINIT_STATE 0x02240c
+#define DEVINIT_DONE 0x2
 /* Nouveau engine/gr/gf100.c (gf100_gr_fecs_discover_image_size): data, method and
  * answer. falcon/gm200.c: 0x040 of a Falcon is its mailbox 0. */
 #define FECS_MAILBOX0 0x409040
@@ -69,7 +73,7 @@ struct step {
 /* The probe task makes every access of this load, so nothing here needs a lock. */
 static struct step steps[32];
 static unsigned int step_count, checks;
-static u32 flush_page, wpr_query, memory_size;
+static u32 flush_page, wpr_query, memory_size, devinit_state;
 static phys_addr_t flush_target; /* where flush_page led when the driver set it */
 static bool bus_master_stuck, page_lost;
 static int quiesce_error;
@@ -142,6 +146,9 @@ int nv_rs_pci_read32(struct nv_rs_pci *pci, u64 reg, u32 *value)
         return 0;
     case MEMORY_SIZE:
         *value = memory_size;
+        return 0;
+    case DEVINIT_STATE:
+        *value = devinit_state;
         return 0;
     default:
         pr_warn("gp100: read of %06llx has no rule in gp100_profile.c\n", reg);
@@ -247,6 +254,17 @@ static void expect_retired(unsigned int from, u32 page)
     CHECK(!page_target(page));
 }
 
+/* The open fails before the first start step, and the page comes back. */
+static void expect_refused(const char *node)
+{
+    u32 page;
+
+    CHECK(open_gp100(node) == -EIO);
+    page = expect_page(0);
+    CHECK(step_count == 3);
+    expect_retired(1, page);
+}
+
 /* A complete start and the retirement of its page. `from` is the step that sets the page. */
 static void expect_start(unsigned int from)
 {
@@ -285,16 +303,14 @@ void vm_gp100_profile(struct pci_dev *pdev)
     power_usage = vm_pci_power_usage(pci);
     snprintf(node, sizeof(node), "/dev/nvidia-rs-%s", dev_name(&pdev->dev));
 
-    /* No memory size, as on a card that nobody initialized: the open fails before the
-     * first start step, and the page comes back. */
+    /* A card that nobody initialized, without and with a memory size. */
     memory_size = 0;
-    CHECK(open_gp100(node) == -EIO);
-    page = expect_page(0);
-    CHECK(step_count == 3);
-    expect_retired(1, page);
+    expect_refused(node);
+    memory_size = MEMORY_SIZE_16G;
+    expect_refused(node);
 
     /* A good start, twice: the first one leaves nothing behind that stops the second. */
-    memory_size = MEMORY_SIZE_16G;
+    devinit_state = DEVINIT_DONE;
     CHECK(!open_gp100(node));
     expect_start(0);
     CHECK(!open_gp100(node));

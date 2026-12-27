@@ -165,32 +165,33 @@ def profile_oracle_script(script_path: Path, *, symbols: list[str] | None = None
     import rmapi_binary_emulator as rbe  # noqa: E402
 
     all_executed: set[int] = set()
-    orig_init = rbe.Emulator.__init__
+    emulator = rbe.Emulator
+    orig_init = emulator.__init__
 
     def tracked_init(self):
         orig_init(self)
         self.enable_coverage()
 
-    orig_reset = rbe.Emulator.reset
+    orig_reset = emulator.reset
 
     def tracked_reset(self):
         all_executed.update(self.executed_addresses())
         orig_reset(self)
 
-    rbe.Emulator.__init__ = tracked_init  # type: ignore[method-assign]
-    rbe.Emulator.reset = tracked_reset  # type: ignore[method-assign]
     instances: list[Any] = []
-    orig_call = rbe.Emulator.call
+    orig_call = emulator.call
 
     def tracked_call(self, *a, **kw):
         if self not in instances:
             instances.append(self)
         return orig_call(self, *a, **kw)
 
-    rbe.Emulator.call = tracked_call  # type: ignore[method-assign]
     exit_code: int | str = 0
+    saved_argv = sys.argv
     try:
-        saved_argv = sys.argv[:]
+        emulator.__init__ = tracked_init  # type: ignore[method-assign]
+        emulator.reset = tracked_reset  # type: ignore[method-assign]
+        emulator.call = tracked_call  # type: ignore[method-assign]
         sys.argv = [str(script_path)]
         try:
             runpy.run_path(str(script_path), run_name="__main__")
@@ -201,14 +202,16 @@ def profile_oracle_script(script_path: Path, *, symbols: list[str] | None = None
                 exit_code = exc.code
             else:
                 exit_code = str(exc.code)
-        finally:
-            sys.argv = saved_argv
     finally:
-        for inst in instances:
-            all_executed.update(inst.executed_addresses())
-        rbe.Emulator.__init__ = orig_init  # type: ignore[method-assign]
-        rbe.Emulator.reset = orig_reset  # type: ignore[method-assign]
-        rbe.Emulator.call = orig_call  # type: ignore[method-assign]
+        sys.argv = saved_argv
+        emulator.__init__ = orig_init  # type: ignore[method-assign]
+        emulator.reset = orig_reset  # type: ignore[method-assign]
+        emulator.call = orig_call  # type: ignore[method-assign]
+
+    # Collection can fail too. Only try it after restoring the hooks and
+    # only if the script completed or provided a SystemExit status.
+    for inst in instances:
+        all_executed.update(inst.executed_addresses())
 
     if not instances:
         report: dict[str, Any] = {"script": str(script_path), "functions": [], "error": "no Emulator calls observed"}

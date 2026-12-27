@@ -146,7 +146,14 @@ if not rustfmt:
     rustup = shutil.which('rustup')
     if rustup:
         rustup = os.path.abspath(rustup)
-        res = subprocess.run([rustup, 'which', 'rustfmt'], cwd=str(r), capture_output=True, text=True)
+        res = subprocess.run(
+            [rustup, 'which', 'rustfmt'],
+            cwd=str(r),
+            capture_output=True,
+            text=True,
+            check=False,
+            timeout=60,
+        )
         if res.returncode == 0 and res.stdout.strip():
             rustfmt = res.stdout.strip()
 if not rustfmt:
@@ -155,7 +162,14 @@ if not rustfmt:
     channel = re.search(r'channel\s*=\s*"([^"]+)"', (r / 'rust-toolchain.toml').read_text())[1]
     rustup_home = Path(os.environ.get('RUSTUP_HOME', str(Path.home() / '.rustup')))
     rustfmt = str(rustup_home / 'toolchains' / f'{channel}-x86_64-unknown-linux-gnu/bin/rustfmt')
-code = subprocess.run([rustfmt, '--edition', '2024'], input=code, text=True, capture_output=True, check=True).stdout
+code = subprocess.run(
+    [rustfmt, '--edition', '2024'],
+    input=code,
+    text=True,
+    capture_output=True,
+    check=True,
+    timeout=60,
+).stdout
 report={'artifact_sha256':artifact_sha,'inferred_c_sha256':hashlib.sha256(source.encode()).hexdigest(),'variables':len(vars),'expressions':len(exprs),'operations':len(ops),'calls':calls,'limits':'Generated fulloriginalinferredC control/store program. Actualboundownedmemory/services and independentoriginalinstructionparity remain required. No native/GPU execution.'}
 for dest,content in [(r/'src/nvidia/src/gpu/clock_level_program.rs',code),(r/'reports/gpu-clock-level-program.json',json.dumps(report,indent=2)+'\n')]:
  if options.check:

@@ -9,6 +9,7 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
 SCRIPT = ROOT / "contrib/rhel-5.14-boot/nodes.sh"
+SUBPROCESS_TIMEOUT = 30
 
 
 def extract_initstate_block(script_text: str) -> str:
@@ -24,6 +25,8 @@ class TestContribRhelNodesScript(unittest.TestCase):
             ["bash", "-n", str(SCRIPT)],
             capture_output=True,
             text=True,
+            check=False,
+            timeout=SUBPROCESS_TIMEOUT,
         )
         self.assertEqual(proc.returncode, 0, proc.stderr)
 
@@ -46,10 +49,13 @@ class TestContribRhelNodesScript(unittest.TestCase):
                 [
                     "bash",
                     "-c",
-                    f'while IFS= read -r n; do [ -e "$n" ] || continue; basename "$n"; done '
-                    f'< <(printf "%s\\n" "{d}"/nvidia-rs-rmapi-gpu* | sort -V)',
+                    (
+                        f'while IFS= read -r n; do [ -e "$n" ] || continue; basename "$n"; done '
+                        f'< <(printf "%s\\n" "{d}"/nvidia-rs-rmapi-gpu* | sort -V)'
+                    ),
                 ],
                 text=True,
+                timeout=SUBPROCESS_TIMEOUT,
             ).splitlines()
             self.assertEqual(out, [f"nvidia-rs-rmapi-gpu{idx}" for idx in range(13)])
 
@@ -104,6 +110,8 @@ class TestContribRhelNodesScript(unittest.TestCase):
                     env=env,
                     capture_output=True,
                     text=True,
+                    check=False,
+                    timeout=SUBPROCESS_TIMEOUT,
                 )
                 self.assertEqual(proc.returncode, 0, proc.stderr)
 
@@ -153,6 +161,8 @@ class TestContribRhelNodesScript(unittest.TestCase):
                     env=env,
                     capture_output=True,
                     text=True,
+                    check=False,
+                    timeout=SUBPROCESS_TIMEOUT,
                 )
                 self.assertEqual(proc.returncode, 0, proc.stderr)
                 for m in ("nvidia", "nvidia_uvm"):

@@ -169,7 +169,7 @@ void nv_rs_hbm_clock_arch_log(u32 arch_id, u32 from_khz, u32 to_khz, u32 from_nd
 u32 nv_rs_force_pcie_gen(void);
 size_t nv_rs_force_pcie_gen_map_copy(u8 *out, size_t cap);
 u32 nv_rs_pci_upstream_max_gen(struct nv_rs_pci *pci);
-u32 nv_rs_pci_upstream_get_target_gen(struct nv_rs_pci *pci);
+int nv_rs_pci_upstream_get_target_gen(struct nv_rs_pci *pci);
 int nv_rs_pci_upstream_set_target_gen(struct nv_rs_pci *pci, u32 target_gen);
 u32 nv_rs_gddr5x_timing_profile(void);
 size_t nv_rs_gddr5x_timing_map_copy(u8 *out, size_t cap);

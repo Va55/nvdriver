@@ -334,6 +334,10 @@ step test_bind_dev_nodes python3 tests/offline/test_dev_loop_and_fw_extractor.py
 step ga10x_firmware_request python3 tools/test_ga10x_firmware_request.py src/nvidia/kernel/ga10x_gsp.rs src/nvidia/src/gpu/gsp_image.rs
 step ga10x_parity_cleanup python3 tests/vm/test_ga10x_core_parity_cleanup.py
 step gsp_radix3_adapter python3 tests/offline/test_gsp_radix3_adapter.py
+step sleep_buffer_adapter python3 tests/offline/test_sleep_buffer.py
+step nano_timer_adapter python3 tests/offline/test_nano_timer_adapter.py
+step sriov_reveal_adapter python3 tests/offline/test_sriov_reveal.py
+step thread_state_adapter python3 tests/offline/test_thread_state_adapter.py
 step ga10x_cmdq_push python3 tools/test_ga10x_cmdq_push.py src/nvidia/kernel/ga10x_gsp.rs src/nvidia/src/gpu/ga10x_gsp.rs
 secs=15 step test_dev_reload python3 tests/offline/test_dev_loop_and_fw_extractor.py TestDevLoopScripts
 cpus=0 secs=100 skip77_step ac_unplug_helpers bash tests/vm/test_ac_unplug_log_helpers.sh # exit 77 = parts skipped (no user systemd 254, noexec tmp); a syntax error (2) is a FAIL

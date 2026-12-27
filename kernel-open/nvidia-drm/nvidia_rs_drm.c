@@ -4431,17 +4431,32 @@ static int nv_rs_plane_atomic_check(struct drm_plane *plane,
 		return 0;
 	if (to_nv_fb(new_state->fb)->has_unscannable_import)
 		return -EINVAL;
-	/* A commit takes the cursor image from NVKMS memory only and would show no cursor for an import. Stock refuses
-	 * it too (nvidia-drm-crtc.c:299-302). */
-	if (plane->type == DRM_PLANE_TYPE_CURSOR &&
-	    nv_rs_has_window(to_nv_drm_dev(plane->dev)) &&
-	    to_nv_fb(new_state->fb)->nv_gem->kind != NV_RS_GEM_NVKMS)
-		return -EINVAL;
-	if (plane->type == DRM_PLANE_TYPE_CURSOR &&
-	    (new_state->crtc_w > 256 || new_state->crtc_h > 256))
-		return -EINVAL;
+	if (plane->type == DRM_PLANE_TYPE_CURSOR) {
+		const struct drm_framebuffer *fb = new_state->fb;
+		const struct nv_rs_gem_object *gem = to_nv_fb(new_state->fb)->nv_gem;
+		u32 w = fb->width;
+
+		if (new_state->crtc_w > 256 || new_state->crtc_h > 256)
+			return -EINVAL;
+		if (nv_rs_has_window(to_nv_drm_dev(plane->dev))) {
+			/* The cursor uses the whole NVKMS image. R580
+			 * nvEvoGetHeadSetControlCursorValueC3 requires a square
+			 * hardware size and 256-byte rows even for 32x32. */
+			if (gem->kind != NV_RS_GEM_NVKMS || w != fb->height ||
+			    (w != 32 && w != 64 && w != 128 && w != 256) ||
+			    new_state->crtc_w != w || new_state->crtc_h != w ||
+			    gem->base.size < (w == 32 ? 8192 : w * w * 4))
+				return -EINVAL;
+		}
+	}
 	if (plane->type == DRM_PLANE_TYPE_PRIMARY) {
-		if (!nv_rs_pitch_aligned_64b(new_state->fb->pitches[0]))
+		u32 pitch = new_state->fb->pitches[0];
+
+		/* R580 ValidateSurfaceSize checks the byte pitch against
+		 * maxWidthInBytes. SET_PLANAR_STORAGE.PITCH has 13 bits
+		 * in units of 64 bytes, including block-linear GOBs. */
+		if (!nv_rs_pitch_aligned_64b(pitch) ||
+		    (nv_rs_has_window(to_nv_drm_dev(plane->dev)) && pitch > (0x1fffU << 6)))
 			return -EINVAL;
 		if (((new_state->src_x | new_state->src_y |
 		      new_state->src_w | new_state->src_h) & 0xffffU) != 0U)

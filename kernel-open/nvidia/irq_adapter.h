@@ -46,6 +46,8 @@ void nv_rs_irq_msix_boot_timeout(struct nv_rs_pci *pci, u8 progress);
 void nv_rs_irq_stats_dump(void);
 #endif
 int nv_rs_irq_arm(struct nv_rs_irq *irq);
+/* The matching one-shot unmask runs with the top-half lock held and must not sleep. */
+int nv_rs_irq_arm_with(struct nv_rs_irq *irq, int (*bound)(void *), int (*unmask)(void *));
 int nv_rs_irq_quiesce(struct nv_rs_irq *irq);
 /* Failed mask retains every handler/vector/PCI/module lease for retry. */
 int nv_rs_irq_close(struct nv_rs_irq *irq);

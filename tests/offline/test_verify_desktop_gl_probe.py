@@ -2,10 +2,14 @@
 import os
 from pathlib import Path
 import re
-import signal
 import subprocess
 import tempfile
 import unittest
+
+if __package__:
+    from ._process_group import run_process_group
+else:
+    from _process_group import run_process_group
 
 SCRIPT = Path(__file__).resolve().parents[2] / "tools/verify_desktop_acceptance.sh"
 TEXT = SCRIPT.read_text(encoding="utf-8")
@@ -17,24 +21,7 @@ SUBPROCESS_TIMEOUT = 30
 
 
 def _run_bash(script: str, *, timeout: float = SUBPROCESS_TIMEOUT) -> subprocess.CompletedProcess[str]:
-    argv = ["bash", "-c", script]
-    with subprocess.Popen(
-        argv,
-        stdout=subprocess.PIPE,
-        stderr=subprocess.PIPE,
-        text=True,
-        start_new_session=True,
-    ) as proc:
-        try:
-            stdout, stderr = proc.communicate(timeout=timeout)
-        except BaseException:
-            try:
-                os.killpg(proc.pid, signal.SIGKILL)
-            except OSError:
-                proc.kill()
-            proc.communicate()
-            raise
-        return subprocess.CompletedProcess(argv, proc.returncode, stdout, stderr)
+    return run_process_group(["bash", "-c", script], timeout=timeout, capture_output=True, text=True)
 
 
 class GlProbeTests(unittest.TestCase):

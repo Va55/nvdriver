@@ -21,6 +21,14 @@ sys.path.insert(0, str(ROOT / "tools" / "ioctl_capture"))
 
 import replay_diff  # noqa: E402
 
+SUBPROCESS_TIMEOUT = 120
+
+
+def _run(
+    cmd: list[str], *, check: bool = False, timeout: float = SUBPROCESS_TIMEOUT, **kwargs: object
+) -> subprocess.CompletedProcess[object]:
+    return subprocess.run(cmd, check=check, timeout=timeout, **kwargs)
+
 
 def _group_capture_controls(json_path: Path) -> Counter[tuple[int, int, int]]:
     data = json.loads(json_path.read_text(encoding="utf-8"))
@@ -159,10 +167,10 @@ int main(void) {
 }
 """)
             probe = root / "events"
-            subprocess.run(["gcc", "-Wall", "-Wextra", "-Werror", "-I", str(ROOT / "tools/ioctl_capture"),
+            _run(["gcc", "-Wall", "-Wextra", "-Werror", "-I", str(ROOT / "tools/ioctl_capture"),
                             "-o", str(probe), str(source), "-ldl", "-pthread"], check=True)
             trace = root / "events.jsonl"
-            subprocess.run([str(probe)], env=dict(os.environ, NV_CAPTURE_OUT=str(trace)), check=True)
+            _run([str(probe)], env=dict(os.environ, NV_CAPTURE_OUT=str(trace)), check=True)
             rows = [json.loads(line) for line in trace.read_text().splitlines()]
             for field, first in (("pin", "5a"), ("pout", "a5")):
                 block = first + "5a" * 23
@@ -250,13 +258,13 @@ int main(void) {
 }
 """)
             probe = root / "nested"
-            subprocess.run(["gcc", "-Wall", "-Wextra", "-Werror", "-I",
+            _run(["gcc", "-Wall", "-Wextra", "-Werror", "-I",
                             str(ROOT / "tools/ioctl_capture"), "-o", str(probe),
                             str(source), "-ldl", "-pthread"], check=True)
             for abi in ("", "580", "620"):
                 trace = root / f"nested-{abi}.jsonl"
                 env = dict(os.environ, NV_CAPTURE_OUT=str(trace), NV_CAPTURE_UVM_ABI=abi)
-                subprocess.run([str(probe)], env=env, check=True)
+                _run([str(probe)], env=env, check=True)
                 rows = [json.loads(line) for line in trace.read_text().splitlines()]
                 self.assertEqual(len(rows), 10)
                 full, null, partial, after, before, wrong_size, gr, gr_over, gpu, gpu_over = rows
@@ -387,7 +395,7 @@ int main(void) {
     }
 }
 """)
-            subprocess.run(["gcc", "-Wall", "-Wextra", "-Werror", "-I", str(ROOT / "tools/ioctl_capture"),
+            _run(["gcc", "-Wall", "-Wextra", "-Werror", "-I", str(ROOT / "tools/ioctl_capture"),
                             "-o", str(probe), str(source), "-ldl", "-pthread"], check=True)
             for abi, expected in (
                 ("580", [(16, 7), (16, 3), (512, None), (512, None)]),
@@ -396,7 +404,7 @@ int main(void) {
             ):
                 trace = root / abi
                 env = dict(os.environ, NV_CAPTURE_UVM_ABI=abi, NV_CAPTURE_OUT=str(trace))
-                subprocess.run([str(probe)], env=env, check=True)
+                _run([str(probe)], env=env, check=True)
                 rows = [json.loads(line) for line in trace.read_text().splitlines()]
                 self.assertLessEqual(max(len(r["in"]) for r in rows), 512 * 2)
                 if abi == "580":
@@ -422,7 +430,7 @@ int main(void) {
             ):
                 with self.subTest(summary=summary):
                     raw.write_text(json.dumps(candidate) + "\n")
-                    diff = subprocess.run(
+                    diff = _run(
                         [*cli, "diff", str(gold), "sample", str(raw), "--diff-payload",
                          "--json-report", str(report)], capture_output=True, text=True)
                     self.assertEqual(diff.returncode, 1, diff.stderr)
@@ -430,7 +438,7 @@ int main(void) {
                     metrics = json.loads(report.read_text())["metrics"]
                     self.assertEqual(metrics["status_match_rate_pct"], expected)
                     self.assertIsNone(metrics["payload_byte_match_rate_pct"])
-                    score = subprocess.run(
+                    score = _run(
                         [*cli, "score", str(gold), f"sample:{raw}"], capture_output=True, text=True)
                     self.assertEqual(score.returncode, 0, score.stderr)
                     self.assertEqual(json.loads(score.stdout)["workloads"][0]["metrics"], metrics)
@@ -570,7 +578,7 @@ int main(void) {
             probe_c = root / "probe.c"
             probe_bin = root / "probe"
 
-            subprocess.run(
+            _run(
                 [
                     "gcc",
                     "-shared",
@@ -626,7 +634,7 @@ int ioctl(int fd, unsigned long req, ...) {
 }
 """
             )
-            subprocess.run(
+            _run(
                 ["gcc", "-shared", "-fPIC", "-O2", "-Wall", "-Wextra", "-Werror", "-o", str(next_so), str(next_c)],
                 check=True,
             )
@@ -675,15 +683,15 @@ int main(int argc, char **argv) {
 }
 """
             )
-            subprocess.run(["gcc", "-O2", "-o", str(probe_bin), str(probe_c)], check=True)
+            _run(["gcc", "-O2", "-o", str(probe_bin), str(probe_c)], check=True)
             env = dict(
                 os.environ,
                 LD_PRELOAD=f"{so_path}:{next_so}",
                 NV_CAPTURE_OUT=str(root / "out.jsonl"),
             )
-            subprocess.run([str(probe_bin)], env=env, check=True)
+            _run([str(probe_bin)], env=env, check=True)
             self.assertFalse((root / "out.jsonl").exists())
-            subprocess.run([str(probe_bin), "alloc"], env=dict(env, NV_CAPTURE_UVM_ABI="580"), check=True)
+            _run([str(probe_bin), "alloc"], env=dict(env, NV_CAPTURE_UVM_ABI="580"), check=True)
             implicit, explicit, small, other, create, mapping, unreadable = map(
                 json.loads, (root / "out.jsonl").read_text().splitlines())
             self.assertEqual(implicit["pin"], "00" * 127 + "ab")
@@ -722,7 +730,7 @@ int main(int argc, char **argv) {
             probe_bin = root / "probe"
             out_path = root / "out.jsonl"
 
-            subprocess.run(
+            _run(
                 [
                     "gcc", "-shared", "-fPIC", "-O2", "-Wall", "-Wextra", "-Werror",
                     "-o", str(so_path),
@@ -844,7 +852,7 @@ int ioctl(int fd, unsigned long req, ...) {
 }
 """
             )
-            subprocess.run(
+            _run(
                 ["gcc", "-shared", "-fPIC", "-O2", "-Wall", "-Wextra", "-Werror",
                  "-o", str(fake_so), str(fake_c), "-ldl"],
                 check=True,
@@ -976,7 +984,7 @@ int main(void) {
 }
 """
             )
-            subprocess.run(["gcc", "-O2", "-o", str(probe_bin), str(probe_c)], check=True)
+            _run(["gcc", "-O2", "-o", str(probe_bin), str(probe_c)], check=True)
             env = dict(
                 os.environ,
                 LD_PRELOAD=f"{so_path}:{fake_so}",
@@ -984,7 +992,7 @@ int main(void) {
                 NV_CAPTURE_DRM="1",
                 NV_CAPTURE_TEST_FAIL_ALLOC="1",
             )
-            subprocess.run([str(probe_bin)], env=env, check=True)
+            _run([str(probe_bin)], env=env, check=True)
 
             recs = [json.loads(line) for line in out_path.read_text(encoding="utf-8").splitlines()]
             self.assertEqual(len(recs), 9)
@@ -1108,7 +1116,7 @@ int main(void) {
             def run_cov(record: dict) -> subprocess.CompletedProcess[str]:
                 cap_path = root / "cov.jsonl"
                 cap_path.write_text(json.dumps(record) + "\n", encoding="utf-8")
-                return subprocess.run(
+                return _run(
                     [sys.executable, "-", str(cap_path), policy],
                     input=snippet,
                     text=True,
@@ -1188,7 +1196,7 @@ int main(void) {
             short_jsonl = root / "short.jsonl"
             short_jsonl.write_text(json.dumps(r4) + "\n", encoding="utf-8")
             report_path = root / "trunc-report.json"
-            diff_res = subprocess.run(
+            diff_res = _run(
                 [*cli, "diff", str(short_jsonl), "trunc", str(short_jsonl),
                  "--gold-raw", "--diff-payload", "--json-report", str(report_path)],
                 capture_output=True, text=True,
@@ -1202,7 +1210,7 @@ int main(void) {
             gold_json.write_text(json.dumps({"workloads": {"trunc": [s5]}}), encoding="utf-8")
             oom_jsonl = root / "oom.jsonl"
             oom_jsonl.write_text(json.dumps(r5) + "\n", encoding="utf-8")
-            score_res = subprocess.run(
+            score_res = _run(
                 [*cli, "score", str(gold_json), f"trunc:{oom_jsonl}"],
                 capture_output=True, text=True,
             )
@@ -1221,10 +1229,10 @@ int main(void) {
                 f'#include "{ROOT / "tools" / "ioctl_capture" / "nv_ioctl_capture.c"}"\n'
                 "int main(void) { configure_capture(); return open_record() >= 0 ? 0 : 3; }\n"
             )
-            subprocess.run(["gcc", "-O1", "-Wall", "-Werror", "-o", str(probe_bin), str(probe_c), "-ldl", "-pthread"], check=True)
+            _run(["gcc", "-O1", "-Wall", "-Werror", "-o", str(probe_bin), str(probe_c), "-ldl", "-pthread"], check=True)
 
             def run(path: str) -> subprocess.CompletedProcess:
-                return subprocess.run([str(probe_bin)], env=dict(os.environ, NV_CAPTURE_OUT=path), capture_output=True, text=True)
+                return _run([str(probe_bin)], env=dict(os.environ, NV_CAPTURE_OUT=path), capture_output=True, text=True)
 
             fits = run(str(root / "cap-%p.jsonl"))
             self.assertEqual(fits.returncode, 0, fits.stderr)
@@ -1258,8 +1266,8 @@ int main(void) {
                 "    return 0;\n"
                 "}\n"
             )
-            subprocess.run(["gcc", "-O1", "-Wall", "-Werror", "-o", str(probe_bin), str(probe_c), "-ldl", "-pthread"], check=True)
-            result = subprocess.run([str(probe_bin)], capture_output=True, text=True)
+            _run(["gcc", "-O1", "-Wall", "-Werror", "-o", str(probe_bin), str(probe_c), "-ldl", "-pthread"], check=True)
+            result = _run([str(probe_bin)], capture_output=True, text=True)
             self.assertEqual(result.returncode, 0, result.stderr)
 
     def test_child_opens_its_own_file_on_first_ioctl(self) -> None:
@@ -1298,8 +1306,8 @@ int main(void) {
                 "    return 0;\n"
                 "}\n"
             )
-            subprocess.run(["gcc", "-O1", "-Wall", "-Werror", "-o", str(probe_bin), str(probe_c), "-ldl", "-pthread"], check=True)
-            result = subprocess.run(
+            _run(["gcc", "-O1", "-Wall", "-Werror", "-o", str(probe_bin), str(probe_c), "-ldl", "-pthread"], check=True)
+            result = _run(
                 [str(probe_bin)],
                 env=dict(os.environ, NV_CAPTURE_OUT=str(root / "out-%p.jsonl"), PROBE_DIR=str(root)),
                 capture_output=True,
@@ -1311,8 +1319,8 @@ int main(void) {
         with tempfile.TemporaryDirectory() as td:
             probe_c, probe_bin = Path(td) / "probe.c", Path(td) / "probe"
             probe_c.write_text(f'#include "{ROOT / "tools" / "ioctl_capture" / "nv_ioctl_capture.c"}"\n' + body)
-            subprocess.run(["gcc", "-O1", "-Wall", "-Werror", "-o", str(probe_bin), str(probe_c), "-ldl", "-pthread"], check=True)
-            return subprocess.run([str(probe_bin)], cwd=td, env=dict(os.environ, NV_CAPTURE_OUT=f"{td}/{out}"),
+            _run(["gcc", "-O1", "-Wall", "-Werror", "-o", str(probe_bin), str(probe_c), "-ldl", "-pthread"], check=True)
+            return _run([str(probe_bin)], cwd=td, env=dict(os.environ, NV_CAPTURE_OUT=f"{td}/{out}"),
                                   capture_output=True, text=True, timeout=30)
 
     def test_stderr_redirect_does_not_redirect_capture(self) -> None:
@@ -1640,8 +1648,8 @@ int main(void) {
                 "    return (flags >= 0 && (flags & FD_CLOEXEC)) ? 0 : 4;\n"
                 "}\n"
             )
-            subprocess.run(["gcc", "-O1", "-Wall", "-Werror", "-o", str(probe_bin), str(probe_c), "-ldl", "-pthread"], check=True)
-            result = subprocess.run(
+            _run(["gcc", "-O1", "-Wall", "-Werror", "-o", str(probe_bin), str(probe_c), "-ldl", "-pthread"], check=True)
+            result = _run(
                 [str(probe_bin)],
                 env=dict(os.environ, NV_CAPTURE_OUT=str(root / "out.jsonl")),
                 capture_output=True,
@@ -1652,7 +1660,7 @@ int main(void) {
     def test_controls_cli_reproduces_stock_table(self) -> None:
         capture = ROOT / "captures" / "golden" / "stock-620.73.04.json"
         expected = (ROOT / "captures" / "golden" / "controls.tsv").read_text()
-        result = subprocess.run(
+        result = _run(
             [sys.executable, str(ROOT / "tools/ioctl_capture/replay_diff.py"),
              "controls", str(capture)], capture_output=True, text=True,
         )
@@ -1670,7 +1678,7 @@ int main(void) {
             with self.subTest(bad=bad), tempfile.TemporaryDirectory() as td:
                 path = Path(td) / "golden.json"
                 path.write_text(json.dumps({"workloads": {"sample": [good, bad]}}))
-                result = subprocess.run(
+                result = _run(
                     [sys.executable, str(ROOT / "tools/ioctl_capture/replay_diff.py"),
                      "controls", str(path)], capture_output=True, text=True,
                 )

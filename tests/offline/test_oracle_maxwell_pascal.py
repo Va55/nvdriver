@@ -16,14 +16,25 @@ sys.path.insert(0, str(ROOT / "tools"))
 
 import oracle_maxwell_pascal as omp  # noqa: E402
 
+SUBPROCESS_TIMEOUT = 60
+
+
+def _run_script(
+    *args: str, env: dict[str, str] | None = None
+) -> subprocess.CompletedProcess[str]:
+    return subprocess.run(
+        [sys.executable, "-O", str(SCRIPT), *args],
+        capture_output=True,
+        text=True,
+        check=False,
+        timeout=SUBPROCESS_TIMEOUT,
+        env=env,
+    )
+
 
 class OracleMaxwellPascalTests(unittest.TestCase):
     def test_help_works_without_unicorn(self) -> None:
-        proc = subprocess.run(
-            [sys.executable, "-O", str(SCRIPT), "--help"],
-            capture_output=True,
-            text=True,
-        )
+        proc = _run_script("--help")
         self.assertEqual(proc.returncode, 0, proc.stderr)
         self.assertIn("--kernel-src", proc.stdout)
         self.assertIn("--check-offline", proc.stdout)
@@ -31,48 +42,26 @@ class OracleMaxwellPascalTests(unittest.TestCase):
     def test_explicit_missing_kernel_src_fails_without_fallback(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             missing = pathlib.Path(tmp) / "does-not-exist"
-            proc = subprocess.run(
-                [
-                    sys.executable,
-                    "-O",
-                    str(SCRIPT),
-                    "--check-offline",
-                    "--kernel-src",
-                    str(missing),
-                    "--json",
-                ],
-                capture_output=True,
-                text=True,
-            )
+            proc = _run_script("--check-offline", "--kernel-src", str(missing), "--json")
             self.assertNotEqual(proc.returncode, 0)
             payload = json.loads(proc.stdout)
             self.assertFalse(payload["passed"])
             self.assertTrue(any("not found" in d for r in payload["results"] for d in r["diffs"]))
 
             env = dict(os.environ, NV_RS_KERNEL_SRC=str(missing))
-            proc_env = subprocess.run(
-                [sys.executable, "-O", str(SCRIPT), "--check-offline", "--json"],
-                capture_output=True,
-                text=True,
-                env=env,
-            )
+            proc_env = _run_script("--check-offline", "--json", env=env)
             self.assertNotEqual(proc_env.returncode, 0)
             payload_env = json.loads(proc_env.stdout)
             self.assertFalse(payload_env["passed"])
 
             # Explicitly empty --kernel-src "" and NV_RS_KERNEL_SRC="" must fail instead of falling back.
-            proc_empty = subprocess.run(
-                [sys.executable, "-O", str(SCRIPT), "--check-offline", "--kernel-src", "", "--json"],
-                capture_output=True,
-                text=True,
-            )
+            proc_empty = _run_script("--check-offline", "--kernel-src", "", "--json")
             self.assertNotEqual(proc_empty.returncode, 0)
             self.assertFalse(json.loads(proc_empty.stdout)["passed"])
 
-            proc_empty_env = subprocess.run(
-                [sys.executable, "-O", str(SCRIPT), "--check-offline", "--json"],
-                capture_output=True,
-                text=True,
+            proc_empty_env = _run_script(
+                "--check-offline",
+                "--json",
                 env=dict(os.environ, NV_RS_KERNEL_SRC=""),
             )
             self.assertNotEqual(proc_empty_env.returncode, 0)
@@ -115,12 +104,7 @@ class OracleMaxwellPascalTests(unittest.TestCase):
             env = {k: v for k, v in os.environ.items() if k != "NV_RS_KERNEL_SRC"}
             env["NV_RS_ANALYSIS_ROOT"] = str(td / "analysis")
             env["PYTHONPATH"] = f"{blocker}{os.pathsep}{env.get('PYTHONPATH', '')}".rstrip(os.pathsep)
-            proc = subprocess.run(
-                [sys.executable, "-O", str(SCRIPT), "--check-offline", "--require-hwref", "--json"],
-                capture_output=True,
-                text=True,
-                env=env,
-            )
+            proc = _run_script("--check-offline", "--require-hwref", "--json", env=env)
             self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
             payload = json.loads(proc.stdout)
             self.assertTrue(payload["passed"], payload)
@@ -131,18 +115,7 @@ class OracleMaxwellPascalTests(unittest.TestCase):
         hdr_gp, _ = omp.discover_hwref_header(omp.GP100_DEV_MMU_REL)
         if hdr_gm is None or hdr_gp is None:
             self.skipTest("shipped 580.178.04 dev_mmu.h headers not present")
-        proc = subprocess.run(
-            [
-                sys.executable,
-                "-O",
-                str(SCRIPT),
-                "--check-offline",
-                "--require-hwref",
-                "--json",
-            ],
-            capture_output=True,
-            text=True,
-        )
+        proc = _run_script("--check-offline", "--require-hwref", "--json")
         self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
         payload = json.loads(proc.stdout)
         self.assertTrue(payload["passed"], payload)

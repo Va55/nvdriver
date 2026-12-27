@@ -1342,32 +1342,33 @@ int main(int argc, char **argv) {
 
     uint32_t qf_count = 0;
     fn_vkGetPhysicalDeviceQueueFamilyProperties(pd, &qf_count, NULL);
-    VkQueueFamilyProperties qfs[16];
-    if (qf_count > 16) qf_count = 16;
-    fn_vkGetPhysicalDeviceQueueFamilyProperties(pd, &qf_count, qfs);
     uint32_t qf_idx = UINT32_MAX;
     bool qf_has_graphics = false;
-    for (uint32_t i = 0; i < qf_count; i++) {
-        if ((qfs[i].queueFlags & (VK_QUEUE_GRAPHICS_BIT | VK_QUEUE_COMPUTE_BIT)) ==
-            (VK_QUEUE_GRAPHICS_BIT | VK_QUEUE_COMPUTE_BIT)) {
-            qf_idx = i;
-            qf_has_graphics = true;
-            break;
+    if (qf_count) {
+        VkQueueFamilyProperties *qfs = calloc(qf_count, sizeof(*qfs));
+        if (!qfs) {
+            fprintf(stderr, "Cannot allocate Vulkan queue family properties\n");
+            return 1;
         }
-    }
-    if (qf_idx == UINT32_MAX) {
+        fn_vkGetPhysicalDeviceQueueFamilyProperties(pd, &qf_count, qfs);
         for (uint32_t i = 0; i < qf_count; i++) {
-            if ((qfs[i].queueFlags & VK_QUEUE_COMPUTE_BIT) != 0) {
+            if (!qfs[i].queueCount || !(qfs[i].queueFlags & VK_QUEUE_COMPUTE_BIT)) continue;
+            // Keep the first compute fallback while looking for a family that can also draw.
+            if (qfs[i].queueFlags & VK_QUEUE_GRAPHICS_BIT) {
                 qf_idx = i;
+                qf_has_graphics = true;
                 break;
             }
+            if (qf_idx == UINT32_MAX) qf_idx = i;
         }
+        free(qfs);
     }
     if (qf_idx == UINT32_MAX) {
         fprintf(stderr, "No compute queue family\n");
         return 1;
     }
 
+    printf("VK_QUEUE family=%u graphics=%d\n", qf_idx, qf_has_graphics);
     float prio = 1.0f;
     VkDeviceQueueCreateInfo qci = {
         .sType = VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO,

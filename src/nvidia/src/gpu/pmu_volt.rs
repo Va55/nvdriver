@@ -1339,8 +1339,8 @@ pub fn write_volt_device_grp_hdr(buf: &mut [u8; VOLT_DEVICE_HDR_BYTES], obj_mask
 /// `_nv018080rm` + `_nv060674rm` + `_nv016576rm` `pmuDataInit`, cross-checked
 /// byte-for-byte against GV100 PMU ucode `0x25d8a` / `0x25e4f`).
 ///
-/// Sets `voltageMinuV = MIN_SAFE_VOLT_UV` (`650 mV`) and `voltageMaxuV = MAX_SAFE_VOLT_UV`
-/// (`1050 mV`) while keeping the hardware PWM base/scale (`300 mV` / `1000 mV`), so
+/// Sets `voltageMinuV` and `voltageMaxuV` from the caller's board-intersected limits
+/// while keeping the hardware PWM base/scale (`300 mV` / `1000 mV`), so
 /// `voltDevicePwmDutyCycleCalc` (`0x24ff8`) produces exact hardware duty counts while
 /// `voltDeviceRoundVoltage` (`0x22783`) physically refuses to drive the core rail outside
 /// `[0.65 V, 1.05 V]` even if a rail limit clamp ever underflows.
@@ -1349,15 +1349,16 @@ pub fn write_volt_device_pwm_entry(
     raw_period: u32,
     volt_base_uv: i32,
     volt_offset_scale_uv: i32,
+    (volt_min_uv, volt_max_uv): (u32, u32),
 ) {
     le::idx::zero(buf);
     buf[0x00] = 0x03; // super.type = VOLT_DEVICE_TYPE_PWM (_nv018080rm)
                       // VOLT_DEVICE_SUPER (_nv060674rm): +0x08 switchDelayus, +0x0c voltageMinuV,
                       // +0x10 voltageMaxuV, +0x14 voltStepuV, +0x18/+0x1a u16 overrides (0).
     le::set::u32(buf, 0x08, 128);
-    // stock divergence SD-215: clamp device limits to `[650 mV, 1050 mV]` instead of stock's `[300 mV, 1300 mV]`.
-    le::set::u32(buf, 0x0c, MIN_SAFE_VOLT_UV);
-    le::set::u32(buf, 0x10, MAX_SAFE_VOLT_UV);
+    // stock divergence SD-215: caller intersects board device bounds with `[650 mV, 1050 mV]`.
+    le::set::u32(buf, 0x0c, volt_min_uv);
+    le::set::u32(buf, 0x10, volt_max_uv);
     le::set::u32(buf, 0x14, VOLT_STEP_UV);
     // VOLT_DEVICE_PWM (_nv016576rm): +0x1c rawPeriod, +0x20 voltageBaseuV,
     // +0x24 voltageOffsetScaleuV, +0x28 source (THERM_VID_PWM_0 = 4), +0x2c gpioPin,
@@ -2512,11 +2513,11 @@ mod tests {
     fn volt_boardobj_entries_match_580_pmu_data_init() {
         // VOLT_DEVICE_PWM: _nv060674rm + _nv016576rm (PMU 0x25d8a + 0x25e4f).
         let mut dev = [0u8; VOLT_DEVICE_ENTRY_BYTES];
-        write_volt_device_pwm_entry(&mut dev, 0x00a0, 300_000, 1_000_000);
+        write_volt_device_pwm_entry(&mut dev, 0x00a0, 300_000, 1_000_000, (650_000, 950_000));
         assert_eq!(dev[0x00], 0x03);
         assert_eq!(le::u32(&dev, 0x08), 128);
         assert_eq!(le::u32(&dev, 0x0c), MIN_SAFE_VOLT_UV);
-        assert_eq!(le::u32(&dev, 0x10), MAX_SAFE_VOLT_UV);
+        assert_eq!(le::u32(&dev, 0x10), 950_000);
         assert_eq!(le::u32(&dev, 0x14), VOLT_STEP_UV);
         assert_eq!(le::u32(&dev, 0x1c), 0x00a0);
         assert_eq!(le::u32(&dev, 0x20), 300_000);

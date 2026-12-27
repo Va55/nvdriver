@@ -73,6 +73,8 @@ impl Pool for LinuxPool {
         offset: u64,
         bytes: &mut [u8],
     ) -> Result<(), BackendError> {
+        // SAFETY: `CpuPage` is minted only by `arena_tables::Tree` while the page tree is
+        // unpublished or thawed, so no GPU walker can concurrently write this DMA backing.
         unsafe {
             self.dma.read_backing(
                 page.page().backing.as_ref().ok_or(BackendError(-22))?,
@@ -87,6 +89,8 @@ impl Pool for LinuxPool {
         offset: u64,
         bytes: &[u8],
     ) -> Result<(), BackendError> {
+        // SAFETY: `CpuPage` is minted only by `arena_tables::Tree` while the page tree is
+        // unpublished or thawed, so no GPU walker can concurrently read or write this backing.
         unsafe {
             self.dma.write_backing(
                 page.page().backing.as_ref().ok_or(BackendError(-22))?,
@@ -137,6 +141,9 @@ impl LinuxArena {
         arch: Architecture,
         ats: bool,
     ) -> Result<Self, Failure> {
+        // SAFETY: Caller upholds `prepare`'s `# Safety` contract (owned PCI lease, module pin,
+        // DMA-mask agreement, process context). Process context and `count` are validated before
+        // allocating `Workspace` and initializing every field via raw pointers before `build`.
         unsafe {
             if !nv_rs_clock_store_process_context() || !(5..=4096).contains(&count) {
                 return Err(Failure {
@@ -172,9 +179,13 @@ impl LinuxArena {
         }
     }
     fn work(&self) -> Result<&Workspace, Error> {
+        // SAFETY: `self.pointer` is an owned, fully initialized `Workspace` allocation that
+        // remains live until `close` clears it, and `&self` prevents mutable aliasing.
         Ok(unsafe { self.pointer.ok_or(Error::State)?.as_ref() })
     }
     fn work_mut(&mut self) -> Result<&mut Workspace, Error> {
+        // SAFETY: `self.pointer` is an owned, fully initialized `Workspace` allocation that
+        // remains live until `close` clears it, and `&mut self` guarantees exclusive access.
         Ok(unsafe { self.pointer.as_mut().ok_or(Error::State)?.as_mut() })
     }
     unsafe fn build(
@@ -184,6 +195,9 @@ impl LinuxArena {
         arch: Architecture,
         ats: bool,
     ) -> Result<(), Error> {
+        // SAFETY: Called only from `prepare` in verified process context with caller's owned
+        // PCI/DMA-mask contract; `nodes`, `edits`, and `new_nodes` are initialized slot-by-slot
+        // before being borrowed by `w.tree` (which is dropped in `close` before they are freed).
         unsafe {
             let w = self.work_mut()?;
             let bytes = mem::size_of::<NodeSlot<Page>>()
@@ -337,6 +351,8 @@ impl LinuxArena {
         let Some(mut pointer) = self.pointer else {
             return Ok(());
         };
+        // SAFETY: `pointer` is the owned, initialized `Workspace` allocation, and `&mut self`
+        // guarantees exclusive access until `nv_rs_clock_store_free` below.
         let w = unsafe { pointer.as_mut() };
         if let Some(tree) = w.tree.as_mut() {
             tree.drain().map_err(Error::Tree)?;
@@ -352,6 +368,8 @@ impl LinuxArena {
         }
         w.pending = None;
         if let Some(p) = w.nodes {
+            // SAFETY: `w.tree` was drained and dropped above so no reference borrows `p`;
+            // `p` came from `nv_rs_clock_store_alloc` in `build`, and `w.nodes` is cleared on 0.
             let code = unsafe { nv_rs_clock_store_free(p.as_ptr().cast()) };
             if code != 0 {
                 return Err(Error::Memory(code));
@@ -359,6 +377,8 @@ impl LinuxArena {
             w.nodes = None;
         }
         if let Some(p) = w.edits {
+            // SAFETY: `w.tree` was dropped above so no reference borrows `p`; `p` came from
+            // `nv_rs_clock_store_alloc` in `build`, and `w.edits` is cleared on 0.
             let code = unsafe { nv_rs_clock_store_free(p.as_ptr().cast()) };
             if code != 0 {
                 return Err(Error::Memory(code));
@@ -366,12 +386,16 @@ impl LinuxArena {
             w.edits = None;
         }
         if let Some(p) = w.new_nodes {
+            // SAFETY: `w.tree` was dropped above so no reference borrows `p`; `p` came from
+            // `nv_rs_clock_store_alloc` in `build`, and `w.new_nodes` is cleared on 0.
             let code = unsafe { nv_rs_clock_store_free(p.as_ptr().cast()) };
             if code != 0 {
                 return Err(Error::Memory(code));
             }
             w.new_nodes = None;
         }
+        // SAFETY: `w` is no longer accessed, all child buffers were released above, `pointer`
+        // came from `nv_rs_clock_store_alloc` in `prepare`, and `self.pointer` is cleared on 0.
         let code = unsafe { nv_rs_clock_store_free(pointer.as_ptr().cast()) };
         if code != 0 {
             return Err(Error::Memory(code));

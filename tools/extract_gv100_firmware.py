@@ -38,6 +38,10 @@ DEFAULT_OBJECT_CANDIDATES = (
     Path("/usr/src/nvidia-580.178.04/nvidia/nv-kernel.o_binary"),
 )
 DIGEST = "5269a23ffba19a17fe16f076463e7ad4151254659441d1711bee6c6221ff6f4b"
+FETCH_HINT = ("If another driver version is installed, or none: "
+              f"`sh {ROOT}/tools/fetch_580_kernel_object.sh` gets the\n"
+              "580.178.04 object from NVIDIA's installer. Then pass "
+              f"--rm-object {ROOT}/target/stock-580.178.04/nv-kernel.o_binary")
 MAGIC = b"NVRSFW01"
 # Upper bound enforced by src/nvidia/src/gpu/firmware_pack.rs (Pack::parse).
 MAX_RECORDS = 4096
@@ -443,7 +447,7 @@ def main(argv=None) -> int:
     if not arguments.rm_object.is_file():
         raise SystemExit(
             f"kernel object not found: {arguments.rm_object}\n"
-            "Pass --rm-object /path/to/580.178.04/nvidia/nv-kernel.o_binary"
+            f"Pass --rm-object /path/to/580.178.04/nvidia/nv-kernel.o_binary\n{FETCH_HINT}"
         )
     if not arguments.check:
         source_path = arguments.rm_object.resolve()
@@ -453,7 +457,10 @@ def main(argv=None) -> int:
                 raise SystemExit(f"output path conflict: {name} ({destination}) and RM source ({source_path})")
     source = arguments.rm_object.read_bytes()
     if hashlib.sha256(source).hexdigest() != DIGEST:
-        raise SystemExit("the kernel object is not the 580.178.04 build this list was recovered from")
+        raise SystemExit(
+            "the kernel object is not the 580.178.04 build this list was recovered from: "
+            f"{arguments.rm_object}\n{FETCH_HINT}"
+        )
     regions, pointers = _parse_elf_regions(source)
 
     def read(address, length):

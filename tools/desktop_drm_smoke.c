@@ -1182,7 +1182,8 @@ static int64_t monotonic_ms(void)
 	return (int64_t)t.tv_sec * 1000 + t.tv_nsec / 1000000;
 }
 
-static int wait_drm_flip_event(int fd, int timeout_ms, uint64_t expected_cookie)
+static int wait_drm_flip_event(int fd, int timeout_ms, uint64_t expected_cookie,
+			       uint32_t expected_crtc)
 {
 	struct pollfd pfd = { .fd = fd, .events = POLLIN };
 	uint8_t evbuf[4096]; /* DRM's per-file event space. */
@@ -1220,7 +1221,9 @@ static int wait_drm_flip_event(int fd, int timeout_ms, uint64_t expected_cookie)
 				struct drm_event_vblank flip;
 
 				memcpy(&flip, evbuf + offset, sizeof(flip));
-				if (flip.user_data == expected_cookie)
+				/* DRM_CAP_CRTC_IN_VBLANK_EVENT is always set since Linux 4.12.
+				 * An atomic request can report the same cookie on several CRTCs. */
+				if (flip.user_data == expected_cookie && flip.crtc_id == expected_crtc)
 					return 1;
 			}
 			offset += ev.length;
@@ -1343,12 +1346,12 @@ static int check_atomic_modeset_vblank(int fd, const struct smoke_result *r)
 	if (ioctl(fd, DRM_IOCTL_MODE_ATOMIC, &req) != 0)
 		goto out_blob;
 
-	/* 2. Live atomic modeset + PAGE_FLIP_EVENT -> wait for matching cookie. */
+	/* 2. Live atomic modeset + PAGE_FLIP_EVENT -> wait for this CRTC and cookie. */
 	req.flags = DRM_MODE_ATOMIC_ALLOW_MODESET | DRM_MODE_PAGE_FLIP_EVENT;
 	req.user_data = 0x11223344ULL;
 	if (ioctl(fd, DRM_IOCTL_MODE_ATOMIC, &req) != 0)
 		goto out_blob;
-	if (!wait_drm_flip_event(fd, 1000, 0x11223344ULL))
+	if (!wait_drm_flip_event(fd, 1000, req.user_data, r->first_crtc_id))
 		goto out_blob;
 
 	/* 3. Live non-modeset atomic page flip switching to fb_id2 + PAGE_FLIP_EVENT. */
@@ -1357,7 +1360,7 @@ static int check_atomic_modeset_vblank(int fd, const struct smoke_result *r)
 	req.user_data = 0x55667788ULL;
 	if (ioctl(fd, DRM_IOCTL_MODE_ATOMIC, &req) != 0)
 		goto out_blob;
-	if (!wait_drm_flip_event(fd, 1000, 0x55667788ULL))
+	if (!wait_drm_flip_event(fd, 1000, req.user_data, r->first_crtc_id))
 		goto out_blob;
 
 	/* 4. Atomic CRTC disable with PAGE_FLIP_EVENT (tests atomic_disable event delivery). */
@@ -1370,7 +1373,7 @@ static int check_atomic_modeset_vblank(int fd, const struct smoke_result *r)
 	req.user_data = 0x99aabbccULL;
 	if (ioctl(fd, DRM_IOCTL_MODE_ATOMIC, &req) != 0)
 		goto out_blob;
-	if (!wait_drm_flip_event(fd, 1000, 0x99aabbccULL))
+	if (!wait_drm_flip_event(fd, 1000, req.user_data, r->first_crtc_id))
 		goto out_blob;
 
 	ok = 1;

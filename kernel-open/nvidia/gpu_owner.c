@@ -410,10 +410,7 @@ void nv_rs_hbm_clock_backoff_log(u32 from_khz, u32 to_khz, u32 from_ndiv, u32 to
             to_khz / 1000, (to_khz % 1000) / 100,
             from_ndiv, to_ndiv, lock_us, reasons);
 }
-/* One line per poll, whatever the number of subpartitions: nvdriver-tune lowers the memory clock once per line.
- * Bit 2 * partition + subpartition of risen_subps is set where the count is above its last known value. The total can
- * rise without such a count, when a partition can be read again. If it could not be read at the start either, its old
- * counts are named without a new error. There is no address to print (stock divergence SD-112). */
+/* One line per poll for DBE increases over known baselines, without addresses (stock divergence SD-112). */
 void nv_rs_ecc_dbe_xid_log(u32 gpu_id, u64 delta_dbe, u64 total_dbe, u64 total_sbe,
                            u32 active_ndiv, u32 risen_subps)
 {
@@ -672,20 +669,22 @@ u32 nv_rs_pci_upstream_max_gen(struct nv_rs_pci *pci)
         return 0;
     return lnkcap & PCI_EXP_LNKCAP_SLS;
 }
-u32 nv_rs_pci_upstream_get_target_gen(struct nv_rs_pci *pci)
+int nv_rs_pci_upstream_get_target_gen(struct nv_rs_pci *pci)
 {
     struct device *device = pci ? nv_rs_pci_device(pci) : NULL;
     struct pci_dev *pdev, *bridge;
     u16 lnkctl2 = 0;
+    int rc;
     if (!device)
-        return 0;
+        return -EINVAL;
     pdev = to_pci_dev(device);
     bridge = pci_upstream_bridge(pdev);
     if (!bridge || !pci_is_pcie(bridge))
-        return 0;
-    if (pcie_capability_read_word(bridge, PCI_EXP_LNKCTL2, &lnkctl2) != 0)
-        return 0;
-    return lnkctl2 & PCI_EXP_LNKCTL2_TLS;
+        return -ENODEV;
+    rc = pcie_capability_read_word(bridge, PCI_EXP_LNKCTL2, &lnkctl2);
+    if (rc != 0)
+        return rc < 0 ? rc : -EIO;
+    return (int)(lnkctl2 & PCI_EXP_LNKCTL2_TLS);
 }
 int nv_rs_pci_upstream_set_target_gen(struct nv_rs_pci *pci, u32 target_gen)
 {
@@ -693,19 +692,22 @@ int nv_rs_pci_upstream_set_target_gen(struct nv_rs_pci *pci, u32 target_gen)
     struct pci_dev *pdev, *bridge;
     u32 lnkcap = 0, max_gen;
     u16 lnkctl2 = 0;
+    int rc;
     if (!device || target_gen < 1 || target_gen > 5)
         return -EINVAL;
     pdev = to_pci_dev(device);
     bridge = pci_upstream_bridge(pdev);
     if (!bridge || !pci_is_pcie(bridge))
-        return 0;
-    if (pcie_capability_read_dword(bridge, PCI_EXP_LNKCAP, &lnkcap) != 0)
-        return 0;
+        return -ENODEV;
+    rc = pcie_capability_read_dword(bridge, PCI_EXP_LNKCAP, &lnkcap);
+    if (rc != 0)
+        return rc < 0 ? rc : -EIO;
     max_gen = lnkcap & PCI_EXP_LNKCAP_SLS;
     if (max_gen == 0 || target_gen > max_gen)
         return -EINVAL;
-    if (pcie_capability_read_word(bridge, PCI_EXP_LNKCTL2, &lnkctl2) != 0)
-        return 0;
+    rc = pcie_capability_read_word(bridge, PCI_EXP_LNKCTL2, &lnkctl2);
+    if (rc != 0)
+        return rc < 0 ? rc : -EIO;
     lnkctl2 = (u16)((lnkctl2 & ~PCI_EXP_LNKCTL2_TLS) | (target_gen & PCI_EXP_LNKCTL2_TLS));
     return pcie_capability_write_word(bridge, PCI_EXP_LNKCTL2, lnkctl2);
 }

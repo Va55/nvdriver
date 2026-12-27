@@ -12967,6 +12967,25 @@ static long nv_rs_modeset_query_dpy_static_data(struct nv_rs_modeset_file *f,
 	return 0;
 }
 
+/* QueryDpyDynamicData and ValidateModeIndex look up dpyId on the
+ * device in 620. Their dispHandle word is still present but unused.
+ * nvGetDpyEvoFromDispEvo takes the first entry that intersects the
+ * supplied ID. Use that entry's own ID for the EDID. Hold f->lock. */
+static int nv_rs_modeset_dpy_index_locked(const struct nv_rs_kms_device_slot *dev,
+					 bool abi_620, u32 disp_handle, u32 dpy_id)
+{
+	u32 i;
+
+	if (!dev || !dev->num_disps ||
+	    (!abi_620 && (disp_handle < 1u || disp_handle > dev->num_disps)))
+		return -EINVAL;
+	for (i = 0; i < dev->num_conns; i++) {
+		if (dev->conns[i].dpy_id & dpy_id)
+			return (int)i;
+	}
+	return -EINVAL;
+}
+
 static long nv_rs_modeset_query_dpy_dynamic_data(struct nv_rs_modeset_file *f,
 						 const struct nv_rs_kms_ioctl_params *p)
 {
@@ -12977,7 +12996,6 @@ static long nv_rs_modeset_query_dpy_dynamic_data(struct nv_rs_modeset_file *f,
 	struct nv_rs_kms_device_slot *dev;
 	struct nv_rs_kms_device *kms_dev = NULL;
 	struct nv_rs_kms_connector_info ci;
-	bool found = false;
 	u8 *edid_buf = NULL;
 	u8 *reply = NULL;
 	u32 edid_len = 0;
@@ -12986,8 +13004,7 @@ static long nv_rs_modeset_query_dpy_dynamic_data(struct nv_rs_modeset_file *f,
 	u8 monitor_name[14] = { 0 }; /* E-EDID monitor name is at most 13 bytes. */
 	u32 type_index = 0;
 	struct nv_rs_connector_class cls;
-	u32 i;
-	int rc;
+	int index, rc;
 
 	/* 620 adds maxWidthInPixels/maxHeightInPixels before vrrType, allmCapable before
 	 * supportsHDR and edid.isNativeDID before edid.buffer: edid.bufferSize and edid.valid
@@ -13019,35 +13036,25 @@ static long nv_rs_modeset_query_dpy_dynamic_data(struct nv_rs_modeset_file *f,
 
 	mutex_lock(&f->lock);
 	dev = nv_rs_modeset_find_device_locked(f, dev_h);
-	if (dev && disp_h >= 1u && disp_h <= dev->num_disps) {
+	index = nv_rs_modeset_dpy_index_locked(dev, abi_620, disp_h, dpy_id);
+	if (index >= 0) {
 		kms_dev = kms_dev_get(dev->kms_dev);
-		for (i = 0; i < dev->num_conns; i++) {
-			if (dev->conns[i].dpy_id == dpy_id) {
-				ci = dev->conns[i];
-				type_index = nv_rs_connector_index(dev, i, false);
-				found = true;
-				break;
-			}
-		}
+		ci = dev->conns[index];
+		type_index = nv_rs_connector_index(dev, index, false);
 	}
 	mutex_unlock(&f->lock);
-	if (!found) {
-		if (kms_dev)
-			kms_close_device(kms_dev);
+	if (!kms_dev)
 		return -EINVAL;
-	}
 
 	edid_buf = kzalloc(NV_RS_KMS_EDID_MAX_BYTES, GFP_KERNEL);
 	if (!edid_buf) {
-		if (kms_dev)
-			kms_close_device(kms_dev);
+		kms_close_device(kms_dev);
 		return -ENOMEM;
 	}
 	reply = kvzalloc(reply_len, GFP_KERNEL);
 	if (!reply) {
 		kfree(edid_buf);
-		if (kms_dev)
-			kms_close_device(kms_dev);
+		kms_close_device(kms_dev);
 		return -ENOMEM;
 	}
 
@@ -13078,7 +13085,7 @@ static long nv_rs_modeset_query_dpy_dynamic_data(struct nv_rs_modeset_file *f,
 			}
 			edid_len = ov_edid_len;
 		} else if (kms_dev) {
-			(void)kms_get_edid(kms_dev, dpy_id, edid_buf,
+			(void)kms_get_edid(kms_dev, ci.dpy_id, edid_buf,
 					   NV_RS_KMS_EDID_MAX_BYTES, &edid_len);
 		}
 	}
@@ -13192,7 +13199,10 @@ static bool nv_rs_modeset_check_mode_validation(const u8 *mv,
 static void nv_rs_modeset_encode_nv_mode_timings(u8 dst[48],
 						 const struct nv_rs_nvkms_mode_timing *mt)
 {
-	u64 pclk_hz = (u64)mt->pixel_clock_khz * 1000ULL;
+	/* R580 stores pclk in 10 kHz units after computing refresh from
+	 * the 1 kHz clock (DisplayID Type VII). */
+	u64 pclk_hz = (u64)((mt->pixel_clock_khz + 5u) / 10u) * 10000ULL;
+	u32 refresh_mhz = mt->refresh_mhz;
 	u16 hv = (u16)mt->hdisplay;
 	u16 hss = (u16)mt->hsync_start;
 	u16 hse = (u16)mt->hsync_end;
@@ -13201,10 +13211,23 @@ static void nv_rs_modeset_encode_nv_mode_timings(u8 dst[48],
 	u16 vss = (u16)mt->vsync_start;
 	u16 vse = (u16)mt->vsync_end;
 	u16 vt = (u16)mt->vtotal;
+	u8 interlaced = (mt->flags & 0x10u) ? 1u : 0u;
 
+	/* R580 NVT_TIMINGtoNvModeTimings doubles the whole lines per field.
+	 * Keep the half-lines in the timing used for refresh calculations. */
+	if (interlaced)
+		vt &= ~1u;
+	/* IsEdid640x480_60_NVT_TIMING restores the precise VGA clock. */
+	if (pclk_hz == 25180000ULL && (mt->flags & 0x1fu) == 0x0au &&
+	    hv == 640 && hss == 656 && hse == 752 && ht == 800 &&
+	    vv == 480 && vss == 490 && vse == 492 && vt == 525 &&
+	    (refresh_mhz == 60000u || refresh_mhz == 59940u)) {
+		pclk_hz = 25175000ULL;
+		refresh_mhz = 59940u;
+	}
 	memset(dst, 0, 48);
 	memcpy(dst + 0u, &pclk_hz, 8);
-	memcpy(dst + 8u, &mt->refresh_mhz, 4);
+	memcpy(dst + 8u, &refresh_mhz, 4);
 	memcpy(dst + 12u, &hv, 2);
 	memcpy(dst + 14u, &hss, 2);
 	memcpy(dst + 16u, &hse, 2);
@@ -13214,7 +13237,7 @@ static void nv_rs_modeset_encode_nv_mode_timings(u8 dst[48],
 	memcpy(dst + 26u, &vse, 2);
 	memcpy(dst + 28u, &vt, 2);
 	memcpy(dst + 30u, mt->image_size_mm, sizeof(mt->image_size_mm));
-	dst[34] = (mt->flags & 0x10u) ? 1u : 0u; /* interlaced */
+	dst[34] = interlaced;
 	dst[36] = (mt->flags & 0x01u) ? 1u : 0u; /* hSyncPos */
 	dst[37] = (mt->flags & 0x02u) ? 1u : 0u; /* hSyncNeg */
 	dst[38] = (mt->flags & 0x04u) ? 1u : 0u; /* vSyncPos */
@@ -13226,12 +13249,13 @@ static long nv_rs_modeset_validate_mode_index(struct nv_rs_modeset_file *f,
 {
 	u8 *req_buf = NULL;
 	u32 dev_h = 0, disp_h = 0, dpy_id = 0, mode_idx = 0;
+	struct nv_rs_kms_device_slot *dev;
 	struct nv_rs_kms_device *kms_dev = NULL;
 	struct nv_rs_nvkms_mode_timing mt;
 	u8 *edid_buf = NULL;
 	u8 *reply = NULL;
 	u32 edid_len = 0;
-	int mrc, rc;
+	int index, mrc, rc;
 	/* 620 inserts a 16-byte dpyOutputColor before modeIndex, so its reply starts at
 	 * +0xe0; inside the reply only yuv420Mode moved, and it stays 0 (NONE) here.
 	 * shortcut: dpyOutputColor is not checked against the mode, as stock 620 does. */
@@ -13259,33 +13283,35 @@ static long nv_rs_modeset_validate_mode_index(struct nv_rs_modeset_file *f,
 		kfree(req_buf);
 		return rc;
 	}
-	if (!nv_rs_modeset_has_disp(f, dev_h, disp_h)) {
+	mutex_lock(&f->lock);
+	dev = nv_rs_modeset_find_device_locked(f, dev_h);
+	index = nv_rs_modeset_dpy_index_locked(dev, abi_620, disp_h, dpy_id);
+	if (index >= 0) {
+		dpy_id = dev->conns[index].dpy_id;
+		kms_dev = kms_dev_get(dev->kms_dev);
+	}
+	mutex_unlock(&f->lock);
+	if (!kms_dev) {
 		kfree(req_buf);
 		return -EINVAL;
 	}
-	(void)nv_rs_modeset_get_device_info(f, dev_h, NULL, NULL, NULL, &kms_dev);
 
 	edid_buf = kzalloc(NV_RS_KMS_EDID_MAX_BYTES, GFP_KERNEL);
 	if (!edid_buf) {
 		kfree(req_buf);
-		if (kms_dev)
-			kms_close_device(kms_dev);
+		kms_close_device(kms_dev);
 		return -ENOMEM;
 	}
 	reply = kzalloc(0x200u, GFP_KERNEL);
 	if (!reply) {
 		kfree(edid_buf);
 		kfree(req_buf);
-		if (kms_dev)
-			kms_close_device(kms_dev);
+		kms_close_device(kms_dev);
 		return -ENOMEM;
 	}
 
-	if (kms_dev) {
-		(void)kms_get_edid(kms_dev, dpy_id, edid_buf, NV_RS_KMS_EDID_MAX_BYTES, &edid_len);
-		kms_close_device(kms_dev);
-		kms_dev = NULL;
-	}
+	(void)kms_get_edid(kms_dev, dpy_id, edid_buf, NV_RS_KMS_EDID_MAX_BYTES, &edid_len);
+	kms_close_device(kms_dev);
 	memset(&mt, 0, sizeof(mt));
 	mrc = nv_rs_nvkms_mode_from_edid(edid_buf, edid_len, mode_idx, &mt);
 	kfree(edid_buf);

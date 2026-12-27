@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 import sys
+import types
 import unittest
+from unittest.mock import patch
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -70,21 +72,58 @@ class OracleCoverageTests(unittest.TestCase):
         self.assertEqual(len(cov["uncovered_blocks"]), 1)
         self.assertEqual(cov["uncovered_blocks"][0]["start"], "0x10001004")
 
+    def test_profiling_failure_restores_hooks_and_preserves_oracle_error(self) -> None:
+        class Emulator:
+            def __init__(self):
+                self.coverage = False
+
+            def enable_coverage(self):
+                self.coverage = True
+
+            def call(self):
+                return self.coverage
+
+            def reset(self):
+                pass
+
+            def executed_addresses(self):
+                raise ValueError("coverage read failed")
+
+        hooks = (Emulator.__init__, Emulator.reset, Emulator.call)
+        argv = sys.argv
+        for fail_script in (False, True):
+            with self.subTest(fail_script=fail_script):
+                def run(*args, **kwargs):
+                    self.assertTrue(Emulator().call())
+                    if fail_script:
+                        raise RuntimeError("oracle failed")
+
+                rbe = types.SimpleNamespace(Emulator=Emulator)
+                expected = (RuntimeError, "oracle failed") if fail_script else (ValueError, "coverage read failed")
+                with (
+                    patch.dict(sys.modules, {"rmapi_binary_emulator": rbe}),
+                    patch.object(oc.runpy, "run_path", side_effect=run),
+                    self.assertRaisesRegex(*expected),
+                ):
+                    oc.profile_oracle_script(Path("oracle.py"))
+                self.assertEqual((Emulator.__init__, Emulator.reset, Emulator.call), hooks)
+                self.assertIs(sys.argv, argv)
+                self.assertFalse(Emulator().call())
+
     def test_nonzero_system_exit_and_no_emulator_error_propagate(self) -> None:
         import tempfile
-        from unittest.mock import patch
 
         with tempfile.TemporaryDirectory() as tmp:
             script = Path(tmp) / "fail_oracle.py"
             script.write_text("import sys; sys.exit(2)\n")
-            with patch("sys.modules", sys.modules.copy()):
-                rc = oc.main([str(script)])
+            # Exercise two calls in the same interpreter. Replacing sys.modules
+            # during the first Unicorn import breaks ctypes on Python 3.14.
+            rc = oc.main([str(script)])
             self.assertEqual(rc, 2)
 
             noop_script = Path(tmp) / "noop_oracle.py"
             noop_script.write_text("pass\n")
-            with patch("sys.modules", sys.modules.copy()):
-                rc2 = oc.main([str(noop_script)])
+            rc2 = oc.main([str(noop_script)])
             self.assertEqual(rc2, 1)
 
 

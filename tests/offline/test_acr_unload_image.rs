@@ -4,7 +4,7 @@ use nv_rs_core::dma::{BackendError, Backing, DeviceMapping};
 use nv_rs_core::gpu::{
     acr_inputs as inputs, acr_load::{self, DescriptorRequest}, acr_unload, acr_wpr_region,
     clock_gating, clock_gating_providers as providers, firmware_pack::{self, Pack},
-    firmware_unpack::Workspace, level_guard::{self, Reach, Release},
+    firmware_unpack::Workspace, gv100_pmu_tables, level_guard::{self, Reach, Release},
     nvdec_hs_inputs as constructed, nvdec_hs_run as flcn, pmu_unload, registers::RegisterIo,
 };
 use nv_rs_core::mmu::{engine_discovery::EngineRecord, placement};
@@ -24,6 +24,7 @@ struct Host {
     sec2_after_read: Option<u32>,
     sec2_accesses: Vec<Sec2Access>,
     force_power: bool,
+    capture_fails: bool,
     fail_read: u32,
     fail_read_skip: u8,
     fail_read_count: Option<u8>,
@@ -185,9 +186,13 @@ struct Prepared<'a> {
     pack: &'a Pack<'a>, buffers: &'a Buffers, sizes: (usize, usize, usize), software: Software, extra: Extra,
 }
 
+struct PmuVbios(u32);
+impl PmuVbios { fn tables(&self) -> Option<gv100_pmu_tables::Vbios<'_>> { None } }
+
 struct PmuIo<'a, 'b> {
     registers: &'a mut LockedGpuRegisters,
-    pmu_vbios: &'b mut Option<u32>,
+    pmu_vbios: &'b mut Option<PmuVbios>,
+    vbios_volt_bounds: &'b mut Option<(u32, u32)>,
 }
 
 macro_rules! field {
@@ -196,9 +201,11 @@ macro_rules! field {
 
 unsafe fn nv_rs_v100_pmu_power() -> bool { host(|host| host.force_power) }
 unsafe fn nv_rs_pci_gpu_id(_: *mut c_void) -> u32 { 0 }
-unsafe fn nv_rs_pmu_power_log(_: u32, _: u32, _: u32, _: u32, _: u32) { unreachable!() }
+unsafe fn nv_rs_pmu_power_log(_: u32, stage: u32, error: u32, _: u32, _: u32) { assert_eq!((stage, error), (1, 4)); }
 
-fn pmu_vbios_capture(_: &mut PmuIo<'_, '_>) -> Result<u32, u32> { Ok(42) }
+fn pmu_vbios_capture(_: &mut PmuIo<'_, '_>) -> Result<PmuVbios, u32> {
+    if host(|host| host.capture_fails) { Err(4) } else { Ok(PmuVbios(42)) }
+}
 
 /* PRODUCTION */
 
@@ -481,10 +488,14 @@ fn prom_capture_needs_a_readable_stopped_pmu() {
         (0x10, PMU_CPUCTL, true, None),
     ] {
         HOST.set(Host { registers: [(PMU_CPUCTL, word)].into(), fail_read: fail, force_power, ..Host::default() });
-        let mut pmu_vbios = None;
+        let (mut pmu_vbios, mut bounds) = (None, None);
         capture_pmu_vbios_if_stopped(&mut PmuIo {
-            registers: &mut LockedGpuRegisters, pmu_vbios: &mut pmu_vbios,
+            registers: &mut LockedGpuRegisters, pmu_vbios: &mut pmu_vbios, vbios_volt_bounds: &mut bounds,
         });
-        assert_eq!(pmu_vbios, want, "{word:#x} {fail:#x}");
+        assert_eq!((pmu_vbios.map(|image| image.0), bounds), (want, None), "{word:#x} {fail:#x}");
     }
+    HOST.set(Host { registers: [(PMU_CPUCTL, 0x10)].into(), capture_fails: true, ..Host::default() });
+    let (mut pmu_vbios, mut bounds) = (None, None);
+    capture_pmu_vbios_if_stopped(&mut PmuIo { registers: &mut LockedGpuRegisters, pmu_vbios: &mut pmu_vbios, vbios_volt_bounds: &mut bounds });
+    assert!(pmu_vbios.is_none() && bounds.is_none());
 }

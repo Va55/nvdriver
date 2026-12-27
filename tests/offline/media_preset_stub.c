@@ -1,4 +1,4 @@
-/* CPU-only NVENC provider for test_media_exact_device.py. */
+/* CPU-only NVENC and NVDEC provider for test_media_exact_device.py. */
 #include <stddef.h>
 #define main media_probe_main
 #include "../../tools/cuda_nvdec_nvenc_bitstream_parity.c"
@@ -129,4 +129,75 @@ NVENCSTATUS NvEncodeAPICreateInstance(NV_ENCODE_API_FUNCTION_LIST_L *fl) {
     fl->fn[FN_GET_ENCODE_PRESET_CONFIG_EX] = getenv("LEGACY_PRESET") ? NULL : check_extended;
     fl->fn[FN_GET_ENCODE_PRESET_CONFIG] = getenv("LEGACY_PRESET") ? check_preset : NULL;
     return 0;
+}
+
+/* For teardown tests, stand in for the decoder by returning the original
+ * software input surfaces through the real parser callbacks. */
+static const char *failures;
+
+CUresult cuvidCtxLockCreate(CUvideoctxlock *lock, CUcontext ctx) {
+    failures = getenv("DECODE_TEST");
+    if (!failures) return 1;
+    *lock = ctx;
+    return 0;
+}
+
+CUresult cuvidCreateVideoParser(CUvideoparser *parser, CUVIDPARSERPARAMS_L *params) {
+    *parser = params;
+    return 0;
+}
+
+CUresult cuvidParseVideoData(CUvideoparser parser, CUVIDSOURCEDATAPACKET_L *packet) {
+    CUVIDPARSERPARAMS_L *p = parser;
+    if (packet->flags & CUVID_PKT_ENDOFSTREAM) return 0;
+    if (packet->payload_size != NUM_FRAMES) return 1;
+    CUVIDEOFORMAT_L format = {.codec = p->CodecType, .chroma_format = CUDA_VIDEO_CHROMA_420,
+                              .coded_width = FRAME_W, .coded_height = FRAME_H};
+    if (!p->pfnSequenceCallback(p->pUserData, &format)) return 1;
+    for (unsigned int i = 0; i < NUM_FRAMES; ++i) {
+        CUVIDPARSERDISPINFO_L frame = {.picture_index = (int)i, .progressive_frame = 1};
+        if (!p->pfnDecodePicture(p->pUserData, &frame) ||
+            !p->pfnDisplayPicture(p->pUserData, &frame)) return 1;
+    }
+    return 0;
+}
+
+CUresult cuvidCreateDecoder(CUvideodecoder *dec, CUVIDDECODECREATEINFO_L *info) {
+    *dec = info->vidLock;
+    return 0;
+}
+
+CUresult cuvidDecodePicture(CUvideodecoder dec, void *params) {
+    return dec && params ? 0 : 1;
+}
+
+CUresult cuvidMapVideoFrame64(CUvideodecoder dec, int index, unsigned long long *ptr,
+                             unsigned int *pitch, CUVIDPROCPARAMS_L *params) {
+    (void)dec; (void)params;
+    if ((unsigned int)index >= NUM_FRAMES) return 1;
+    *ptr = (uintptr_t)input[index];
+    *pitch = FRAME_W;
+    return 0;
+}
+
+CUresult cuvidUnmapVideoFrame64(CUvideodecoder dec, unsigned long long ptr) {
+    (void)dec;
+    fputs("unmap\n", stderr);
+    if (strstr(failures, "unmap") && (ptr == (uintptr_t)input[2] || strstr(failures, "copy"))) return 21;
+    return 0;
+}
+
+CUresult cuvidDestroyVideoParser(CUvideoparser parser) {
+    (void)parser;
+    return strstr(failures, "parser") ? 22 : 0;
+}
+
+CUresult cuvidDestroyDecoder(CUvideodecoder dec) {
+    (void)dec;
+    return strstr(failures, "decoder") ? 23 : 0;
+}
+
+CUresult cuvidCtxLockDestroy(CUvideoctxlock lock) {
+    (void)lock;
+    return strstr(failures, "lock") ? 24 : 0;
 }

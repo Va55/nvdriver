@@ -141,6 +141,7 @@ check:
 	cd $(ROOT) && python3 tests/vm/test_nvkms_connector_names.py
 	cd $(ROOT) && python3 tests/vm/test_nvkms_idle_base_channel.py
 	cd $(ROOT) && python3 tests/vm/test_nvkms_mode_frequency.py
+	cd $(ROOT) && python3 tests/vm/test_nvkms_mode_image_size.py
 	cd $(ROOT) && python3 tests/vm/test_nvkms_static_routing.py
 	cd $(ROOT) && python3 tests/vm/test_run_guest_report.py
 	cd $(ROOT) && python3 tests/vm/test_validate_guest_steps.py

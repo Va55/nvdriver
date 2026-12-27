@@ -21,6 +21,7 @@ class TestDmesgWindow(unittest.TestCase):
             text=True,
             env=env,
             check=False,
+            timeout=60,
         )
 
     def test_missing_anchor_is_incomplete(self):

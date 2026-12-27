@@ -7,12 +7,21 @@ const STOCK: u32 = 0x0001_4102;
 const RAISED: u32 = 0x0001_4e02;
 
 thread_local! {
+    static SLOT_FREE: Cell<bool> = const { Cell::new(true) };
+    static SLOT_REQUESTS: Cell<usize> = const { Cell::new(0) };
     static REQUESTED: Cell<u8> = const { Cell::new(0) };
     static UNKNOWN: Cell<bool> = const { Cell::new(false) };
     static LOGS: RefCell<Vec<(u32, u32)>> = const { RefCell::new(Vec::new()) };
 }
 
 mod rmapi_node {
+    pub fn reserve_hbm_instability_slot(_: u32) -> bool {
+        super::SLOT_REQUESTS.set(super::SLOT_REQUESTS.get() + 1);
+        super::SLOT_FREE.get()
+    }
+    pub fn has_hbm_instability_slot(_: u32) -> bool {
+        super::SLOT_FREE.get()
+    }
     pub fn hbm_clock_unknown(_: u32) -> bool {
         super::UNKNOWN.get()
     }
@@ -272,4 +281,55 @@ fn a_dead_active_fan_refuses_work_even_with_a_verified_hbm_clock() {
     let mut prior = Err(bar1_bringup::RuntimeHoldError::Startup(-12));
     assert!(!hbm_work_allowed_with_fan(&session, &regs, false, &mut prior));
     assert_eq!(prior, Err(bar1_bringup::RuntimeHoldError::Startup(-12)));
+}
+
+#[test]
+fn the_start_does_not_raise_the_hbm_clock_without_a_backoff_slot() {
+    SLOT_FREE.set(false);
+    REQUESTED.set(78);
+    let mut regs = LockedGpuRegisters::with_stock_clock();
+    let (mut session, _) = runtime_hbm_startup(&mut regs, true, true);
+    assert!(regs.writes.is_empty());
+    assert_eq!(session.backoff.active_ndiv, 65);
+    assert!(!session.write_inhibited());
+    runtime_hbm_teardown(&mut regs, &mut session);
+    assert!(regs.writes.is_empty());
+    SLOT_FREE.set(true);
+    let (session, _) = runtime_hbm_startup(&mut regs, true, true);
+    assert_eq!(regs.writes, [(HBMPLL_COEFF_MC, RAISED)]);
+    assert_eq!(session.backoff.active_ndiv, 78);
+}
+
+#[test]
+fn a_retained_clock_needs_admission_and_a_slot_before_any_restore() {
+    for requested in [0, 82] {
+        for (goes_on, precharged, slot, reservations, admitted) in [
+            (true, false, true, 0, false),
+            (false, true, true, 0, false),
+            (true, true, false, 1, false),
+            (true, true, true, 1, true),
+        ] {
+            SLOT_FREE.set(true);
+            let mut regs = failed_restore();
+            regs.gpu.boot0 = BOOT0_GV100;
+            REQUESTED.set(requested);
+            SLOT_FREE.set(slot);
+            SLOT_REQUESTS.set(0);
+            let (mut session, _) = runtime_hbm_startup(&mut regs, goes_on, precharged);
+            let mut result = Ok(());
+            assert_eq!(hbm_work_allowed(&session, &regs, &mut result), admitted);
+            if admitted {
+                assert_eq!(regs.writes.first(), Some(&(HBMPLL_COEFF_MC, STOCK)));
+                assert_eq!(regs.retained, None);
+            }
+            runtime_hbm_teardown(&mut regs, &mut session);
+            assert_eq!(SLOT_REQUESTS.get(), reservations, "{goes_on} {precharged} {slot} {requested}");
+            if admitted {
+                assert_eq!((regs.retained, regs.gpu.coeff[0], UNKNOWN.get()), (None, STOCK, false));
+            } else {
+                assert!(regs.writes.is_empty(), "{goes_on} {precharged} {slot} {requested}");
+                assert_eq!((regs.retained, regs.gpu.coeff[0], UNKNOWN.get()), (Some(HbmCoeff(STOCK)), RAISED, true));
+            }
+        }
+    }
 }

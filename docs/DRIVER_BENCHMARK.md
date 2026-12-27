@@ -310,7 +310,12 @@ The capture includes the model SHA-256, build and backend, GPU compute
 capability, artifact verification status, and the model load time and CUDA
 model buffer size where llama.cpp reports them. `pp512` measures processing
 a 512-token prompt and `tg128` measures generating 128 tokens. The SHA-256
-of a fixed greedy completion checks text agreement.
+of a fixed greedy completion checks text agreement. The hash excludes
+transcript turn headers and the echoed prompt from `llama-cli` output
+files, or the exact end-of-generation suffix from completion stdout. A
+remaining answer consisting only of `[end of text]` is invalid; the literal
+is preserved as part of other answer text. Older hashes can include the
+framing and may differ for identical answers.
 
 The LLM test is an end-to-end indicator, not a driver micro-benchmark.
 The default workload uses a pinned third-party llama.cpp build and model.
@@ -384,6 +389,11 @@ GPU bring-up issue form, or include the result in a field report PR.
   requires `--module-cycle --yes` and root.
 - Exit codes are `0` for success, `1` for an error or an unsuccessful capture,
   `2` for invalid CLI usage, and `130` for an interrupted capture.
+  A worker can fail after recording samples, for example during the greedy
+  completion after measuring token rates. The report keeps those measurements
+  as partial. They cannot make a capture pass on their own. An independent
+  successful test can still count, and a staging cleanup warning alone does
+  not invalidate samples.
 - `run` writes the raw capture to `driver-bench.json` unless you pass `--out`.
   `report` writes the scrubbed `result.json` in `--out-dir` (current directory
   by default).

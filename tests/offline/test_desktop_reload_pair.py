@@ -15,12 +15,13 @@ from test_uninstall_unbind_order import sandbox_works
 
 ROOT = Path(__file__).resolve().parents[2]
 PAIR_TOOLS = ("check_module_pair.py", "check_modeset_symbol_conformance.py", "bridge_modversions.py", "stock_abi.py")
+SUBPROCESS_TIMEOUT = 30
 
 
 def assemble(source):
     with tempfile.TemporaryDirectory() as tmp:
         (Path(tmp) / "m.s").write_text(source)
-        subprocess.run(["as", "-o", f"{tmp}/m.o", f"{tmp}/m.s"], check=True)
+        subprocess.run(["as", "-o", f"{tmp}/m.o", f"{tmp}/m.s"], check=True, timeout=SUBPROCESS_TIMEOUT)
         return (Path(tmp) / "m.o").read_bytes()
 
 
@@ -63,14 +64,26 @@ class ModuleRunsFileTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             work = Path(tmp)
             (work / "a.s").write_text(".text\nentry:\nret\n")
-            subprocess.run(["as", "-o", work / "a.o", work / "a.s"], check=True)
+            subprocess.run(["as", "-o", work / "a.o", work / "a.s"], check=True, timeout=SUBPROCESS_TIMEOUT)
             for name, build_id in (("loaded.ko", loaded_build_id), ("file.ko", ko_build_id)):
                 flags = [f"--build-id={build_id}"] if build_id else []
-                subprocess.run(["ld", "-r", *flags, "-o", work / name, work / "a.o"], check=True)
+                subprocess.run(
+                    ["ld", "-r", *flags, "-o", work / name, work / "a.o"],
+                    check=True,
+                    timeout=SUBPROCESS_TIMEOUT,
+                )
             notes = work / "sys/nvidia_rs_modeset/notes"
             notes.mkdir(parents=True)
-            subprocess.run(["objcopy", f"--dump-section=.note.gnu.build-id={notes / '.note.gnu.build-id'}",
-                            work / "loaded.ko", work / "scratch.o"], check=True)
+            subprocess.run(
+                [
+                    "objcopy",
+                    f"--dump-section=.note.gnu.build-id={notes / '.note.gnu.build-id'}",
+                    work / "loaded.ko",
+                    work / "scratch.o",
+                ],
+                check=True,
+                timeout=SUBPROCESS_TIMEOUT,
+            )
             script = (f"source {ROOT / 'tools/desktop_release.sh'}\n"
                       f"nv_rs_module_runs_file {module} {work / 'file.ko'} {work / 'sys'}\n")
             return subprocess.run(["bash", "-c", script], env={"PATH": "/usr/bin:/bin",

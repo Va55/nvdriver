@@ -78,19 +78,18 @@ def binding_cases():
 def hwmon_cases():
     import tempfile
     # hwmon: two nvdriver nodes, the one bound to the tested BDF must be chosen; unknown BDF finds nothing
-    tmp = tempfile.TemporaryDirectory()
-    root = tmp.name
-    for i, bdf in enumerate(("0000:01:00.0", "0000:b3:00.0")):
-        hw = os.path.join(root, f"hwmon{i}")
-        os.makedirs(os.path.join(root, "pci", bdf))
-        os.mkdir(hw)
-        open(os.path.join(hw, "name"), "w").write("nvdriver\n")
-        os.symlink(os.path.join(root, "pci", bdf), os.path.join(hw, "device"))
-    must(m.find_hwmon("00000000:B3:00.0", root) == os.path.join(root, "hwmon1"), "wrong hwmon for b3")
-    must(m.find_hwmon("0000:01:00.0", root) == os.path.join(root, "hwmon0"), "wrong hwmon for 01")
-    must(m.find_hwmon("0000:99:00.0", root) is None, "hwmon found for an absent device")
-    must(m.find_hwmon("", root) == os.path.join(root, "hwmon0"), "unbound lookup")
-    tmp.cleanup()
+    with tempfile.TemporaryDirectory() as root:
+        for i, bdf in enumerate(("0000:01:00.0", "0000:b3:00.0")):
+            hw = os.path.join(root, f"hwmon{i}")
+            os.makedirs(os.path.join(root, "pci", bdf))
+            os.mkdir(hw)
+            with open(os.path.join(hw, "name"), "w") as handle:
+                handle.write("nvdriver\n")
+            os.symlink(os.path.join(root, "pci", bdf), os.path.join(hw, "device"))
+        must(m.find_hwmon("00000000:B3:00.0", root) == os.path.join(root, "hwmon1"), "wrong hwmon for b3")
+        must(m.find_hwmon("0000:01:00.0", root) == os.path.join(root, "hwmon0"), "wrong hwmon for 01")
+        must(m.find_hwmon("0000:99:00.0", root) is None, "hwmon found for an absent device")
+        must(m.find_hwmon("", root) == os.path.join(root, "hwmon0"), "unbound lookup")
 
 
 def nvml_cases():
@@ -329,9 +328,13 @@ def vm_guard_cases():
     import subprocess, sys, tempfile
     with tempfile.TemporaryDirectory() as t:
         vm, host, none = (os.path.join(t, n) for n in ("vm", "host", "none"))
-        open(vm, "w").write("processor : 0\nflags\t\t: fpu vme hypervisor lahf_lm\n")
-        open(host, "w").write("processor : 0\nflags\t\t: fpu vme lahf_lm\nmodel name : hypervisor-like name\n")
-        open(none, "w").write("")
+        for path, content in (
+            (vm, "processor : 0\nflags\t\t: fpu vme hypervisor lahf_lm\n"),
+            (host, "processor : 0\nflags\t\t: fpu vme lahf_lm\nmodel name : hypervisor-like name\n"),
+            (none, ""),
+        ):
+            with open(path, "w") as handle:
+                handle.write(content)
         must(m.in_vm(vm), "guest not detected")
         must(not m.in_vm(host), "host taken for a guest (flag text elsewhere in the file)")
         must(not m.in_vm(none) and not m.in_vm(os.path.join(t, "absent")), "unreadable cpuinfo taken for a guest")
@@ -690,7 +693,8 @@ def hwmon_value_cases():
         try:
             def run(**over):
                 for k, v in {**base, **over}.items():
-                    open(os.path.join(t, k), "w").write(f"{v}\n")
+                    with open(os.path.join(t, k), "w") as handle:
+                        handle.write(f"{v}\n")
                 return m.check_hwmon(None, {})
             must("pstate=P8" in run(), "valid node rejected")
             # Idle GPUs legitimately report 0% utilization while clocks, voltage and power stay positive.

@@ -43,7 +43,7 @@ userspace**: `libcuda.so`, `nvidia-smi`/NVML, NVENC/NVDEC, Vulkan/OpenGL, PyTorc
 | **Ada Lovelace** (AD102–AD107: RTX 4060–4090, L4, L40) | GSP-RM | Live silicon verified on RTX 4060; Stage 2 desktop, video and HDMI audio on RTX 4060 |
 | **Ampere** (GA100, GA102–GA107) | GSP-RM | Community-verified on silicon (RTX A4500, RTX 3080 Ti desktop) |
 | **Turing** (TU102–TU117) | GSP-RM | Community-verified on silicon (RTX 2060, GTX 1650; RTX 2070 on stacked integration branches, not bare `master`) |
-| **Blackwell 2** (GB202–GB207: RTX 50, RTX PRO Blackwell) | GSP-RM | Partial hardware coverage |
+| **Blackwell 2** (GB202–GB207: RTX 50, RTX PRO Blackwell) | GSP-RM | Partial hardware coverage: boot, `nvidia-smi` and CUDA community-verified on `master` (RTX 5090, RTX 5080, RTX 5070 Ti, RTX 5060 Ti, RTX 5060); Vulkan and display in bring-up |
 | **Pascal** (GP100–GP108) | pre-GSP, native | Partial hardware coverage |
 | **Maxwell 1 / 2** (GM107/GM108, GM200–GM206) | pre-GSP, native | Partial hardware bring-up |
 | **Hopper, Blackwell 1, Rubin** | GSP-RM | Wired and verified offline; no silicon yet |

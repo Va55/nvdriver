@@ -77,8 +77,14 @@ impl<M: Bar2Mapper, C: GrContext> NativeChannel<M, C> {
     /// Assemble already-owned, unpublished components. This performs genuine
     /// CPU DMA writes and mandatory BAR2 insertion, never channel MMIO. Every
     /// error returns every input owner, including partially mutated resources.
+    ///
+    /// # Safety
+    /// Must run in an active module, sleepable process context with no spinlock
+    /// or RCU read-side section held, without recursively holding this GPU's
+    /// operation mutex on this task, and respecting the registry/operation/PCI
+    /// lock order (required by `MethodBuffers::map_queue`).
     #[allow(clippy::result_large_err)] // preserve full cleanup graph on every error
-    pub fn prepare(
+    pub unsafe fn prepare(
         vm: SmallVm,
         memory: FifoMemory,
         methods: MethodBuffers<M>,
@@ -98,12 +104,19 @@ impl<M: Bar2Mapper, C: GrContext> NativeChannel<M, C> {
             closing: false,
             closed: false,
         };
-        match owner.prepare_inner(parameters, policy) {
+        // SAFETY: Caller upholds `prepare`'s `# Safety` contract (active module and sleepable
+        // process context with no spinlock/RCU read-side section or recursive GPU operation mutex,
+        // consistent lock order).
+        match unsafe { owner.prepare_inner(parameters, policy) } {
             Ok(()) => Ok(owner),
             Err(error) => Err(Failure { error, owner }),
         }
     }
-    fn prepare_inner(&mut self, p: Parameters, policy: &mut impl Policy) -> Result<(), Error> {
+    unsafe fn prepare_inner(
+        &mut self,
+        p: Parameters,
+        policy: &mut impl Policy,
+    ) -> Result<(), Error> {
         let gpu = self.vm.gpu_reference().map_err(Error::Vm)?;
         let context = self.context.as_ref().ok_or(Error::State)?;
         if !self.memory.matches_gpu(&gpu)
@@ -138,9 +151,9 @@ impl<M: Bar2Mapper, C: GrContext> NativeChannel<M, C> {
         );
         // map_queue takes/reuses one operation guard internally. No caller
         // guard is held across later RAMIN/VM operations that acquire their own.
-        self.methods
-            .map_queue(usize::from(p.runqueue))
-            .map_err(Error::Methods)?;
+        // SAFETY: Called only from `NativeChannel::prepare`, whose `# Safety` contract guarantees
+        // the execution-context and lock-ordering preconditions of `MethodBuffers::map_queue`.
+        unsafe { self.methods.map_queue(usize::from(p.runqueue)) }.map_err(Error::Methods)?;
         ramfc.method_buffer = Some(
             self.methods
                 .bar2_address(usize::from(p.runqueue))
@@ -187,7 +200,13 @@ impl<M: Bar2Mapper, C: GrContext> NativeChannel<M, C> {
     /// Retryable unpublished cleanup. No GPU mutex may be held by the caller.
     /// Context retirement precedes mappings/backing and ID release. Failure
     /// leaves the remaining graph reachable; it never advances to publication.
-    pub fn close(&mut self) -> Result<(), Error> {
+    ///
+    /// # Safety
+    /// Must run in an active module, sleepable process context with no spinlock
+    /// or RCU read-side section held, without recursively holding this GPU's
+    /// operation mutex on this task, and respecting the registry/operation/PCI
+    /// lock order (required by `MethodBuffers::close`).
+    pub unsafe fn close(&mut self) -> Result<(), Error> {
         if self.closed {
             return Ok(());
         }
@@ -202,7 +221,10 @@ impl<M: Bar2Mapper, C: GrContext> NativeChannel<M, C> {
                 ManuallyDrop::drop(&mut context);
             }
         }
-        self.methods.close().map_err(Error::Methods)?;
+        // SAFETY: Caller upholds `close`'s `# Safety` contract (active module and sleepable
+        // process context with no spinlock/RCU read-side section or recursive GPU operation mutex,
+        // consistent lock order), satisfying `MethodBuffers::close`.
+        unsafe { self.methods.close() }.map_err(Error::Methods)?;
         self.vm.close().map_err(Error::Vm)?;
         self.memory.close().map_err(Error::Memory)?;
         self.ids.rollback_unpublished().map_err(Error::Ids)?;

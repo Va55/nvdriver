@@ -78,9 +78,12 @@ def find_modinfo() -> str:
     return "modinfo"
 
 
+TOOL_TIMEOUT = 300
+
+
 def run_tool(*args: str) -> str:
     env = dict(os.environ, LC_ALL="C")
-    return subprocess.check_output(args, text=True, env=env)
+    return subprocess.check_output(args, text=True, env=env, timeout=TOOL_TIMEOUT)
 
 
 def parse_nm_symbols(nm_output: str) -> set[str]:
@@ -102,6 +105,12 @@ def is_allowed_kernel_external(sym: str) -> bool:
 
 _RELOC_ROW_RE = re.compile(r"^\s*[0-9a-fA-F]+\s+[0-9a-fA-F]+\s+(\S+)")
 _GOT_RELOC_TYPE_RE = re.compile(r"^R_[A-Z0-9_]*GOT[A-Z0-9_]*$")
+_FN_HEADER_RE = re.compile(r"^[0-9a-f]+ <(.+)>:$")
+_X86_SUB_RSP_RE = re.compile(r"\bsub\s+\$0x([0-9a-f]+),%rsp")
+_X86_PUSH_RE = re.compile(r"\bpush(?:q|l)?\s")
+_SIMD_X87_RE = re.compile(r"%(?:[xyz]mm\d+|mm\d+|st(?:\(|\b))")
+_UNWIND_SECTIONS_RE = re.compile(r"\.eh_frame|\.gcc_except_table")
+_REDZONE_RE = re.compile(r"-0x[0-9a-f]+\(%rsp\)")
 _ARM64_SUB_SP_RE = re.compile(
     r"\bsub\s+sp,\s*sp,\s*#(?:0x([0-9a-f]+)|(\d+))(?:\s*,\s*lsl\s*#(?:0x([0-9a-f]+)|(\d+)))?",
     re.IGNORECASE,
@@ -129,27 +138,30 @@ def max_conservative_function_stack_bytes(assembly: str) -> int:
     frames: dict[str, int] = {}
     fn = ""
     for line in assembly.splitlines():
-        m_fn = re.search(r"^[0-9a-f]+ <(.+)>:$", line)
-        if m_fn:
-            fn = m_fn.group(1)
-            frames.setdefault(fn, 0)
-            continue
-        m_sub = re.search(r"\bsub\s+\$0x([0-9a-f]+),%rsp", line)
-        if m_sub:
-            frames[fn] = frames.get(fn, 0) + int(m_sub.group(1), 16)
-        if re.search(r"\bpush(?:q|l)?\s", line):
+        if line.endswith(">:"):
+            m_fn = _FN_HEADER_RE.match(line)
+            if m_fn:
+                fn = m_fn.group(1)
+                frames.setdefault(fn, 0)
+                continue
+        if "%rsp" in line:
+            m_sub = _X86_SUB_RSP_RE.search(line)
+            if m_sub:
+                frames[fn] = frames.get(fn, 0) + int(m_sub.group(1), 16)
+        if "push" in line and _X86_PUSH_RE.search(line):
             frames[fn] = frames.get(fn, 0) + 8
-        m_arm_sub = _ARM64_SUB_SP_RE.search(line)
-        if m_arm_sub:
-            imm = _parse_arm64_imm(m_arm_sub.group(1), m_arm_sub.group(2))
-            if m_arm_sub.group(3) is not None or m_arm_sub.group(4) is not None:
-                imm <<= _parse_arm64_imm(m_arm_sub.group(3), m_arm_sub.group(4))
-            frames[fn] = frames.get(fn, 0) + imm
-        m_arm_pre = _ARM64_SP_PREINDEX_RE.search(line)
-        if m_arm_pre:
-            frames[fn] = frames.get(fn, 0) + _parse_arm64_imm(
-                m_arm_pre.group(1), m_arm_pre.group(2)
-            )
+        if "sp" in line or "SP" in line or "Sp" in line or "sP" in line:
+            m_arm_sub = _ARM64_SUB_SP_RE.search(line)
+            if m_arm_sub:
+                imm = _parse_arm64_imm(m_arm_sub.group(1), m_arm_sub.group(2))
+                if m_arm_sub.group(3) is not None or m_arm_sub.group(4) is not None:
+                    imm <<= _parse_arm64_imm(m_arm_sub.group(3), m_arm_sub.group(4))
+                frames[fn] = frames.get(fn, 0) + imm
+            m_arm_pre = _ARM64_SP_PREINDEX_RE.search(line)
+            if m_arm_pre:
+                frames[fn] = frames.get(fn, 0) + _parse_arm64_imm(
+                    m_arm_pre.group(1), m_arm_pre.group(2)
+                )
     return max(frames.values(), default=0)
 
 
@@ -198,13 +210,11 @@ def evaluate_outputs(
         ),
         "pci_probe_identity_entry_present": "nv_rs_gpu_set_probe_identity" in obj_text_exports,
         "prepared_gpu_registry_lock_adapters_present": REGISTRY_LOCK_ADAPTERS <= module_definitions,
-        "no_simd_or_x87_registers": not re.search(
-            r"%(?:[xyz]mm\d+|mm\d+|st(?:\(|\b))", assembly
-        ),
+        "no_simd_or_x87_registers": not _SIMD_X87_RE.search(assembly),
         "no_kernel_unsupported_got_relocations": not has_got_relocation(module_relocs),
-        "no_unwind_sections": not re.search(r"\.eh_frame|\.gcc_except_table", sections),
+        "no_unwind_sections": not _UNWIND_SECTIONS_RE.search(sections),
         "no_stack_reservation_above_1024_bytes": largest_stack <= 1024,
-        "no_rsp_redzone_references": not re.search(r"-0x[0-9a-f]+\(%rsp\)", assembly),
+        "no_rsp_redzone_references": not _REDZONE_RE.search(assembly),
         "rust_protocol_entry_present": "nv_rs_protocol_version" in obj_text_exports,
         "rust_event_selftest_present": "nv_rs_event_selftest" in obj_text_exports,
         "rust_capabilities_entry_present": "nv_rs_gpu_capabilities" in obj_text_exports,

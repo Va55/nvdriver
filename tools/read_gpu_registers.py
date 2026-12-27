@@ -81,10 +81,10 @@ def main(argv=None):
     resource = device / "resource0"
     try:
         descriptor = os.open(resource, os.O_RDONLY | os.O_SYNC)
-    except FileNotFoundError:
-        raise SystemExit(f"{resource} does not exist: check --pci and that BAR0 is present")
+    except FileNotFoundError as error:
+        raise SystemExit(f"{resource} does not exist: check --pci and that BAR0 is present") from error
     except OSError as error:
-        raise refusal(resource, error)
+        raise refusal(resource, error) from error
     try:
         bar_size = os.fstat(descriptor).st_size
         if bar_size < MIN_BAR0_SIZE:
@@ -95,7 +95,7 @@ def main(argv=None):
         try:
             bar = mmap.mmap(descriptor, map_size, mmap.MAP_SHARED, mmap.PROT_READ)
         except (OSError, ValueError) as error:
-            raise refusal(resource, error)
+            raise refusal(resource, error) from error
     except BaseException:
         os.close(descriptor)
         raise

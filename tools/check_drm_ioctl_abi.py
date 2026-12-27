@@ -293,6 +293,10 @@ def strip_c_comments(text: str) -> str:
     return re.sub(r"/\*.*?\*/|//[^\n]*", " ", text, flags=re.DOTALL)
 
 
+COMPILE_TIMEOUT = 120
+PROBE_TIMEOUT = 30
+
+
 def rs_drm_table_suffixes(source_text: str, compiler: tuple[str, ...] = ("gcc",)) -> set[str]:
     """Ioctls that nvidia_rs_drm.c registers in its dispatch table.
 
@@ -302,7 +306,14 @@ def rs_drm_table_suffixes(source_text: str, compiler: tuple[str, ...] = ("gcc",)
     if table is None:
         raise ValueError("Could not find 'nv_rs_drm_ioctls' in nvidia_rs_drm.c")
     cmd = [*compiler, "-E", "-P", "-x", "c", "-"]
-    compiled = subprocess.run(cmd, input=table[0], capture_output=True, text=True, check=True).stdout
+    compiled = subprocess.run(
+        cmd,
+        input=table[0],
+        capture_output=True,
+        text=True,
+        check=True,
+        timeout=COMPILE_TIMEOUT,
+    ).stdout
     return set(re.findall(r"\bDRM_IOCTL_DEF_DRV\s*\(\s*NVIDIA_([A-Z0-9_]+)\s*,", compiled))
 
 
@@ -459,12 +470,12 @@ def compile_and_run_c(source: str, extra_args: list[str], label: str) -> dict:
         for name, text in KERNEL_HEADER_STUBS.items():
             (Path(td) / "linux" / name).write_text(text, encoding="utf-8")
         cmd = ["gcc", "-O2", "-Wall", "-Wextra", *extra_args, "-idirafter", td, str(src_path), "-o", str(exe_path)]
-        res = subprocess.run(cmd, capture_output=True, text=True)
+        res = subprocess.run(cmd, capture_output=True, text=True, check=False, timeout=COMPILE_TIMEOUT)
         if res.returncode != 0:
             raise RuntimeError(
                 f"C probe '{label}' failed to compile:\nCMD: {' '.join(cmd)}\nSTDERR:\n{res.stderr}"
             )
-        out = subprocess.check_output([str(exe_path)], text=True)
+        out = subprocess.check_output([str(exe_path)], text=True, timeout=PROBE_TIMEOUT)
         return json.loads(out)
 
 
@@ -474,12 +485,12 @@ def compile_and_run_rust(source: str, label: str) -> dict:
         exe_path = Path(td) / label
         src_path.write_text(source, encoding="utf-8")
         cmd = ["rustc", "-O", "--edition=2021", str(src_path), "-o", str(exe_path)]
-        res = subprocess.run(cmd, capture_output=True, text=True)
+        res = subprocess.run(cmd, capture_output=True, text=True, check=False, timeout=COMPILE_TIMEOUT)
         if res.returncode != 0:
             raise RuntimeError(
                 f"Rust probe '{label}' failed to compile:\nCMD: {' '.join(cmd)}\nSTDERR:\n{res.stderr}"
             )
-        out = subprocess.check_output([str(exe_path)], text=True)
+        out = subprocess.check_output([str(exe_path)], text=True, timeout=PROBE_TIMEOUT)
         return json.loads(out)
 
 

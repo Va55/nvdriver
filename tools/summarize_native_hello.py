@@ -22,7 +22,7 @@ def word(data, offset):
     try:
         raw = bytes.fromhex(data)
     except ValueError as error:
-        raise SystemExit(f"Rejected capture: invalid hex payload: {error}")
+        raise SystemExit(f"Rejected capture: invalid hex payload: {error}") from error
     if len(raw) < offset + 4:
         raise SystemExit(
             f"Rejected capture: payload shorter than required offset {offset + 4} (got {len(raw)})"
@@ -56,11 +56,11 @@ def main(argv=None):
     try:
         capture_bytes = args.capture.read_bytes()
     except OSError as error:
-        raise SystemExit(f"Rejected capture: cannot read {args.capture}: {error}")
+        raise SystemExit(f"Rejected capture: cannot read {args.capture}: {error}") from error
     try:
         evidence = json.loads(capture_bytes.decode("utf-8"))
     except (UnicodeDecodeError, json.JSONDecodeError) as error:
-        raise SystemExit(f"Rejected capture: unreadable JSON: {error}")
+        raise SystemExit(f"Rejected capture: unreadable JSON: {error}") from error
     require_capture(isinstance(evidence, dict) and isinstance(evidence.get("normalized_result"), dict),
                     "missing normalized_result object")
     result = evidence["normalized_result"]
@@ -92,7 +92,7 @@ def main(argv=None):
     try:
         workload = json.loads(stdout)
     except json.JSONDecodeError as error:
-        raise SystemExit(f"Rejected capture: invalid workload stdout JSON: {error}")
+        raise SystemExit(f"Rejected capture: invalid workload stdout JSON: {error}") from error
     require_capture(isinstance(workload, dict)
                     and workload.get("passed") is True and workload.get("verified_words") == 64,
                     "CUDA workload did not verify all 64 words")

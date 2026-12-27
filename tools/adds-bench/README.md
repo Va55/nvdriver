@@ -76,8 +76,11 @@ device configuration and fixed-clock evidence outside the runner.
 
     python -B paired_analysis.py --plan evidence/paired-plan-001.json --root evidence/paired --case stream-1-idle --output evidence/paired-analysis.json
 
-Analysis rereads and hashes raw data, rejects incomplete/mismatched pairs,
-and reports a conservative distribution-free median ratio confidence
+Analysis rereads and hashes raw data and rejects incomplete or mismatched
+pairs. Each observed NVML row must match the run's PCI address and all
+observed GPU UUIDs must agree across the case. A dedicated nvdriver run
+without NVML still relies on its PCI binding and executable's device report.
+Analysis reports a conservative distribution-free median ratio confidence
 interval (at least 95% nominal coverage, assuming independent pairs).
 Ratios above 1 favor the candidate. Zero-valued metrics are unavailable.
 Operator-declared matching is not independent attestation of fixed clocks.

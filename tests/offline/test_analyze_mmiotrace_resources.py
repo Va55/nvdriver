@@ -7,6 +7,7 @@ import tempfile
 import unittest
 
 SCRIPT = Path(__file__).resolve().parents[2] / "tools" / "analyze_mmiotrace.py"
+SUBPROCESS_TIMEOUT = 30
 
 
 class RecordedResourceTests(unittest.TestCase):
@@ -27,8 +28,10 @@ class RecordedResourceTests(unittest.TestCase):
             )
             cmd = [sys.executable, str(SCRIPT), str(trace), "--pci", "0000:00:00.0",
                    "--resource-file", str(resources)]
-            summary = json.loads(subprocess.check_output(cmd))
-            hits = json.loads(subprocess.check_output(cmd + ["--find", "r:4 w:8:9"]))["hits"]
+            summary = json.loads(subprocess.check_output(cmd, timeout=SUBPROCESS_TIMEOUT))
+            hits = json.loads(
+                subprocess.check_output(cmd + ["--find", "r:4 w:8:9"], timeout=SUBPROCESS_TIMEOUT)
+            )["hits"]
             with self.subTest("sequence"):
                 self.assertEqual([hit["bar0_access_index"] for hit in hits], [2])
             with self.subTest("phase"):
@@ -52,7 +55,9 @@ class RecordedResourceTests(unittest.TestCase):
                 sys.executable, str(SCRIPT), str(trace), "--pci", "0000:00:00.0",
                 "--resource-file", str(resources),
             ]
-            summary = subprocess.run(command, capture_output=True, text=True)
+            summary = subprocess.run(
+                command, capture_output=True, text=True, check=False, timeout=SUBPROCESS_TIMEOUT
+            )
             self.assertEqual(summary.returncode, 0, summary.stderr)
             output = json.loads(summary.stdout)
             self.assertEqual(output["bars"], ["BAR0 0x1000-0x1fff"])
@@ -60,7 +65,11 @@ class RecordedResourceTests(unittest.TestCase):
             self.assertEqual(phase["reads"], {"PMC": 1})
             self.assertEqual(phase["first_writes"], {"PMC": ["000008=00000009"]})
             matches = subprocess.run(
-                command + ["--find", "r:4 w:8:9"], capture_output=True, text=True
+                command + ["--find", "r:4 w:8:9"],
+                capture_output=True,
+                text=True,
+                check=False,
+                timeout=SUBPROCESS_TIMEOUT,
             )
             self.assertEqual(matches.returncode, 0, matches.stderr)
             hits = json.loads(matches.stdout)["hits"]

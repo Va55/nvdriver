@@ -14,7 +14,8 @@
 //!
 //! GV100: the engines' non-stall interrupts are the PMC non-stall tree (`NV_PMC_INTR(1)` 0x104, enables set 0x164 /
 //! clear 0x184), one bit per engine as `NV_PTOP_DEVICE_INFO` gives it (nouveau `gk104_top_parse`). Sources: GR
-//! 0x400120 bit 1, each copy engine's `CE_INTR_STATUS` 0x104410 + 0x80 i bit 1 (write 1 to clear). The MSI re-arms by
+//! 0x400120 bit 1, each copy engine's `CE_INTR_STATUS` 0x104410 + 0x80 i bit 1 (write 1 to clear), and PFIFO 0x2100
+//! bit 31, a channel's own interrupt method (stock 580.178.04's GV100 code `_nv028247rm`, run offline). The MSI re-arms by
 //! `NV_XVE` 0x88704 = 0 (nouveau `gp100_pci_msi_rearm`). The callbacks wrap nvdriver's own (`LIVE_IRQ_OPS`) on the
 //! GPU's one MSI when `live_pci_irq` is on, or run alone on its cold IRQ owner when it is off.
 //!
@@ -29,6 +30,10 @@ use core::sync::atomic::{AtomicBool, AtomicPtr, AtomicU32, AtomicU64, Ordering};
 use crate::ga10x::Ga10xGpu;
 use crate::ga10x_gsp::{self, EINVAL, ENODEV};
 use crate::irq::{IrqCallbacks, HANDLED, INTX, MSI, MSIX, NONE, WAKE_THREAD};
+use nv_rs_core::fifo::load::INTERRUPT as PFIFO_INTR_0;
+use nv_rs_core::gpu::bar0_poll::is_pri_fault_word;
+use nv_rs_core::gpu::gp102_nonstall::rate_tick;
+use nv_rs_core::gpu::gv100_irq_service::{PFIFO_INTR_0_CHANNEL_INTR, PMC_BIT_PFIFO};
 use nv_rs_core::gpu::chip_arch::{
     execute_ga10x_top, BootId, Ga10xTopBus, Ga10xTopConfig, GspSingleMsiPolicy, Leaf0Masks,
     PDISP_FE_INTR_RETRIGGER_LOW,
@@ -47,6 +52,12 @@ unsafe extern "C" {
     ) -> i32;
     fn nv_rs_irq_bind(irq: *mut c_void, ops: *const IrqCallbacks, ctx: *mut c_void) -> i32;
     fn nv_rs_irq_arm(irq: *mut c_void) -> i32;
+    #[cfg(not(nv_rs_edu_guest))]
+    fn nv_rs_irq_arm_with(
+        irq: *mut c_void,
+        bound: unsafe extern "C" fn(*mut c_void) -> i32,
+        unmask: unsafe extern "C" fn(*mut c_void) -> i32,
+    ) -> i32;
     fn nv_rs_irq_quiesce(irq: *mut c_void) -> i32;
     fn nv_rs_irq_close(irq: *mut c_void) -> i32;
     fn nv_rs_irq_close_lost(irq: *mut c_void) -> i32;
@@ -2616,6 +2627,9 @@ struct Gv100 {
     pending: AtomicU32,
     on: AtomicBool,
     stuck: AtomicU32,
+    /// Interrupts that left PFIFO pending: start of the window (ns) and their number in it.
+    fifo_left_start: AtomicU64,
+    fifo_left: AtomicU32,
     irqs: AtomicU64,
     posts: AtomicU64,
     busy: AtomicU64,
@@ -2638,6 +2652,8 @@ const GV100_EMPTY: core::cell::UnsafeCell<Gv100> = core::cell::UnsafeCell::new(G
     pending: AtomicU32::new(0),
     on: AtomicBool::new(false),
     stuck: AtomicU32::new(0),
+    fifo_left_start: AtomicU64::new(0),
+    fifo_left: AtomicU32::new(0),
     irqs: AtomicU64::new(0),
     posts: AtomicU64::new(0),
     busy: AtomicU64::new(0),
@@ -2647,9 +2663,12 @@ static GV100: Gv100Table = Gv100Table([GV100_EMPTY; MAX_GV100]);
 const PMC_INTR_NONSTALL: u32 = 0x104;
 const PMC_INTR_EN_SET_NONSTALL: u32 = 0x164;
 const PMC_INTR_EN_CLEAR_NONSTALL: u32 = 0x184;
+/// More interrupts than this in a row, within a second, that leave PFIFO pending mask it until an owner reopen (stock
+/// divergence SD-221).
+const FIFO_LEFT_LIMIT: u32 = 10_000;
 
 impl Gv100 {
-    /// `NV_PTOP_DEVICE_INFO`: the PMC non-stall bits of GR and the copy engines (LCE).
+    /// The PMC non-stall bits: GR and the copy engines (LCE) from `NV_PTOP_DEVICE_INFO`, which does not list PFIFO.
     fn ptop(&mut self) {
         let pci = self.pci.load(Ordering::Relaxed);
         self.gr_bit = u32::MAX;
@@ -2689,6 +2708,9 @@ impl Gv100 {
                 m |= 1 << b;
             }
         }
+        if m != 0 {
+            m |= PMC_BIT_PFIFO;
+        }
         self.mask
             .store(m & !self.stuck.load(Ordering::Relaxed), Ordering::Release);
     }
@@ -2705,6 +2727,7 @@ impl Gv100 {
             return false;
         }
         let (mut got, mut stuck) = (0u32, 0u32);
+        let mut fifo = (0, 0);
         if self.gr_bit < 32 && p & (1 << self.gr_bit) != 0 {
             let s = rd(pci, 0x40_0120);
             // Acknowledge every pending W1C bit in `NV_PGRAPH_INTR_NONSTALL` (`NOTIFY` bit 0,
@@ -2730,10 +2753,38 @@ impl Gv100 {
                 stuck |= 1 << b;
             }
         }
-        if stuck != 0 {
-            wr(pci, PMC_INTR_EN_CLEAR_NONSTALL, stuck);
+        if p & PMC_BIT_PFIFO != 0 {
+            // Acknowledged before the post, as stock does: a method that runs after this write sends a new interrupt.
+            let shown = |s| !is_pri_fault_word(s) && s & PFIFO_INTR_0_CHANNEL_INTR != 0;
+            let s = rd(pci, PFIFO_INTR_0);
+            let mut after = s;
+            if shown(s) {
+                wr(pci, PFIFO_INTR_0, PFIFO_INTR_0_CHANNEL_INTR);
+                got |= 1 << SLOT_FIFO;
+                after = rd(pci, PFIFO_INTR_0);
+            }
+            if !shown(after) && !is_pri_fault_word(after) {
+                // Bit 31 is clear, before or after the acknowledge: only interrupts in a row that leave it count.
+                self.fifo_left.store(0, Ordering::Relaxed);
+            } else if self.fifo_left_too_often() {
+                stuck |= PMC_BIT_PFIFO;
+                fifo = (s, after);
+            }
+        }
+        // A write that fails masks nothing: the bits stay ours, and the next interrupt tries again.
+        if stuck != 0 && wr_rc(pci, PMC_INTR_EN_CLEAR_NONSTALL, stuck) == 0 {
             self.mask.fetch_and(!stuck, Ordering::AcqRel);
             self.stuck.fetch_or(stuck, Ordering::AcqRel);
+            if stuck & PMC_BIT_PFIFO != 0 {
+                ga10x_gsp::error(
+                    pci,
+                    b"gv100 events: PFIFO non-stall interrupt stays pending, masked (GPU, 0x2100, after the acknowledge, limit)\0",
+                    u64::from(self.gpu.load(Ordering::Relaxed)),
+                    u64::from(fifo.0),
+                    u64::from(fifo.1),
+                    u64::from(FIFO_LEFT_LIMIT),
+                );
+            }
         }
         if got != 0 {
             let rem = fast_post_nonstall(self.gpu.load(Ordering::Acquire), got);
@@ -2747,6 +2798,20 @@ impl Gv100 {
         true
     }
 
+    /// Counts an interrupt that left PFIFO pending; true above [`FIFO_LEFT_LIMIT`] in a row, within a second.
+    fn fifo_left_too_often(&self) -> bool {
+        let (start, count, trip) = rate_tick(
+            self.fifo_left_start.load(Ordering::Relaxed),
+            self.fifo_left.load(Ordering::Relaxed),
+            ga10x_gsp::now_ns(),
+            1_000_000_000,
+            FIFO_LEFT_LIMIT,
+        );
+        self.fifo_left_start.store(start, Ordering::Relaxed);
+        self.fifo_left.store(count, Ordering::Relaxed);
+        trip
+    }
+
     fn mask_hw(&self) {
         self.on.store(false, Ordering::Release);
         let pci = self.pci.load(Ordering::Relaxed);
@@ -2757,16 +2822,39 @@ impl Gv100 {
         );
     }
 
-    fn unmask_hw(&self) -> i32 {
-        let m = self.mask.load(Ordering::Acquire);
-        if m == 0 {
+    fn unmask_hw(&self, owner_arm: bool) -> i32 {
+        let retry = if owner_arm {
+            self.stuck.fetch_and(!PMC_BIT_PFIFO, Ordering::AcqRel) & PMC_BIT_PFIFO
+        } else {
+            0
+        };
+        let m = self.mask.fetch_or(retry, Ordering::AcqRel) | retry;
+        if owner_arm {
+            self.fifo_left.store(0, Ordering::Relaxed);
+        }
+        if m == 0 && owner_arm {
             return ENODEV;
         }
         self.on.store(true, Ordering::Release);
         let pci = self.pci.load(Ordering::Relaxed);
-        wr(pci, MSI_REARM, 0);
-        wr(pci, PMC_INTR_EN_SET_NONSTALL, m);
-        0
+        let mut rc = if m == 0 { 0 } else { wr_rc(pci, MSI_REARM, 0) };
+        if rc == 0 && m != 0 {
+            rc = wr_rc(pci, PMC_INTR_EN_SET_NONSTALL, m);
+        }
+        if rc != 0 {
+            // Nothing was enabled: a masked PFIFO stays masked for the next arm.
+            self.on.store(false, Ordering::Release);
+            self.mask.fetch_and(!retry, Ordering::AcqRel);
+            self.stuck.fetch_or(retry, Ordering::AcqRel);
+        }
+        core::sync::atomic::fence(Ordering::SeqCst); // `on` is visible before `pending` is read
+        if rc == 0 && self.pending.load(Ordering::Relaxed) != 0 {
+            // The interrupt thread gave up on this event because a recovery held the RM API lock and turned the interrupt
+            // off. Its bit in the GPU is acknowledged, so it would wait for another interrupt or another run of the work.
+            // SAFETY: only schedules a work item.
+            unsafe { nv_rs_rmapi_engine_events_later() };
+        }
+        rc
     }
 
     /// Enabled stall interrupts still pending (`NV_PMC_INTR(0)` & `NV_PMC_INTR_EN(0)`); 0 when the GPU is gone.
@@ -2819,10 +2907,6 @@ unsafe extern "C" fn gv100_mask(ctx: *mut c_void) -> i32 {
     }
 }
 
-unsafe extern "C" fn gv100_unmask(ctx: *mut c_void) -> i32 {
-    unsafe { (*ctx.cast::<Gv100>()).unmask_hw() }
-}
-
 static GV100_OPS: IrqCallbacks = IrqCallbacks {
     mask: gv100_mask,
     unmask: gv100_unmask,
@@ -2850,20 +2934,41 @@ unsafe extern "C" fn chain_mask(ctx: *mut c_void) -> i32 {
     }
 }
 
-unsafe extern "C" fn chain_unmask(ctx: *mut c_void) -> i32 {
+unsafe extern "C" fn gv100_unmask(ctx: *mut c_void) -> i32 {
+    // SAFETY: both GV100 owners bind this callback with a live Gv100 context.
+    unsafe { gv100_unmask_mode(ctx, true) }
+}
+
+#[cfg(not(nv_rs_edu_guest))]
+unsafe extern "C" fn gv100_unmask_preserving_pfifo(ctx: *mut c_void) -> i32 {
+    // SAFETY: the adapter verified the bound GV100 callback.
+    unsafe { gv100_unmask_mode(ctx, false) }
+}
+
+/// # Safety
+/// The caller must hold the live IRQ owner through this arm.
+#[cfg(not(nv_rs_edu_guest))]
+pub(crate) unsafe fn rearm_preserving_gv100_nonstall(irq: *mut c_void) -> i32 {
+    // SAFETY: the caller holds the owner and the adapter verifies its bound callback.
+    unsafe { nv_rs_irq_arm_with(irq, gv100_unmask, gv100_unmask_preserving_pfifo) }
+}
+
+unsafe fn gv100_unmask_mode(ctx: *mut c_void, owner_arm: bool) -> i32 {
+    // SAFETY: both GV100 owners bind a static Gv100. The chained stall context stays live for the binding.
     unsafe {
         let e = &*ctx.cast::<Gv100>();
-        let r = match e.inner {
+        let mut rc = match e.inner {
             Some(inner) => (inner.unmask)(e.inner_ctx),
             None => 0,
         };
-        if e.mask.load(Ordering::Acquire) != 0 {
-            // Even when the inner stall servicer refuses unmask (e.g. PGRAPH is
-            // quarantined by the storm breaker), restore and keep the shared Linux IRQ
-            // line armed so healthy GV100 non-stall RM completion events keep firing.
-            return e.unmask_hw();
+        let retry_pfifo = owner_arm && e.stuck.load(Ordering::Acquire) & PMC_BIT_PFIFO != 0;
+        if e.mask.load(Ordering::Acquire) != 0 || retry_pfifo
+            || (owner_arm && e.inner.is_none()) || (!owner_arm && rc == 0)
+        {
+            // Arm healthy non-stall sources or publish delivery after a successful stall-only arm.
+            rc = e.unmask_hw(owner_arm);
         }
-        r
+        rc
     }
 }
 
@@ -2922,7 +3027,7 @@ unsafe extern "C" fn chain_thread(ctx: *mut c_void, vector: u32) {
 
 static CHAIN_OPS: IrqCallbacks = IrqCallbacks {
     mask: chain_mask,
-    unmask: chain_unmask,
+    unmask: gv100_unmask,
     top: chain_top,
     thread: chain_thread,
 };

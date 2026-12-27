@@ -16,6 +16,7 @@ import tempfile
 import unittest
 
 SCRIPT = Path(__file__).resolve().parents[2] / "tools" / "analyze_mmiotrace.py"
+SUBPROCESS_TIMEOUT = 30
 
 # BAR0 at 0x1000-0x1fff, BAR1 at 0x8000-0x8fff; the third line is an I/O BAR.
 RESOURCES = "0x1000 0x1fff 0x200\n0x8000 0x8fff 0x200\n0x100 0x17f 0x101\n"
@@ -43,7 +44,7 @@ def run(root, *extra):
     trace.write_text(TRACE)
     command = [sys.executable, str(SCRIPT), str(trace), "--pci", "0000:00:00.0",
                "--resource-file", str(resources), *extra]
-    return json.loads(subprocess.check_output(command))
+    return json.loads(subprocess.check_output(command, timeout=SUBPROCESS_TIMEOUT))
 
 
 class IncompleteAccessTests(unittest.TestCase):
@@ -88,7 +89,7 @@ class IncompleteAccessTests(unittest.TestCase):
             )
             command = [sys.executable, str(SCRIPT), str(trace), "--pci", "0000:00:00.0",
                        "--resource-file", str(resources), "--find", "r:4 w:8:9"]
-            hits = json.loads(subprocess.check_output(command))["hits"]
+            hits = json.loads(subprocess.check_output(command, timeout=SUBPROCESS_TIMEOUT))["hits"]
         # Only the pair after the unknown access is a complete sequence.
         self.assertEqual([hit["bar0_access_index"] for hit in hits], [2])
 

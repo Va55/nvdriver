@@ -9,23 +9,32 @@ from contextlib import ExitStack, redirect_stderr
 from unittest.mock import patch
 spec=importlib.util.spec_from_file_location('bench',Path(__file__).resolve().parents[2]/'tools/bench_gsp_sections.py')
 mod=importlib.util.module_from_spec(spec);spec.loader.exec_module(mod)
+SUBPROCESS_TIMEOUT=30
+_REAL_RUN=subprocess.run
+def _bounded_run(command,*args,**kwargs):
+ if kwargs.get('timeout') is None:kwargs['timeout']=SUBPROCESS_TIMEOUT
+ return _REAL_RUN(command,*args,**kwargs)
+def _git(*args):
+ return _bounded_run(['git',*args],check=True)
 class ReviewRegressionTests(unittest.TestCase):
  def setUp(self):
   # Fixture Git commands (including those inside the benchmark helper) must
   # not inherit developer hooks, signing, or injected configuration.
   env=patch.dict(os.environ,{'GIT_CONFIG_NOSYSTEM':'1','GIT_CONFIG_GLOBAL':os.devnull,'GIT_CONFIG_COUNT':'0'})
   env.start();self.addCleanup(env.stop)
-  for name in subprocess.check_output(['git','rev-parse','--local-env-vars'],text=True).splitlines():
+  run_patch=patch.object(mod.subprocess,'run',_bounded_run)
+  run_patch.start();self.addCleanup(run_patch.stop)
+  for name in subprocess.check_output(['git','rev-parse','--local-env-vars'],text=True,timeout=SUBPROCESS_TIMEOUT).splitlines():
    os.environ.pop(name,None)
   os.environ['GIT_CONFIG_COUNT']='0'
 
  def init_fixture(self,root):
   root.mkdir()
-  subprocess.run(['git','init','-q',str(root)],check=True)
+  _git('init','-q',str(root))
   hooks=root/'.git/hooks';hooks.mkdir(exist_ok=True)
-  subprocess.run(['git','-C',str(root),'config','core.hooksPath',str(hooks)],check=True)
-  subprocess.run(['git','-C',str(root),'config','commit.gpgsign','false'],check=True)
-  subprocess.run(['git','-C',str(root),'-c','user.name=Fixture','-c','user.email=fixture@example.invalid','commit','--allow-empty','-qm','fixture'],check=True)
+  _git('-C',str(root),'config','core.hooksPath',str(hooks))
+  _git('-C',str(root),'config','commit.gpgsign','false')
+  _git('-C',str(root),'-c','user.name=Fixture','-c','user.email=fixture@example.invalid','commit','--allow-empty','-qm','fixture')
 
  def test_oracle(self):
   good=b'x\n'*1024;mod.validate_oracle({'baseline':good,'candidate':good})
@@ -54,10 +63,10 @@ class ReviewRegressionTests(unittest.TestCase):
    with patch.object(mod,'ROOT',root):
     with self.assertRaisesRegex(RuntimeError,'retain for recovery'), ExitStack() as stack:
      mod.private_worktree(stack,owned,'HEAD')
-   listing=subprocess.check_output(['git','-C',str(root),'worktree','list','--porcelain'],text=True)
+   listing=subprocess.check_output(['git','-C',str(root),'worktree','list','--porcelain'],text=True,timeout=SUBPROCESS_TIMEOUT)
    self.assertIn(str(owned),listing)
    self.assertTrue(owned.exists())
-   subprocess.run(['git','-C',str(root),'worktree','remove','--force',str(owned)],check=True)
+   _git('-C',str(root),'worktree','remove','--force',str(owned))
 
  def test_success_cleanup_and_existing_path_refusal(self):
   with tempfile.TemporaryDirectory() as t:
@@ -78,11 +87,11 @@ class ReviewRegressionTests(unittest.TestCase):
       with ExitStack() as stack:
        owned=mod.private_worktree(stack,d/'source','HEAD')
        (owned/'local-change').write_text('must survive')
-       subprocess.run(['git','-C',str(root),'worktree','lock',str(owned)],check=True)
+       _git('-C',str(root),'worktree','lock',str(owned))
     self.assertTrue(mod.registered_worktree(owned))
     self.assertEqual((owned/'local-change').read_text(),'must survive')
-    subprocess.run(['git','-C',str(root),'worktree','unlock',str(owned)],check=True)
-    subprocess.run(['git','-C',str(root),'worktree','remove','--force',str(owned)],check=True)
+    _git('-C',str(root),'worktree','unlock',str(owned))
+    _git('-C',str(root),'worktree','remove','--force',str(owned))
 
  def test_private_workspace_cleanup_after_success(self):
   with tempfile.TemporaryDirectory() as t:
@@ -94,10 +103,9 @@ class ReviewRegressionTests(unittest.TestCase):
 
  def git_fails_with_nul(self,status,message=b''):
   # Stands in for a git that ends with `status` when it is given -z; every other command runs for real.
-  real=subprocess.run
   def run(command,*args,**kwargs):
    if '-z' in command:return subprocess.CompletedProcess(command,status,b'',message)
-   return real(command,*args,**kwargs)
+   return _bounded_run(command,*args,**kwargs)
   return patch.object(mod.subprocess,'run',run)
 
  def test_git_without_nul_output(self):
@@ -129,10 +137,10 @@ class ReviewRegressionTests(unittest.TestCase):
      with mod.private_workspace() as d:
       with ExitStack() as stack:
        owned=mod.private_worktree(stack,d/'source','HEAD');moved=Path(t)/'moved'
-       subprocess.run(['git','-C',str(root),'worktree','move',str(owned),str(moved)],check=True)
-       subprocess.run(['git','-C',str(root),'worktree','add','--detach',str(owned),'HEAD'],check=True)
+       _git('-C',str(root),'worktree','move',str(owned),str(moved))
+       _git('-C',str(root),'worktree','add','--detach',str(owned),'HEAD')
        (owned/'foreign-change').write_text('must survive')
     self.assertTrue(mod.registered_worktree(owned))
     self.assertTrue(mod.registered_worktree(moved))
     self.assertEqual((owned/'foreign-change').read_text(),'must survive')
-    for path in (owned,moved):subprocess.run(['git','-C',str(root),'worktree','remove','--force',str(path)],check=True)
+    for path in (owned,moved):_git('-C',str(root),'worktree','remove','--force',str(path))

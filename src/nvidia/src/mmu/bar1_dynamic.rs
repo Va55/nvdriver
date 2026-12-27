@@ -29,10 +29,11 @@
 //!   so a full window becomes `-ENOSPC`.
 
 use crate::mmu::bar1_setup::{dual_entry_words, MAILBOX_BYTES};
-use crate::mmu::bar2_setup::SPARSE_PTE;
+use crate::mmu::bar2_setup::{directory_pointer, SPARSE_PTE};
 use crate::mmu::v2_map::encode_v2_pte;
 use crate::rmapi::slab::{DefaultAlloc, DynVec, RmAlloc};
 use crate::rmapi::status;
+use crate::uvm::mmu_v3;
 use core::sync::atomic::{AtomicU64, Ordering};
 use nv_rs_abi::NvStatus;
 
@@ -155,6 +156,91 @@ pub const fn huge_pde_words(phys_2m: u64, read_only: bool) -> (u64, u64) {
 #[inline]
 pub const fn leaf_pte(phys: u64, read_only: bool) -> u64 {
     encode_v2_pte(phys, 0, 0, read_only, false)
+}
+
+/// Encodes a `PDE0` dual entry `(lo, hi)` pointing to optional 64 KiB (`pt64k`, 256-byte aligned)
+/// and 4 KiB (`pt4k`, 4 KiB aligned) page tables in `VID_MEM` for MMU v2 (`v3 == false`) or
+/// MMU v3 (`v3 == true`, Hopper/Blackwell `NV_MMU_VER3_DUAL_PDE`).
+#[inline]
+pub const fn dual_pde_words_for(pt64k: Option<u64>, pt4k: Option<u64>, v3: bool) -> (u64, u64) {
+    if v3 {
+        let big = match pt64k {
+            Some(p) => Some((p, true)),
+            None => None,
+        };
+        let small = match pt4k {
+            Some(p) => Some((p, true)),
+            None => None,
+        };
+        let [lo, hi] = mmu_v3::make_dual_pde(big, small, false);
+        (lo, hi)
+    } else {
+        dual_pde_words(pt64k, pt4k)
+    }
+}
+
+/// Encodes a 2 MiB huge-page `PDE0` entry `(lo, hi)` targeting `VID_MEM` for MMU v2 or MMU v3.
+#[inline]
+pub const fn huge_pde_words_for(phys_2m: u64, read_only: bool, v3: bool) -> (u64, u64) {
+    if v3 {
+        (mmu_v3::make_rm_pte(phys_2m, false, 0, false, read_only), 0)
+    } else {
+        huge_pde_words(phys_2m, read_only)
+    }
+}
+
+/// Encodes a leaf PTE (64 KiB or 4 KiB) targeting `VID_MEM` (`KIND=0`) for MMU v2 or MMU v3.
+#[inline]
+pub const fn leaf_pte_for(phys: u64, read_only: bool, v3: bool) -> u64 {
+    if v3 {
+        mmu_v3::make_rm_pte(phys, false, 0, false, read_only)
+    } else {
+        leaf_pte(phys, read_only)
+    }
+}
+
+/// Encodes a `PDE1` directory pointer targeting a `VID_MEM` `PDE0` page for MMU v2 or MMU v3.
+#[inline]
+pub const fn dir_pde_for(pde0_phys: u64, v3: bool) -> u64 {
+    if v3 {
+        mmu_v3::make_single_pde(Some((pde0_phys, true)), false)
+    } else {
+        directory_pointer(pde0_phys)
+    }
+}
+
+/// Decodes a `VID_MEM` `PDE1` directory pointer into its child `PDE0` physical address.
+#[inline]
+pub const fn decode_dir_pde_for(entry: u64, v3: bool) -> Option<u64> {
+    if (entry & 0x7) != 2 {
+        return None;
+    }
+    let addr = if v3 {
+        match mmu_v3::pde_child(entry) {
+            Some(a) => a,
+            None => return None,
+        }
+    } else {
+        ((entry >> 8) & ((1u64 << 46) - 1)) << 12
+    };
+    if addr == 0 {
+        None
+    } else {
+        Some(addr)
+    }
+}
+
+/// True when a `PDE1` entry is empty/invalid or sparse and safe to replace with a newly allocated
+/// dynamic BAR1 `PDE0` page.
+///
+/// In MMU v3 (`kern_gmmu_gh100.c:65-72`), `sparsePde` is `0x8` (`SPARSE_ATS_ALLOWED`) or `0x18`
+/// (`SPARSE_ATS_NOT_ALLOWED`), and an invalid non-ATS entry is `0x10` (`INVALID_ATS_NOT_ALLOWED`).
+#[inline]
+pub const fn is_empty_or_sparse_pde1_for(entry: u64, v3: bool) -> bool {
+    if entry == 0 || entry == BAR1_SPARSE_ENTRY {
+        return true;
+    }
+    v3 && (mmu_v3::is_sparse_single_pde(entry) || entry == mmu_v3::make_single_pde(None, false))
 }
 
 /// One free contiguous VA range in `[BAR1_MAILBOX_RESERVED, va_limit)`.

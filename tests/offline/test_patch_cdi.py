@@ -32,6 +32,9 @@ devices:
 """
 
 
+SUBPROCESS_TIMEOUT = 30
+
+
 class CdiPatchTests(unittest.TestCase):
     def test_json_file_stays_json_and_second_run_is_a_no_op(self):
         document = yaml.safe_load(DEVICE_FIRST)
@@ -40,7 +43,12 @@ class CdiPatchTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             path = Path(tmp) / "nvidia.json"
             def invoke():
-                result = subprocess.run([sys.executable, HELPER, path], capture_output=True)
+                result = subprocess.run(
+                    [sys.executable, HELPER, path],
+                    capture_output=True,
+                    check=False,
+                    timeout=SUBPROCESS_TIMEOUT,
+                )
                 self.assertEqual(result.returncode, 0, result.stderr)
                 content = path.read_bytes()
                 self.assertEqual(json.loads(content), {**document, "containerEdits": {"mounts": [CHAR_MOUNT]}})
@@ -135,7 +143,7 @@ containerEdits:
                     spec.write_bytes(original)
                     result = subprocess.run(
                         [sys.executable, str(HELPER), str(spec)],
-                        capture_output=True, text=True,
+                        capture_output=True, text=True, check=False, timeout=SUBPROCESS_TIMEOUT,
                     )
                     self.assertEqual(result.returncode, 1)
                     self.assertIn("nvdriver-cdi-patch", result.stderr)

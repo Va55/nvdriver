@@ -40,8 +40,13 @@ REQUIRED = [
 ]
 
 
+TOOL_TIMEOUT = 120
+
+
 def _run(*args):
-    return subprocess.check_output(args, text=True, env=dict(os.environ, LC_ALL='C'))
+    return subprocess.check_output(
+        args, text=True, env=dict(os.environ, LC_ALL='C'), timeout=TOOL_TIMEOUT
+    )
 
 
 def main(argv=None) -> None:

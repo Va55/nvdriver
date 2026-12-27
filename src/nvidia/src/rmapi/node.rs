@@ -1775,11 +1775,60 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
             rollback(self);
             return st;
         }
+        if src_entry.kind == Kind::ChannelGroup {
+            let st = self.copy_channel_group(src_client, src_handle, &obj, same_device);
+            if st != status::OK {
+                rollback(self);
+                return st;
+            }
+        }
         if src_entry.kind == Kind::SemaphoreSurface && src_entry.instance != 0 {
             self.classes.inc_semsurf_ref(src_entry.instance);
         }
         self.record_client_object_gpus(obj.client, obj.handle);
         set_word(top, 8, dst_handle);
+        status::OK
+    }
+
+    /// `kchangrpapiCopyConstruct_IMPL` (`_nv039886rm`): `copy` refers to the same group, with its own
+    /// internal children. After a failure the caller frees `copy`, and with it what is made here.
+    #[inline(never)]
+    fn copy_channel_group(
+        &mut self,
+        client: u32,
+        handle: u32,
+        copy: &server::ObjectRef,
+        same_device: bool,
+    ) -> NvStatus {
+        let Some(source) = self.classes.channels.group(client, handle) else {
+            return status::INVALID_STATE;
+        };
+        // stock divergence SD-3312: only in the same client and below a device of the group's GPU.
+        if copy.client != client || !same_device {
+            return status::NOT_SUPPORTED;
+        }
+        let mut children = [0; 2];
+        let classes = [
+            channel::CLASS_GROUP_CONTEXT,
+            channel::CLASS_GRAPHICS_CONTEXT,
+        ];
+        for (child, class) in children.iter_mut().zip(classes) {
+            let server = &mut self.server;
+            if let Err(st) = server.alloc_internal_resource(client, copy.handle, child, class) {
+                return st;
+            }
+        }
+        let group = channel::Group {
+            handle: copy.handle,
+            copy_of: source.copy_of.or(Some(handle)),
+            error_notifier: 0,
+            context: children[0],
+            graphics_context: children[1],
+            ..source
+        };
+        if self.classes.channels.groups.insert(group).is_none() {
+            return status::INSUFFICIENT_RESOURCES;
+        }
         status::OK
     }
 
@@ -4845,7 +4894,8 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
             Ok(lock) => lock,
             Err(status::INVALID_ADDRESS) => {
                 // Not pageable memory: an I/O mapping of the process, which this driver
-                // does not turn into an object.
+                // does not turn into an object (stock divergence SD-323); anything else is
+                // stock's INVALID_ADDRESS.
                 let result = os.lookup_user_io(address, request.pages);
                 return if result == status::OK {
                     status::NOT_SUPPORTED

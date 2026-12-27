@@ -95,7 +95,7 @@ def main():
     o.install(o.by_name['_nv044031rm'], lambda a: 0, replace=True)
     o.install(o.by_name['_nv052701rm'], lambda a: 0, replace=True)
     for name in ('_nv047869rm', '_nv046745rm', '_nv046747rm'):
-        o.install(o.by_name[name], lambda a: (o.emit('diagnostic ' + name), 0)[1], replace=True)
+        o.install(o.by_name[name], lambda _a, name=name: (o.emit('diagnostic ' + name), 0)[1], replace=True)
     output = Path('target/gp106-sec2-unmap')
     output.mkdir(parents=True, exist_ok=True)
     rows = []

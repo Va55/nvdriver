@@ -64,7 +64,7 @@ class RelocatedLiveLabelsTests(unittest.TestCase):
         labels.write_text(json.dumps({"inputs": inputs, "engines": self.engines}))
         result = subprocess.run(
             [sys.executable, str(SCRIPT), str(self.root), "--labels", str(labels)],
-            capture_output=True, text=True,
+            capture_output=True, text=True, check=False, timeout=60,
         )
         validation = self.root / "validation.json"
         self.assertTrue(validation.exists(), result.stderr)

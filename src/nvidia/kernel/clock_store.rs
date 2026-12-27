@@ -64,6 +64,8 @@ impl Buffer {
         }
     }
     unsafe fn allocate<T>(&mut self, count: usize) -> Result<*mut T, i32> {
+        // SAFETY: Caller guarantees process context; size overflow (`<= isize::MAX`),
+        // non-nullness, and alignment for `T` are checked before storing `self.pointer`.
         unsafe {
             if self.pointer.is_some() || count == 0 {
                 return Err(-22);
@@ -83,6 +85,8 @@ impl Buffer {
         }
     }
     unsafe fn release(&mut self) -> Result<(), i32> {
+        // SAFETY: Caller guarantees process context and that no references borrow `self.pointer`;
+        // `self.pointer` came from `nv_rs_clock_store_alloc` and is cleared on `error == 0`.
         unsafe {
             if let Some(pointer) = self.pointer {
                 let error = nv_rs_clock_store_free(pointer.as_ptr().cast());
@@ -146,6 +150,9 @@ impl<P: Providers> ClockStore<P> {
         capacity: Capacity,
         arguments: Arguments,
     ) -> Result<Self, CreationFailure<P>> {
+        // SAFETY: Caller upholds `adopt`'s `# Safety` contract; process context and bounded
+        // counts are verified before allocating typed buffers, every allocated element is
+        // initialized before `with_memory` borrows it, and failures retain partial storage.
         unsafe {
             let owner = providers.owner_key();
             let mut store = Self {
@@ -255,6 +262,8 @@ impl<P: Providers> ClockStore<P> {
         arguments: Arguments,
         facts: &nv_rs_core::gpu::clock_assemble::Inputs,
     ) -> Result<Self, CreationFailure<P>> {
+        // SAFETY: Caller upholds `adopt_typed`'s `# Safety` contract (same as `adopt`),
+        // forwarded to `Self::adopt` and `store.with_memory`.
         unsafe {
             let expected_gpu = arguments.gpu;
             let expected_clock = arguments.clock;
@@ -291,6 +300,9 @@ impl<P: Providers> ClockStore<P> {
         &mut self,
         apply: impl FnOnce(Memory<'_, '_>) -> Result<T, i32>,
     ) -> Result<T, i32> {
+        // SAFETY: `self.images` holds `self.image_count` initialized `Image` descriptors with
+        // disjoint buffers, `self.buffers[REGIONS]` has room for `self.image_count` `Region`
+        // entries, and `&mut self` guarantees exclusive access for `apply`'s lifetime.
         unsafe {
             let images = self.images.raw::<Image>()?;
             let regions = self.buffers[REGIONS].raw::<Region<'_>>()?;
@@ -328,6 +340,8 @@ impl<P: Providers> ClockStore<P> {
     /// Caller establishes actual physical HAL/access prerequisites, module
     /// execution context and removal/operation policy documented by adopt.
     pub unsafe fn initialize(&mut self) -> Result<(), Error> {
+        // SAFETY: Caller upholds `initialize`'s `# Safety` contract (matching `adopt`),
+        // forwarded to `self.run`.
         unsafe { self.run(false) }
     }
     /// Original selected021074 software reset, including observed-null return.
@@ -335,9 +349,14 @@ impl<P: Providers> ClockStore<P> {
     /// # Safety
     /// Same actual owner, module context and access-policy contract as initialize.
     pub unsafe fn reset(&mut self) -> Result<(), Error> {
+        // SAFETY: Caller upholds `reset`'s `# Safety` contract (matching `adopt`),
+        // forwarded to `self.run`.
         unsafe { self.run(true) }
     }
     unsafe fn run(&mut self, reset: bool) -> Result<(), Error> {
+        // SAFETY: Called only from `initialize`/`reset` in verified process context with
+        // caller's HAL/operation-lock contract; `registers` is dropped on this task before
+        // return, and all typed slices come from disjoint buffers initialized in `adopt`.
         unsafe {
             if self.closed || self.provider_dropped {
                 return Err(Error::Transport(-19));
@@ -475,6 +494,8 @@ impl<P: Providers> ClockStore<P> {
             return Err(Error::Transport(-19));
         }
         self.gpu.identity().map_err(Error::Transport)?;
+        // SAFETY: `self` is open with live initialized image buffers and `&mut self` ensures
+        // exclusive access while `with_memory` lends a scoped read-only `&Memory` to `read`.
         unsafe { self.with_memory(|memory| Ok(read(&memory))) }
             .map_err(Error::Transport)?
             .map_err(Error::Binding)
@@ -488,9 +509,14 @@ impl<P: Providers> ClockStore<P> {
         if self.closed {
             return Ok(());
         }
+        // SAFETY: `nv_rs_clock_store_process_context` is a read-only kernel context check
+        // with no pointer arguments or preconditions.
         if !unsafe { nv_rs_clock_store_process_context() } {
             return Err(-11);
         }
+        // SAFETY: Process context was checked above, `self.provider_dropped` ensures
+        // `providers` is dropped at most once, every `Image` buffer and `self.buffers` entry
+        // is released before `self.images`, and `self.gpu` is dropped last before `closed = true`.
         unsafe {
             if !self.provider_dropped {
                 ManuallyDrop::drop(&mut self.providers);
@@ -519,6 +545,8 @@ impl<P: Providers> Drop for ClockStore<P> {
     }
 }
 unsafe fn initialize_scratch_pool(pool: *mut clock_pool::Pool) {
+    // SAFETY: Called only from `adopt` with an aligned, exclusively owned `*mut Pool`
+    // from `Buffer::allocate::<clock_pool::Pool>(1)`; every field is written via raw pointers.
     unsafe {
         // Initialize private typed scratch fieldwise, not a large stack value or a
         // fictitious live pool. Factory fills every exposed view from actual bytes.

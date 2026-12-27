@@ -604,6 +604,7 @@ EOF
       fi
     } | sudo tee /etc/modules-load.d/nvdriver.conf >/dev/null
     echo "note: stock nvidia is blacklisted and nvidia_rs loads at boot via /etc/modules-load.d/nvdriver.conf"
+    echo "      if the initramfs contains nvidia or nouveau, rebuild it before rebooting so the blacklist applies early (Step 5 in docs/INSTALL.md)"
   else
     # Options only: no blacklist, no install override, no char-major-195 alias, so the
     # stock driver still loads at boot and takes the card back on a reboot. The autoload

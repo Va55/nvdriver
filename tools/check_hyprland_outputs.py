@@ -3,8 +3,10 @@
 Save a reference in the logged-in session, without monitor serials or window data:
     hyprctl -j monitors | python3 tools/check_hyprland_outputs.py > layout.json
 On the test boot pass DESKTOP_COMPOSITOR=hyprland and EXPECTED_HYPRLAND_LAYOUT=layout.json
-to verify_desktop_acceptance.sh. The snapshot describes compositor state, not the
-GPU used to render a particular application or the contents of the physical panels.
+to verify_desktop_acceptance.sh. Snapshots include currentFormat and
+colorManagementPreset when Hyprland reports them. Only fields present in the
+saved layout constrain color. This checks compositor state only. It cannot
+verify link bit depth, physical panel output or the GPU rendering an application.
 """
 
 import argparse
@@ -39,6 +41,12 @@ def active_layout(data):
             if type(value) not in (int, float) or not math.isfinite(value) or value <= 0:
                 raise ValueError(f"{name}: invalid {field}")
             output[field] = value
+        for field in ("currentFormat", "colorManagementPreset"):
+            if field in entry:
+                value = entry[field]
+                if not isinstance(value, str) or not value.strip():
+                    raise ValueError(f"{name}: invalid {field}")
+                output[field] = value
         outputs[name] = output
 
     # Hyprland can translate the entire canvas when another output disappears.
@@ -53,8 +61,10 @@ def compare(actual, expected):
     if actual.keys() != expected.keys():
         raise ValueError(f"expected outputs {sorted(expected)}, got {sorted(actual)}")
     for name, output in actual.items():
-        for key, value in output.items():
-            want = expected[name][key]
+        for key, want in expected[name].items():
+            if key not in output:
+                raise ValueError(f"{name}: missing {key}")
+            value = output[key]
             if key == "refreshRate" and abs(Decimal(str(value)) - Decimal(str(want))) <= Decimal("0.01"):
                 continue
             if value != want:

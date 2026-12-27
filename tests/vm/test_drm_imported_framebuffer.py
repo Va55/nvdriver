@@ -38,7 +38,7 @@ typedef uint64_t u64;
 struct drm_format_info { unsigned int num_planes, hsub, vsub; };
 struct drm_mode_fb_cmd2 { u32 width, height, flags, handles[4], pitches[4], offsets[4]; u64 modifier[4]; };
 struct drm_gem_object { u64 size; int refs; };
-struct drm_framebuffer { u32 pitches[4]; struct drm_gem_object *obj[4]; };
+struct drm_framebuffer { u32 width, height, pitches[4]; struct drm_gem_object *obj[4]; };
 struct scatterlist { u64 len; };
 struct sg_table { unsigned int nents; struct scatterlist *sgl; };
 struct nv_rs_kms_device { int dummy; };
@@ -78,7 +78,10 @@ static void nv_rs_kms_exit(int idx) { (void)idx; }
 #define to_nv_fb(fb) ((struct nv_rs_drm_fb *)(fb))
 #define sg_dma_len(sg) ((sg)->len)
 #define drm_format_info_min_pitch(format, plane, width) (4U * (width))
-#define drm_helper_mode_fill_fb_struct(dev, fb, fmt, cmd) ((fb)->pitches[0] = (cmd)->pitches[0])
+#define drm_helper_mode_fill_fb_struct(dev, fb, fmt, cmd) do { \
+    (fb)->width = (cmd)->width; (fb)->height = (cmd)->height; \
+    (fb)->pitches[0] = (cmd)->pitches[0]; \
+} while (0)
 #define drm_framebuffer_init(dev, fb, funcs) 0
 #define drm_atomic_get_new_plane_state(s, p) (&(s)->plane)
 #define drm_atomic_get_new_crtc_state(s, c) (&(s)->crtc)
@@ -131,12 +134,12 @@ static void check_window(int kind, unsigned int segments, uint8_t display_presen
     struct nv_rs_gem_object buf = {.base.size = 8192, .kind = kind,
                                    .import_sgt = kind == NV_RS_GEM_DMABUF ? &sgt : NULL};
     struct drm_file file = { .objects = {&buf} };
-    struct drm_mode_fb_cmd2 cmd = {.width = 64, .height = 32, .handles = {1}, .pitches = {256}};
+    struct drm_mode_fb_cmd2 cmd = {.width = 32, .height = 32, .handles = {1}, .pitches = {256}};
     struct drm_framebuffer *fb = nv_rs_fb_create(&dev, &file, &format, &cmd);
     struct drm_plane plane = {.type = DRM_PLANE_TYPE_PRIMARY, .dev = &dev};
 
     assert((intptr_t)fb > 0);
-    nv_rs_drm_atomic_state_t state = { .plane = {.crtc = &state.crtc, .fb = fb, .crtc_w = 64, .crtc_h = 32} };
+    nv_rs_drm_atomic_state_t state = { .plane = {.crtc = &state.crtc, .fb = fb, .crtc_w = 32, .crtc_h = 32} };
     assert(nv_rs_plane_atomic_check(&plane, &state) == primary_error);
     plane.type = DRM_PLANE_TYPE_CURSOR;
     assert(nv_rs_plane_atomic_check(&plane, &state) == cursor_error);
@@ -187,7 +190,27 @@ static void check_unscannable_bl_dmabuf(u32 width, u32 height, u32 pitch) {
     free(fb);
     assert(!buf.base.refs);
 }
+static int cursor_check(u32 w, u32 h, u64 size, u32 cursor_w, u32 cursor_h, bool window) {
+    struct drm_device dev = { .nv.caps = {window, 0xc67e} };
+    struct nv_rs_gem_object buf = { .base.size = size, .kind = NV_RS_GEM_NVKMS };
+    struct nv_rs_drm_fb fb = { .base = {.width = w, .height = h}, .nv_gem = &buf };
+    struct drm_plane plane = { .type = DRM_PLANE_TYPE_CURSOR, .dev = &dev };
+    nv_rs_drm_atomic_state_t state = {
+        .plane = { .crtc = &state.crtc, .fb = &fb.base, .crtc_w = cursor_w, .crtc_h = cursor_h,
+                   .src_w = cursor_w << 16, .src_h = cursor_h << 16 }
+    };
+    return nv_rs_plane_atomic_check(&plane, &state);
+}
 int main(void) {
+    for (u32 w = 32; w <= 256; w *= 2) {
+        u64 size = w == 32 ? 8192 : w * w * 4;
+        assert(!cursor_check(w, w, size, w, w, true));
+        assert(cursor_check(w, w, size - 1, w, w, true) == -EINVAL);
+    }
+    assert(cursor_check(48, 48, 16384, 48, 48, true) == -EINVAL);
+    assert(cursor_check(64, 32, 16384, 64, 32, true) == -EINVAL);
+    assert(cursor_check(128, 128, 65536, 64, 64, true) == -EINVAL);
+    assert(!cursor_check(48, 48, 16384, 48, 48, false));
     /* A window before C97E reads through a context DMA, which an import does not have. */
     check_window(NV_RS_GEM_DMABUF, 1, 1, 0x917c, -EINVAL, -EINVAL);
     check_window(NV_RS_GEM_DMABUF, 1, 1, 0x927c, -EINVAL, -EINVAL);

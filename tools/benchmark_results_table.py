@@ -41,6 +41,12 @@ def read_bundle(path):
                                 or not isinstance(context.get("llm_mismatches"), list)
                                 or any(backend not in ("cuda", "vulkan") for backend in context["llm_mismatches"])):
         raise ValueError("invalid comparison context")
+    if len(runs) == 2 and context is not None:
+        # Keep differences found before redaction (such as PCI addresses),
+        # but a stale saved comparison cannot override the captures themselves.
+        visible = bench.comparison_context(*runs)
+        context["hardware_mismatch"] |= visible["hardware_mismatch"]
+        context["llm_mismatches"] = sorted(set(context["llm_mismatches"]).union(visible["llm_mismatches"]))
     return runs, effect, context
 
 

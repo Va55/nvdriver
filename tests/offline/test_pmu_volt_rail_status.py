@@ -97,8 +97,11 @@ FUNCTIONS = [
     "clear_pmu_volt_if_transport_failed",
     "rail_supports_ndiv",
     "active_safety_ndiv_cap",
+    "volt_ceiling_uv",
+    "volt_bounds_allow",
     "cap_ndiv_for_pmu_volt_ceiling",
-    "vbios_vf_volt_bounds",
+    "runtime_vbios_volt_bounds",
+    "compute_startup_gpc_and_volt",
     "wake_pwm_fallback_cap",
     "retry_pending_idle_volt_drop",
     "runtime_apply_p8_clock",
@@ -181,6 +184,11 @@ def extract_production(bringup_path: Path) -> str:
         if name == "retry_startup_volt":
             body = body.replace("regs: &mut LockedGpuRegisters", "io: &mut PmuIo<'_, '_>")
             body = body.replace("        regs,\n", "        io,\n")
+        if name == "runtime_vbios_volt_bounds":
+            body = body.replace("unsafe { (*(*parts_ptr).persist.as_ptr()).vbios_volt_bounds }",
+                                "(*parts_ptr.vbios_volt_bounds.borrow())")
+        if name == "compute_startup_gpc_and_volt":
+            body = body.replace("pci: *mut c_void", "pci: u32")
         if name == "runtime_rail_uv_for_ndiv":
             body = body.replace("crate::gpu::", "gpu::")
         if name == "runtime_startup_pmu_volt_and_pmgr":

@@ -122,6 +122,9 @@ impl Source {
             work: AtomicPtr::new(ptr::null_mut()),
             dispatch,
         };
+        // SAFETY: `gpu` is a live cloned `GpuLease` from `self`, `CallbackState<C>` satisfies
+        // `nano_timer::Callback` via `C: Dispatch`'s unsafe contract, and `Event::close`/`Drop`
+        // synchronously stops and joins the timer (or retains the owner on invalid-context Drop).
         let timer = match unsafe { NanoTimer::create_jiffy(gpu, callback) } {
             Ok(t) => t,
             Err(f) => {
@@ -151,6 +154,10 @@ impl Source {
                 .callback()
                 .map_err(Error::Os)?;
             let mut raw = ptr::null_mut();
+            // SAFETY: `state` points to the heap-allocated `CallbackState<C>` inside
+            // `event.timer`, which outlives `event.work` because `Event::close` cancels the
+            // timer and flushes/closes `event.work` before closing `event.timer`; `&mut raw`
+            // is a valid aligned out-pointer.
             let code = unsafe {
                 nv_rs_event_work_create(
                     deferred::<C>,
@@ -265,6 +272,9 @@ impl<C: Dispatch> CallbackState<C> {
     }
 }
 unsafe extern "C" fn deferred<C: Dispatch>(raw: *mut c_void) {
+    // SAFETY: `nv_rs_event_work_create` registers `deferred::<C>` only with the live
+    // `CallbackState<C>` owned inside `Event`'s `NanoTimer` payload, and `Event::close` calls
+    // `nv_rs_event_work_close` (flushing the workqueue) before destroying `timer`.
     unsafe {
         (&*raw.cast::<CallbackState<C>>()).service();
     }
@@ -280,6 +290,8 @@ unsafe impl<C: Dispatch> nano_timer::Callback for CallbackState<C> {
             self.unavailable(Stage::Queue, INVALID);
             return;
         }
+        // SAFETY: `work` was loaded non-null with Acquire ordering from `self.work` and stays
+        // valid because `Event::close` cancels and joins the timer before closing `work`.
         let code = unsafe { nv_rs_event_work_enqueue(work) };
         if code == 0 {
             self.queue_status.store(1u64 << 32, Ordering::Release);
@@ -356,6 +368,8 @@ impl<C: Dispatch> Event<C> {
         let Some(timer) = self.timer.as_mut() else {
             return Ok(());
         };
+        // SAFETY: `nv_rs_clock_store_process_context` is a read-only kernel context check
+        // with no pointer arguments or preconditions.
         if !unsafe { nv_rs_clock_store_process_context() } {
             return Err(Error::Context);
         }
@@ -374,6 +388,9 @@ impl<C: Dispatch> Event<C> {
         // would leave queued workers pointing into a freed callback payload.
         timer.cancel().map_err(Error::Os)?;
         if let Some(work) = self.work {
+            // SAFETY: Process context was checked above, `timer.cancel()` joined any active
+            // IRQ producer, `work` is the live handle from `nv_rs_event_work_create`, and
+            // `self.work` is cleared immediately on `code == 0` so it is closed at most once.
             let code = unsafe { nv_rs_event_work_close(work.as_ptr()) };
             if code != 0 {
                 return Err(Error::Os(code));

@@ -6,6 +6,8 @@ import json
 import math
 from pathlib import Path
 import statistics
+from uuid import UUID
+from identity import normalize_bdf
 from run import analyse
 
 METRICS = {"completion_p50": lambda s:s["completion_interval_ns"]["p50"],
@@ -48,10 +50,22 @@ def read_run(path):
     return m,s
 
 
+def observed_gpu_uuid(row, bdf):
+    """Check the recorded nvidia-smi row against this run's PCI binding."""
+    require(isinstance(row, list) and len(row) == 8
+            and isinstance(row[0], str) and isinstance(row[1], str), "invalid GPU telemetry")
+    require(normalize_bdf(row[0]) == bdf, "telemetry PCI address mismatch")
+    value = row[1].lower()
+    identifier = UUID(value.removeprefix("gpu-"))
+    require(identifier.int and value == f"gpu-{identifier}", "invalid GPU UUID")
+    return identifier
+
+
 def compare(entries, root, case):
     require(case in {f"{m}-{n}-{p}" for m in ("stream","event","timeline") for n in (1,8,64,512) for p in ("idle","sparse","dense")}, "invalid case")
     results=[]
     ids=set()
+    observed_uuids=set()
     matched=None
     labels={}
     for e in entries:
@@ -74,9 +88,12 @@ def compare(entries, root, case):
             b=m["binding_before"]
             require(b["pci_driver"]=="nvidia" if arm=="stock" else b["pci_driver"]=="nvidia_rs",
                     "unexpected driver arm")
+            gpu=m.get("gpu_bdf_uuid_name_driver_util_clocks_temp")
+            if gpu is not None:
+                observed_uuids.add(observed_gpu_uuid(gpu, b["pci_bdf"]))
+                require(len(observed_uuids) == 1, "GPU UUID mismatch across runs")
             if arm=="stock":
-                gpu=m.get("gpu_bdf_uuid_name_driver_util_clocks_temp")
-                require(isinstance(gpu,list) and len(gpu)==8 and gpu[3]==m["matched_config"].get("stock_version"),
+                require(gpu is not None and gpu[3]==m["matched_config"].get("stock_version"),
                         "stock driver version not observed")
             common={k:m[k] for k in ("kernel","binary_sha256","source_sha256","runner_sha256","shader_sha256","matched_config")}
             common["device"]={k:v for k,v in b.items() if k!="pci_driver"}

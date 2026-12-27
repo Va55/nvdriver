@@ -8,6 +8,7 @@ import tempfile
 import unittest
 
 ROOT = Path(__file__).resolve().parents[2]
+SUBPROCESS_TIMEOUT = 30
 spec = importlib.util.spec_from_file_location("kernel_archive", ROOT / "tools/prepare_kernel_archive.py")
 module = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(module)
@@ -25,12 +26,20 @@ class KernelArchiveTest(unittest.TestCase):
         paths = []
         for name, assembly in objects:
             path = self.root / name
-            subprocess.run(["as", "-o", str(path)], input=assembly, text=True, check=True)
+            subprocess.run(
+                ["as", "-o", str(path)],
+                input=assembly,
+                text=True,
+                check=True,
+                timeout=SUBPROCESS_TIMEOUT,
+            )
             paths.append(str(path))
-        subprocess.run(["ar", "rcs", str(self.source), *paths], check=True)
+        subprocess.run(["ar", "rcs", str(self.source), *paths], check=True, timeout=SUBPROCESS_TIMEOUT)
 
     def symbols(self, path):
-        return subprocess.check_output(["nm", "--format=posix", str(path)], text=True)
+        return subprocess.check_output(
+            ["nm", "--format=posix", str(path)], text=True, timeout=SUBPROCESS_TIMEOUT
+        )
 
     def test_link_imports_kernel_strlen_and_keeps_other_helpers(self):
         self.archive([
@@ -41,8 +50,14 @@ class KernelArchiveTest(unittest.TestCase):
         original = self.source.read_bytes()
         module.prepare(self.source, self.destination)
         linked = self.root / "linked.o"
-        subprocess.run(["ld", "-r", "--gc-sections", "-u", "entry", "--whole-archive",
-                        str(self.destination), "--no-whole-archive", "-o", str(linked)], check=True)
+        subprocess.run(
+            [
+                "ld", "-r", "--gc-sections", "-u", "entry", "--whole-archive",
+                str(self.destination), "--no-whole-archive", "-o", str(linked),
+            ],
+            check=True,
+            timeout=SUBPROCESS_TIMEOUT,
+        )
         symbols = self.symbols(linked)
         self.assertIn("strlen U", symbols)
         self.assertIn("helper T", symbols)
@@ -70,7 +85,11 @@ class KernelArchiveTest(unittest.TestCase):
     def test_refuses_ambiguous_duplicate_members(self):
         name = "compiler_builtins-duplicate.o"
         self.archive([(name, ".text\n.weak strlen\nstrlen: ret\n")])
-        subprocess.run(["ar", "q", str(self.source), str(self.root / name)], check=True)
+        subprocess.run(
+            ["ar", "q", str(self.source), str(self.root / name)],
+            check=True,
+            timeout=SUBPROCESS_TIMEOUT,
+        )
         with self.assertRaisesRegex(ValueError, "cannot safely omit"):
             module.prepare(self.source, self.destination)
         self.assertFalse(self.destination.exists())
@@ -99,11 +118,23 @@ class KernelArchiveTest(unittest.TestCase):
         rustc.chmod(0o755)
         make = ["make", "-C", str(build), "-o", str(archive), f"OUT={self.root}", f"RUSTC={rustc}",
                 "LD=ld", str(product)]
-        failed = subprocess.run([*make, "OBJCOPY=false"], capture_output=True, text=True)
+        failed = subprocess.run(
+            [*make, "OBJCOPY=false"],
+            capture_output=True,
+            text=True,
+            check=False,
+            timeout=SUBPROCESS_TIMEOUT,
+        )
         self.assertNotEqual(failed.returncode, 0)
         self.assertNotIn("rustc not found", failed.stderr)
         self.assertFalse(product.exists())
-        subprocess.run([*make, "OBJCOPY=objcopy"], capture_output=True, text=True, check=True)
+        subprocess.run(
+            [*make, "OBJCOPY=objcopy"],
+            capture_output=True,
+            text=True,
+            check=True,
+            timeout=SUBPROCESS_TIMEOUT,
+        )
         self.assertIn("nv_rs_protocol_version", self.symbols(product))
 
 

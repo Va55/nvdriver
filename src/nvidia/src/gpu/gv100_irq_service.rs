@@ -6,7 +6,7 @@
 //! cause an infinite IRQ storm: after servicing, `NV_PMC_INTR_0 & active_mask` is
 //! re-read; any bit still asserted is permanently masked out of `active_mask` and
 //! reported in `ServiceOutcome::stuck_mask` rather than re-enabled in `0x160`.
-use crate::gpu::registers::RegisterIo;
+use crate::gpu::{bar0_poll::is_pri_fault_word, registers::RegisterIo};
 use nv_rs_abi::NvStatus;
 
 pub const PMC_INTR_0: u32 = 0x0000_0100;
@@ -37,6 +37,16 @@ const PGRAPH_TRAPPED_ADDR: u32 = 0x0040_0704;
 const PGRAPH_TRAPPED_DATA_LO: u32 = 0x0040_0708;
 const PGRAPH_SW_023C_REG: u32 = 0x0040_7024;
 const PGRAPH_SW_0238_0250_REG: u32 = 0x0041_9bf0;
+/// `NV_PGRAPH_PRI_GPCS_TPCS_TEX_IN_DBG` of GV100.
+const PGRAPH_TEX_IN_DBG: u32 = 0x0041_9a00;
+/// `NV_PGRAPH_PRI_BES_CROP_DEBUG4` of GV100.
+const PGRAPH_CROP_DEBUG4: u32 = 0x0040_894c;
+/// The warp report mask that `0x1528` with data 1 writes: the start value `0x04c1eb72` and the bits
+/// of the warp codes `0x02` and `0x12`. Stock writes all ones, but stops the channel on a single error
+/// for only these two of the added codes. nvdriver stops it for every code (stock divergence SD-3343).
+const PGRAPH_WARP_REPORT_1528: u32 = 0x04c5_eb76;
+/// The class of each of the 8 subchannels, bits 15:0.
+const PGRAPH_SUBCHANNEL_CLASS: u32 = 0x0040_4200;
 const PGRAPH_INTR_SW_METHOD: u32 = 0x0000_0010;
 const PGRAPH_INTR_EXCEPTION: u32 = 0x0020_0000;
 const PGRAPH_EX_FE: u32 = 1 << 0;
@@ -850,6 +860,8 @@ pub const PFIFO_INTR_PBDMA_ID: u32 = 0x0000_25a0;
 pub const PFIFO_INTR_0_PBDMA_INTR: u32 = 0x2000_0000;
 /// `NV_PFIFO_INTR_0_RUNLIST_EVENT` (bit 30, level-triggered from `NV_PFIFO_INTR_RUNLIST`).
 pub const PFIFO_INTR_0_RUNLIST_EVENT: u32 = 0x4000_0000;
+/// `NV_PFIFO_INTR_0_CHANNEL_INTR`: a channel ran its non-stall interrupt method (`0x20`).
+pub const PFIFO_INTR_0_CHANNEL_INTR: u32 = 0x8000_0000;
 /// `NV_PPBDMA_INTR_0(0)` (`0x040108`, stride `0x2000`, `_nv027911rm` / `_nv028348rm`).
 pub const PPBDMA_INTR_0_BASE: u32 = 0x0004_0108;
 /// `NV_PPBDMA_INTR_0_DEVICE` (bit 23): SW-class method dispatch (non-fatal; handled as SW method).
@@ -1205,12 +1217,101 @@ fn read_pfifo_detail(io: &mut impl RegisterIo, reg: u32, dst: &mut u32) -> Resul
     Ok(read_non_pri_fault(io, reg)?.map(|v| *dst = v).is_none())
 }
 
+/// Whose trapped software method it is, read before it is acknowledged, as stock does.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TrappedClass {
+    /// Not a GV100: its methods go by number only.
+    OtherChip,
+    Gv100(u32),
+    /// The chip or the class is not known.
+    Unread,
+}
+
+/// The class of the subchannel that sent the trapped method at `address`. With bit 31 of the address
+/// set, which a failed read has too, stock can take another subchannel: not known here.
+pub fn gv100_trapped_class(io: &mut impl RegisterIo, address: u32) -> TrappedClass {
+    let Ok(Some(boot0)) = read_non_pri_fault(io, PMC_BOOT_0) else {
+        return TrappedClass::Unread;
+    };
+    if crate::gpu::chip_arch::BootId::decode(boot0, 0).boot0_arch != 0x140 {
+        return TrappedClass::OtherChip;
+    }
+    if (address >> 31) != 0 {
+        return TrappedClass::Unread;
+    }
+    match read_non_pri_fault(io, PGRAPH_SUBCHANNEL_CLASS + 4 * ((address >> 16) & 7)) {
+        Ok(Some(class)) => TrappedClass::Gv100(class & 0xffff),
+        _ => TrappedClass::Unread,
+    }
+}
+
+/// Serves the GV100 software methods that stock 580.178.04 `_nv031677rm` picks by class and number:
+/// 3D (C397) `0x10bc`, `0x10c8`, `0x10b0` and `0x1528`, and compute (C3C0) `0x0238`, the twin of
+/// `0x10bc`. The interrupt and the poll give it the words that they read before the acknowledge. The
+/// writes are for the context of the sender. That it stays loaded until the acknowledge is an
+/// assumption. Unlike stock it does not wait for an idle engine first (stock divergence SD-3343).
+///
+/// `None`: not one of these methods, or another chip. `Some(false)`: something was not written,
+/// because a word is unread or the class does not have the method. That is no `Err`: after four of
+/// them the interrupt of the GPU goes off.
+#[inline(never)]
+pub fn serve_gv100_sw_method(
+    io: &mut impl RegisterIo,
+    address: u32,
+    data: u32,
+    class: TrappedClass,
+) -> Result<Option<bool>, NvStatus> {
+    use crate::gpu::gv11b_gr as sm;
+    let method = address & 0x3ffc;
+    if class == TrappedClass::OtherChip
+        || !matches!(method, 0x0238 | 0x10b0 | 0x10bc | 0x10c8 | 0x1528)
+    {
+        return Ok(None);
+    }
+    let TrappedClass::Gv100(class) = class else {
+        return Ok(Some(false));
+    };
+    if is_pri_fault_word(data) {
+        return Ok(Some(false));
+    }
+    let bit0 = data & 1;
+    let written = match (class, method) {
+        (0xc397, 0x10bc) | (0xc3c0, 0x0238) => {
+            let tex = update_word(io, PGRAPH_TEX_IN_DBG, 1 << 19, bit0 << 19)?;
+            let bits = ((data & 2) << 4) | ((data & 4) << 8);
+            update_word(io, PGRAPH_SW_0238_0250_REG, 0x420, bits)? && tex
+        }
+        (0xc397, 0x10c8) => update_word(io, PGRAPH_SW_0238_0250_REG, 1 << 28, bit0 << 28)?,
+        (0xc397, 0x10b0) => update_word(io, PGRAPH_CROP_DEBUG4, 1 << 18, bit0 << 18)?,
+        (0xc397, 0x1528) => {
+            let all = 0u32.wrapping_sub(bit0);
+            let warp = all & PGRAPH_WARP_REPORT_1528;
+            io.write32(sm::GPCS_TPCS_SMS_HWW_WARP_ESR_REPORT_MASK, warp)?;
+            io.write32(sm::GPCS_TPCS_SMS_HWW_GLOBAL_ESR_REPORT_MASK, all)?;
+            true
+        }
+        _ => false,
+    };
+    Ok(Some(written))
+}
+
+/// Replaces the bits `mask` of a register with `bits`. `false`: it can't be read, and is not written.
+fn update_word(io: &mut impl RegisterIo, reg: u32, mask: u32, bits: u32) -> Result<bool, NvStatus> {
+    let Ok(Some(word)) = read_non_pri_fault(io, reg) else {
+        return Ok(false);
+    };
+    io.write32(reg, (word & !mask) | bits)?;
+    Ok(true)
+}
+
 /// Stateful storm-guarded GV100 stall interrupt servicer.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct StormGuardedServicer {
     pub active_mask: u32,
     pub stuck_mask: u32,
     pub total_serviced: u32,
+    /// Bits of [`PFIFO_INTR_0`] that this service leaves alone, because another interrupt acknowledges them.
+    pub pfifo_left: u32,
 }
 
 impl StormGuardedServicer {
@@ -1219,7 +1320,15 @@ impl StormGuardedServicer {
             active_mask: initial_mask,
             stuck_mask: 0,
             total_serviced: 0,
+            pfifo_left: 0,
         }
+    }
+
+    /// The same service without `pfifo_left`. On a GV100 the non-stall interrupt acknowledges
+    /// [`PFIFO_INTR_0_CHANNEL_INTR`] and posts its event. Stock's stall service (`_nv028265rm`) leaves that bit only
+    /// because `0x2140` does not enable it.
+    pub const fn leaving_pfifo(self, pfifo_left: u32) -> Self {
+        Self { pfifo_left, ..self }
     }
 
     /// Masks all PMC stall and non-stall interrupts and flushes the write.
@@ -1288,13 +1397,17 @@ impl StormGuardedServicer {
                 return Ok((false, true));
             }
             outcome.pgraph_serviced |= gr_intr;
-            if (gr_intr & PGRAPH_INTR_SW_METHOD) != 0 {
+            // A PRI error word names no method.
+            if (gr_intr & PGRAPH_INTR_SW_METHOD) != 0 && !is_pri_fault_word(gr_intr) {
                 let trap_addr = io.read32(PGRAPH_TRAPPED_ADDR)?;
                 let trap_data = io.read32(PGRAPH_TRAPPED_DATA_LO)?;
+                let class = gv100_trapped_class(io, trap_addr);
                 let method = trap_addr & 0x3ffc;
                 let ctl = io.read32(PGRAPH_FIFO)?;
                 io.write32(PGRAPH_FIFO, ctl | 0x1_0000)?;
+                let served = serve_gv100_sw_method(io, trap_addr, trap_data, class)?;
                 match method {
+                    _ if served.is_some() => incomplete |= served == Some(false),
                     0x023c => match trap_data & 3 {
                         1 => {
                             let v = io.read32(PGRAPH_SW_023C_REG)?;
@@ -1405,6 +1518,7 @@ impl StormGuardedServicer {
                 let Some(fifo) = read_non_pri_fault(io, PFIFO_INTR_0)? else {
                     break;
                 };
+                let fifo = fifo & !self.pfifo_left;
                 if fifo == 0 {
                     break;
                 }

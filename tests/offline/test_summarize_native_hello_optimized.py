@@ -37,7 +37,7 @@ class NativeHelloOptimizedTests(unittest.TestCase):
             }))
             result = subprocess.run([
                 sys.executable, "-O", str(SCRIPT), str(capture), str(output),
-            ], capture_output=True, text=True)
+            ], capture_output=True, text=True, check=False, timeout=60)
             return result, output.read_text() if output.exists() else None
 
     def test_optimized_python_rejects_bad_captures(self):

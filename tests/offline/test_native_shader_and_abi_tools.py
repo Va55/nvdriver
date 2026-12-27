@@ -82,7 +82,7 @@ with mock.patch.object(mod, "ROOT", root), \\
     else:
         raise SystemExit("expected SystemExit on tampered embedded binary under -O")
 """
-            proc = subprocess.run([sys.executable, "-O", "-c", child_code], capture_output=True, text=True)
+            proc = subprocess.run([sys.executable, "-O", "-c", child_code], capture_output=True, text=True, check=False, timeout=60)
             self.assertEqual(proc.returncode, 0, proc.stderr)
 
     def test_system_memory_abi_portable_discovery(self):

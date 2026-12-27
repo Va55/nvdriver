@@ -253,8 +253,8 @@ class Radix3AdapterTests(unittest.TestCase):
                 with self.subTest(host_page_shift=shift):
                     subprocess.run([os.environ.get("CC", "cc"), "-std=c11",
                                     "-O2", f"-DPAGE_SHIFT={shift}", str(p / "fixture.c"),
-                                    "-o", str(p / "fixture")], check=True)
-                    subprocess.run([str(p / "fixture"), mode], check=True)
+                                    "-o", str(p / "fixture")], check=True, timeout=60)
+                    subprocess.run([str(p / "fixture"), mode], check=True, timeout=30)
 
     def test_page_layout_copy_and_all_partial_failures(self):
         self.run_fixture("semantics")

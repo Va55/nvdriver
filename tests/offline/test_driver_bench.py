@@ -367,6 +367,37 @@ class DriverBenchTest(unittest.TestCase):
         self.assertEqual(data["metrics"]["init_us"]["stats"]["median"], 10)
         self.assertEqual(data["driver"]["persistence_mode"], "enabled")
 
+    def test_failed_llm_worker_keeps_rates_but_cannot_pass_a_capture(self):
+        driver = capture("nvidia", {})["driver"]
+        rates = [{"llm": {"sample": ["pp512_tps", 200]}}, {"llm": {"sample": ["tg128_tps", 20]}}]
+        failed = [{"error": bench.error("llm_failed", "completion", "llm")}]
+        cleanup = [{"llm": {"output_sha256": "a" * 64}},
+                   {"cleanup_error": bench.error(errno.EACCES, "llm_cuda", "cleanup")}]
+        for tail, extra, rc, complete, partial in (
+            (failed, [], 1, 0, 2),
+            (failed, ["--only", "event"], 0, 1, 2),
+            (cleanup, [], 0, 2, 0),
+        ):
+            events = {"identity": [{"identity": driver}], "llm_cuda": rates + tail,
+                      "event": [{"trial": {"empty_stream_event_sync_us": samples([10])[0]}}]}
+            with (self.subTest(tail=tail, extra=extra), tempfile.TemporaryDirectory() as tmp,
+                  patch.object(bench, "driver_identity", return_value=driver.copy()),
+                  patch.object(bench, "preflight", return_value=None),
+                  patch.object(bench, "check_health", return_value=None),
+                  patch.object(bench, "persistence_mode", return_value="unknown"),
+                  patch.object(bench, "execute_worker", side_effect=lambda _, case, reps: events[case]),
+                  redirect_stdout(io.StringIO())):
+                path = Path(tmp) / "capture.json"
+                result = bench.main(["run", "--only", "llm", "--reps", "1", "--offline",
+                                     "--out", str(path), *extra])
+                report = json.loads(path.read_text())
+                self.assertEqual(report["metrics"]["llm_cuda_tg128_tps"]["stats"]["median"], 20)
+                self.assertEqual(result, rc)
+                self.assertIs(report["passed"], rc == 0)
+                table = bench.render_tables(report)
+                self.assertIn(f"{complete} complete / {partial} partial /", table)
+                self.assertEqual(table.count("(worker failed)"), partial)
+
     def test_interrupt_saves_partial_json(self):
         driver = capture("nvidia", {})["driver"]
         event = {"trial": {"init_us": samples([100])[0], "init_first_context_us": samples([300])[0]}}
@@ -1129,6 +1160,40 @@ class DriverBenchTest(unittest.TestCase):
             field = (out / "field-report-benchmark.md").read_text()
             self.assertTrue(field.endswith(f"[Benchmark result.json]({link})\n"))
 
+    def test_shared_results_keep_visible_and_pre_redaction_mismatches(self):
+        rate = "llm_cuda_tg128_tps"
+        stock = capture("nvidia", {"init_us": samples([100] * 5), rate: samples([30] * 5)})
+        candidate = capture("nvidia_rs", {"init_us": samples([50] * 5), rate: samples([60] * 5)})
+        for run in (stock, candidate):
+            run["driver"]["pci_device_id"] = "10de:2207"
+            run["llm"] = {"cuda": {"model": {"sha256": "a" * 64}}}
+        saved = bench.comparison_context(stock, candidate)
+        bundle = {"schema": 1, "runs": [stock, candidate], "comparison": saved}
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            path = root / "pair.json"
+
+            def check(better):
+                path.write_text(json.dumps(bundle))
+                bundles = list(results_table.read_bundles(root))
+                self.assertIn(f"| {better} | 0 | 0 | [B](pair.json) |", results_table.render(root, bundles))
+                combined = results_table.render_combined(bundles)
+                self.assertEqual(combined.count("× better"), better)
+                if better < 2:
+                    self.assertIn("different workloads", combined)
+
+            check(2)
+            with self.subTest(mismatch="model"):
+                candidate["llm"]["cuda"]["model"]["sha256"] = "b" * 64
+                check(1)  # Only the CUDA startup timing still matches.
+            with self.subTest(mismatch="device"):
+                candidate["driver"]["pci_device_id"] = "10de:2206"
+                check(0)
+            with self.subTest(mismatch="redacted PCI address"):
+                candidate["driver"]["pci_device_id"] = "10de:2207"
+                saved["hardware_mismatch"] = True
+                check(0)
+
     def test_combined_results_include_paired_gpus_and_unavailable_reasons(self):
         good_stock = capture("nvidia", {
             "init_us": samples([10_000] * 10),
@@ -1220,6 +1285,65 @@ class LlamaBenchTest(unittest.TestCase):
                      [{**self.BENCH_ROWS[0], "samples_ts": [0, 2]}, self.BENCH_ROWS[1]]):
             with self.subTest(rows=rows), self.assertRaises(ValueError):
                 llm.parse_llama_bench(json.dumps(rows), 2)
+
+    def test_measure_extracts_only_greedy_output(self):
+        # b13304 cli-context.cpp writes both turns. completion.cpp prints two
+        # final newlines in addition to the optional end-of-generation marker.
+        log = ("load_tensors: offloaded 29/29 layers to GPU\n"
+               "load_tensors:        CUDA0 model buffer size =  1062.00 MiB\n"
+               "llama_perf_context_print:        load time =     250.50 ms")
+        frame = f"User:\n{llm.PROMPT}\n\nAssistant:\n"
+        file_help = "--single-turn\n--output-file FNAME"
+        cases = (
+            ("llama-cli", file_help, frame + "Assistant: answer\n\n", "Assistant: answer", None),
+            ("llama-cli", file_help, "Assistant:\nanswer\n\n", "answer", None),
+            ("llama-cli", file_help, "Assistant:\nanswer [end of text]\n\n\n", "answer [end of text]", None),
+            ("llama-cli", file_help, frame + "[end of text]\n\n", None, "no greedy output"),
+            ("llama-cli", file_help, frame + "\n\n", None, "no greedy output"),
+            ("llama-cli", file_help, f"User:\n{llm.PROMPT}\n\n", None, "no assistant turn"),
+            ("llama-cli", file_help, None, None, "did not write its output file"),
+            ("llama-cli", "--no-conversation", "answer\n", "answer", None),
+            ("llama-cli", "--single-turn", "answer\n", "answer", None),
+            ("llama-cli", "--no-conversation", "answer [end of text]\n\n\n", "answer", None),
+            ("llama-cli", "--no-conversation", " [end of text]\n\n\n", None, "no greedy output"),
+            ("llama-completion", "", "answer [end of text]\n\n\n", "answer", None),
+            ("llama-completion", "", "answer [end of text]\n\n", "answer [end of text]", None),
+            ("llama-completion", "", "[end of text]\n\n", None, "no greedy output"),
+            ("llama-completion", "", "[end of text] [end of text]\n\n\n", None, "no greedy output"),
+            ("llama-completion", "", " [end of text]\n\n\n", None, "no greedy output"),
+            ("llama-completion", "", "\n\n", None, "no greedy output"),
+        )
+        with tempfile.TemporaryDirectory() as tmp:
+            model = Path(tmp) / "test.gguf"
+            model.touch()
+            for binary, help_text, raw, expected, failure in cases:
+                with self.subTest(binary=binary, help_text=help_text, failure=failure):
+                    runtime = llm.Runtime(Path("llama-bench"), Path(binary), (), llm.TAG, "release")
+                    events = []
+
+                    def command(argv, *, env, gpu):
+                        if "--version" in argv:
+                            return "version: b13304", ""
+                        if argv[0] == runtime.bench:
+                            return json.dumps(self.BENCH_ROWS), log
+                        if "--help" in argv:
+                            return help_text, ""
+                        if "--output-file" in argv:
+                            if raw is not None:
+                                Path(argv[argv.index("--output-file") + 1]).write_text(raw)
+                            return "terminal UI", log
+                        return raw, log
+
+                    if failure:
+                        with self.assertRaisesRegex(RuntimeError, failure):
+                            llm.measure(runtime, "cuda", {"ordinal": 0, "free_bytes": 1 << 40},
+                                        model, 0, {"repetitions": 2}, command, events.append)
+                        self.assertFalse(any("output_sha256" in event for event in events))
+                        self.assertEqual(sum("sample" in event for event in events), 4)
+                    else:
+                        llm.measure(runtime, "cuda", {"ordinal": 0, "free_bytes": 1 << 40},
+                                    model, 0, {"repetitions": 2}, command, events.append)
+                        self.assertIn({"output_sha256": hashlib.sha256(expected.encode()).hexdigest()}, events)
 
     def test_offline_missing_artifact_names_its_url(self):
         with tempfile.TemporaryDirectory() as tmp, patch.object(llm, "urlopen") as request:

@@ -3847,6 +3847,31 @@ pub(crate) fn pre_for_file(
             return Some(0);
         }
     }
+    // `NV_CONFIDENTIAL_COMPUTE` (`0xcb33`) is made under the client, so it has no per-GPU mirror here: a control on it
+    // goes to GSP-RM through the session's forwarder unless answered first. The CPU-RM answers this one.
+    if cmd == nv_rs_core::rmapi::ctrl_ext10::CMD_CLS_CB33_0106
+        && node.server.client_owner(client) == Some(owner)
+        && node
+            .classes
+            .find(client, object)
+            .is_some_and(|e| e.kind == nv_rs_core::rmapi::gpu::Kind::ConfidentialCompute)
+    {
+        // the control prologue first, as for the controls forwarded below (`validate`, and the server's serialized
+        // refusal)
+        let admitted = if rd(top, 12) & nv_rs_core::rmapi::server::CONTROL_FLAG_SERIALIZED != 0 {
+            Err(nv_rs_core::rmapi::status::LIB_RM_VERSION_MISMATCH.0)
+        } else {
+            validate(cmd, params.len(), owner == KERNEL_MODESET_OWNER, false, None)
+        };
+        let st = match admitted {
+            Ok(()) => cc_vidmem_size(node, client, params),
+            Err(st) => Some(st),
+        };
+        if let Some(st) = st {
+            wr(top, 28, st);
+            return Some(0);
+        }
+    }
     let m_slot = find_slot(client, object)?;
     let m = table()[m_slot];
     // the caller must own the client (nvdriver's server answers otherwise)
@@ -6330,6 +6355,32 @@ fn patch_fb_info_v2_heap(
         bar1_stats(g).map(|b| b.bytes()),
     );
     Ok(())
+}
+
+/// `NV_CONF_COMPUTE_CTRL_CMD_GPU_GET_VIDMEM_SIZE` (`0xcb330106`, 24 bytes: `hSubDevice` +0, `protectedMemSizeInKb`
+/// +8, `unprotectedMemSizeInKb` +16), which the stock CPU-RM answers (flags 0x8, no ROUTE_TO_PHYSICAL; GSP-RM refuses
+/// it with INVALID_STATE): `confComputeApiCtrlCmdGpuGetVidmemSize_IMPL` (620.85.02 `conf_compute_api.c:415`) looks
+/// `hSubDevice` up in the caller's client (`subdeviceGetByHandle`: OBJECT_NOT_FOUND for no object,
+/// INVALID_OBJECT_HANDLE for one that is not a subdevice) and reports its GPU's PMA in KiB: no region is protected
+/// without confidential computing (`pmaGetTotalProtectedMemory` 0), so the unprotected size is `pmaGetTotalMemory`,
+/// [`heap_info`]'s `HEAP_SIZE`. No MIG on these GPUs. `None` for a subdevice of a GPU this route does not drive.
+fn cc_vidmem_size(node: &mut Node, client: u32, params: &mut [u8]) -> Option<u32> {
+    if params.len() < 24 {
+        return None;
+    }
+    let sub = match node.classes.find(client, rd(params, 0)) {
+        None => return Some(ST_OBJECT_NOT_FOUND),
+        Some(e) if e.kind != nv_rs_core::rmapi::gpu::Kind::Subdevice => return Some(ST_INVALID_OBJECT_HANDLE),
+        Some(e) => e.gpu_id,
+    };
+    let heap = match heap_info(ga10x::get(sub)?, node, sub, false) {
+        Ok(heap) => heap,
+        Err(st) => return Some(st),
+    };
+    wr64(params, 8, 0);
+    // the client heap, which is smaller than stock's PMA by the larger kernel-side area (stock divergence SD-177)
+    wr64(params, 16, heap.size >> 10);
+    Some(0)
 }
 
 /// A GA10x GPU's client heap as the stock CPU-RM's PMA reports it, in bytes.
@@ -12725,6 +12776,14 @@ fn lower_fast_semsurf_threshold(
     ST_BUSY_RETRY
 }
 
+/// Generation counter that orders threshold writes for a surface's monitored words. It is picked by `semsurf_id`, not
+/// by handle slot: handles duplicated from one surface have their own slots but write the same words. Two surfaces that
+/// share a counter only cost each other an extra scan or, at the retry limit, an event-service pass.
+#[inline]
+fn fast_semsurf_threshold_gen(semsurf_id: u32) -> &'static core::sync::atomic::AtomicU64 {
+    &FAST_SEMSURF_THRESHOLD_GEN[semsurf_id as usize % MAX_FAST_SEMSURFS]
+}
+
 #[inline(never)]
 fn update_fast_semsurf_threshold(
     surf_slot: usize,
@@ -12744,15 +12803,16 @@ fn update_fast_semsurf_threshold(
     if off.checked_add(8).is_none_or(|end| end > rec.sem_size) {
         return;
     }
-    // Order threshold writes against concurrent `REGISTER_WAITER` insertions via per-slot
+    // Order threshold writes against concurrent `REGISTER_WAITER` insertions via per-surface
     // `FAST_SEMSURF_THRESHOLD_GEN` so a stale `u64::MAX` write can never stick over a newly
     // inserted waiter's lower threshold.
+    let generation = fast_semsurf_threshold_gen(rec.semsurf_id);
     let mut attempt = 0u32;
     let mut saw_race = false;
     while attempt < 8 {
         let (gen_before, min_fast) = {
             let _guard = FastSemSurfLockGuard::acquire();
-            let g = FAST_SEMSURF_THRESHOLD_GEN[surf_slot].load(core::sync::atomic::Ordering::Acquire);
+            let g = generation.load(core::sync::atomic::Ordering::Acquire);
             let waiters = unsafe { &*core::ptr::addr_of!(FAST_SEMSURF_WAITERS) };
             let mut min_w: Option<u64> = None;
             let mut i = 0usize;
@@ -12798,8 +12858,7 @@ fn update_fast_semsurf_threshold(
                 let _ = lower_fast_semsurf_threshold(rec, index, m, os);
             }
         }
-        let gen_after =
-            FAST_SEMSURF_THRESHOLD_GEN[surf_slot].load(core::sync::atomic::Ordering::Acquire);
+        let gen_after = generation.load(core::sync::atomic::Ordering::Acquire);
         if gen_after == gen_before {
             if saw_race {
                 if let Some(m) = min_fast {
@@ -13575,7 +13634,7 @@ fn fast_semsurf_control_with(
                             w.callback_fn = callback_fn;
                             w.callback_arg = callback_arg;
                             w.order = my_order;
-                            FAST_SEMSURF_THRESHOLD_GEN[pin.idx]
+                            fast_semsurf_threshold_gen(pin.rec.semsurf_id)
                                 .fetch_add(1, core::sync::atomic::Ordering::AcqRel);
                             FAST_SEMSURF_WAITER_COUNT
                                 .fetch_add(1, core::sync::atomic::Ordering::AcqRel);
@@ -16100,6 +16159,84 @@ mod tests {
         io.store(4, 5);
         assert_eq!((io.load(8), io.load(16), io.load(4)), (7, 0, 0));
         assert_eq!(buf, [0, 7, 0, 0]);
+    }
+
+    /// The escape path: the caller's own `NV_CONFIDENTIAL_COMPUTE` object (made under the client, so not mirrored) gets
+    /// the CPU-RM's answer after the control prologue, which refuses serialized parameters and a wrong size.
+    #[test]
+    fn conf_compute_vidmem_size_is_answered_on_the_escape_after_the_prologue() {
+        use nv_rs_core::rmapi::gpu::Kind;
+        with_dyn_bar1_test_gpu(|_g, node| {
+            let user = client_of(node, 77);
+            let owner = node.server.client_owner(user).unwrap();
+            insert_test_entry(&mut node.classes, user, 1, 0x2000, Kind::Subdevice, 0);
+            insert_test_entry(&mut node.classes, user, 0, 0x3000, Kind::ConfidentialCompute, 0);
+            let mut run = |flags: u32, size: usize| {
+                let mut top = [0u8; 32];
+                wr(&mut top, 0, user);
+                wr(&mut top, 4, 0x3000);
+                wr(&mut top, 8, nv_rs_core::rmapi::ctrl_ext10::CMD_CLS_CB33_0106);
+                wr(&mut top, 12, flags);
+                wr(&mut top, 24, size as u32);
+                let mut params = std::vec![0xa5u8; size];
+                if size >= 4 {
+                    wr(&mut params, 0, 0x2000);
+                }
+                let r = pre(node, &mut nv_rs_core::rmapi::channel::NoEngine, owner, true, 0x2a, &mut top, &mut params, &mut []);
+                (r, rd(&top, 28), params)
+            };
+            let (r, st, params) = run(0, 24);
+            assert_eq!((r, st), (Some(0), 0));
+            assert_eq!(params[16..24], (1u64 << 20).to_le_bytes());
+            let serialized = nv_rs_core::rmapi::server::CONTROL_FLAG_SERIALIZED;
+            let (r, st, params) = run(serialized, 24);
+            assert_eq!((r, st), (Some(0), nv_rs_core::rmapi::status::LIB_RM_VERSION_MISMATCH.0));
+            assert!(params[4..].iter().all(|&b| b == 0xa5));
+            let (r, st, _) = run(0, 16);
+            assert_eq!((r, st), (Some(0), ST_INVALID_ARGUMENT));
+            // another file's client: not answered here
+            let other = client_of(node, 78);
+            insert_test_entry(&mut node.classes, other, 0, 0x3000, Kind::ConfidentialCompute, 0);
+            let mut top = [0u8; 32];
+            wr(&mut top, 0, other);
+            wr(&mut top, 4, 0x3000);
+            wr(&mut top, 8, nv_rs_core::rmapi::ctrl_ext10::CMD_CLS_CB33_0106);
+            wr(&mut top, 24, 24);
+            let mut params = [0u8; 24];
+            assert_eq!(pre(node, &mut nv_rs_core::rmapi::channel::NoEngine, owner, true, 0x2a, &mut top, &mut params, &mut []), None);
+        });
+    }
+
+    #[test]
+    fn conf_compute_vidmem_size_reports_the_subdevices_heap_unprotected() {
+        use nv_rs_core::rmapi::gpu::Kind;
+        with_dyn_bar1_test_gpu(|g, node| {
+            let client = 0xc1d0_0007u32;
+            insert_test_entry(&mut node.classes, client, 1, 0x2000, Kind::Subdevice, 0);
+            insert_test_entry(&mut node.classes, client, 1, 0x2001, Kind::Device, 0);
+            let heap = heap_info(g, node, 1, false).map_err(|_| ()).expect("heap");
+            // stock: protectedMemSizeInKb 0, unprotectedMemSizeInKb pmaGetTotalMemory >> 10, hSubDevice untouched
+            let mut params = [0xa5u8; 24];
+            wr(&mut params, 0, 0x2000);
+            assert_eq!(cc_vidmem_size(node, client, &mut params), Some(0));
+            assert_eq!(rd(&params, 0), 0x2000);
+            assert_eq!(&params[8..16], &[0u8; 8]);
+            assert_eq!(params[16..24], (heap.size >> 10).to_le_bytes());
+            assert_eq!(heap.size >> 10, 1 << 20);
+            // a handle with no object, and one that is not a subdevice: subdeviceGetByHandle's answers, nothing written
+            for (h, st) in [(0x2002, ST_OBJECT_NOT_FOUND), (0x2001, ST_INVALID_OBJECT_HANDLE)] {
+                let mut params = [0xa5u8; 24];
+                wr(&mut params, 0, h);
+                assert_eq!(cc_vidmem_size(node, client, &mut params), Some(st));
+                assert!(params[4..].iter().all(|&b| b == 0xa5));
+            }
+            // a subdevice of a GPU this route does not drive: not answered here, nothing written
+            insert_test_entry(&mut node.classes, client, 9, 0x2003, Kind::Subdevice, 0);
+            let mut params = [0xa5u8; 24];
+            wr(&mut params, 0, 0x2003);
+            assert_eq!(cc_vidmem_size(node, client, &mut params), None);
+            assert!(params[4..].iter().all(|&b| b == 0xa5));
+        });
     }
 
     /// RUSD's `bar1MemoryInfo` and `pmaMemoryInfo` follow the window and the heap after each escape, with the stock
@@ -20065,7 +20202,7 @@ mod tests {
         mem: [u8; 256],
         max_mem: [u8; 256],
         on_read_once: Option<fn()>,
-        on_write_once: Option<fn()>,
+        on_write_once: Option<fn(&mut Self)>,
         on_cmpxchg_mut_once: Option<fn(&mut [u8], &mut [u8])>,
         fail_next_write: bool,
         fail_next_cmpxchg: Option<nv_rs_abi::NvStatus>,
@@ -20156,7 +20293,7 @@ mod tests {
             bytes: &[u8],
         ) -> nv_rs_abi::NvStatus {
             if let Some(hook) = self.on_write_once.take() {
-                hook();
+                hook(self);
             }
             if self.fail_next_write {
                 self.fail_next_write = false;
@@ -20181,7 +20318,7 @@ mod tests {
             desired: u64,
         ) -> Result<u64, nv_rs_abi::NvStatus> {
             if let Some(hook) = self.on_write_once.take() {
-                hook();
+                hook(self);
             }
             if let Some(hook) = self.on_cmpxchg_mut_once.take() {
                 hook(&mut self.mem, &mut self.max_mem);
@@ -20215,7 +20352,7 @@ mod tests {
             desired: u32,
         ) -> Result<u32, nv_rs_abi::NvStatus> {
             if let Some(hook) = self.on_write_once.take() {
-                hook();
+                hook(self);
             }
             if let Some(hook) = self.on_cmpxchg_mut_once.take() {
                 hook(&mut self.mem, &mut self.max_mem);
@@ -20950,7 +21087,7 @@ mod tests {
             Some(0)
         );
         os.wr64(0x1001, 0, 10);
-        fn assert_firing_set() {
+        fn assert_firing_set(_: &mut MockSemOs) {
             let _guard = FastSemSurfLockGuard::acquire();
             let waiters = unsafe { &*core::ptr::addr_of!(FAST_SEMSURF_WAITERS) };
             if waiters
@@ -21206,7 +21343,7 @@ mod tests {
         unreg[0..8].copy_from_slice(&0u64.to_le_bytes());
         unreg[8..16].copy_from_slice(&50u64.to_le_bytes());
         unreg[16..24].copy_from_slice(&(kcb.as_ptr() as usize as u64).to_le_bytes());
-        fn insert_racing_waiter_30() {
+        fn insert_racing_waiter_30(_: &mut MockSemOs) {
             let _guard = FastSemSurfLockGuard::acquire();
             let waiters = unsafe { &mut *core::ptr::addr_of_mut!(FAST_SEMSURF_WAITERS) };
             let mut slot = 0usize;
@@ -21223,7 +21360,7 @@ mod tests {
             waiters[slot].index = 0;
             waiters[slot].wait_val = 30;
             waiters[slot].order = nv_rs_core::rmapi::gpu::next_semsurf_waiter_order();
-            FAST_SEMSURF_THRESHOLD_GEN[0].fetch_add(1, Ordering::AcqRel);
+            fast_semsurf_threshold_gen(904).fetch_add(1, Ordering::AcqRel);
             FAST_SEMSURF_WAITER_COUNT.fetch_add(1, Ordering::AcqRel);
         }
         os.on_write_once = Some(insert_racing_waiter_30);
@@ -21239,6 +21376,71 @@ mod tests {
             Some(0)
         );
         assert_eq!(os.rd64(0x1001, 16), 30);
+    }
+
+    #[test]
+    fn fast_semsurf_threshold_survives_unregister_through_a_duplicate_handle() {
+        let _serial = FastSemSurfTestGuard::acquire();
+        const CLIENT: u32 = 0xc1d4_0003;
+        const ORIGINAL: u32 = 0x000b_0403;
+        const DUPLICATE: u32 = 0x000b_0404;
+
+        // Two handles of one surface, as after `NV_ESC_RM_DUP_OBJECT`: two table slots, one `semsurf_id` and one
+        // monitored word.
+        let original = FastSemSurf {
+            active: true,
+            same_as_sem: false,
+            is_64bit: true,
+            monitored_fence: true,
+            atomic_pinned: false,
+            client: CLIENT,
+            handle: ORIGINAL,
+            parent: 0x80002,
+            device: 0x80001,
+            semsurf_id: 906,
+            gpu: 0x204,
+            sem_pages: 0x1001,
+            sem_size: 256,
+            max_pages: 0,
+            max_size: 0,
+            slots: 8,
+        };
+        let duplicate = FastSemSurf {
+            handle: DUPLICATE,
+            ..original
+        };
+        assert!(publish_fast_semsurf_entry(&original));
+        assert!(publish_fast_semsurf_entry(&duplicate));
+
+        // `REGISTER_WAITER` for value 30 through the original handle.
+        let mut os = MockSemOs::new();
+        let mut reg = [0u8; 32];
+        reg[8..16].copy_from_slice(&30u64.to_le_bytes());
+        assert_eq!(
+            fast_semsurf_control_with(CLIENT, ORIGINAL, 0x00da_0003, &mut reg, true, &mut os),
+            Some(0)
+        );
+        assert_eq!(os.rd64(0x1001, 16), 30);
+
+        // `UNREGISTER_WAITER` through the original handle finds no waiter left and is about to store `u64::MAX`. Before
+        // it does, the duplicate handle registers a waiter for 25.
+        os.on_write_once = Some(|os| {
+            let mut reg = [0u8; 32];
+            reg[8..16].copy_from_slice(&25u64.to_le_bytes());
+            assert_eq!(
+                fast_semsurf_control_with(CLIENT, DUPLICATE, 0x00da_0003, &mut reg, true, os),
+                Some(0)
+            );
+            assert_eq!(os.rd64(0x1001, 16), 25);
+        });
+        let mut unreg = [0u8; 24];
+        unreg[8..16].copy_from_slice(&30u64.to_le_bytes());
+        assert_eq!(
+            fast_semsurf_control_with(CLIENT, ORIGINAL, 0x00da_0005, &mut unreg, true, &mut os),
+            Some(0)
+        );
+        assert!(os.on_write_once.is_none());
+        assert_eq!(os.rd64(0x1001, 16), 25);
     }
 
     #[test]

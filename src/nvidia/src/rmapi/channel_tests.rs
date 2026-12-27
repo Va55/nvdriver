@@ -43,6 +43,8 @@ use std::{
 
 #[path = "channel_model_tests.rs"]
 mod channel_model_tests;
+#[path = "group_copy_tests.rs"]
+mod group_copy_tests;
 
 type Node = ControlNode<8, 256>;
 

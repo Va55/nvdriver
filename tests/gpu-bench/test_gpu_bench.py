@@ -12,6 +12,8 @@ from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
 ROOT = Path(__file__).resolve().parents[2]
+COMPILE_TIMEOUT = 60
+PROBE_TIMEOUT = 30
 sys.path.insert(0, str(ROOT / "tools"))
 from cuda_transfer_bench import bench_pcie_and_d2d, drained_scope
 from ioctl_capture.cuda_basic import main as capture_cuda_basic
@@ -35,8 +37,12 @@ class Transfers(unittest.TestCase):
         temp = tempfile.TemporaryDirectory()
         cls.addClassCleanup(temp.cleanup)
         library = Path(temp.name) / "fake_cuda.so"
-        subprocess.run(["cc", "-O2", "-Wall", "-Wextra", "-Werror", "-shared", "-fPIC",
-                        str(Path(__file__).with_name("fake_cuda.c")), "-o", str(library)], check=True)
+        subprocess.run(
+            ["cc", "-O2", "-Wall", "-Wextra", "-Werror", "-shared", "-fPIC",
+             str(Path(__file__).with_name("fake_cuda.c")), "-o", str(library)],
+            check=True,
+            timeout=COMPILE_TIMEOUT,
+        )
         cls.cuda = ctypes.CDLL(str(library))
 
     def setUp(self):
@@ -190,8 +196,12 @@ class NativeTraining(unittest.TestCase):
         with tempfile.TemporaryDirectory() as directory:
             for probe in ("cuda_ddp_training_parity", "cuda_ml_training_parity", "cuda_large_vram_parity"):
                 executable = Path(directory) / probe
-                subprocess.run(["cc", "-O2", str(ROOT / "tools" / (probe + ".c")), str(fixture),
-                                "-Wl,--wrap=dlopen,--wrap=dlsym", "-ldl", "-lm", "-o", str(executable)], check=True)
+                subprocess.run(
+                    ["cc", "-O2", str(ROOT / "tools" / (probe + ".c")), str(fixture),
+                     "-Wl,--wrap=dlopen,--wrap=dlsym", "-ldl", "-lm", "-o", str(executable)],
+                    check=True,
+                    timeout=COMPILE_TIMEOUT,
+                )
                 for toolkit in (11, 12, 13):
                     names = ["libcuda.so.1", f"libcublas.so.{toolkit}"]
                     if probe == "cuda_large_vram_parity":
@@ -199,8 +209,14 @@ class NativeTraining(unittest.TestCase):
                     else:
                         names += ["libnvrtc.so.11.2" if toolkit == 11 else f"libnvrtc.so.{toolkit}", "libcurand.so.10"]
                     with self.subTest(probe=probe, toolkit=toolkit):
-                        result = subprocess.run([str(executable)], env={"FIXTURE_LIBS": ":" + ":".join(names) + ":"},
-                                                text=True, capture_output=True)
+                        result = subprocess.run(
+                            [str(executable)],
+                            env={"FIXTURE_LIBS": ":" + ":".join(names) + ":"},
+                            text=True,
+                            capture_output=True,
+                            check=False,
+                            timeout=PROBE_TIMEOUT,
+                        )
                         self.assertEqual(result.returncode, 0, result.stderr)
                         self.assertEqual(set(result.stdout.splitlines()), set(names))
 

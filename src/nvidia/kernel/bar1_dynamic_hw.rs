@@ -1,20 +1,20 @@
-//! Shared MMU v2 dynamic BAR1 hardware page-table manager (`580.178.04` parity).
+//! Shared MMU v2/v3 dynamic BAR1 hardware page-table manager (`580.178.04` parity).
 //!
 //! Used by both classic Volta (`LiveEngine` on 256 MiB BAR1 Quadro GV100 / TITAN V) and
-//! non-ReBAR MMU v2 GSP-RM GPUs (`Ga10xGpu` on 256 MiB BAR1 TU106 / GA10x / AD10x).
+//! non-ReBAR GSP-RM GPUs (`Ga10xGpu` on 256 MiB BAR1 TU106 / GA10x / AD10x / GH100 / GB20x).
 //!
 //! Hardware specifics (PRAMIN vs BAR1 WC page-table access, VRAM page allocator, and
 //! per-chip BAR1 TLB invalidation) are supplied through [`DynBar1Io`], keeping a single
-//! verified implementation of MMU v2 `PDE1 -> PDE0 -> PT64K/PT4K` updates, refcounted VA
-//! management, rollback, quarantine/retry, and teardown.
+//! verified implementation of `PDE1 -> PDE0 -> PT64K/PT4K` updates (MMU v2 and MMU v3),
+//! refcounted VA management, rollback, quarantine/retry, and teardown.
 
 use crate::kernel_vec::KernelVec;
 use nv_rs_abi::NvStatus;
 use nv_rs_core::mmu::bar1_dynamic::{
-    dual_pde_words, huge_pde_words, leaf_pte, Bar1Chunk, Bar1PageSize, Bar1PteOp,
+    decode_dir_pde_for, dir_pde_for, dual_pde_words_for, huge_pde_words_for,
+    is_empty_or_sparse_pde1_for, leaf_pte_for, Bar1Chunk, Bar1PageSize, Bar1PteOp,
     DynamicBar1Allocator, BAR1_PAGE_2M, BAR1_PAGE_4K, BAR1_PAGE_64K, BAR1_SPARSE_ENTRY,
 };
-use nv_rs_core::mmu::bar2_setup::directory_pointer;
 use nv_rs_core::rmapi::memory::Extent;
 use nv_rs_core::rmapi::slab::DynVec;
 use nv_rs_core::rmapi::status;
@@ -65,6 +65,7 @@ pub(crate) struct DynBar1Slot {
 pub(crate) struct DynamicBar1Hw {
     pub(crate) pde3: u64,
     pub(crate) pde1: u64,
+    pub(crate) v3: bool,
     pub(crate) alloc: DynamicBar1Allocator<crate::rmapi_node::kernel_alloc::KernelAlloc>,
     pub(crate) dirs: KernelVec<DynBar1Dir>,
     pub(crate) slots: KernelVec<DynBar1Slot>,
@@ -84,6 +85,7 @@ impl DynamicBar1Hw {
         Self {
             pde3: 0,
             pde1: 0,
+            v3: false,
             alloc: DynamicBar1Allocator::new(),
             dirs: KernelVec::new(),
             slots: KernelVec::new(),
@@ -108,6 +110,21 @@ impl DynamicBar1Hw {
         aperture: u64,
         force_64k: bool,
     ) -> Result<(), NvStatus> {
+        self.init_range_versioned(pde3, pde1, va_start, aperture, force_64k, false)
+    }
+
+    /// Initializes the dynamic BAR1 allocator over `[va_start, align_down(aperture - 4 KiB, 64 KiB))`
+    /// under an existing MMU v2 (`v3 == false`) or MMU v3 (`v3 == true`) BAR1 root (`pde3`, `pde1`).
+    #[inline(never)]
+    pub(crate) fn init_range_versioned(
+        &mut self,
+        pde3: u64,
+        pde1: u64,
+        va_start: u64,
+        aperture: u64,
+        force_64k: bool,
+        v3: bool,
+    ) -> Result<(), NvStatus> {
         self.clear_and_free();
         if pde3 == 0 || pde1 == 0 {
             return Err(status::INVALID_STATE);
@@ -115,6 +132,7 @@ impl DynamicBar1Hw {
         self.alloc.init_range(va_start, aperture, force_64k)?;
         self.pde3 = pde3;
         self.pde1 = pde1;
+        self.v3 = v3;
         Ok(())
     }
 
@@ -122,6 +140,7 @@ impl DynamicBar1Hw {
     pub(crate) fn clear_and_free(&mut self) {
         self.pde3 = 0;
         self.pde1 = 0;
+        self.v3 = false;
         self.alloc.clear_and_free();
         self.dirs.clear_and_free();
         self.slots.clear_and_free();
@@ -203,18 +222,14 @@ impl DynamicBar1Hw {
             }
             // Previous PDE1 link write failed with `may_have_stored`; establish/repair
             // the PDE1 link via a checked write before allowing leaf PTEs under this PDE0.
-            io.write64_checked(pde1_entry_addr, directory_pointer(pde0_phys))
+            io.write64_checked(pde1_entry_addr, dir_pde_for(pde0_phys, self.v3))
                 .map_err(|(st, _)| st)?;
             self.dirs.as_mut_slice()[idx].pde1_linked = true;
             return Ok(pde0_phys);
         }
         let existing = io.read64_checked(pde1_entry_addr)?;
-        if (existing & 0x7) == 2 {
-            // Reuse a pre-allocated MMU v2 `PDE0` (`bar1_setup::Space::init` or `ga10x_mem::bar1_identity`).
-            let addr = ((existing >> 8) & ((1u64 << 46) - 1)) << 12;
-            if addr == 0 {
-                return Err(status::INVALID_STATE);
-            }
+        if let Some(addr) = decode_dir_pde_for(existing, self.v3) {
+            // Reuse a pre-allocated `PDE0` (`bar1_setup::Space::init` or `ga10x_mem::bar1_identity`).
             self.dirs
                 .push(DynBar1Dir {
                     dir_idx,
@@ -225,9 +240,8 @@ impl DynamicBar1Hw {
                 .ok_or(status::NO_MEMORY)?;
             return Ok(addr);
         }
-        // Only allocate a new `PDE0` when `PDE1[dir_idx]` is empty (`0`) or the exact MMU v2
-        // PDE1 sparse encoding (`BAR1_SPARSE_ENTRY == 8`).
-        if existing != 0 && existing != BAR1_SPARSE_ENTRY {
+        // Only allocate a new `PDE0` when `PDE1[dir_idx]` is empty/invalid or sparse.
+        if !is_empty_or_sparse_pde1_for(existing, self.v3) {
             return Err(status::INVALID_STATE);
         }
         if !self.dirs.reserve_total(self.dirs.len().saturating_add(1)) {
@@ -256,7 +270,7 @@ impl DynamicBar1Hw {
             return Err(status::NO_MEMORY);
         };
         if let Err((st, may_have_stored)) =
-            io.write64_checked(pde1_entry_addr, directory_pointer(pde0))
+            io.write64_checked(pde1_entry_addr, dir_pde_for(pde0, self.v3))
         {
             if !may_have_stored {
                 let _ = self.dirs.pop_owned();
@@ -407,7 +421,7 @@ impl DynamicBar1Hw {
                     }
                     // Mark `touched` before writing hardware so a torn write is always restored.
                     self.slots.as_mut_slice()[s_idx].touched = true;
-                    let (lo, hi) = huge_pde_words(phys, op.read_only);
+                    let (lo, hi) = huge_pde_words_for(phys, op.read_only, self.v3);
                     Self::write_pde0(io, pde0_phys, slot_in_dir, lo, hi)?;
                     self.slots.as_mut_slice()[s_idx].huge_active = true;
                     va += BAR1_PAGE_2M;
@@ -429,7 +443,10 @@ impl DynamicBar1Hw {
                         return Err(status::INVALID_STATE);
                     }
                     let pt64k = self.ensure_pt64k(io, s_idx)?;
-                    io.write64_checked(pt64k + u64::from(grp) * 8, leaf_pte(phys, op.read_only))
+                    io.write64_checked(
+                        pt64k + u64::from(grp) * 8,
+                        leaf_pte_for(phys, op.read_only, self.v3),
+                    )
                         .map_err(|(st, _)| st)?;
                     let (pt4k_opt, new_big) = {
                         let s = &mut self.slots.as_mut_slice()[s_idx];
@@ -437,7 +454,8 @@ impl DynamicBar1Hw {
                         s.touched = true;
                         ((s.small_groups != 0).then_some(s.pt4k_phys), s.big_groups)
                     };
-                    let (lo, hi) = dual_pde_words((new_big != 0).then_some(pt64k), pt4k_opt);
+                    let (lo, hi) =
+                        dual_pde_words_for((new_big != 0).then_some(pt64k), pt4k_opt, self.v3);
                     Self::write_pde0(io, pde0_phys, slot_in_dir, lo, hi)?;
                     va += BAR1_PAGE_64K;
                     phys += BAR1_PAGE_64K;
@@ -466,8 +484,11 @@ impl DynamicBar1Hw {
                     // last 4 KiB page repeat from its first page via modulo-page indexing.
                     for p in 0..16u64 {
                         let page = ((grp_off << 4) + p) % pages;
-                        let pte =
-                            leaf_pte(op.vram_phys_aligned + page * BAR1_PAGE_4K, op.read_only);
+                        let pte = leaf_pte_for(
+                            op.vram_phys_aligned + page * BAR1_PAGE_4K,
+                            op.read_only,
+                            self.v3,
+                        );
                         io.write64_checked(pt4k + (u64::from(grp) * 16 + p) * 8, pte)
                             .map_err(|(st, _)| st)?;
                     }
@@ -477,7 +498,7 @@ impl DynamicBar1Hw {
                         s.touched = true;
                         (s.pt64k_phys, (s.big_groups != 0).then_some(s.pt64k_phys))
                     };
-                    let (lo, hi) = dual_pde_words(pt64k_opt, Some(pt4k));
+                    let (lo, hi) = dual_pde_words_for(pt64k_opt, Some(pt4k), self.v3);
                     // Link `pt4k` into `PDE0.hi` BEFORE clearing `pt64k[grp]` to `0` (fall-through).
                     Self::write_pde0(io, pde0_phys, slot_in_dir, lo, hi)?;
                     if pt64k_phys != 0 {
@@ -552,9 +573,10 @@ impl DynamicBar1Hw {
                             let (lo, hi) = if next_big == 0 && s.small_groups == 0 {
                                 (BAR1_SPARSE_ENTRY, 0)
                             } else {
-                                dual_pde_words(
+                                dual_pde_words_for(
                                     (next_big != 0).then_some(s.pt64k_phys),
                                     (s.small_groups != 0).then_some(s.pt4k_phys),
+                                    self.v3,
                                 )
                             };
                             if Self::write_pde0(io, pde0_phys, slot_in_dir, lo, hi).is_err() {
@@ -613,9 +635,10 @@ impl DynamicBar1Hw {
                             let (lo, hi) = if s.big_groups == 0 && next_small == 0 {
                                 (BAR1_SPARSE_ENTRY, 0)
                             } else {
-                                dual_pde_words(
+                                dual_pde_words_for(
                                     (s.big_groups != 0).then_some(s.pt64k_phys),
                                     (next_small != 0).then_some(s.pt4k_phys),
+                                    self.v3,
                                 )
                             };
                             if Self::write_pde0(io, pde0_phys, slot_in_dir, lo, hi).is_err() {
@@ -960,7 +983,18 @@ impl DynamicBar1Hw {
     /// and reclaimed by a subsequent [`Self::teardown_and_free`].
     #[inline(never)]
     pub(crate) fn teardown_if_restored(&mut self, io: &mut impl DynBar1Io) -> bool {
-        if self.pde3 != 0 && self.restore_hw_tables(io).is_ok() {
+        if self.pde3 == 0 {
+            if self.dirs.is_empty()
+                && self.slots.is_empty()
+                && self.pt64k_slab_pages.is_empty()
+                && self.pending_unmap_ops.is_empty()
+            {
+                self.clear_and_free();
+                return true;
+            }
+            return false;
+        }
+        if self.restore_hw_tables(io).is_ok() {
             self.free_tracked_pt_pages_and_clear(io);
             true
         } else {
@@ -987,6 +1021,9 @@ mod tests {
     extern crate alloc;
     use alloc::collections::BTreeMap;
     use alloc::vec::Vec;
+    use core::cell::RefCell;
+    use nv_rs_core::mmu::bar1_dynamic::{huge_pde_words, leaf_pte};
+    use nv_rs_core::mmu::bar2_setup::directory_pointer;
 
     struct CellMockBar1Io {
         live: bool,
@@ -1434,5 +1471,126 @@ mod tests {
         hw.unmap(&io, cookie);
         hw.teardown_and_free(&mut io, true);
         ext.clear_and_free();
+    }
+
+    #[test]
+    fn gb205_mmu_v3_hybrid_dynamic_bar1_maps_high_vram_preserves_doorbell_and_tears_down() {
+        use nv_rs_core::uvm::mmu_v3;
+
+        const PDE4: u64 = 0x2_ed38_5000;
+        const PDE1: u64 = 0x2_e71f_d000;
+        const PDE0: u64 = 0x2_e71f_c000;
+        const DOORBELL_PT: u64 = 0x2_e71f_b000;
+        const STATIC_END: u64 = 0x06a0_0000; // 106 MiB = 53 * 2 MiB static slots
+        const VRAM_USABLE: u64 = 0x0fe0_0000; // 254 MiB (below 2 MiB v3 doorbell at 0x0fe0_0000)
+        const DOORBELL_SLOT: u64 = VRAM_USABLE >> 21; // slot 127
+
+        let mut mem = BTreeMap::new();
+        mem.insert(PDE1, mmu_v3::make_single_pde(Some((PDE0, true)), false));
+        for s in 0..127u64 {
+            if s < (STATIC_END >> 21) {
+                let (lo, hi) = huge_pde_words_for(s << 21, false, true);
+                mem.insert(PDE0 + s * 16, lo);
+                mem.insert(PDE0 + s * 16 + 8, hi);
+            } else {
+                mem.insert(PDE0 + s * 16, BAR1_SPARSE_ENTRY);
+                mem.insert(PDE0 + s * 16 + 8, 0);
+            }
+        }
+        let [db_lo, db_hi] = mmu_v3::make_dual_pde(None, Some((DOORBELL_PT, true)), false);
+        mem.insert(PDE0 + DOORBELL_SLOT * 16, db_lo);
+        mem.insert(PDE0 + DOORBELL_SLOT * 16 + 8, db_hi);
+
+        let mut io = CellMockBar1Io {
+            mem: RefCell::new(mem),
+            next_page: 0x2_e710_0000,
+            allocated_pages: Vec::new(),
+            freed_pages: Vec::new(),
+            invalidations: RefCell::new(Vec::new()),
+            live: true,
+            fail_writes: false,
+            fail_inv: false,
+        };
+        let mut hw = DynamicBar1Hw::new();
+        hw.init_range_versioned(PDE4, PDE1, STATIC_END, VRAM_USABLE, true, true)
+            .expect("v3 init_range_versioned");
+        assert!(hw.v3);
+        assert_eq!(hw.va_start(), STATIC_END);
+        assert_eq!(hw.va_end(), 0x0fdf_0000);
+
+        let mut ext = KernelVec::new();
+        // 1. 256 KiB high-VRAM mapping above 256 MiB -> 4x 64 KiB MMU v3 PTEs in slot 53.
+        let c_big = hw
+            .map(&mut io, &[(0x2_4000_0000, 0x4_0000)], false, false, &mut ext)
+            .expect("v3 64K high-VRAM map");
+        assert_eq!(ext.len(), 1);
+        assert_eq!(ext.as_slice()[0].base, STATIC_END);
+        assert_eq!(ext.as_slice()[0].last, STATIC_END + 0x4_0000 - 1);
+
+        // 2. 4 KiB read-only mapping in the same 2 MiB slot 53 -> 4K + 64K coexistence.
+        let c_small = hw
+            .map(&mut io, &[(0x2_e000_1000, 0x1000)], true, false, &mut ext)
+            .expect("v3 4K read-only map");
+        assert_eq!(ext.len(), 1);
+        assert_eq!(ext.as_slice()[0].base, STATIC_END + 0x4_0000);
+
+        let slot53 = hw.slots.as_slice()[0];
+        assert_eq!(slot53.slot_key, 53);
+        assert_ne!(slot53.pt64k_phys, 0);
+        assert_ne!(slot53.pt4k_phys, 0);
+
+        // Verify MMU v3 dual PDE0 encoding (big 64K + small 4K both VID_MEM, ATS not allowed).
+        let [want_lo, want_hi] = mmu_v3::make_dual_pde(
+            Some((slot53.pt64k_phys, true)),
+            Some((slot53.pt4k_phys, true)),
+            false,
+        );
+        assert_eq!(io.rd(PDE0 + 53 * 16), want_lo);
+        assert_eq!(io.rd(PDE0 + 53 * 16 + 8), want_hi);
+
+        // Verify 64K leaf PTEs, 4K fall-through (0) at pt64k[4], and 4K RO leaf PTEs.
+        assert_eq!(
+            io.rd(slot53.pt64k_phys),
+            mmu_v3::make_rm_pte(0x2_4000_0000, false, 0, false, false)
+        );
+        assert_eq!(
+            io.rd(slot53.pt64k_phys + 24),
+            mmu_v3::make_rm_pte(0x2_4003_0000, false, 0, false, false)
+        );
+        assert_eq!(io.rd(slot53.pt64k_phys + 32), 0);
+        assert_eq!(
+            io.rd(slot53.pt4k_phys + 4 * 16 * 8),
+            mmu_v3::make_rm_pte(0x2_e000_1000, false, 0, false, true)
+        );
+
+        // Static prefix [0, 53) and v3 doorbell slot 127 are completely untouched.
+        for s in 0..53u64 {
+            let (lo, hi) = huge_pde_words_for(s << 21, false, true);
+            assert_eq!(io.rd(PDE0 + s * 16), lo);
+            assert_eq!(io.rd(PDE0 + s * 16 + 8), hi);
+        }
+        assert_eq!(io.rd(PDE0 + DOORBELL_SLOT * 16), db_lo);
+        assert_eq!(io.rd(PDE0 + DOORBELL_SLOT * 16 + 8), db_hi);
+
+        // Unmap both and verify slot 53 returns to stock v3 sparse dual PDE (0x8, 0).
+        hw.unmap(&io, c_big);
+        hw.unmap(&io, c_small);
+        assert_eq!(io.rd(PDE0 + 53 * 16), BAR1_SPARSE_ENTRY);
+        assert_eq!(io.rd(PDE0 + 53 * 16 + 8), 0);
+        assert_eq!(io.rd(PDE0 + DOORBELL_SLOT * 16), db_lo);
+        assert_eq!(io.rd(PDE0 + DOORBELL_SLOT * 16 + 8), db_hi);
+
+        hw.teardown_and_free(&mut io, true);
+        assert_eq!(io.allocated_pages.len(), io.freed_pages.len());
+        assert_eq!(io.rd(PDE1), mmu_v3::make_single_pde(Some((PDE0, true)), false));
+        ext.clear_and_free();
+    }
+
+    #[test]
+    fn teardown_if_restored_returns_true_when_uninitialized_without_hw_state() {
+        let mut io = CellMockBar1Io::new(0x1000, 0x2000, 1);
+        let mut hw = DynamicBar1Hw::new();
+        assert!(hw.teardown_if_restored(&mut io));
+        assert!(io.invalidations.borrow().is_empty());
     }
 }

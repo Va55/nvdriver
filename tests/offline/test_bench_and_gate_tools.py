@@ -117,11 +117,17 @@ class TestArchGate(unittest.TestCase):
 
 
 class TestLlamaAndPerfBench(unittest.TestCase):
+    @staticmethod
+    def launch_readbacks():
+        # Eager, then wall and event batches for 50-op and 1-op graphs.
+        return [[value] * 1024 for value in (2101., 12601., 22601., 22811., 23011.)]
+
     def perf_tool(self):
         torch = mock.MagicMock()
         torch.__version__ = "fixture"
         torch.cuda.device_count.return_value = 1
         torch.cuda.get_device_name.return_value = "fixture"
+        torch.ones.return_value.tolist.side_effect = self.launch_readbacks()
         with mock.patch.dict(sys.modules, {"torch": torch}):
             return _load_tool("perf_bench"), torch
 
@@ -181,6 +187,28 @@ class TestLlamaAndPerfBench(unittest.TestCase):
         })
         self.assertEqual(torch.ones.return_value.add_.call_count, 2100 + 50 + 1)
         self.assertEqual(torch.cuda.CUDAGraph.return_value.replay.call_count, 2 * (10 + 200 + 200))
+
+    def test_perf_bench_rejects_incorrect_launch_results(self):
+        phases = ("eager_launch", "cuda_graph_50ops", "cuda_graph_50ops_event",
+                  "cuda_graph_1op", "cuda_graph_1op_event")
+        for index, phase in enumerate(phases):
+            mod, torch = self.perf_tool()
+            torch.cuda.Event.return_value.elapsed_time.return_value = 10
+            readbacks = self.launch_readbacks()
+            if index == 1:  # Every element missed a full replay.
+                readbacks[index] = [value - 50 for value in readbacks[index]]
+            else:
+                readbacks[index][513] -= 1
+            torch.ones.return_value.tolist.side_effect = readbacks
+            with (self.subTest(phase=phase), mock.patch.dict(sys.modules, {"torch": torch}),
+                  mock.patch.object(mod, "bench_pcie_and_d2d", return_value={}),
+                  mock.patch.object(mod, "bench_llama_cpp", return_value={}),
+                  redirect_stdout(io.StringIO()) as output):
+                self.assertEqual(mod.main(["--graph-breakdown"]), 1)
+                report = json.loads(output.getvalue())
+                self.assertFalse(report["passed"])
+                self.assertIn(phase, report["error"])
+                self.assertNotIn("eager_launch_us", report)
 
     def test_perf_bench_rejects_unusable_cuda_event_times(self):
         mod, torch = self.perf_tool()
@@ -550,10 +578,9 @@ class TestLlamaAndPerfBench(unittest.TestCase):
         fake_cm.__enter__.return_value = None
         fake_cm.__exit__.return_value = False
         torch.cuda.graph.return_value = fake_cm
-        fake_tensor = mock.MagicMock()
+        fake_tensor = torch.ones.return_value
         fake_tensor.grad = None
         torch.randn.return_value = fake_tensor
-        torch.ones.return_value = fake_tensor
         torch.full.return_value = fake_tensor
         torch.empty_like.return_value = fake_tensor
         torch.nn.TransformerEncoderLayer.return_value.return_value = fake_tensor

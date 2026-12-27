@@ -8,8 +8,16 @@ import unittest
 
 ROOT = Path(__file__).resolve().parents[2]
 SOURCE = ROOT / 'tools/cuda_nvdec_nvenc_bitstream_parity.c'
+SUBPROCESS_TIMEOUT = 60
+
+
+def _run(cmd, *, check=False, timeout=SUBPROCESS_TIMEOUT, **kwargs):
+    return subprocess.run(cmd, check=check, timeout=timeout, **kwargs)
+
+
 STUB = r'''
 #include <stdio.h>
+#include <stdint.h>
 #include <string.h>
 #include <stdlib.h>
 int cuInit(unsigned flags) { (void)flags; return 0; }
@@ -39,9 +47,17 @@ int cuCtxCreate_v2(void **ctx, unsigned flags, int dev) {
     if (getenv("PRESET_TEST")) { *ctx = (void *)1; return 0; }
     return 999;
 }
-int cuCtxDestroy_v2(void *ctx) { (void)ctx; return 0; }
+int cuCtxDestroy_v2(void *ctx) {
+    (void)ctx;
+    const char *fail = getenv("DECODE_TEST");
+    return fail && strstr(fail, "context") ? 25 : 0;
+}
 int cuMemcpyDtoH_v2(void *dst, unsigned long long src, size_t n) {
-    (void)dst; (void)src; (void)n; abort();
+    const char *fail = getenv("DECODE_TEST");
+    if (!fail) abort();
+    if (strstr(fail, "copy")) return 20;
+    memcpy(dst, (const void *)(uintptr_t)src, n);
+    return 0;
 }
 '''
 
@@ -53,39 +69,42 @@ class MediaSelectionTests(unittest.TestCase):
         cls.addClassCleanup(cls.tmp.cleanup)
         cls.root = Path(cls.tmp.name)
         cls.bin = cls.root / 'probe'
-        subprocess.run(['cc', '-O2', '-Wall', '-Wextra', '-Werror', str(SOURCE), '-ldl', '-o', str(cls.bin)], check=True)
+        _run(['cc', '-O2', '-Wall', '-Wextra', '-Werror', str(SOURCE), '-ldl', '-o', str(cls.bin)], check=True)
         stub = cls.root / 'mock.c'
         stub.write_text(STUB)
         for name, defs in [('full', []), ('missing_lookup', ['-DMISSING_BDF']), ('missing_readback', ['-DMISSING_READBACK'])]:
             target = cls.root / name
             target.mkdir()
-            subprocess.run(['cc', '-shared', '-fPIC', '-Wall', '-Wextra', '-Werror', *defs, str(stub), '-o', str(target / 'libcuda.so.1')], check=True)
+            _run(['cc', '-shared', '-fPIC', '-Wall', '-Wextra', '-Werror', *defs, str(stub), '-o', str(target / 'libcuda.so.1')], check=True)
 
         lib = cls.root / "full/libnvidia-encode.so.1"
         provider = Path(__file__).with_name("media_preset_stub.c")
-        subprocess.run(["cc", "-shared", "-fPIC", "-Wall", "-Wextra", "-Werror", str(provider),
-                        "-ldl", "-o", str(lib)], check=True)
+        _run(["cc", "-shared", "-fPIC", "-Wall", "-Wextra", "-Werror", str(provider),
+              "-ldl", "-o", str(lib)], check=True)
         (lib.parent / "libnvcuvid.so.1").symlink_to(lib.name)
 
-    def invoke(self, *args, variant='full', flags=(), encode=None):
+    def invoke(self, *args, variant='full', flags=(), encode=None, decode=None):
         env = {**os.environ, 'LD_LIBRARY_PATH': str(self.root / variant)}
-        for name in ('FAIL_LOOKUP', 'FAIL_READBACK', 'WRONG_READBACK', 'PRESET_TEST', 'LEGACY_PRESET', 'ENCODE_TEST'):
+        for name in ('FAIL_LOOKUP', 'FAIL_READBACK', 'WRONG_READBACK', 'PRESET_TEST', 'LEGACY_PRESET', 'ENCODE_TEST', 'DECODE_TEST'):
             env.pop(name, None)
         env.pop('LD_PRELOAD', None)
+        if decode:
+            env['DECODE_TEST'] = decode
+            encode = 'immediate'
         if encode:
             env['ENCODE_TEST'] = encode
             env['PRESET_TEST'] = '1'
         for name in flags:
             env[name] = '1'
-        return subprocess.run([str(self.bin), *args], env=env, capture_output=True, text=True, timeout=5)
+        return _run([str(self.bin), *args], env=env, capture_output=True, text=True, timeout=5)
 
     def test_decoder_sequence_matches_the_encoded_format(self):
         with tempfile.TemporaryDirectory() as td:
             out = Path(td) / "media-format"
             fixture = Path(__file__).with_name("media_bitstream_format.c")
-            subprocess.run([os.environ.get("CC", "cc"), "-O2", "-Wall", "-Wextra",
-                            str(fixture), "-ldl", "-o", str(out)], check=True)
-            result = subprocess.run([str(out)], capture_output=True, text=True)
+            _run([os.environ.get("CC", "cc"), "-O2", "-Wall", "-Wextra",
+                  str(fixture), "-ldl", "-o", str(out)], check=True)
+            result = _run([str(out)], capture_output=True, text=True)
             self.assertEqual(result.returncode, 0, result.stderr)
 
     def test_explicit_target_and_codec_order(self):
@@ -121,8 +140,9 @@ int main(void) {{
 }}
 """)
         binary = self.root / "dimension_ids"
-        subprocess.run(["cc", "-O2", str(source), "-ldl", "-o", str(binary)], check=True)
-        self.assertEqual(subprocess.check_output([str(binary)], text=True), "45 46 16 17")
+        _run(["cc", "-O2", str(source), "-ldl", "-o", str(binary)], check=True)
+        out = _run([str(binary)], check=True, capture_output=True, text=True).stdout
+        self.assertEqual(out, "45 46 16 17")
 
     def test_legacy_ordinal_compatibility(self):
         for args in [(), ('--hevc',)]:
@@ -163,6 +183,27 @@ int main(void) {{
                 self.assertEqual(report["bitstream_bytes"], frames)
                 self.assertEqual(result.stderr.count("unlocked\n"), unlocks)
                 self.assertEqual(result.stderr.count("destroyed\n"), 8)
+
+    def test_decode_success_requires_unmap_and_all_releases(self):
+        for args in ((), ("--hevc",)):
+            for failures, error, frames in (
+                ("ok", 0, 4), ("unmap", 21, 2), ("copy+unmap", 20, 0), ("parser", 0, 4),
+                ("decoder", 0, 4), ("lock", 0, 4), ("context", 0, 4),
+                ("unmap+parser+decoder+lock+context", 21, 2),
+            ):
+                with self.subTest(args=args, failures=failures):
+                    result = self.invoke(*args, decode=failures)
+                    report = json.loads(result.stdout)
+                    self.assertEqual(result.returncode, int(failures != "ok"), report)
+                    self.assertEqual(report["passed"], failures == "ok", report)
+                    dec = report["nvdec"]
+                    self.assertEqual(dec["last_err"], error)
+                    self.assertEqual(result.stderr.count("unmap\n"), frames + int(error != 0))
+                    self.assertEqual(dec["disp_count"], frames)
+                    self.assertEqual(dec["yuv_bytes"], frames * 256 * 256 * 3 // 2)
+                    for name, code in (("parser", 22), ("decoder", 23), ("lock", 24)):
+                        self.assertEqual(dec.get(f"{name}_destroy_rc"), code if name in failures else 0)
+                    self.assertEqual(report.get("context_destroy_rc"), 25 if "context" in failures else 0)
 
     def test_partial_output_allocation_releases_only_created_buffers(self):
         result = self.invoke(encode="allocation")

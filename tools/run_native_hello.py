@@ -57,7 +57,7 @@ def main(argv=None):
             raise SystemExit(f"missing required artifact: {required}")
     out = ROOT / "reports" / ("native-hello-" + args.label)
     out.mkdir(parents=True, exist_ok=True)
-    linkage = subprocess.check_output(["ldd", str(binary)], text=True)
+    linkage = subprocess.check_output(["ldd", str(binary)], text=True, timeout=30)
     (out / "linkage.txt").write_text(linkage)
     library = resolve_libcuda(linkage)
     if library is None:
@@ -80,7 +80,7 @@ def main(argv=None):
                    "trace=openat,ioctl,mmap,munmap,close", "-o", str(trace),
                    str(binary), str(cubin), args.pci, str(seed)]
         try:
-            result = subprocess.run(command, capture_output=True, text=True, timeout=60)
+            result = subprocess.run(command, capture_output=True, text=True, check=False, timeout=60)
             run = {"seed": seed, "exit_code": result.returncode,
                    "stdout": result.stdout, "stderr": result.stderr,
                    "command": command,

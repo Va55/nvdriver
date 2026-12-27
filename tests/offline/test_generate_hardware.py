@@ -23,12 +23,12 @@ class HardwareTableCheckTests(unittest.TestCase):
             shutil.copyfile(ROOT / table.relative_to(root), table)
 
             command = [sys.executable, "-O", str(tool), "--check"]
-            subprocess.run(command, check=True, capture_output=True)
+            subprocess.run(command, check=True, capture_output=True, timeout=30)
             for file in (table, fixtures / "chip-tuples.json"):
                 with self.subTest(file=file.name):
                     original = file.read_bytes()
                     file.write_bytes(original + b"\n")
-                    result = subprocess.run(command, capture_output=True, text=True)
+                    result = subprocess.run(command, capture_output=True, text=True, check=False, timeout=30)
                     file.write_bytes(original)
                     self.assertNotEqual(result.returncode, 0)
                     self.assertIn(file.name, result.stderr)

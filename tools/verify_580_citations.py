@@ -91,11 +91,16 @@ def parse_ghidra_markers(log_text: str) -> list[tuple[str, str]]:
     return GHIDRA_MARKER_RE.findall(log_text)
 
 
+TOOL_TIMEOUT = 120
+SELF_CHECK_TIMEOUT = 60
+
+
 def load_defined_symbols(binary: Path) -> set[str]:
     out = subprocess.check_output(
         ["nm", "--defined-only", str(binary)],
         text=True,
         env=dict(os.environ, LC_ALL="C"),
+        timeout=TOOL_TIMEOUT,
     )
     symbols = set()
     for line in out.splitlines():
@@ -135,6 +140,7 @@ def inspect_symbol(binary: Path, sym: str) -> dict[str, object]:
         ["objdump", "-dr", "--no-show-raw-insn", f"--disassemble={sym}", str(binary)],
         text=True,
         env=dict(os.environ, LC_ALL="C"),
+        timeout=TOOL_TIMEOUT,
     )
     return parse_objdump_inspect(sym, out)
 
@@ -227,11 +233,17 @@ def run_self_check() -> int:
             src_c = td_path / "fake.c"
             src_c.write_text("void _nv041332rm(void) {}\n", encoding="utf-8")
             obj = td_path / "fake.o"
-            subprocess.run([cc, "-c", str(src_c), "-o", str(obj)], check=True)
+            subprocess.run(
+                [cc, "-c", str(src_c), "-o", str(obj)],
+                check=True,
+                timeout=SELF_CHECK_TIMEOUT,
+            )
             proc = subprocess.run(
                 [sys.executable, str(Path(__file__)), "--binary", str(obj), "--paths", str(src_rs), "--json"],
                 capture_output=True,
                 text=True,
+                check=False,
+                timeout=SELF_CHECK_TIMEOUT,
             )
             _check(
                 proc.returncode == 1,
@@ -245,6 +257,8 @@ def run_self_check() -> int:
                 [sys.executable, str(Path(__file__)), "--binary", str(obj), "--paths", str(td_path / "typo.rs")],
                 capture_output=True,
                 text=True,
+                check=False,
+                timeout=SELF_CHECK_TIMEOUT,
             )
             _check(
                 missing_proc.returncode == 2,

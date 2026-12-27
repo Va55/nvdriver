@@ -29,7 +29,7 @@ class PartialDispatchTests(unittest.TestCase):
             run = subprocess.run([
                 sys.executable, str(SCRIPT), str(registers), "--kallsyms",
                 str(symbols), "--sites", str(sites), "--output", str(report),
-            ], capture_output=True, text=True)
+            ], capture_output=True, text=True, check=False, timeout=60)
             self.assertEqual(run.returncode, 0, run.stderr)
             return json.loads(report.read_text())
 

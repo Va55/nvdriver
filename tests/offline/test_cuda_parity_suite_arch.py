@@ -77,6 +77,9 @@ int main(int argc, char **argv) {
 """
 
 
+SUBPROCESS_TIMEOUT = 60
+
+
 @unittest.skipUnless(shutil.which("cc"), "needs a C compiler")
 class CudaParitySuiteArchTests(unittest.TestCase):
     def _build_and_run(self, *args: str, progress: str = "0") -> subprocess.CompletedProcess[str]:
@@ -89,10 +92,17 @@ class CudaParitySuiteArchTests(unittest.TestCase):
                 capture_output=True,
                 text=True,
                 check=False,
+                timeout=SUBPROCESS_TIMEOUT,
             )
             self.assertEqual(build.returncode, 0, build.stderr)
-            return subprocess.run([str(exe), *args], capture_output=True, text=True, check=False,
-                                  env=dict(os.environ, NV_RS_PARITY_PROGRESS=progress))
+            return subprocess.run(
+                [str(exe), *args],
+                capture_output=True,
+                text=True,
+                check=False,
+                timeout=SUBPROCESS_TIMEOUT,
+                env=dict(os.environ, NV_RS_PARITY_PROGRESS=progress),
+            )
 
     def test_progress_preserves_failure_json(self) -> None:
         quiet = self._build_and_run("check")
@@ -119,6 +129,7 @@ class CudaParitySuiteArchTests(unittest.TestCase):
                 capture_output=True,
                 text=True,
                 check=False,
+                timeout=SUBPROCESS_TIMEOUT,
             )
             self.assertEqual(build.returncode, 0, build.stderr)
 

@@ -277,6 +277,7 @@ def run_parity(args: argparse.Namespace, profile: Profile, stock_bdf: str, rust_
     OUT_DIR.mkdir(parents=True, exist_ok=True)
     if not SUITE_BIN.exists() or SUITE_SRC.stat().st_mtime > SUITE_BIN.stat().st_mtime:
         print("Compiling cuda-parity-suite...")
+        SUITE_BIN.parent.mkdir(parents=True, exist_ok=True)
         sh(f"cc -O2 -Wall -Wextra -Werror {SUITE_SRC} -ldl -o {SUITE_BIN}")
 
     taint_before, healthy = check_health()

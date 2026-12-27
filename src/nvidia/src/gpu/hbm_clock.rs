@@ -908,19 +908,36 @@ impl FbpaEccSnapshot {
     /// The subpartitions (bits as in `valid_subp_mask`) whose double-bit count is above `known`, which then takes this
     /// poll's counts, except for a subpartition that was not read. No address is known (stock divergence SD-112).
     pub fn take_risen_dbe(&self, known: &mut SubpDbe) -> u32 {
+        self.take_dbe_increases(known).0
+    }
+
+    /// Updates the readable DBE baselines and returns the locations and sum of positive deltas.
+    pub fn take_dbe_increases(&self, known: &mut SubpDbe) -> (u32, u64) {
+        self.take_ecc_increases(&self.per_subp_dbe, known)
+    }
+
+    /// Updates the readable SBE baselines and reports whether at least one counter rose.
+    pub fn take_sbe_increase(&self, known: &mut SubpDbe) -> bool {
+        self.take_ecc_increases(&self.per_subp_sbe, known).0 != 0
+    }
+
+    // u64::MAX denotes no prior reading. A first valid count replaces it without a delta.
+    fn take_ecc_increases(&self, counts: &SubpDbe, known: &mut SubpDbe) -> (u32, u64) {
         let mut risen = 0;
-        for (i, (now, known)) in self.per_subp_dbe.iter().zip(known).enumerate() {
+        let mut delta = 0;
+        for (i, (now, known)) in counts.iter().zip(known).enumerate() {
             for (s, (now, known)) in now.iter().zip(known).enumerate() {
                 let bit = 1u32 << (2 * i + s);
                 if self.valid_subp_mask & bit != 0 {
                     if *now > *known {
                         risen |= bit;
+                        delta += *now - *known;
                     }
                     *known = *now;
                 }
             }
         }
-        risen
+        (risen, delta)
     }
 }
 
@@ -4343,13 +4360,21 @@ pub(crate) mod tests {
         mock_ecc.status[3] = [1 << 18, 2];
         for word in [0, 1, u32::MAX - 1] {
             // With the bit already set at the first poll, the next error is named too (the step to 0 is a fall there).
-            let mut fresh = SubpDbe::default();
-            poll_gv100_fbpa_ecc(&mut mock_ecc).take_risen_dbe(&mut fresh);
+            let previous = mock_ecc.dbe[3][0];
+            let mut fresh = [[u64::MAX; 2]; FBPA_COUNT];
+            assert_eq!(
+                poll_gv100_fbpa_ecc(&mut mock_ecc).take_dbe_increases(&mut fresh),
+                (0, 0)
+            );
             mock_ecc.dbe[3][0] = word;
             assert_eq!(part3(&mut mock_ecc).1, WRAP + u64::from(word) + 1);
             assert_eq!(risen(&mut mock_ecc), 1 << 6);
             let snap = poll_gv100_fbpa_ecc(&mut mock_ecc);
-            assert_eq!(snap.take_risen_dbe(&mut fresh), u32::from(word != 0) << 6);
+            let delta = u64::from(word.saturating_sub(previous));
+            assert_eq!(
+                snap.take_dbe_increases(&mut fresh),
+                (u32::from(delta != 0) << 6, delta)
+            );
         }
         // The second overflow cannot be told. The count falls, names nothing, and is the new base.
         mock_ecc.dbe[3][0] = 0;

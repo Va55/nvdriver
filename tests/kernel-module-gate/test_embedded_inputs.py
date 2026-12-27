@@ -7,6 +7,7 @@ import tempfile
 import unittest
 
 ROOT = Path(__file__).resolve().parents[2]
+SUBPROCESS_TIMEOUT = 60
 
 
 class EmbeddedInputTests(unittest.TestCase):
@@ -35,9 +36,17 @@ class EmbeddedInputTests(unittest.TestCase):
             target = str(objects / "libnv_rs_core.rlib")
             make = ["make", "--no-print-directory", "-C", str(driver), f"RUSTC={compiler}", target]
             env = dict(os.environ, KERNEL_OUTPUT=str(tree / "headers"))
-            subprocess.run(make, env=env, capture_output=True, check=True)
-            self.assertEqual(subprocess.run([*make, "-q"], env=env).returncode, 0)
-            changed = subprocess.run([*make, "-q", "-W", "src/compute/native_hello_sm70.bin"], env=env)
+            subprocess.run(make, env=env, capture_output=True, check=True, timeout=SUBPROCESS_TIMEOUT)
+            self.assertEqual(
+                subprocess.run([*make, "-q"], env=env, check=False, timeout=SUBPROCESS_TIMEOUT).returncode,
+                0,
+            )
+            changed = subprocess.run(
+                [*make, "-q", "-W", "src/compute/native_hello_sm70.bin"],
+                env=env,
+                check=False,
+                timeout=SUBPROCESS_TIMEOUT,
+            )
             self.assertEqual(changed.returncode, 1)
 
 

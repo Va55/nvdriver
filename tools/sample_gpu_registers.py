@@ -48,10 +48,10 @@ def main(argv=None) -> int:
     samples = 0
     try:
         descriptor = os.open(resource, os.O_RDONLY | os.O_SYNC)
-    except FileNotFoundError:
-        raise SystemExit(f"{resource} does not exist: check --pci and that BAR0 is present")
+    except FileNotFoundError as exc:
+        raise SystemExit(f"{resource} does not exist: check --pci and that BAR0 is present") from exc
     except OSError as exc:
-        raise SystemExit(f"cannot open {resource}: {exc.strerror or exc}")
+        raise SystemExit(f"cannot open {resource}: {exc.strerror or exc}") from exc
     try:
         with mmap.mmap(descriptor, 0x1000000, mmap.MAP_SHARED, mmap.PROT_READ) as bar:
             deadline = time.monotonic() + arguments.seconds
@@ -65,7 +65,7 @@ def main(argv=None) -> int:
                             values.append(value)
                 samples += 1
     except (OSError, ValueError) as exc:
-        raise SystemExit(f"cannot map {resource}: {getattr(exc, 'strerror', None) or exc}")
+        raise SystemExit(f"cannot map {resource}: {getattr(exc, 'strerror', None) or exc}") from exc
     finally:
         os.close(descriptor)
     report = {"pci": arguments.pci, "kernel": os.uname().release, "seconds": arguments.seconds,
@@ -81,7 +81,7 @@ def main(argv=None) -> int:
             arguments.out.parent.mkdir(parents=True, exist_ok=True)
             arguments.out.write_text(text, encoding="utf-8")
         except OSError as exc:
-            raise SystemExit(f"cannot write {arguments.out}: {exc.strerror or exc}")
+            raise SystemExit(f"cannot write {arguments.out}: {exc.strerror or exc}") from exc
     print(text, end="")
     return 0
 

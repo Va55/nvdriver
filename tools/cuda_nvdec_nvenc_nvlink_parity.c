@@ -190,6 +190,13 @@ static uint32_t nvenc_struct_version(uint32_t api_ver, uint32_t struct_ver) {
     return api_ver | (struct_ver << 16) | (0x7u << 28);
 }
 
+static int has_encoder_guid(const NV_GUID *guids, uint32_t count, const NV_GUID *codec) {
+    for (uint32_t i = 0; i < count; ++i) {
+        if (memcmp(&guids[i], codec, sizeof(*codec)) == 0) return 1;
+    }
+    return 0;
+}
+
 static void format_guid(const NV_GUID *g, char *out, size_t n) {
     snprintf(out, n, "%08x-%04x-%04x-%02x%02x-%02x%02x%02x%02x%02x%02x",
              g->Data1, g->Data2, g->Data3,
@@ -452,20 +459,25 @@ int main(int argc, char **argv) {
                     ? p_open(&op, &encoder) : 999;
                 if (nvenc_open_rc == 0 && encoder) {
                     nvenc_guid_count_rc = p_getCount(encoder, &nvenc_guid_count);
-                    if (nvenc_guid_count_rc == 0 && nvenc_guid_count > 0) {
-                        uint32_t cap = nvenc_guid_count > 16 ? 16 : nvenc_guid_count;
-                        nvenc_guids_rc = p_getGuids(encoder, nvenc_guids, cap, &nvenc_guids_returned);
-                        if (nvenc_guids_returned > cap) {
-                            nvenc_guids_returned = cap;
-                        }
+                    const uint32_t capacity = sizeof(nvenc_guids) / sizeof(nvenc_guids[0]);
+                    if (nvenc_guid_count_rc == 0 && nvenc_guid_count > 0 && nvenc_guid_count <= capacity) {
+                        nvenc_guids_rc = p_getGuids(encoder, nvenc_guids, nvenc_guid_count, &nvenc_guids_returned);
+                        if (nvenc_guids_rc != 0 || nvenc_guids_returned != nvenc_guid_count)
+                            nvenc_guids_returned = 0;
                     }
+                    /* NvEncGetEncodeCaps requires a GUID from NvEncGetEncodeGUIDs.
+                     * Leave absent codecs unqueried and require at least one target. */
+                    int h264 = has_encoder_guid(nvenc_guids, nvenc_guids_returned, &GUID_H264);
+                    int hevc = has_encoder_guid(nvenc_guids, nvenc_guids_returned, &GUID_HEVC);
+                    if (!h264 && !hevc) passed = 0;
                     for (int i = 0; i < 6; i++) {
                         NV_ENC_CAPS_PARAM_LOCAL cp;
                         memset(&cp, 0, sizeof(cp));
                         cp.version = nvenc_struct_version(api_ver, 1);
                         cp.capsToQuery = cap_ids[i];
-                        h264_caps_rc[i] = p_getCaps(encoder, GUID_H264, &cp, &h264_caps[i]);
-                        hevc_caps_rc[i] = p_getCaps(encoder, GUID_HEVC, &cp, &hevc_caps[i]);
+                        if (h264) h264_caps_rc[i] = p_getCaps(encoder, GUID_H264, &cp, &h264_caps[i]);
+                        if (hevc) hevc_caps_rc[i] = p_getCaps(encoder, GUID_HEVC, &cp, &hevc_caps[i]);
+                        if ((h264 && h264_caps_rc[i] != 0) || (hevc && hevc_caps_rc[i] != 0)) passed = 0;
                     }
                     nvenc_destroy_rc = p_destroy(encoder);
                 }

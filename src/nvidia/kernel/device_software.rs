@@ -71,6 +71,8 @@ impl DeviceContext {
             registry.close().map_err(registry_error)?;
         }
         if let Some(mut registry) = self.registry.take() {
+            // SAFETY: `registry.close()` succeeded above and `registry` was moved out via
+            // `take()`, so `ManuallyDrop::drop` runs at most once.
             unsafe { ManuallyDrop::drop(&mut registry) };
         }
         Ok(())
@@ -101,6 +103,9 @@ fn registry_error(error: crate::registry::Error) -> i32 {
 }
 impl Stored {
     unsafe fn allocate() -> Result<NonNull<Self>, Error> {
+        // SAFETY: Process context is checked before allocating `Stored` via
+        // `nv_rs_clock_store_alloc`, and every field is initialized via raw field pointers
+        // before returning the exclusively owned `NonNull<Stored>`.
         unsafe {
             if !nv_rs_clock_store_process_context() {
                 return Err(Error::kernel(-11));
@@ -125,6 +130,8 @@ impl Stored {
         if !self.parent_initialized {
             return Err(Error::kernel(-19));
         }
+        // SAFETY: `self.parent_initialized` was verified `true` above, so `self.parent` was
+        // initialized by `PfSoftware::construct_in_place` and has not been dropped.
         Ok(unsafe { self.parent.assume_init_mut() })
     }
     unsafe fn construct(
@@ -134,6 +141,9 @@ impl Stored {
         profile: Profile,
         boot: BootRegisters,
     ) -> Result<(), Error> {
+        // SAFETY: Called only from `prepare_with_boot` with verified same-GPU operation guard
+        // and process context; `PfSoftware::construct_in_place` initializes `self.parent`
+        // before `self.parent_initialized` is set and before `assume_init_mut()` runs.
         unsafe {
             let pci = gpu.pci_identity().map_err(Error::kernel)?;
             let mut detail = None;
@@ -237,6 +247,9 @@ impl Stored {
     }
 }
 unsafe fn close_children(allocation: NonNull<c_void>) -> Result<(), i32> {
+    // SAFETY: Invoked via `OPERATIONS` by `KernelGpu` cleanup with exclusive ownership of
+    // the `Stored` allocation from `Stored::allocate`; `parent` is closed and dropped in place
+    // at most once before clearing `parent_initialized`.
     unsafe {
         let stored = &mut *allocation.cast::<Stored>().as_ptr();
         stored.phase = Phase::Closing;
@@ -254,6 +267,10 @@ unsafe fn close_children(allocation: NonNull<c_void>) -> Result<(), i32> {
     }
 }
 unsafe fn finish(allocation: NonNull<c_void>) -> Result<(), i32> {
+    // SAFETY: Invoked via `OPERATIONS` with exclusive ownership after `close_children`
+    // (verified by checking `parent_initialized`, `context`, and `platform` are empty);
+    // `allocation` came from `nv_rs_clock_store_alloc` in `Stored::allocate` and is freed only
+    // once all fields with destructors are empty.
     unsafe {
         let stored = &mut *allocation.cast::<Stored>().as_ptr();
         if stored.parent_initialized || stored.context.is_some() || stored.platform.is_some() {
@@ -294,6 +311,7 @@ unsafe fn finish(allocation: NonNull<c_void>) -> Result<(), i32> {
 /// Actual same-owner operation/HAL admission is held; this is not PCI probe.
 /// Current physical profile/BOOT values and mapping belong to this GPU.
 pub unsafe fn prepare(gpu: &GpuLease, guard: &mut LockedGpuRegisters) -> Result<(), Error> {
+    // SAFETY: Caller upholds `prepare`'s `# Safety` contract, forwarded to `prepare_with_boot`.
     unsafe { prepare_with_boot(gpu, guard, read_live_boot) }
 }
 
@@ -309,6 +327,8 @@ fn read_live_boot(guard: &mut LockedGpuRegisters) -> Result<BootRegisters, i32> 
 // guest exercise while keeping the real constructor and ownership path.
 #[cfg(nv_rs_edu_guest)]
 pub unsafe fn prepare_edu(gpu: &GpuLease, guard: &mut LockedGpuRegisters) -> Result<(), Error> {
+    // SAFETY: Caller upholds the same operation/HAL/module contract as `prepare` for the EDU
+    // guest exercise, forwarded to `prepare_with_boot`.
     unsafe { prepare_with_boot(gpu, guard, |_| gpu.boot()) }
 }
 
@@ -359,6 +379,9 @@ unsafe fn prepare_with_boot(
     guard: &mut LockedGpuRegisters,
     read_boot: impl FnOnce(&mut LockedGpuRegisters) -> Result<BootRegisters, i32>,
 ) -> Result<(), Error> {
+    // SAFETY: Invoked only from `prepare`/`prepare_edu` under `guard` for `gpu`;
+    // `software_allocation` returns a `Stored` installed with `&OPERATIONS`, and a fresh
+    // `Stored::allocate()` is either installed into `gpu` or freed before any child exists.
     unsafe {
         if !guard.matches_gpu(gpu) {
             return Err(Error::kernel(-19));
@@ -447,6 +470,8 @@ impl View<'_> {
         hypervisor: &mut H,
         services: &mut S,
     ) -> Result<(), crate::timeout_runtime::Error> {
+        // SAFETY: `View` is constructed only inside `device_software::with` while this GPU's
+        // operation guard is held, and `self.identity` is bound to `self.parent`'s logical base.
         unsafe {
             self.record
                 .bind(self.identity)
@@ -471,6 +496,9 @@ pub unsafe fn with<R>(
     guard: &mut LockedGpuRegisters,
     body: impl for<'a> FnOnce(View<'a>) -> R,
 ) -> Result<R, Error> {
+    // SAFETY: Caller upholds `with`'s `# Safety` contract; `software_allocation` returns the
+    // `Stored` allocation installed with `&OPERATIONS` serialized by `guard`, verified in
+    // `Phase::Constructed` (so `parent` is initialized), and `View` borrows cannot escape `body`.
     unsafe {
         let raw = gpu
             .software_allocation(guard, &OPERATIONS)

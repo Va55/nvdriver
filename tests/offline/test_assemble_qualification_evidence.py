@@ -86,11 +86,11 @@ class AssemblyTests(unittest.TestCase):
                    "--first-open", row["first_open"]["path"], "--parity", row["parity"]["path"],
                    "--performance", row["performance"]["path"], "--host-id", row["first_open_host_id"],
                    "--firmware", row["first_open_firmware"], "--parity-module-sha256", MODULE]
-        good = subprocess.run(command, capture_output=True, text=True)
+        good = subprocess.run(command, capture_output=True, text=True, check=False, timeout=30)
         self.assertEqual(good.returncode, 0, good.stderr)
         self.assertEqual(json.loads(good.stdout), m)
         self.assertFalse(json.loads(good.stderr)["passes_declared_checks"])
-        bad = subprocess.run(command[:-1]+["c"*64], capture_output=True, text=True)
+        bad = subprocess.run(command[:-1]+["c"*64], capture_output=True, text=True, check=False, timeout=30)
         self.assertEqual(bad.returncode, 1)
         self.assertEqual(bad.stdout, "")
         self.assertTrue(json.loads(bad.stderr)["rows"][0]["blockers"])

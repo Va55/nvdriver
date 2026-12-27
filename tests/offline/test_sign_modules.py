@@ -30,7 +30,7 @@ class SignModulesTests(unittest.TestCase):
             for selected in ("sign-file", "custom"):
                 with self.subTest(signer=selected):
                     env["SIGN_FILE"] = "" if selected == "sign-file" else str(scripts / selected)
-                    result = subprocess.run(["sh", str(SCRIPT), str(module)], env=env, text=True, capture_output=True)
+                    result = subprocess.run(["sh", str(SCRIPT), str(module)], env=env, text=True, capture_output=True, check=False, timeout=60)
                     self.assertEqual(result.returncode, 0, result.stderr)
                     self.assertEqual(module.read_text().splitlines()[-1], selected)
 

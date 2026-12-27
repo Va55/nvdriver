@@ -125,11 +125,21 @@ def probe(rm: Path) -> str:
     return "\n".join(lines) + "\n"
 
 
+TOOL_TIMEOUT = 120
+PROBE_TIMEOUT = 30
+
+
 def build(root: Path, rm: Path, src: Path, exe: Path, tag: str):
-    r = subprocess.run(["gcc", "-std=gnu11", "-w", "-g", "-O0", *DEFINES, *makefile_flags(rm),
-                        "-I", str(rm / "arch/nvalloc/common/inc"), "-I", str(root / "kernel-open/common/inc"),
-                        "-I", str(rm / "arch/nvalloc/unix/include"), "-include", "stdatomic.h", str(src), "-o", str(exe)],
-                       cwd=rm, capture_output=True, text=True)
+    r = subprocess.run(
+        ["gcc", "-std=gnu11", "-w", "-g", "-O0", *DEFINES, *makefile_flags(rm),
+         "-I", str(rm / "arch/nvalloc/common/inc"), "-I", str(root / "kernel-open/common/inc"),
+         "-I", str(rm / "arch/nvalloc/unix/include"), "-include", "stdatomic.h", str(src), "-o", str(exe)],
+        cwd=rm,
+        capture_output=True,
+        text=True,
+        check=False,
+        timeout=TOOL_TIMEOUT,
+    )
     if r.returncode != 0:
         sys.stderr.write(r.stderr[-6000:])
         raise SystemExit(f"probe build failed for {tag}")
@@ -159,7 +169,13 @@ def compiled_layouts(root: Path, rm: Path, tmp: Path, tag: str, header: str, pla
     src, exe = tmp / f"probe-{tag}-flex.c", tmp / f"probe-{tag}-flex"
     src.write_text("\n".join(lines) + "\n")
     build(root, rm, src, exe, tag)
-    out = subprocess.run([str(exe)], capture_output=True, text=True, check=True).stdout
+    out = subprocess.run(
+        [str(exe)],
+        capture_output=True,
+        text=True,
+        check=True,
+        timeout=PROBE_TIMEOUT,
+    ).stdout
     layouts = {}
     for chunk in out.split("@@")[1:]:
         name, _, body = chunk.partition("\n")
@@ -174,12 +190,26 @@ def collect(root: Path, tmp: Path, tag: str):
     text = probe(rm)
     src.write_text(text)
     build(root, rm, src, exe, tag)
-    numbers = dict(line.split(" ", 1) for line in
-                   subprocess.run([str(exe)], capture_output=True, text=True, check=True).stdout.splitlines())
+    numbers = dict(
+        line.split(" ", 1)
+        for line in subprocess.run(
+            [str(exe)],
+            capture_output=True,
+            text=True,
+            check=True,
+            timeout=PROBE_TIMEOUT,
+        ).stdout.splitlines()
+    )
     cmd = ["gdb", "-batch", "-nx"]
     for _, t in TYPES:
         cmd += ["-ex", f"echo @@{t}\\n", "-ex", f"ptype /o {t}"]
-    r = subprocess.run(cmd + [str(exe)], capture_output=True, text=True)
+    r = subprocess.run(
+        cmd + [str(exe)],
+        capture_output=True,
+        text=True,
+        check=False,
+        timeout=TOOL_TIMEOUT,
+    )
     if r.returncode != 0:
         sys.stderr.write(r.stderr[-2000:])
         raise SystemExit(f"gdb failed for {tag} (rc {r.returncode})")

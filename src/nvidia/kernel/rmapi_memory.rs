@@ -700,8 +700,12 @@ impl OsMemory for KernelOs {
         // SAFETY: the token is looked up, not dereferenced; the C helper takes nv_rs_rmapi_alloc_lock itself.
         unsafe { nv_rs_rmapi_os_unlock_user_pages(pages) }
     }
+    /// The ioctl asks `os_lookup_user_io_memory`'s question before the node mutex is taken
+    /// (`nv_rs_rmapi_os_lookup_user_io`, which needs the mmap lock): a range it found in an I/O
+    /// mapping arrives as NOT_SUPPORTED (stock divergence SD-323), so one asked here is not in one,
+    /// and the answer is stock's NV_ERR_INVALID_ADDRESS.
     fn lookup_user_io(&mut self, _: u64, _: u64) -> NvStatus {
-        status::NOT_SUPPORTED
+        status::INVALID_ADDRESS
     }
     fn register_user_pages(
         &mut self,

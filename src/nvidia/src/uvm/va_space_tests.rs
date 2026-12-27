@@ -91,6 +91,10 @@ struct Mock {
     defer_destroy: bool,
     /// When true, `flush_channel_resources` records a log entry and honors `self.fail`.
     log_channel_flushes: bool,
+    /// When true, `unmap_channel_resource_retained` reports `ChannelResourceUnmap::Retained`.
+    retain_channel_unmaps: bool,
+    /// When true, `sort_channel_resources` sorts by descending alignment with reversed `id` ties.
+    reverse_channel_resource_ties: bool,
     /// The page tree of each GPU VA space, as the kernel backend keeps them (`uvm_node.rs`):
     /// destroyed with the GPU VA space unless kept, with what unconfirmed stops made of it and
     /// the VA ranges mapped in it (external mappings and managed memory only).
@@ -505,6 +509,17 @@ impl Backend for Mock {
         }
         Ok(Ok(info))
     }
+    fn sort_channel_resources(
+        &mut self,
+        _gpu_va_space: u64,
+        resources: &mut [ChannelResource],
+    ) -> bool {
+        if !self.reverse_channel_resource_ties {
+            return false;
+        }
+        resources.sort_by(|a, b| b.alignment.cmp(&a.alignment).then_with(|| b.id.cmp(&a.id)));
+        true
+    }
     fn map_channel_resource(
         &mut self,
         token: u64,
@@ -534,6 +549,19 @@ impl Backend for Mock {
         self.log
             .push(format!("unmap_channel_resource {token:x} {va:x} {size:x}"));
         Ok(())
+    }
+    fn unmap_channel_resource_retained(
+        &mut self,
+        token: u64,
+        va: u64,
+        size: u64,
+    ) -> Result<ChannelResourceUnmap, Unavailable> {
+        self.unmap_channel_resource(token, va, size)?;
+        Ok(if self.retain_channel_unmaps {
+            ChannelResourceUnmap::Retained
+        } else {
+            ChannelResourceUnmap::Unmapped
+        })
     }
     fn add_user_channel(
         &mut self,
@@ -12067,4 +12095,160 @@ fn environment_is_limited_to_the_implemented_hmm_steps() {
         );
         assert_eq!((result, block[0]), (0, expected));
     }
+}
+
+#[test]
+fn retained_channel_unmap_occupies_va_until_gpu_va_space_retires() {
+    let (mut file, mut mock) = ready();
+    assert_eq!(
+        call(
+            &mut file,
+            &mut mock,
+            ioctl::UVM_REGISTER_GPU,
+            &[(0, &UUID_B)]
+        )
+        .0,
+        0
+    );
+    assert_eq!(
+        call(
+            &mut file,
+            &mut mock,
+            ioctl::UVM_REGISTER_GPU_VASPACE,
+            &[(0, &UUID_B)]
+        )
+        .0,
+        0
+    );
+    mock.retain_channel_unmaps = true;
+    let res = ChannelResource {
+        id: 1,
+        descriptor: 0xaa,
+        alignment: 0x1000,
+        size: 0x2000,
+        page_size: 0x1000,
+    };
+    mock.channels = vec![(1, None, vec![res]), (2, None, vec![res])];
+    let (base, window) = (0x1_0000_0000u64, 0x10_0000u64);
+    assert_eq!(
+        register_channel(&mut file, &mut mock, &UUID_A, 1, base, window),
+        0
+    );
+    assert_eq!(unregister_channel(&mut file, &mut mock, 1), 0);
+
+    // Retained VA stays occupied as RetainedChannel { gpu: 0 } and rejects UVM_FREE / overlap.
+    assert!(file.va_space().unwrap().ranges().any(|r| {
+        r.start == base && r.end == base + 0x1fff && r.kind == RangeKind::RetainedChannel { gpu: 0 }
+    }));
+    assert_eq!(
+        range(&mut file, &mut mock, ioctl::UVM_FREE, base, 0x2000),
+        status::INVALID_ADDRESS.0
+    );
+    assert_eq!(
+        range(
+            &mut file,
+            &mut mock,
+            ioctl::UVM_CREATE_EXTERNAL_RANGE,
+            base,
+            0x2000
+        ),
+        status::UVM_ADDRESS_IN_USE.0
+    );
+
+    // Next channel in the same window skips [base, base + 0x2000).
+    assert_eq!(
+        register_channel(&mut file, &mut mock, &UUID_A, 2, base, window),
+        0
+    );
+    assert!(file.va_space().unwrap().ranges().any(|r| {
+        r.start == base + 0x2000 && matches!(r.kind, RangeKind::Channel { gpu: 0, .. })
+    }));
+    assert_eq!(unregister_channel(&mut file, &mut mock, 2), 0);
+
+    // Retiring GPU B leaves GPU A's retained ranges; retiring GPU A clears them for reuse.
+    assert_eq!(
+        call(
+            &mut file,
+            &mut mock,
+            ioctl::UVM_UNREGISTER_GPU_VASPACE,
+            &[(0, &UUID_B)]
+        )
+        .0,
+        0
+    );
+    assert_eq!(
+        file.va_space()
+            .unwrap()
+            .ranges()
+            .filter(|r| r.kind == RangeKind::RetainedChannel { gpu: 0 })
+            .count(),
+        2
+    );
+    assert_eq!(
+        call(
+            &mut file,
+            &mut mock,
+            ioctl::UVM_UNREGISTER_GPU_VASPACE,
+            &[(0, &UUID_A)]
+        )
+        .0,
+        0
+    );
+    assert!(file
+        .va_space()
+        .unwrap()
+        .ranges()
+        .all(|r| !matches!(r.kind, RangeKind::RetainedChannel { .. })));
+    assert_eq!(
+        range(
+            &mut file,
+            &mut mock,
+            ioctl::UVM_CREATE_EXTERNAL_RANGE,
+            base,
+            0x2000
+        ),
+        0
+    );
+}
+
+#[test]
+fn failed_register_channel_retains_unmapped_va_and_custom_sort_orders_ties() {
+    let (mut file, mut mock) = ready();
+    mock.retain_channel_unmaps = true;
+    mock.reverse_channel_resource_ties = true;
+    let resources: Vec<_> = [1u32, 2]
+        .into_iter()
+        .map(|id| ChannelResource {
+            id,
+            descriptor: u64::from(id) << 4,
+            alignment: 0x1000,
+            size: 0x1000,
+            page_size: 0x1000,
+        })
+        .collect();
+    mock.channels = vec![(1, None, resources)];
+    mock.fail = Some(("bind_channel", status::INVALID_STATE));
+    let base = 0x2_0000_0000u64;
+    assert_eq!(
+        register_channel(&mut file, &mut mock, &UUID_A, 1, base, 0x10_0000),
+        status::INVALID_STATE.0
+    );
+    let log = mock.taken();
+    let pos_id2 = log
+        .iter()
+        .position(|s| s == &format!("map_channel_resource 101 2 {base:x}"))
+        .unwrap();
+    let pos_id1 = log
+        .iter()
+        .position(|s| s == &format!("map_channel_resource 101 1 {:x}", base + 0x1000))
+        .unwrap();
+    assert!(pos_id2 < pos_id1);
+    assert_eq!(
+        file.va_space()
+            .unwrap()
+            .ranges()
+            .filter(|r| r.kind == RangeKind::RetainedChannel { gpu: 0 })
+            .count(),
+        2
+    );
 }

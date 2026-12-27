@@ -127,7 +127,7 @@ loop from the ledger; a line-only change among them is reported as
 We recommend signing off every commit: `git commit -s` adds a `Signed-off-by:` line with your name and email, saying you wrote the change or have the right to submit it under the project license. No sign-off check blocks a PR today.
 
 - Add it to commits you already made: `git rebase --signoff origin/master`, then `git push --force-with-lease` to **your own** branch.
-- An AI agent never signs off for itself. The person who directed the agent signs off with their own identity. `Co-authored-by:` is optional and does not replace the sign-off.
+- An AI agent never signs off for itself. The person who directed the agent signs off with their own identity. Human `Co-authored-by:` trailers are optional and do not replace the sign-off.
 
 ## Your first pull request
 
@@ -173,3 +173,15 @@ ruff check --select E9,F63,F7,F82 \
 ```
 
 **Do not run `tools/validate_all.sh` on a shared or personal machine.** It has a live step (`sudo -n python3 tools/run_live_control.py`) that runs `insmod` on `nvidia_rs.ko` and opens `/dev/nvidia-rsctl`; `--offline` or `NV_RS_SKIP_LIVE=1` skips it. Run it live only on a dedicated test machine, as described in [Local Validation Gate](#local-validation-gate).
+
+## Commit attribution
+
+Use a human commit author. Human `Co-authored-by:` trailers are welcome, but do not attribute authorship to AI tools or vendors in commits or PR titles and descriptions. Human sign-offs remain separate from co-author trailers. The `attribution-policy` check inspects every PR commit and the PR title and body; maintainers must also review any manually edited merge message.
+
+The workflow reads the attribution rules from the event base commit (or merge-group base); when the base has no policy yet, it uses the introducing workflow’s rules. For PRs it checks the union of commits from two immutable comparisons against the event head, using the event base and the synthetic merge commit’s base parent. A normal `pull_request` workflow is itself PR-controlled: this check is not tamper-proof until an administrator requires a trusted workflow from a protected source with suitable rules that contributors cannot bypass. A required check name alone or an existing PR-controlled gate is not sufficient.
+
+After rollout, each already-open PR needs a new supported `pull_request` event (for example,
+`synchronize` or `reopened`). Re-running an old workflow run does not count. The merge-queue
+`merge_group` check only inspects commits. Before queueing or merging, require a successful
+`pull_request` run for the current PR head, title and description. Review manually edited
+merge messages separately.

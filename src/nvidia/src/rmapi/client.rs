@@ -71,6 +71,8 @@ pub const CMD_GET_ACCOUNTING_STATE: u32 = 0xb02;
 pub const CMD_GET_ACCOUNTING_PIDS: u32 = 0xb04;
 /// `NV0000_CTRL_CMD_GPUACCT_GET_PROC_ACCOUNTING_INFO` (48 bytes).
 pub const CMD_GET_PROC_ACCOUNTING_INFO: u32 = 0x0b03;
+/// `NV0000_CTRL_CMD_GPUACCT_GET_PROC_ACCOUNTING_INFO_V2` (64 bytes, 615/620 interfaces).
+pub const CMD_GET_PROC_ACCOUNTING_INFO_V2: u32 = 0x0b06;
 pub const CMD_SET_INHERITED_SHARE_POLICY: u32 = 0xd04;
 /// `NV0000_CTRL_CMD_SYSTEM_GET_CLASSLIST` (132 bytes).
 pub const CMD_SYSTEM_CLASSLIST: u32 = 0x108;
@@ -783,6 +785,12 @@ pub trait SystemView {
     fn force_p2p(&self) -> u32 {
         FORCE_P2P_DEFAULT
     }
+    /// Whether the stock RM in this GPU table's place is the open kernel module's: every probed GPU is one it
+    /// drives (Turing and later; it refuses the pre-GSP families, which only the closed driver runs). A table without
+    /// facts for a GPU, or without GPUs, does not count as one.
+    fn open_kernel_rm(&self) -> bool {
+        false
+    }
     /// Whether the GPU's chip has no PCIe P2P mailbox; a GPU whose chip is not known has one.
     fn lacks_p2p_mailbox(&self, _gpu_id: u32) -> bool {
         false
@@ -1000,11 +1008,11 @@ pub fn imex_channel_count_gmc() -> u32 {
 /// 0x1f0 `NV0000_CTRL_CMD_SYSTEM_GET_FEATURES` (4 bytes). Bit 0 is always set by the closed 580
 /// handler; bit 3 needs IMEX channels; bit 4 the test-only-code property.
 ///
-/// Under 615 the open-kernel `cliresCtrlCmdSystemGetFeatures_IMPL` (client_resource.c) starts from 0
-/// (no SLI bit) and sets bit 3 when `osImexChannelIsSupported()` (always true in the open kernel
-/// interface, os-interface.c) and `osImexChannelCount()` (= `NVreg_ImexChannelCount`, default 2048)
-/// is not 0; the stock reply on the RTX 4090 is 8 [O]. nvidia_rs has no `ImexChannelCount` parameter,
-/// so the default applies.
+/// The open-kernel `cliresCtrlCmdSystemGetFeatures_IMPL` starts from 0 (no SLI bit: 580.178.04 and 620.85.02
+/// `client_resource.c:806-835`) and sets bit 3 when `osImexChannelIsSupported()` (always true in the open kernel
+/// interface, os-interface.c) and `osImexChannelCount()` is not 0. Under 615 (`NVreg_ImexChannelCount`, default 2048,
+/// as nvidia_rs has no `ImexChannelCount` parameter) the stock reply on the RTX 4090 is 8 [O]; under 580 with the
+/// open module in place ([`SystemView::open_kernel_rm`]) stock 620.85.02 answers 8 on the RTX 3090 [O].
 pub fn features<S: SystemView>(system: &S, params: &mut [u8]) -> NvStatus {
     if params.len() < 4 {
         return status::INVALID_PARAM_STRUCT;
@@ -1015,7 +1023,11 @@ pub fn features<S: SystemView>(system: &S, params: &mut [u8]) -> NvStatus {
     } else {
         system.imex_channel_count()
     };
-    let mut mask = if r615 { 0 } else { 1 };
+    let mut mask = if r615 || system.open_kernel_rm() {
+        0
+    } else {
+        1
+    };
     if imex != 0 {
         mask |= 8;
     }
@@ -1682,6 +1694,26 @@ pub fn get_proc_accounting_info(system: &dyn SystemView, params: &[u8]) -> NvSta
     status::OBJECT_NOT_FOUND
 }
 
+/// 0x0b06 (`NV0000_CTRL_CMD_GPUACCT_GET_PROC_ACCOUNTING_INFO_V2`, 64 bytes, 615/620 interfaces): `gpuId` (+0),
+/// `pid` (+4), `subPid` (+8), then the V1 fields with `sampleCount`, `sumGpuUtil` and `sumFbUtil` added.
+/// `cliresCtrlCmdGpuAcctGetProcAccountingInfo_v2_IMPL` and `_gpuacctGetProcAcctInfo` (620.85.02 open RM
+/// `client_resource.c`, `gpu_acct.c:1239-`) answer an unknown `gpuId` with INVALID_ARGUMENT and a process without an
+/// entry with OBJECT_NOT_FOUND. Accounting is always disabled here, so no process has one: OBJECT_NOT_FOUND,
+/// parameters untouched, as stock 620.85.02 answers on an RTX 3090 with accounting disabled [O].
+pub fn get_proc_accounting_info_v2(system: &dyn SystemView, params: &[u8]) -> NvStatus {
+    if params.len() != 64 {
+        return status::INVALID_ARGUMENT;
+    }
+    let gpu_id = get(params, 0);
+    let attached = (0..MAX_GPUS)
+        .filter_map(|i| system.attached(i))
+        .any(|g| g.gpu_id == gpu_id);
+    if !attached {
+        return status::INVALID_ARGUMENT;
+    }
+    status::OBJECT_NOT_FOUND
+}
+
 /// 0x0b04 `_nv019612rm` (`NV0000_CTRL_CMD_GPU_GET_ACCOUNTING_PIDS`, 16012 bytes):
 /// `gpuId` (+0), caller-owned payload through +16004, and the PID count at +16008. The
 /// original requires this exact size; an attached GPU returns OK and writes only the
@@ -2256,6 +2288,31 @@ pub(crate) mod tests {
         let mut mask = [0u8; 4];
         assert_eq!(features(&ONE, &mut mask), status::OK);
         assert_eq!(mask, [1, 0, 0, 0]);
+    }
+    #[test]
+    fn features_of_the_580_open_kernel_rm() {
+        // stock 620.85.02 (open kernel module) on the RTX 3090 answers 8: no SLI bit, IMEX channels [O]
+        struct Open;
+        impl SystemView for Open {
+            fn probed(&self, index: usize) -> Option<ProbedGpu> {
+                ONE.probed(index)
+            }
+            fn attached(&self, index: usize) -> Option<AttachedGpu> {
+                ONE.attached(index)
+            }
+            fn imex_channel_count(&self) -> u32 {
+                2048
+            }
+            fn open_kernel_rm(&self) -> bool {
+                true
+            }
+        }
+        crate::rmapi::abi::set_thread_override(Some(crate::rmapi::abi::Abi::R580));
+        let mut mask = [0xa5u8; 4];
+        let st = features(&Open, &mut mask);
+        crate::rmapi::abi::set_thread_override(None);
+        assert_eq!(st, status::OK);
+        assert_eq!(mask, [8, 0, 0, 0]);
     }
     #[test]
     fn features_of_the_615_open_kernel_rm() {

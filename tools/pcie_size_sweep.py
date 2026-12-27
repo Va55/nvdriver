@@ -75,9 +75,9 @@ def publish_at(dfd, name, result, verify=lambda: None):
             if not owned(name) or not owned(temp):
                 raise RuntimeError('summary staging or final inode changed')
             verify()
-        except BaseException:
+        except BaseException as exc:
             if not owned(name):
-                raise PublicationUncertain('final result identity changed; inspect existing artifacts')
+                raise PublicationUncertain('final result identity changed; inspect existing artifacts') from exc
             try:
                 os.unlink(name, dir_fd=dfd)
                 linked = False

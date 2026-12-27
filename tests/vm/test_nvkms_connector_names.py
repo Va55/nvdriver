@@ -37,9 +37,16 @@ static int kms_refs;
 #define kzalloc kvzalloc
 #define kfree free
 #define kvfree free
-#define kms_dev_get(x) ((x) ? (kms_refs++, (x)) : (x))
+static bool retiring;
+#define kms_dev_get(x) (retiring ? NULL : (x) ? (kms_refs++, (x)) : (x))
 #define kms_close_device(x) ((void)(x), assert(kms_refs > 0), kms_refs--)
-#define kms_get_edid(...) 0
+static u32 edid_dpy;
+#define kms_get_edid(kms, dpy, ...) (edid_dpy = (dpy), 0)
+#define nv_rs_nvkms_validate_mode_index(...) 0
+#define nv_rs_nvkms_mode_from_edid(buf,len,...) ((void)(len), -EINVAL)
+#define nv_rs_modeset_check_mode_validation(...) false
+#define nv_rs_modeset_encode_nv_mode_timings(...) ((void)0)
+#define scnprintf snprintf
 #define strscpy(d,s,n) snprintf(d,n,"%s",s)
 #define NV_RS_KMS_EDID_MAX_BYTES 2048
 #define NVDISP_SOR_PROTO_DP_A 0x8U
@@ -93,6 +100,30 @@ static void check_reply_layout(struct nv_rs_modeset_file *file, bool abi_620) {
     file->abi_620 = false;
 }
 
+/* Both ABIs have a dispHandle word at +4. Stock 620 goes straight from
+ * deviceHandle to dpyId in these two handlers. */
+static void check_dpy_lookup(struct nv_rs_modeset_file *file, bool abi_620,
+                             u32 device, u32 disp, u32 dpy, int expected) {
+    static u8 buf[37168];
+    const u32 handles[] = {device, disp, dpy};
+    struct nv_rs_kms_ioctl_params p = {(uintptr_t)buf, abi_620 ? 37168 : 37160};
+    file->abi_620 = abi_620;
+    memset(buf, 0, sizeof(buf));
+    memcpy(buf, handles, sizeof(handles));
+    edid_dpy = 0;
+    assert(nv_rs_modeset_query_dpy_dynamic_data(file, &p) == expected);
+    assert(edid_dpy == (expected == 0 ? (dpy & -dpy) : 0));
+    assert(kms_refs == 0);
+
+    p.size = abi_620 ? 736 : 720;
+    edid_dpy = 0;
+    assert(nv_rs_modeset_validate_mode_index(file, &p) == expected);
+    assert(edid_dpy == (expected == 0 ? (dpy & -dpy) : 0));
+    /* Only a known display with no more modes returns a successful end. */
+    assert(buf[p.size - 512] == (expected == 0));
+    assert(kms_refs == 0);
+}
+
 int main(void) {
     struct nv_rs_modeset_file file = { .dev = { .num_disps = 1, .num_conns = 8, .kms_dev = &mock_kms } };
     const u32 types[] = {NV_RS_KMS_CONN_HDMI, NV_RS_KMS_CONN_DP, NV_RS_KMS_CONN_DP, NV_RS_KMS_CONN_VGA,
@@ -137,6 +168,19 @@ int main(void) {
     }
     check_reply_layout(&file, false);
     check_reply_layout(&file, true);
+    for (int abi = 0; abi <= 1; abi++) {
+        check_dpy_lookup(&file, abi, 1, 1, 128, 0);
+        check_dpy_lookup(&file, abi, 1, 0, 128, abi ? 0 : -EINVAL);
+        check_dpy_lookup(&file, abi, 1, U32_MAX, 1, abi ? 0 : -EINVAL);
+        check_dpy_lookup(&file, abi, 1, 1, 256, -EINVAL);
+        /* nvGetDpyEvoFromDispEvo selects the first matching display. */
+        check_dpy_lookup(&file, abi, 1, 1, 3, 0);
+        check_dpy_lookup(&file, abi, 1, 1, 256 | 128, 0);
+        check_dpy_lookup(&file, abi, 2, 1, 1, -EINVAL);
+        retiring = true;
+        check_dpy_lookup(&file, abi, 1, 1, 1, -EINVAL);
+        retiring = false;
+    }
 }
 '''
 
@@ -150,7 +194,13 @@ class ConnectorNamesTests(unittest.TestCase):
         static_query = code.index("static long nv_rs_modeset_query_connector_static_data(")
         helper = code.find("struct nv_rs_connector_class {")
         dynamic_query = code.index("static long nv_rs_modeset_query_dpy_dynamic_data(")
+        lookup = code.index("static int nv_rs_modeset_dpy_index_locked(")
+        modes = code.index("struct nv_rs_nvkms_mode_timing {")
+        index_query = code.index("static long nv_rs_modeset_validate_mode_index(")
         parts = [MOCK, abi[start:end], FIXTURE, code[helper:static_query],
+                 code[lookup:code.index("\n}", lookup) + 2],
+                 code[modes:code.index("\n};", modes) + 3],
+                 code[index_query:code.index("\n}", index_query) + 2],
                  code[static_query:code.index("\n}", static_query) + 2],
                  code[dynamic_query:code.index("\n}", dynamic_query) + 2], CASES]
         with tempfile.TemporaryDirectory() as tmp:

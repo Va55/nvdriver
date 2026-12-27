@@ -6,7 +6,10 @@ import subprocess
 import tempfile
 import unittest
 
-ROOT = Path(__file__).resolve().parents[2]
+if __package__:
+    from ._pmu_bringup_harness import BRINGUP_RS, ROOT, compile_and_run
+else:
+    from _pmu_bringup_harness import BRINGUP_RS, ROOT, compile_and_run
 MAIN = r"""
 #include <stdio.h>
 typedef unsigned int u32;
@@ -36,14 +39,23 @@ class EccDbeXidLine(unittest.TestCase):
             f"framebuffer at partition/subpartition {place} (delta=3 total_dbe=7 total_sbe=11 hbm_ndiv=82)"
             for place in (*places, ",".join(places), "unknown")])
 
+    def test_per_partition_backoff(self):
+        source = BRINGUP_RS.read_text(encoding="utf-8")
+        items = ("struct HbmEccHistory", "struct HbmEccPoll", "fn init_hbm_ecc",
+                 "fn report_hbm_ecc_backoff", "fn poll_and_publish_ecc")
+        poll = "\n".join(
+            re.search(rf"(?m)^{item}[^{{]*\{{[\s\S]*?\n\}}", source).group() for item in items
+        )
+        start = source[source.index("fn runtime_init_tick_aux("):source.index("struct RuntimeP0State {")]
+        seed_before_raise = start.index("poll_and_publish_ecc(") < start.index("runtime_hbm_startup(")
+        fixture = Path(__file__).with_suffix(".rs").read_text(encoding="utf-8")
+        fixture = fixture.replace("/* POLL */", poll).replace("/* PRESEED */ false", str(seed_before_raise).lower())
+        compile_and_run(fixture, "hbm_ecc_backoff")
+
     def test_caller_passes_and_keeps_the_counts(self):
         rust = " ".join((ROOT / "src/nvidia/kernel/pmu_bringup.rs").read_text(encoding="utf-8").split())
         for code in ("total_sbe: u64, active_ndiv: u32, risen_subps: u32, );",
-                     "ecc_sbe, u32::from(tick_aux.hbm_session.backoff.active_ndiv), risen_subps, );",
-                     "(aux.prev_ecc_sbe, aux.prev_ecc_dbe, _) = "
-                     "poll_and_publish_ecc(io.registers, 0, &mut aux.known_subp_dbe);",
-                     "poll_and_publish_ecc( regs, tick_aux.prev_ecc_dbe, &mut tick_aux.known_subp_dbe, );",
-                     "if ecc.total_dbe > prev_dbe { ecc.take_risen_dbe(known) } else { 0 }"):
+                     "report_hbm_ecc_backoff( regs, hbm_ecc, this_gpu_id,"):
             self.assertIn(code, rust)
 
 

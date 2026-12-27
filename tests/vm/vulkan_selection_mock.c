@@ -152,12 +152,30 @@ static void properties2(VkPhysicalDevice pd, VkPhysicalDeviceProperties2 *out) {
 
 static void queue_families(VkPhysicalDevice pd, uint32_t *count, VkQueueFamilyProperties *out) {
     (void)pd;
-    *count = 1;
-    if (out) *out = (VkQueueFamilyProperties){.queueFlags = VK_QUEUE_COMPUTE_BIT, .queueCount = 1};
+    const char *layout = getenv("QUEUE_FAMILIES");
+    if (!layout) layout = "C";
+    uint32_t total = strlen(layout);
+    if (!out || *count > total) *count = total;
+    for (uint32_t i = 0; out && i < *count; i++) {
+        VkQueueFamilyProperties family = {.queueCount = 1};
+        switch (layout[i]) {
+        case 'T': family.queueFlags = VK_QUEUE_TRANSFER_BIT; break;
+        case 'G': family.queueFlags = VK_QUEUE_GRAPHICS_BIT; break;
+        case 'C': family.queueFlags = VK_QUEUE_COMPUTE_BIT; break;
+        case 'B':
+        case '0':
+            family.queueFlags = VK_QUEUE_COMPUTE_BIT | VK_QUEUE_GRAPHICS_BIT;
+            if (layout[i] == '0') family.queueCount = 0;
+            break;
+        default: abort();
+        }
+        out[i] = family;
+    }
 }
 
 static VkResult create_device(VkPhysicalDevice pd, const VkDeviceCreateInfo *info, const void *alloc, VkDevice *out) {
-    (void)info;
+    if (info->queueCreateInfoCount != 1 || info->pQueueCreateInfos->queueCount != 1) abort();
+    printf("QUEUE_FAMILY %u\n", info->pQueueCreateInfos->queueFamilyIndex);
     (void)alloc;
     (void)out;
     printf("CREATE_DEVICE %s\n", pd->name);

@@ -15,6 +15,7 @@ from unittest import mock
 
 ROOT = Path(__file__).resolve().parents[2]
 MIB = 1 << 20
+SUBPROCESS_TIMEOUT = 60
 
 
 class StrideSweepTests(unittest.TestCase):
@@ -25,9 +26,10 @@ class StrideSweepTests(unittest.TestCase):
         cls.tool = cls.dir / "cuda-stride-sweep"
         cls.fake = cls.dir / "libcuda-fake.so"
         subprocess.run(["cc", "-O2", "-Wall", "-Wextra", "-Werror", str(ROOT / "tools/cuda_stride_sweep.c"),
-                        "-ldl", "-lm", "-o", str(cls.tool)], check=True)
+                        "-ldl", "-lm", "-o", str(cls.tool)], check=True, timeout=SUBPROCESS_TIMEOUT)
         subprocess.run(["cc", "-O2", "-Wall", "-Wextra", "-shared", "-fPIC",
-                        str(Path(__file__).with_name("cuda_stride_sweep_fake.c")), "-o", str(cls.fake)], check=True)
+                        str(Path(__file__).with_name("cuda_stride_sweep_fake.c")), "-o", str(cls.fake)],
+                       check=True, timeout=SUBPROCESS_TIMEOUT)
 
     @classmethod
     def tearDownClass(cls):
@@ -137,7 +139,7 @@ class StrideSweepTests(unittest.TestCase):
         for name in ("cuda_stride_sweep.c", "cuda_ptx_target.h"):
             shutil.copy(ROOT / "tools" / name, checkout / "tools" / name)
         for command in commands:
-            subprocess.run(command.split(), cwd=checkout, check=True)
+            subprocess.run(command.split(), cwd=checkout, check=True, timeout=SUBPROCESS_TIMEOUT)
         self.assertTrue(os.access(checkout / "target/hardware-hello/cuda-stride-sweep", os.X_OK))
 
     def test_legacy_section_does_not_claim_the_report_method(self):
@@ -295,7 +297,8 @@ class StrideSweepTests(unittest.TestCase):
         path = self.dir / "launch.csv"
         path.write_text(done.stdout)
         compare = subprocess.run(["python3", str(ROOT / "tools/compare_stride_sweeps.py"), str(path), str(path)],
-                                 stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+                                 stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+                                 check=False, timeout=SUBPROCESS_TIMEOUT)
         self.assertNotEqual(compare.returncode, 0)
         self.assertIn("no sweep rows", compare.stderr)
 
@@ -460,7 +463,8 @@ class StrideSweepTests(unittest.TestCase):
         path = self.dir / "pattern.csv"
         path.write_text(done.stdout)
         compare = subprocess.run(["python3", str(ROOT / "tools/compare_stride_sweeps.py"), str(path), str(path)],
-                                 stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+                                 stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+                                 check=False, timeout=SUBPROCESS_TIMEOUT)
         self.assertNotEqual(compare.returncode, 0)
         self.assertIn("no sweep rows", compare.stderr)
 

@@ -3124,8 +3124,10 @@ def run_qemu_streaming(
                 written = log_f.write(view)
                 if not written:
                     raise OSError("short write (0 bytes) persisting QEMU serial log")
+                chunk = bytes(view[:written])
+                chunks.append(chunk)  # only bytes that reached the log
                 if digest is not None:
-                    digest.update(view[:written])  # only bytes that reached the log
+                    digest.update(chunk)  # only bytes that reached the log
                 view = view[written:]
             os.fsync(log_f.fileno())
 
@@ -3143,7 +3145,6 @@ def run_qemu_streaming(
                 data = os.read(fd, 4096)
                 if not data:
                     return False
-                chunks.append(data)
                 _write_all(data)
                 wait_s = 0.0
 
@@ -3168,12 +3169,15 @@ def run_qemu_streaming(
                 late += data[:max(0, STOP_LOG_BUFFER_MAX - len(late))]
                 wait_s = 0.0
 
+        pending_late = bytearray()
+        pending_drain = [False]
+
         def _stop(p: subprocess.Popen, drain_output: bool) -> None:
             """TERM, bounded wait, KILL, bounded wait. Never reads the signal flag. Tried once only. Output printed
-            while stopping is held in a bounded buffer and written to the log only once QEMU is reaped (or KILLed
-            and waited for): the TERM and KILL deadlines never wait for log storage."""
-            late = bytearray()
+            while stopping is held in a bounded buffer and written to the log only once QEMU is reaped: the TERM
+            and KILL deadlines never wait for log storage, and a surviving QEMU is reported without blocking on it."""
             stop_tried[0] = True
+            pending_drain[0] = drain_output
             if p.stdout is None:
                 raise RuntimeError("QEMU was started without a serial pipe")
             if p.poll() is None:
@@ -3185,11 +3189,14 @@ def run_qemu_streaming(
                 while p.poll() is None and time.monotonic() < term_deadline:
                     if drain_output:
                         try:
-                            if not _read_late(p.stdout.fileno(), late, min(0.1, max(0.0, term_deadline - time.monotonic())),
+                            if not _read_late(p.stdout.fileno(), pending_late,
+                                              min(0.1, max(0.0, term_deadline - time.monotonic())),
                                               term_deadline):
                                 drain_output = False  # serial closed: keep the TERM grace, wait on the process
+                                pending_drain[0] = False
                         except OSError:
                             drain_output = False  # unreadable pipe: keep stopping, stop reading
+                            pending_drain[0] = False
                     else:
                         try:
                             p.wait(timeout=max(0.0, term_deadline - time.monotonic()))
@@ -3204,17 +3211,6 @@ def run_qemu_streaming(
                 try:
                     p.wait(timeout=QEMU_KILL_WAIT_S)
                 except subprocess.TimeoutExpired:
-                    pass
-            if drain_output:
-                try:
-                    _read_late(p.stdout.fileno(), late, 0.0, None)
-                except OSError:
-                    pass
-            if late:  # QEMU is reaped or abandoned: only now may the log write block
-                try:
-                    chunks.append(bytes(late))
-                    _write_all(bytes(late))
-                except OSError:
                     pass
 
         try:
@@ -3247,7 +3243,6 @@ def run_qemu_streaming(
                     data = os.read(fd, 4096)
                     if not data:
                         break
-                    chunks.append(data)
                     _write_all(data)
                 elif proc.poll() is not None:
                     _drain_available(fd, 0.0)
@@ -3274,9 +3269,23 @@ def run_qemu_streaming(
             if proc is not None:
                 if proc.poll() is None and not stop_tried[0]:
                     _stop(proc, drain_output=False)
+                exited = proc.poll() is not None
+                if exited and (pending_drain[0] or pending_late):  # QEMU is reaped: only now may the log write block
+                    if pending_drain[0] and proc.stdout is not None:
+                        try:
+                            _read_late(proc.stdout.fileno(), pending_late, 0.0, None)
+                        except OSError:
+                            pass
+                    if pending_late:
+                        try:
+                            _write_all(bytes(pending_late))
+                        except OSError:
+                            pass
+                    pending_late.clear()
+                    pending_drain[0] = False
                 if proc.stdout is not None:
                     proc.stdout.close()
-                if proc.poll() is None:  # KILL did not take: report it, never claim QEMU is gone
+                if not exited:  # KILL did not take: report it, never claim QEMU is gone
                     raise QemuStillRunning(proc.pid)
     return b"".join(chunks).decode(errors="replace"), rc, timed_out
 

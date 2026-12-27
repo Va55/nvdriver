@@ -718,6 +718,18 @@ const SYNTH_CMD_3D0F: ControlMethod = ControlMethod {
     param_size: 4,
     handler: 0,
 };
+/// `NV0000_CTRL_CMD_GPUACCT_GET_PROC_ACCOUNTING_INFO_V2` (`0xb06`, 64 bytes): new with the 615/620 interfaces
+/// (`m(0x37a701, 0xb06, 0x10008, 0, 64, 0)` in their tables), which R620 userspace sends under the 580 one too.
+/// Admitted only at its 64 bytes, as `0x3d0f` at its 4: any other size is refused NOT_SUPPORTED as 580.178.04,
+/// which has no such method, refuses it. The caller's release is not asked (see [`unprivileged_since_r615`]).
+const SYNTH_CMD_0B06: ControlMethod = ControlMethod {
+    class: CLIENT_CLASS_ID,
+    id: client::CMD_GET_PROC_ACCOUNTING_INFO_V2,
+    flags: 0x10008,
+    access_right: 0,
+    param_size: 64,
+    handler: 0,
+};
 const SYNTH_CMD_2080_0802: ControlMethod = ControlMethod {
     class: 0x4b01b3,
     id: 0x2080_0802,
@@ -3381,6 +3393,11 @@ impl<const C: usize, const R: usize, A: RmAlloc> Server<C, R, A> {
             && request.params_size == 4
         {
             &SYNTH_CMD_3D0F
+        } else if request.cmd == client::CMD_GET_PROC_ACCOUNTING_INFO_V2
+            && object.internal_class == CLIENT_CLASS_ID
+            && request.params_size == 64
+        {
+            &SYNTH_CMD_0B06
         } else if ((request.cmd == crate::rmapi::gpu::CMD_BUS_INFO
             || request.cmd == crate::rmapi::gpu::CMD_BIOS_INFO
             || request.cmd == crate::rmapi::gpu::CMD_FB_INFO_V1)
@@ -3566,6 +3583,9 @@ impl<const C: usize, const R: usize, A: RmAlloc> Server<C, R, A> {
             client::CMD_GET_ACCOUNTING_PIDS => client::get_accounting_pids(system, params),
             client::CMD_GET_PROC_ACCOUNTING_INFO => {
                 client::get_proc_accounting_info(system, params)
+            }
+            client::CMD_GET_PROC_ACCOUNTING_INFO_V2 => {
+                client::get_proc_accounting_info_v2(system, params)
             }
             client::CMD_MEMOP_ENABLE => client::memop_enable(system, params),
             client::CMD_FABRIC_STATUS => client::fabric_status(system, params),

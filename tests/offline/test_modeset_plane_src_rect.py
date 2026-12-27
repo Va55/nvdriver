@@ -390,7 +390,8 @@ int main(void) {
         .base = { 3840, 1080, { 3840U * 4U } },
         .has_unscannable_import = false,
     };
-    struct drm_plane primary = { .type = DRM_PLANE_TYPE_PRIMARY };
+    struct drm_device dev = { .nv.caps = { .display_present = 1, .window_channel_class = 0xc67eU } };
+    struct drm_plane primary = { .type = DRM_PLANE_TYPE_PRIMARY, .dev = &dev };
     struct drm_plane_state ps = {
         .crtc = &crtc, .fb = &fb.base,
         .src_x = 1920U << 16, .src_y = 0U,
@@ -413,9 +414,17 @@ int main(void) {
      *    and nv_rs_plane_atomic_check (primary plane). */
     /* Exact 64U pitch boundary (guards >= 64U vs > 64U) and 63U rejection. */
     check_fb_create_case(16U, 4U, 64U, DRM_MODE_FB_MODIFIERS,
-                         DRM_FORMAT_MOD_NV_BL, 1U, 0, 0, 0);
+                         DRM_FORMAT_MOD_NV_BL, 1U, 0, 0, -EINVAL);
     check_fb_create_case(8U, 4U, 63U, DRM_MODE_FB_MODIFIERS,
                          DRM_FORMAT_MOD_NV_BL, 1U, -EINVAL, 0, 0);
+
+    /* SET_PLANAR_STORAGE.PITCH is 13 bits in 64-byte units. An aligned
+     * pitch can wrap to zero or one even with a small, valid source. */
+    check_fb_create_case(64U, 64U, 0x7ffc0U, DRM_MODE_FB_MODIFIERS,
+                         DRM_FORMAT_MOD_NV_BL, 1U, 0, 0, 0);
+    check_fb_create_case(64U, 64U, 0x80000U, DRM_MODE_FB_MODIFIERS,
+                         DRM_FORMAT_MOD_NV_BL, 1U, 0, -EINVAL, 0);
+    check_fb_create_case(64U, 64U, 0x80040U, 0U, 0ULL, 0U, 0, -EINVAL, 0);
 
     /* 3440x1440 explicit BL pitch=13760 (215*64, non-256B) accepted; 13792 (+32B) rejected. */
     check_fb_create_case(3440U, 1440U, 13760U, DRM_MODE_FB_MODIFIERS,
@@ -441,12 +450,16 @@ int main(void) {
     check_fb_create_case(3840U, 2160U, 15392U, DRM_MODE_FB_MODIFIERS,
                          0ULL, 0U, 0, -EINVAL, -EINVAL);
 
-    /* Small linear FB (8x8, pitch=32U): fb_create succeeds, cursor succeeds,
-     * primary returns -EINVAL (both explicit linear modifier and flags=0). */
+    /* Registration accepts a small linear FB. Its pitch is too short
+     * for the primary and 8x8 is not a hardware cursor size. */
     check_fb_create_case(8U, 8U, 32U, DRM_MODE_FB_MODIFIERS, 0ULL, 0U,
-                         0, -EINVAL, 0);
+                         0, -EINVAL, -EINVAL);
     check_fb_create_case(8U, 8U, 32U, 0U, 0ULL, 0U,
-                         0, -EINVAL, 0);
+                         0, -EINVAL, -EINVAL);
+
+    /* Legacy CURSOR synthesizes a 128-byte pitch for a 32x32 image.
+     * The object has room for the hardware's 256-byte rows. */
+    check_fb_create_case(32U, 32U, 128U, 0U, 0ULL, 0U, 0, 0, 0);
 
     /* Unscannable imported multi-segment dma-buf FB: fb_create succeeds even with
      * non-64B or <64B pitch and explicit BL modifier; primary returns -EINVAL. */
@@ -464,6 +477,16 @@ int main(void) {
     ps.crtc_h = 1440U;
     fb.base.width = 3440U;
     fb.base.height = 1440U;
+    fb.base.pitches[0] = 0x7ffc0U;
+    assert(nv_rs_plane_atomic_check(&primary, &st) == 0);
+    fb.base.pitches[0] = 0x80000U;
+    assert(nv_rs_plane_atomic_check(&primary, &st) == -EINVAL);
+    fb.base.pitches[0] = 0xffffffc0U;
+    assert(nv_rs_plane_atomic_check(&primary, &st) == -EINVAL);
+    /* No Window descriptor is emitted by the virtual path. */
+    dev.nv.caps.window_channel_class = 0U;
+    assert(nv_rs_plane_atomic_check(&primary, &st) == 0);
+    dev.nv.caps.window_channel_class = 0xc67eU;
     fb.base.pitches[0] = 13760U;
     assert(nv_rs_plane_atomic_check(&primary, &st) == 0);
     fb.base.pitches[0] = 13792U;

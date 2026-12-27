@@ -140,9 +140,15 @@ int main(void)
 ADMISSION = r"""
 #include <assert.h>
 #define NV_RS_STATUS_INVALID_ADDRESS 0x1e
+#define NV_RS_STATUS_NOT_SUPPORTED 0x56
 struct { int command, size; } request;
 struct { int address, pages, writable, token, status; } pp;
-static int desc_reply, user, backing_status, reply_status, reply_calls;
+static int desc_reply, user, backing_status, reply_status, reply_calls, io_status, io_calls;
+static int nv_rs_rmapi_os_lookup_user_io(int a, int p)
+{
+    ++io_calls;
+    return io_status;
+}
 static int nv_rs_rmapi_os_lock_user_pages(int a, int p, int w, int *token)
 {
     *token = backing_status ? 0 : 123;
@@ -174,7 +180,25 @@ int main(void)
     assert(!pp.status && reply_calls == 2 && pp.token == 123);
     request.command = 0x27;
     admit();
-    assert(!pp.status && reply_calls == 2);
+    assert(!pp.status && reply_calls == 2 && !io_calls);
+    /* RmCreateOsDescriptor: a range that cannot be pinned is looked up as I/O memory, before the node mutex. Not in
+     * an I/O mapping it stays stock's INVALID_ADDRESS; in one it is refused with NOT_SUPPORTED (SD-323). */
+    backing_status = NV_RS_STATUS_INVALID_ADDRESS;
+    io_status = NV_RS_STATUS_INVALID_ADDRESS;
+    admit();
+    assert(pp.status == NV_RS_STATUS_INVALID_ADDRESS && io_calls == 1);
+    io_status = 0;
+    admit();
+    assert(pp.status == NV_RS_STATUS_NOT_SUPPORTED && io_calls == 2);
+    /* another refusal of the pin is not looked up */
+    backing_status = 0x51;
+    admit();
+    assert(pp.status == 0x51 && io_calls == 2);
+    /* NVOS32's import does not look (its core path answers the pin's status) */
+    request.command = 0x4a;
+    backing_status = NV_RS_STATUS_INVALID_ADDRESS;
+    admit();
+    assert(pp.status == NV_RS_STATUS_INVALID_ADDRESS && io_calls == 2);
     return 0;
 }
 """

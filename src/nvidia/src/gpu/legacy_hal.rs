@@ -938,6 +938,7 @@ pub mod mmu_v1 {
 /// - `_nv040684rm`: `gmmuDisableFaultIntr_GP10X` (`0x180 = 0x200`, queue 1 only)
 pub mod mmu_v2_pascal {
     use super::MmioOp;
+    use crate::mmu;
     use nv_rs_abi::NvStatus;
 
     pub const NV_PFB_PRI_MMU_CTRL: u32 = 0x0010_0c80;
@@ -1066,6 +1067,24 @@ pub mod mmu_v2_pascal {
             // GP100 PTE aperture 0 selects VRAM; its PDE aperture is 1.
             // See Nouveau's gp100_vmm_valid and gf100_vmm_aper.
             Some((4 * Self::PAGE + 8 * page, word & !(3 << 1)))
+        }
+
+        /// GP104 4 KiB VRAM PTE encoded via `mmu::encode_pte(Architecture::Pascal)`
+        /// (`ReadWriteAtomic`, i.e., `ATOMIC_DISABLE = 0`, cached VRAM aperture `0`).
+        pub fn gp104_pte(&self, index: u16) -> Option<(u64, u64)> {
+            if index >= self.pages {
+                return None;
+            }
+            let page = u64::from(index);
+            let pte = mmu::Pte {
+                address: self.data + page * Self::PAGE,
+                aperture: mmu::Aperture::Video,
+                protection: mmu::Protection::ReadWriteAtomic,
+                cached: true,
+                access_counters_disabled: false,
+            };
+            let word = mmu::encode_pte(mmu::Architecture::Pascal, pte, Self::PAGE).ok()?;
+            Some((4 * Self::PAGE + 8 * page, word))
         }
     }
 
@@ -1432,6 +1451,19 @@ pub mod mmu_v2_pascal {
                 expect: MMU_CTRL_PRI_FIFO_EMPTY,
             },
         ]
+    }
+
+    /// Exact `_nv040941rm` + `_nv040663rm` Pascal TLB invalidation MMIO trace.
+    /// Targeted requests write both PDB words before triggering `0x100cbc` and
+    /// polling `NV_PFB_PRI_MMU_CTRL` (`0x100c80`) bit 15 (`PRI_FIFO_EMPTY`).
+    /// When `all_pdb` is set, `_nv040663rm` skips the PDB writes and goes
+    /// straight to the trigger and poll.
+    pub fn encode_acknowledged_tlb_invalidate_mmio(
+        p: TlbInvalidateParams,
+    ) -> impl ExactSizeIterator<Item = MmioOp> {
+        encode_tlb_invalidate_mmio(p)
+            .into_iter()
+            .skip(2 * usize::from(p.all_pdb))
     }
 
     /// Exact `_nv040696rm` / `_nv040684rm`: Pascal enables/disables replayable fault
@@ -3370,12 +3402,14 @@ mod tests {
             let (offset, pte) = span.pte(index).unwrap();
             assert_eq!(offset, 4 * Span::PAGE + 8 * u64::from(index));
             assert_eq!(pte & 7, 1); // Valid with a VRAM aperture.
+            assert_eq!(span.gp104_pte(index), Some((offset, pte & !0x80)));
             assert_eq!(
                 ((pte >> 8) & 0x01ff_ffff) << 12,
                 data + u64::from(index) * Span::PAGE
             );
         }
         assert!(span.pte(512).is_none());
+        assert!(span.gp104_pte(512).is_none());
         assert!(Span::new(data, data, Span::PAGE).is_none());
         assert!(Span::new(table, data, Span::VA + Span::PAGE).is_none());
         assert_eq!(
@@ -3506,6 +3540,24 @@ mod tests {
                 expect: 1 << 15,
             }
         );
+
+        let targeted_iter = mmu_v2_pascal::encode_acknowledged_tlb_invalidate_mmio(params);
+        assert_eq!(targeted_iter.len(), 4);
+        assert!(targeted_iter.eq(ops));
+        let all_pdb_iter = mmu_v2_pascal::encode_acknowledged_tlb_invalidate_mmio(
+            mmu_v2_pascal::TlbInvalidateParams {
+                all_pdb: true,
+                ..params
+            },
+        );
+        assert_eq!(all_pdb_iter.len(), 2);
+        assert!(all_pdb_iter.eq([
+            MmioOp::Write32 {
+                reg: 0x100cbc,
+                val: 0x8000_00c3,
+            },
+            ops[3],
+        ]));
 
         // Pascal 0xb069 fault buffer intr: queue 1 -> 0x160/0x180 = 0x200; queue 0 -> 0x1f
         assert_eq!(

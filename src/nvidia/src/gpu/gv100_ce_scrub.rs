@@ -1426,6 +1426,8 @@ pub fn clear_pfifo_pbdma_mmu_intrs<H: ScrubCeHw>(hw: &mut H) {
     if intr == u32::MAX {
         return;
     }
+    // Bit 31 stays for the non-stall interrupt, which posts its event. Only a GV100 comes here.
+    let intr = intr & !crate::gpu::gv100_irq_service::PFIFO_INTR_0_CHANNEL_INTR;
     if intr != 0 {
         hw.wr32(REG_PFIFO_INTR_0, intr);
     }

@@ -8,7 +8,7 @@ import re
 RMAPI_USER_CHECKS = (460, 476)  # No heap (MSI), then GTT spill, mmap grants and VMA lifetime (INTx).
 RMAPI_BATCH_EXTRA_CHECKS = 2
 # Assertions of tests/vm/gp100_profile.c.
-GP100_CHECKS = 80
+GP100_CHECKS = 89
 
 
 def _exact_int(record, field, expected):

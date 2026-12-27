@@ -134,7 +134,7 @@ with mock.patch.object(mod.os, "open", return_value=99), \\
 if closed2 != [99]:
     raise SystemExit(f"expected fd 99 closed, got {{closed2}}")
 """
-        proc = subprocess.run([sys.executable, "-O", "-c", script], capture_output=True, text=True)
+        proc = subprocess.run([sys.executable, "-O", "-c", script], capture_output=True, text=True, check=False, timeout=60)
         self.assertEqual(proc.returncode, 0, proc.stderr)
 
 

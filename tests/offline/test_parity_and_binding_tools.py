@@ -27,6 +27,26 @@ import gpu_binding  # noqa: E402
 
 
 class DualGpuParityTests(unittest.TestCase):
+    def test_suite_output_directory_exists_before_the_compile(self):
+        class Compiled(Exception):
+            pass
+
+        with tempfile.TemporaryDirectory() as tmp:
+            suite = Path(tmp) / "hardware-hello" / "cuda-parity-suite"
+
+            def sh(command, **kwargs):
+                self.assertTrue(suite.parent.is_dir())
+                raise Compiled
+
+            args = mock.Mock(gpu="v100")
+            with (mock.patch.object(dual_gpu_parity, "SUITE_BIN", suite),
+                  mock.patch.object(dual_gpu_parity, "OUT_DIR", Path(tmp) / "out"),
+                  mock.patch.object(dual_gpu_parity, "dirty_sentinel"),
+                  mock.patch.object(dual_gpu_parity, "sh", sh),
+                  contextlib.redirect_stdout(io.StringIO()),
+                  self.assertRaises(Compiled)):
+                dual_gpu_parity.run_parity(args, mock.Mock(), "stock", "rust")
+
     def setUp(self) -> None:
         for stop in gpu_binding.STOP_SIGNALS:  # main() changes them
             self.addCleanup(signal.signal, stop, signal.getsignal(stop))
@@ -670,7 +690,7 @@ esac
             script = script.replace("/sys/bus/", f"{root}/sys/bus/").replace("/sys/module/", f"{root}/sys/module/")
             (root / "run.sh").write_text(script.replace("/proc/sys/", f"{root}/proc/sys/"))
             env = {"PATH": f"{root}/bin:{os.environ['PATH']}", "NEW_LINES": unload_lines}
-            proc = subprocess.run(["sh", "run.sh"], cwd=root, env=env, capture_output=True, text=True)
+            proc = subprocess.run(["sh", "run.sh"], cwd=root, env=env, capture_output=True, text=True, check=False, timeout=60)
             return proc, (root / "calls").read_text().splitlines()
 
     def test_unreadable_start_time_cannot_reuse_an_old_unload(self) -> None:
@@ -695,7 +715,7 @@ esac
                 self.assertEqual("UNSAFE TO REBIND" in proc.stdout, not allowed)
 
     def test_shell_syntax_and_posix_awk_under_system_awk(self) -> None:
-        subprocess.run(["sh", "-n", str(ROOT / "tools" / "run_stage8b.sh")], check=True)
+        subprocess.run(["sh", "-n", str(ROOT / "tools" / "run_stage8b.sh")], check=True, timeout=60)
         note = "nvidia_rs 0000:b3:00.0: bringup note 4752001a 00000000"
         proc, _ = self.run_script(f"[   10.5] {note}\n[  100.25] {note}")
         self.assertEqual(proc.returncode, 0, proc.stderr)

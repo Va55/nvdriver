@@ -695,6 +695,16 @@ pub trait Backend {
             Err(result) => Ok(result),
         }
     }
+    /// Optional backend hook to sort channel resources (e.g. matching the stock kernel's
+    /// equal-alignment tie order). Returning `false` falls back to descending-alignment
+    /// insertion sort.
+    fn sort_channel_resources(
+        &mut self,
+        _gpu_va_space: u64,
+        _resources: &mut [ChannelResource],
+    ) -> bool {
+        false
+    }
     /// `uvm_user_channel_map_resources` for one buffer: `GetChannelResourcePtes` and the
     /// page-table writes at `va`.
     fn map_channel_resource(
@@ -716,6 +726,17 @@ pub trait Backend {
         va: u64,
         size: u64,
     ) -> Result<(), Unavailable>;
+    /// Teardown of a channel resource mapping whose last user left, reporting whether the
+    /// backend retained the VA pin until the GPU VA space retires.
+    fn unmap_channel_resource_retained(
+        &mut self,
+        gpu_va_space: u64,
+        va: u64,
+        size: u64,
+    ) -> Result<ChannelResourceUnmap, Unavailable> {
+        self.unmap_channel_resource(gpu_va_space, va, size)
+            .map(|()| ChannelResourceUnmap::Unmapped)
+    }
     /// `uvm_parent_gpu_add_user_channel` (uvm_user_channel.c:684): the registration of the
     /// channel `rm`, retained as `channel` in `gpu_va_space`, passed its checks and its buffers
     /// are mapped; the GPU's fault handler learns its instance block now, so a refused
@@ -955,6 +976,15 @@ impl ManagedPolicy {
     }
 }
 
+/// Outcome of [`Backend::unmap_channel_resource_retained`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ChannelResourceUnmap {
+    /// The backend unmapped the channel resource and released its VA.
+    Unmapped,
+    /// The backend retained the pin until the GPU VA space retires; keep the VA occupied.
+    Retained,
+}
+
 /// `uvm_va_range_type_t` with the state each type carries.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum RangeKind {
@@ -972,6 +1002,11 @@ pub enum RangeKind {
         runlist_id: u32,
         tsg: Option<u32>,
         descriptor: u64,
+    },
+    /// Channel VA kept occupied after detach because the backend retained the pin until the
+    /// GPU VA space retires.
+    RetainedChannel {
+        gpu: u8,
     },
     /// The GPU is cleared when its GPU VA space goes away; the range stays.
     SkedReflected {
@@ -2415,6 +2450,14 @@ impl<const R: usize, const C: usize> VaSpace<R, C> {
         } else {
             backend.destroy_gpu_va_space(token)?;
         }
+        for index in (0..self.range_count).rev() {
+            if matches!(
+                self.ranges[index].as_ref().map(|r| &r.kind),
+                Some(RangeKind::RetainedChannel { gpu: owner }) if *owner == gpu
+            ) {
+                self.remove_range(index);
+            }
+        }
         if let Some(entry) = &mut self.gpus[usize::from(gpu)] {
             entry.va_space = None;
         }
@@ -2812,7 +2855,9 @@ impl<const R: usize, const C: usize> VaSpace<R, C> {
             RangeKind::SkedReflected { gpu } => {
                 Ok(gpu.and_then(|g| self.gpu_va_space(g)).is_some())
             }
-            RangeKind::Managed { .. } | RangeKind::Channel { .. } => Err(status::INVALID_ADDRESS),
+            RangeKind::Managed { .. }
+            | RangeKind::Channel { .. }
+            | RangeKind::RetainedChannel { .. } => Err(status::INVALID_ADDRESS),
         }
     }
 
@@ -2913,7 +2958,9 @@ impl<const R: usize, const C: usize> VaSpace<R, C> {
                 }
             }
             // refused above
-            RangeKind::Managed { .. } | RangeKind::Channel { .. } => {}
+            RangeKind::Managed { .. }
+            | RangeKind::Channel { .. }
+            | RangeKind::RetainedChannel { .. } => {}
         }
         self.remove_range(index);
         Ok(status::OK)
@@ -3573,12 +3620,15 @@ impl<const R: usize, const C: usize> VaSpace<R, C> {
                 resource.size = resource.size.div_ceil(resource.page_size) * resource.page_size;
             }
         }
-        for sorted in 1..count {
-            let mut position = sorted;
-            while position > 0 && resources[position - 1].alignment < resources[position].alignment
-            {
-                resources.swap(position - 1, position);
-                position -= 1;
+        if !backend.sort_channel_resources(token, resources) {
+            for sorted in 1..resources.len() {
+                let mut position = sorted;
+                while position > 0
+                    && resources[position - 1].alignment < resources[position].alignment
+                {
+                    resources.swap(position - 1, position);
+                    position -= 1;
+                }
             }
         }
         // uvm_register_channel_under_write: no channel after all user channels were stopped.
@@ -3772,6 +3822,47 @@ impl<const R: usize, const C: usize> VaSpace<R, C> {
         Ok((start, true))
     }
 
+    /// Drops one reference on a channel resource range at `start`. When the last user leaves
+    /// and `keep` is false, asks the backend to unmap it; if the backend retains the pin until
+    /// GPU VA space retirement, keeps the VA occupied as [`RangeKind::RetainedChannel`].
+    fn release_channel_range_at(
+        &mut self,
+        backend: &mut impl Backend,
+        gpu: u8,
+        start: u64,
+        keep: bool,
+    ) -> Result<(), Unavailable> {
+        let Some(index) = self.find(start) else {
+            return Ok(());
+        };
+        let Some(mut range) = self.ranges[index] else {
+            return Ok(());
+        };
+        let RangeKind::Channel { ref_count, .. } = &mut range.kind else {
+            return Ok(());
+        };
+        *ref_count -= 1;
+        if *ref_count == 0 {
+            let mut retain = false;
+            if let Some(va_token) = self.gpu_va_space(gpu).filter(|_| !keep) {
+                retain = backend.unmap_channel_resource_retained(
+                    va_token,
+                    range.start,
+                    range.end - range.start + 1,
+                )? == ChannelResourceUnmap::Retained;
+            }
+            if retain {
+                range.kind = RangeKind::RetainedChannel { gpu };
+                self.ranges[index] = Some(range);
+            } else {
+                self.remove_range(index);
+            }
+        } else {
+            self.ranges[index] = Some(range);
+        }
+        Ok(())
+    }
+
     /// `destroy_va_ranges` of `uvm_user_channel_detach`.
     fn release_channel_ranges(
         &mut self,
@@ -3779,28 +3870,7 @@ impl<const R: usize, const C: usize> VaSpace<R, C> {
         channel: &Channel,
     ) -> Result<(), Unavailable> {
         for &start in &channel.ranges[..channel.resource_count] {
-            let Some(index) = self.find(start) else {
-                continue;
-            };
-            let Some(mut range) = self.ranges[index] else {
-                continue;
-            };
-            let RangeKind::Channel { ref_count, .. } = &mut range.kind else {
-                continue;
-            };
-            *ref_count -= 1;
-            if *ref_count == 0 {
-                if let Some(token) = self.gpu_va_space(channel.gpu) {
-                    backend.unmap_channel_resource(
-                        token,
-                        range.start,
-                        range.end - range.start + 1,
-                    )?;
-                }
-                self.remove_range(index);
-            } else {
-                self.ranges[index] = Some(range);
-            }
+            self.release_channel_range_at(backend, channel.gpu, start, false)?;
         }
         Ok(())
     }
@@ -3835,28 +3905,7 @@ impl<const R: usize, const C: usize> VaSpace<R, C> {
         };
         for slot in 0..count {
             let start = self.channels[index].as_ref().unwrap().ranges[slot];
-            let Some(range_idx) = self.find(start) else {
-                continue;
-            };
-            let Some(mut range) = self.ranges[range_idx] else {
-                continue;
-            };
-            let RangeKind::Channel { ref_count, .. } = &mut range.kind else {
-                continue;
-            };
-            *ref_count -= 1;
-            if *ref_count == 0 {
-                if let Some(va_token) = self.gpu_va_space(gpu).filter(|_| !keep) {
-                    backend.unmap_channel_resource(
-                        va_token,
-                        range.start,
-                        range.end - range.start + 1,
-                    )?;
-                }
-                self.remove_range(range_idx);
-            } else {
-                self.ranges[range_idx] = Some(range);
-            }
+            self.release_channel_range_at(backend, gpu, start, keep)?;
         }
         self.channels[index] = None;
         if keep {

@@ -17,6 +17,7 @@ import unittest
 ROOT = Path(__file__).resolve().parents[2]
 GOLD = ROOT / "tests/procfs-params"
 BIND_HOST_PATHS = re.compile(r"/run/\.containerenv|/\.dockerenv|/(?:dev|sys|proc)/")
+SUBPROCESS_TIMEOUT = 60
 
 
 @unittest.skipUnless(shutil.which("cc"), "requires cc")
@@ -25,16 +26,25 @@ class ProcfsParams(unittest.TestCase):
     def setUpClass(cls):
         cls._tmp = tempfile.TemporaryDirectory()
         cls.fixture = Path(cls._tmp.name) / "fixture"
-        subprocess.run(["cc", "-std=c11", "-Wall", "-Wextra", "-Werror",
-                        str(GOLD / "fixture.c"), "-o", str(cls.fixture)], check=True)
+        subprocess.run(
+            ["cc", "-std=c11", "-Wall", "-Wextra", "-Werror",
+             str(GOLD / "fixture.c"), "-o", str(cls.fixture)],
+            check=True,
+            timeout=SUBPROCESS_TIMEOUT,
+        )
 
     @classmethod
     def tearDownClass(cls):
         cls._tmp.cleanup()
 
-    def render(self, mode):
-        return subprocess.run([str(self.fixture), mode], check=True,
-                              capture_output=True, text=True).stdout
+    def render(self, *args):
+        return subprocess.run(
+            [str(self.fixture), *args],
+            check=True,
+            capture_output=True,
+            text=True,
+            timeout=SUBPROCESS_TIMEOUT,
+        ).stdout
 
     def golden(self, name):
         return (GOLD / name).read_text()
@@ -97,12 +107,7 @@ class ProcfsParams(unittest.TestCase):
             ("0660", "1000", "44", "0600"),
         ]
         for cfg, uid, gid, expected in cases:
-            got = subprocess.run(
-                [str(self.fixture), "devnode-mode", cfg, uid, gid],
-                check=True,
-                capture_output=True,
-                text=True,
-            ).stdout.strip()
+            got = self.render("devnode-mode", cfg, uid, gid).strip()
             self.assertEqual(got, expected, f"mode={cfg} uid={uid} gid={gid}")
 
         rmapi_src = (ROOT / "kernel-open/nvidia/rmapi_node.c").read_text(encoding="utf-8")
@@ -184,6 +189,7 @@ class ProcfsParams(unittest.TestCase):
                 env=env,
                 capture_output=True,
                 text=True,
+                check=False,
                 timeout=5,
             )
             lines = log.read_text(encoding="utf-8").splitlines() if log.exists() else []

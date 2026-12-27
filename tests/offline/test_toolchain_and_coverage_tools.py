@@ -26,7 +26,7 @@ class TestPortableToolchainTools(unittest.TestCase):
     def test_timer_state_load_script_syntax_and_executable(self) -> None:
         script = ROOT / "tools/timer-state-load-test.sh"
         self.assertTrue(os.access(script, os.X_OK))
-        res = subprocess.run(["sh", "-n", str(script)], capture_output=True, text=True)
+        res = subprocess.run(["sh", "-n", str(script)], capture_output=True, text=True, check=False, timeout=60)
         self.assertEqual(res.returncode, 0, res.stderr)
 
     def test_owned_clock_templates_rm_object_and_rustfmt_resolution(self) -> None:

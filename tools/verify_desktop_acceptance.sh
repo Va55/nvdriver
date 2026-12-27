@@ -161,13 +161,33 @@ run_connected_mode_probe() {
 }
 
 extract_vulkan_device_names() {
+    # The loader version and another GPU's capabilities say nothing about
+    # the matched physical device. Keep all three fields in one GPU block.
     awk '
-        /^Devices:/ { in_dev = 1; next }
-        in_dev && /^[A-Za-z]/ && !/^GPU[0-9]+:/ { in_dev = 0 }
-        in_dev && /^[[:space:]]*deviceName[[:space:]]*=/ {
-            sub(/^[^=]*=[[:space:]]*/, "")
-            print
+        function finish(    v) {
+            if (gpu && name != "" && vendor == "0x10de" &&
+                api ~ /^[0-9]+\.[0-9]+\.[0-9]+$/) {
+                split(api, v, "[.]")
+                if (v[1] + 0 > 1 || (v[1] + 0 == 1 && v[2] + 0 >= 4))
+                    print name
+            }
+            name = api = vendor = ""
+            gpu = 0
         }
+        /^Devices:/ { finish(); devices = 1; next }
+        devices && /^GPU[0-9]+:/ { finish(); gpu = 1; next }
+        /^[A-Za-z]/ { finish(); devices = 0 }
+        gpu && /^[[:space:]]*(apiVersion|vendorID|deviceName)[[:space:]]*=/ {
+            key = $0
+            sub(/[[:space:]]*=.*/, "", key)
+            sub(/^[[:space:]]*/, "", key)
+            sub(/^[^=]*=[[:space:]]*/, "")
+            sub(/[[:space:]]+$/, "")
+            if (key == "apiVersion") api = $0
+            if (key == "vendorID") vendor = tolower($0)
+            if (key == "deviceName") name = $0
+        }
+        END { finish() }
     '
 }
 
@@ -175,7 +195,8 @@ run_vulkan_probe() {
     local out devices
     out="$(timeout -k 2 15 vulkaninfo --summary 2>/dev/null)" || return $?
     printf '%s\n' "${out}" >&2
-    devices="$(extract_vulkan_device_names <<<"${out}")"
+    devices="$(extract_vulkan_device_names <<<"${out}")" || return 1
+    [ -n "${devices}" ] || return 1
     grep -qE -- "${EXPECTED_GPU_PATTERN}" <<<"${devices}"
 }
 
@@ -221,18 +242,32 @@ driver_health_ok() {
 
 run_vaapi_probe() {
     local render_node="$1" out
-    out="$(LIBVA_DRIVER_NAME=nvidia NVD_BACKEND=direct timeout -k 2 15 vainfo --display drm --device "${render_node}" 2>&1)" || return $?
+    out="$(LIBVA_DRIVER_NAME=nvidia NVD_BACKEND=direct timeout -k 2 15 vainfo --display drm --device "${render_node}")" || return $?
     printf '%s\n' "${out}" >&2
-    grep -qE 'VAProfileH264|VAProfileHEVC|VAProfileAV1' <<<"${out}"
+    # vainfo lists one profile/entrypoint pair per row. An encoder alone
+    # cannot establish decode support, nor can a VLD row for another codec.
+    grep -qxE '[[:space:]]*VAProfile(H264|HEVC|AV1Profile)[[:alnum:]_]+[[:space:]]*:[[:space:]]*VAEntrypointVLD[[:space:]]*' <<<"${out}"
 }
 
 run_hda_eld_probe() {
-    local f
-    for f in "${ASOUND_PROC_ROOT:-/proc/asound}"/card*/eld#*; do
+    local gpu audio f card device eld
+    # Match the selected DRM function to its sibling HDA controller.
+    # ALSA card numbers have no relationship to DRM card numbers.
+    [ -n "${NV_DRM_CARD:-}" ] || return 1
+    gpu="$(realpath -e -- "${DRM_SYSFS_ROOT}/${NV_DRM_CARD}/device")" || return 1
+    [[ ${gpu##*/} =~ ^[[:xdigit:]]{4}:[[:xdigit:]]{2}:[[:xdigit:]]{2}\.0$ ]] || return 1
+    audio="${gpu%.*}.1"
+    for f in "${ASOUND_PROC_ROOT:-/proc/asound}"/card[0-9]*/eld#*; do
         [ -r "$f" ] || continue
-        if grep -qE '^monitor_present[[:space:]]+1$' "$f" &&
-           grep -qE '^eld_valid[[:space:]]+1$' "$f"; then
-            grep -E '^(monitor_present|eld_valid|monitor_name|connection_type|sad0_rates)' "$f" >&2 || true
+        card="${f%/*}"
+        device="${SOUND_SYSFS_ROOT:-/sys/class/sound}/${card##*/}/device"
+        [[ "$device" -ef "$audio" ]] || continue
+        eld="$(cat -- "$f")" || continue
+        # The function may have gone away and its ALSA index been reused.
+        [[ "$device" -ef "$audio" ]] || continue
+        if grep -qE '^monitor_present[[:space:]]+1$' <<<"$eld" &&
+           grep -qE '^eld_valid[[:space:]]+1$' <<<"$eld"; then
+            grep -E '^(monitor_present|eld_valid|monitor_name|connection_type|sad0_rates)' <<<"$eld" >&2 || true
             return 0
         fi
     done
@@ -300,6 +335,18 @@ if [ -x "${PROBE}" ]; then
     check --gpu "gl_egl_gbm_probe" run_gl_egl_gbm_probe
 else
     echo "SKIP: ${PROBE} not built (mkdir -p target && gcc -O2 -Wall -Wextra -o target/desktop-gl-vk-probe tools/ioctl_capture/desktop_gl_vk_probe.c -ldl)"
+fi
+
+# Opt in from the logged-in session with CHECK_GLX=1. A working EGL
+# render node and an Xwayland process do not establish direct GLX.
+run_glx_probe() {
+    local renderer
+    renderer="$(timeout -k 2 15 python3 "$REPO_ROOT/tools/probe_desktop_glx.py")" || return $?
+    printf 'GLX renderer=%s\n' "$renderer" >&2
+    grep -qE -- "$EXPECTED_GPU_PATTERN" <<<"$renderer"
+}
+if [ "${CHECK_GLX:-0}" = 1 ]; then
+    check_one_card --gpu "glx_render" run_glx_probe
 fi
 
 echo "=== 4b. OpenGL ES depth+stencil (S8Z24) clear & readback ==="

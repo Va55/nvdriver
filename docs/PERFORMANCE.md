@@ -33,6 +33,9 @@ For `cuda_graph_1op` and `cuda_graph_50ops`, `_submit_us` measures host time
 through the last replay call (including any backpressure), `_us` includes the
 final synchronization, and `_event_us` times a separate batch on the CUDA stream.
 Each value is a mean over 200 replays. Stream time can include idle gaps.
+After each timed batch, the benchmark checks all 1,024 FP32 elements against
+the expected sum of eager additions and graph replays, including warmups.
+Readback is outside the timing interval. A mismatch fails the benchmark.
 Compare the one-op times first, then `(50-op − 1-op) / 49` for incremental cost.
 These PyTorch graphs do not measure how many replays llama.cpp uses per token.
 

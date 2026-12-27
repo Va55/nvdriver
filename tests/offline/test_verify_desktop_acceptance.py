@@ -114,6 +114,8 @@ ps() { return 0; }
             "Devices:\n"
             "========\n"
             "GPU0:\n"
+            "\tapiVersion = 1.4.310\n"
+            "\tvendorID = 0x10de\n"
             "\tdeviceName = NVIDIA GeForce RTX 4060\n"
         )
         for sample, expected_rc in ((fake_llvmpipe, 1), (fake_nvidia, 0)):
@@ -122,6 +124,34 @@ ps() { return 0; }
                 capture_output=True, text=True, check=False,
             )
             self.assertEqual(proc.returncode, expected_rc, proc.stderr)
+
+    def test_vulkan_probe_requires_api_and_vendor_on_the_matching_device(self) -> None:
+        helpers = _source_helpers_snippet()
+        prefix = "Vulkan Instance Version: 1.4.370\nDevices:\n========\n"
+        gpu = "GPU0:\n\tapiVersion = 1.4.0\n\tvendorID = 0x10de\n\tdeviceName = NVIDIA RTX\n"
+        other = "GPU1:\n\tdeviceName = Other GPU\n\tvendorID = 0x1234\n\tapiVersion = 1.4.357\n"
+        old = gpu.replace("1.4.0", "1.3.299")
+        for record, pattern, ok in (
+            (old, "NVIDIA", False),
+            (old + other, "NVIDIA", False),
+            (other + old, "NVIDIA", False),
+            (gpu.replace("0x10de", "0x8086"), "NVIDIA", False),
+            (gpu.replace("1.4.0", "1.4x0"), "NVIDIA", False),
+            (gpu.replace("1.4.0", ""), "NVIDIA", False),
+            (other, ".*", False),
+            (gpu, "Other", False),
+            (other + gpu, "^NVIDIA RTX$", True),
+            (gpu + other, "NVIDIA", True),
+            (gpu.replace("1.4.0", "1.10.0"), "NVIDIA", True),
+        ):
+            with self.subTest(record=record, pattern=pattern):
+                run = subprocess.run(
+                    ["bash", "-c", helpers + '\nsample=$1\nEXPECTED_GPU_PATTERN=$2\n'
+                     'timeout() { printf "%s" "$sample"; }\nrun_vulkan_probe',
+                     "test", prefix + record, pattern],
+                    text=True, capture_output=True, check=False,
+                )
+                self.assertEqual(run.returncode, 0 if ok else 1, run.stderr)
 
     def test_connected_mode_probe_scopes_to_nvidia_card_and_no_shell_eval(self) -> None:
         helpers = _source_helpers_snippet()
@@ -158,25 +188,59 @@ ps() { return 0; }
             self.assertEqual(p_safe.returncode, 0, p_safe.stderr)
             self.assertFalse(marker.exists())
 
-    def test_hda_eld_probe_rejects_disconnected_pin_and_accepts_valid_eld(self) -> None:
+    def test_hda_eld_probe_requires_the_selected_cards_audio_function(self) -> None:
         helpers = _source_helpers_snippet()
         with tempfile.TemporaryDirectory() as tmp:
-            asound = Path(tmp)
-            card = asound / "card1"
-            card.mkdir()
-            (card / "eld#0.0").write_text("monitor_present\t0\neld_valid\t0\n")
-            p_empty = subprocess.run(
-                ["bash", "-c", f'ASOUND_PROC_ROOT="{asound}"\n{helpers}\nrun_hda_eld_probe'],
-                capture_output=True, text=True, check=False,
-            )
-            self.assertNotEqual(p_empty.returncode, 0)
+            root = Path(tmp)
+            for slot in ("01", "09"):
+                for fn in ("0", "1"):
+                    (root / f"0000:{slot}:00.{fn}").mkdir()
+            for n, slot in enumerate(("01", "09")):
+                device = root / "drm" / f"card{n}" / "device"
+                device.parent.mkdir(parents=True)
+                device.symlink_to(root / f"0000:{slot}:00.0")
+                (device / "vendor").write_text("0x10de\n")
+            for n, slot in ((1, "01"), (7, "09")):
+                device = root / "sound" / f"card{n}" / "device"
+                device.parent.mkdir(parents=True)
+                device.symlink_to(root / f"0000:{slot}:00.1")
+                (root / "asound" / f"card{n}").mkdir(parents=True)
 
-            (card / "eld#0.1").write_text("monitor_present\t1\neld_valid\t1\nmonitor_name\tDELL\n")
-            p_ok = subprocess.run(
-                ["bash", "-c", f'ASOUND_PROC_ROOT="{asound}"\n{helpers}\nrun_hda_eld_probe'],
-                capture_output=True, text=True, check=False,
-            )
-            self.assertEqual(p_ok.returncode, 0, p_ok.stderr)
+            def probe(card, before=""):
+                return subprocess.run(
+                    ["bash", "-c", helpers + before + "\nNV_DRM_CARD=$(find_nvidia_drm_card)\nrun_hda_eld_probe"],
+                    env={"PATH": "/usr/bin:/bin", "DRM_SYSFS_ROOT": str(root / "drm"),
+                         "SOUND_SYSFS_ROOT": str(root / "sound"), "ASOUND_PROC_ROOT": str(root / "asound"),
+                         "EXPECTED_DRM_CARD": card},
+                    capture_output=True, text=True, check=False,
+                )
+
+            valid = "monitor_present\t1\neld_valid\t1\n"
+            (root / "asound/card1/eld#0.0").write_text(valid + "monitor_name\tOther\n")
+            target = root / "asound/card7"
+            (target / "eld#0.0").write_text("monitor_present\t0\neld_valid\t1\n")
+            (target / "eld#0.1").write_text("monitor_present\t1\neld_valid\t0\n")
+            self.assertEqual(probe("card0").returncode, 0)
+            self.assertNotEqual(probe("card1").returncode, 0)  # Only the other GPU has a valid pin.
+            (target / "eld#0.2").write_text(valid + "monitor_name\tSelected\n")
+            ok = probe("card1")
+            self.assertEqual(ok.returncode, 0, ok.stderr)
+            self.assertIn("Selected", ok.stderr)
+            self.assertNotIn("Other", ok.stderr)
+
+            # Reassign card7 as its last pin is read. Drop the stale observation.
+            moved = r"""
+cat() {
+    command cat "$@"
+    if [[ "${!#}" == */card7/eld#0.2 ]]; then
+        ln -sfn "$SOUND_SYSFS_ROOT/../0000:01:00.1" "$SOUND_SYSFS_ROOT/card7/device"
+    fi
+}
+"""
+            self.assertNotEqual(probe("card1", moved).returncode, 0)
+            self.assertTrue((root / "sound/card7/device").samefile(root / "0000:01:00.1"))
+            self.assertNotEqual(probe("card1").returncode, 0)
+            self.assertNotEqual(probe("card9").returncode, 0)
 
     def test_find_nvidia_render_node_continues_past_card_without_render_node(self) -> None:
         helpers = _source_helpers_snippet()
@@ -240,6 +304,43 @@ ps() { return 0; }
             p = subprocess.run(["bash", "-c", script], capture_output=True, text=True, check=False)
             self.assertIn("PASS: x_probe", p.stdout, p.stderr)
             self.assertIn("n=1 fail=0 pass=1", p.stdout)
+
+    def test_vaapi_probe_requires_a_decode_entrypoint_on_the_same_profile(self) -> None:
+        probe = _source_helpers_snippet() + r"""
+profiles=$1
+diagnostics=$2
+rc=$3
+timeout() {
+    [[ "$LIBVA_DRIVER_NAME:$NVD_BACKEND" == nvidia:direct ]] || return 9
+    [[ "$*" == "-k 2 15 vainfo --display drm --device /dev/dri/renderD129" ]] || return 9
+    printf '%s\n' "$profiles"
+    printf '%s\n' "$diagnostics" >&2
+    return "$rc"
+}
+run_vaapi_probe /dev/dri/renderD129
+"""
+        h264 = "      VAProfileH264High               :\tVAEntrypointVLD"
+        encode = "VAProfileHEVCMain10 : VAEntrypointEncSliceLP"
+        for profiles, diagnostics, status, expected in (
+            (h264, "", 0, 0),
+            (encode + "\nVAProfileHEVCMain444_10: VAEntrypointVLD", "", 0, 0),
+            ("VAProfileAV1Profile0 : VAEntrypointVLD  ", "", 0, 0),
+            (encode, "", 0, 1),
+            (encode + "\nVAProfileVP9Profile0 : VAEntrypointVLD", "", 0, 1),
+            ("warning: unsupported " + h264, "", 0, 1),
+            (h264 + "Extra", "", 0, 1),
+            ("", h264, 0, 1),
+            (h264, "", 124, 124),
+            (h264, "", 137, 137),
+        ):
+            with self.subTest(profiles=profiles, diagnostics=diagnostics, status=status):
+                proc = subprocess.run(
+                    ["bash", "-c", probe, "test", profiles, diagnostics, str(status)],
+                    text=True, capture_output=True, check=False,
+                )
+                self.assertEqual(proc.returncode, expected, proc.stderr)
+                if diagnostics:
+                    self.assertIn(diagnostics, proc.stderr)
 
     def test_gpu_probes_use_kill_after_timeout(self) -> None:
         text = SCRIPT.read_text(encoding="utf-8")

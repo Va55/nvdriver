@@ -15,6 +15,13 @@ import unittest
 REPO_ROOT = Path(__file__).resolve().parents[2]
 FEDORA_DIR = REPO_ROOT / "packaging/fedora"
 SPEC_PATH = FEDORA_DIR / "nvdriver-dkms.spec"
+SUBPROCESS_TIMEOUT = 120
+
+
+def _run(
+    cmd: list[str], *, check: bool = False, timeout: float = SUBPROCESS_TIMEOUT, **kwargs: object
+) -> subprocess.CompletedProcess[object]:
+    return subprocess.run(cmd, check=check, timeout=timeout, **kwargs)
 
 
 def _parse_kv_file(text: str) -> dict[str, str]:
@@ -48,7 +55,7 @@ def _extract_spec_section(spec_text: str, section: str) -> str:
 
 
 def _render_installer_udev_rules() -> str:
-    return subprocess.run(
+    return _run(
         ["bash", "-euo", "pipefail", "-c", "source tools/install_host_helpers.sh; nvdriver_udev_rules 1"],
         cwd=REPO_ROOT, check=True, capture_output=True, text=True,
     ).stdout
@@ -173,7 +180,7 @@ class FedoraPackagingTests(unittest.TestCase):
         assert match is not None
         awk_program = match.group(1)
 
-        ok = subprocess.run(
+        ok = _run(
             ["awk", "-v", f"ver={version}", awk_program, str(dkms_path)],
             check=True,
             capture_output=True,
@@ -181,7 +188,7 @@ class FedoraPackagingTests(unittest.TestCase):
         )
         self.assertEqual(ok.stdout, dkms_path.read_text(encoding="utf-8"))
 
-        bad_ver = subprocess.run(
+        bad_ver = _run(
             ["awk", "-v", "ver=9.9.9", awk_program, str(dkms_path)],
             capture_output=True,
             check=False,
@@ -199,7 +206,7 @@ class FedoraPackagingTests(unittest.TestCase):
                 bad = Path(td) / name
                 bad.write_text(content, encoding="utf-8")
                 self.assertNotEqual(
-                    subprocess.run(
+                    _run(
                         ["awk", "-v", f"ver={version}", awk_program, str(bad)],
                         capture_output=True,
                         check=False,
@@ -211,7 +218,7 @@ class FedoraPackagingTests(unittest.TestCase):
     def test_udev_rules_match_shared_installer_policy(self) -> None:
         self.assertIn("bash tools/generate_package_udev_rules.sh > 70-nvdriver.rules.tmp", _extract_spec_section(SPEC_PATH.read_text(encoding="utf-8"), "install"))
         generator = REPO_ROOT / "tools/generate_package_udev_rules.sh"
-        gen = subprocess.run(["bash", str(generator)], check=True, capture_output=True, text=True)
+        gen = _run(["bash", str(generator)], check=True, capture_output=True, text=True)
         self.assertIn("nvdriver-dkms", gen.stdout.splitlines()[0])
         self.assertEqual(_non_comment_lines(gen.stdout), _non_comment_lines(_render_installer_udev_rules()))
         self.assertEqual(gen.stdout.count("SYMLINK+="), 4)
@@ -225,7 +232,7 @@ class FedoraPackagingTests(unittest.TestCase):
                 with self.subTest(content=content):
                     if content is not None:
                         helper.write_text(content)
-                    result = subprocess.run(["bash", str(copy)], capture_output=True, text=True)
+                    result = _run(["bash", str(copy)], capture_output=True, text=True)
                     self.assertNotEqual(result.returncode, 0)
                     self.assertEqual(result.stdout, "")
 
@@ -256,7 +263,7 @@ class FedoraPackagingTests(unittest.TestCase):
         spec_text = SPEC_PATH.read_text(encoding="utf-8")
         for section in ("post", "preun", "postun"):
             script = _extract_spec_section(spec_text, section).replace("%{version}", version)
-            proc = subprocess.run(["sh", "-n"], input=script, text=True, capture_output=True, check=False)
+            proc = _run(["sh", "-n"], input=script, text=True, capture_output=True, check=False)
             self.assertEqual(proc.returncode, 0, f"%{section} syntax error: {proc.stderr}")
 
         with tempfile.TemporaryDirectory() as td:
@@ -425,7 +432,7 @@ class FedoraPackagingTests(unittest.TestCase):
 
             # 1) Fresh install: happy path (no --force, no marker).
             reset_state()
-            res_ok = subprocess.run(
+            res_ok = _run(
                 ["sh", "-c", render("post", version), "_", "1"],
                 env=base_env, capture_output=True, text=True, check=False,
             )
@@ -440,7 +447,7 @@ class FedoraPackagingTests(unittest.TestCase):
             # 2) Fresh install: dkms add failure warns, clears stale marker, skips build.
             reset_state()
             (state_dir / ".rpm_upgrade_keep").write_text("replace:9.9.9\n", encoding="utf-8")
-            res = subprocess.run(
+            res = _run(
                 ["sh", "-c", render("post", version), "_", "1"],
                 env=dict(base_env, FAKE_DKMS_ADD_FAIL="1"),
                 capture_output=True, text=True, check=False,
@@ -460,12 +467,12 @@ class FedoraPackagingTests(unittest.TestCase):
                     (state_dir / f"reg-{version}").write_text("", encoding="utf-8")
                     (state_dir / f"inst-{version}").write_text("", encoding="utf-8")
                     env = dict(base_env, FAKE_HIDE_STATUS=hide_status)
-                    post_res = subprocess.run(
+                    post_res = _run(
                         ["sh", "-c", render("post", version), "_", "2"],
                         env=env, capture_output=True, text=True, check=False,
                     )
                     self.assertEqual(post_res.returncode, 0, post_res.stderr)
-                    preun_res = subprocess.run(
+                    preun_res = _run(
                         ["sh", "-c", render("preun", version), "_", "1"],
                         env=base_env, capture_output=True, text=True, check=False,
                     )
@@ -531,7 +538,7 @@ class FedoraPackagingTests(unittest.TestCase):
                     (state_dir / f"reg-{version}").touch()
                     (state_dir / f"inst-{version}").touch()
                     script = render("post", version).replace(str(state_dir / "cache"), "/unused-default")
-                    res = subprocess.run(
+                    res = _run(
                         ["sh", "-c", script, "_", "2"], env=dict(base_env, FAKE_DKMS_INSTALL_FAIL="1"),
                         capture_output=True, text=True, check=True,
                     )
@@ -558,7 +565,7 @@ class FedoraPackagingTests(unittest.TestCase):
                     reset_state()
                     (state_dir / f"reg-{version}").write_text("", encoding="utf-8")
                     (state_dir / f"inst-{version}").write_text("", encoding="utf-8")
-                    post_res = subprocess.run(
+                    post_res = _run(
                         ["sh", "-c", render("post", version, headers_dir=hdr_dir), "_", "2"],
                         env={**base_env, **extra_env}, capture_output=True, text=True, check=False,
                     )
@@ -575,7 +582,7 @@ class FedoraPackagingTests(unittest.TestCase):
                         (state_dir / ".rpm_upgrade_keep").read_text(encoding="utf-8").strip(),
                         f"keep:{version}",
                     )
-                    preun_res = subprocess.run(
+                    preun_res = _run(
                         ["sh", "-c", render("preun", version), "_", "1"],
                         env=base_env, capture_output=True, text=True, check=False,
                     )
@@ -590,14 +597,14 @@ class FedoraPackagingTests(unittest.TestCase):
             (state_dir / f"reg-{version}").write_text("", encoding="utf-8")
             (state_dir / f"inst-{version}").write_text("", encoding="utf-8")
             self.assertEqual(
-                subprocess.run(
+                _run(
                     ["sh", "-c", render("post", "9.9.9"), "_", "2"],
                     env=base_env, capture_output=True, text=True, check=False,
                 ).returncode,
                 0,
             )
             self.assertEqual(
-                subprocess.run(
+                _run(
                     ["sh", "-c", render("preun", version), "_", "1"],
                     env=base_env, capture_output=True, text=True, check=False,
                 ).returncode,
@@ -623,13 +630,13 @@ class FedoraPackagingTests(unittest.TestCase):
                     if label == "stale_replace_add_fail":
                         (state_dir / ".rpm_upgrade_keep").write_text("replace:9.9.9\n", encoding="utf-8")
                     self.assertEqual(
-                        subprocess.run(
+                        _run(
                             ["sh", "-c", render("post", "9.9.9", headers_dir=hdr_dir), "_", "2"],
                             env={**base_env, **extra_env}, capture_output=True, text=True, check=False,
                         ).returncode,
                         0,
                     )
-                    preun_fail = subprocess.run(
+                    preun_fail = _run(
                         ["sh", "-c", render("preun", version), "_", "1"],
                         env=base_env, capture_output=True, text=True, check=False,
                     )
@@ -643,7 +650,7 @@ class FedoraPackagingTests(unittest.TestCase):
             reset_state()
             (state_dir / f"reg-{version}").write_text("", encoding="utf-8")
             (state_dir / ".rpm_upgrade_keep").write_text("replace:\n", encoding="utf-8")
-            res_corrupt = subprocess.run(
+            res_corrupt = _run(
                 ["sh", "-c", render("preun", version), "_", "1"],
                 env=base_env, capture_output=True, text=True, check=False,
             )
@@ -661,19 +668,19 @@ class FedoraPackagingTests(unittest.TestCase):
             (old_src / "dkms.conf").write_text("ok\n", encoding="utf-8")
             # A -> B missing headers: %post(2) B, %preun(1) A, RPM removes A's /usr/src, %postun(1) A.
             self.assertEqual(
-                subprocess.run(
+                _run(
                     ["sh", "-c", render("post", "9.9.9", headers_dir=missing_headers), "_", "2"],
                     env=base_env, capture_output=True, text=True, check=False,
                 ).returncode,
                 0,
             )
-            preun_ret = subprocess.run(
+            preun_ret = _run(
                 ["sh", "-c", render("preun", version), "_", "1"],
                 env=base_env, capture_output=True, text=True, check=False,
             )
             self.assertEqual(preun_ret.returncode, 0, preun_ret.stderr)
             shutil.rmtree(old_src)  # Simulate RPM erasing A's package-owned directory.
-            postun_ret = subprocess.run(
+            postun_ret = _run(
                 ["sh", "-c", render("postun", version), "_", "1"],
                 env=base_env, capture_output=True, text=True, check=False,
             )
@@ -683,7 +690,7 @@ class FedoraPackagingTests(unittest.TestCase):
             self.assertIn(version, (state_dir / ".rpm_retained_versions").read_text(encoding="utf-8").splitlines())
 
             # Final erase of B ($1=0) removes both B and retained A + A's restored sources.
-            erase_b = subprocess.run(
+            erase_b = _run(
                 ["sh", "-c", render("preun", "9.9.9"), "_", "0"],
                 env=base_env, capture_output=True, text=True, check=False,
             )
@@ -698,7 +705,7 @@ class FedoraPackagingTests(unittest.TestCase):
             old_src.mkdir()
             (old_src / "dkms.conf").write_text("ok\n", encoding="utf-8")
             (state_dir / ".rpm_retained_versions").write_text(f"{version}\n", encoding="utf-8")
-            erase_ret_fail = subprocess.run(
+            erase_ret_fail = _run(
                 ["sh", "-c", render("preun", "9.9.9"), "_", "0"],
                 env=dict(base_env, FAKE_DKMS_REMOVE_FAIL="1"),
                 capture_output=True, text=True, check=False,
@@ -711,14 +718,14 @@ class FedoraPackagingTests(unittest.TestCase):
             # Subsequent successful upgrade B -> C (10.0.0) cleans up retained A as well.
             (state_dir / "reg-9.9.9").write_text("", encoding="utf-8")
             self.assertEqual(
-                subprocess.run(
+                _run(
                     ["sh", "-c", render("post", "10.0.0"), "_", "2"],
                     env=base_env, capture_output=True, text=True, check=False,
                 ).returncode,
                 0,
             )
             self.assertEqual(
-                subprocess.run(
+                _run(
                     ["sh", "-c", render("preun", "9.9.9"), "_", "1"],
                     env=base_env, capture_output=True, text=True, check=False,
                 ).returncode,
@@ -736,14 +743,14 @@ class FedoraPackagingTests(unittest.TestCase):
             old_src.mkdir()
             (old_src / "dkms.conf").write_text("ok\n", encoding="utf-8")
             self.assertEqual(
-                subprocess.run(
+                _run(
                     ["sh", "-c", render("post", "9.9.9", headers_dir=missing_headers), "_", "2"],
                     env=base_env, capture_output=True, text=True, check=False,
                 ).returncode,
                 0,
             )
             self.assertEqual(
-                subprocess.run(
+                _run(
                     ["sh", "-c", render("preun", version), "_", "1"],
                     env=base_env, capture_output=True, text=True, check=False,
                 ).returncode,
@@ -751,7 +758,7 @@ class FedoraPackagingTests(unittest.TestCase):
             )
             (old_src / "dkms.conf").unlink()
             (old_src / "operator-note.txt").write_text("keep\n", encoding="utf-8")
-            postun_ov = subprocess.run(
+            postun_ov = _run(
                 ["sh", "-c", render("postun", version), "_", "1"],
                 env=base_env, capture_output=True, text=True, check=False,
             )
@@ -763,13 +770,13 @@ class FedoraPackagingTests(unittest.TestCase):
             # Successful B-1 -> B-2 release upgrade cleans up previously retained A without removing B.
             (state_dir / "reg-9.9.9").write_text("", encoding="utf-8")
             self.assertEqual(
-                subprocess.run(
+                _run(
                     ["sh", "-c", render("post", "9.9.9"), "_", "2"],
                     env=base_env, capture_output=True, text=True, check=False,
                 ).returncode,
                 0,
             )
-            rel_clean = subprocess.run(
+            rel_clean = _run(
                 ["sh", "-c", render("preun", "9.9.9"), "_", "1"],
                 env=base_env, capture_output=True, text=True, check=False,
             )
@@ -787,15 +794,15 @@ class FedoraPackagingTests(unittest.TestCase):
             b_src = usrsrc_dir / "nvdriver-9.9.9"
             b_src.mkdir()
             (b_src / "dkms.conf").write_text("B\n", encoding="utf-8")
-            subprocess.run(["sh", "-c", render("post", "9.9.9", headers_dir=missing_headers), "_", "2"], env=base_env, check=True)
-            subprocess.run(["sh", "-c", render("preun", version), "_", "1"], env=base_env, check=True)
+            _run(["sh", "-c", render("post", "9.9.9", headers_dir=missing_headers), "_", "2"], env=base_env, check=True)
+            _run(["sh", "-c", render("preun", version), "_", "1"], env=base_env, check=True)
             shutil.rmtree(old_src)
-            subprocess.run(["sh", "-c", render("postun", version), "_", "1"], env=base_env, check=True)
+            _run(["sh", "-c", render("postun", version), "_", "1"], env=base_env, check=True)
             (state_dir / "reg-9.9.9").write_text("", encoding="utf-8")
-            subprocess.run(["sh", "-c", render("post", "10.0.0", headers_dir=missing_headers), "_", "2"], env=base_env, check=True)
-            subprocess.run(["sh", "-c", render("preun", "9.9.9"), "_", "1"], env=base_env, check=True)
+            _run(["sh", "-c", render("post", "10.0.0", headers_dir=missing_headers), "_", "2"], env=base_env, check=True)
+            _run(["sh", "-c", render("preun", "9.9.9"), "_", "1"], env=base_env, check=True)
             shutil.rmtree(b_src)
-            subprocess.run(["sh", "-c", render("postun", "9.9.9"), "_", "1"], env=base_env, check=True)
+            _run(["sh", "-c", render("postun", "9.9.9"), "_", "1"], env=base_env, check=True)
             retained_lines = (state_dir / ".rpm_retained_versions").read_text(encoding="utf-8").splitlines()
             self.assertEqual(retained_lines, [version, "9.9.9"])
             self.assertTrue((old_src / "dkms.conf").is_file())
@@ -811,7 +818,7 @@ class FedoraPackagingTests(unittest.TestCase):
             fail_cp = fail_cp_bin / "cp"
             fail_cp.write_text("#!/bin/sh\nexit 1\n", encoding="utf-8")
             fail_cp.chmod(0o755)
-            preun_backup_fail = subprocess.run(
+            preun_backup_fail = _run(
                 ["sh", "-c", render("preun", version), "_", "1"],
                 env=dict(base_env, PATH=f"{fail_cp_bin}:{base_env['PATH']}"),
                 capture_output=True, text=True, check=False,
@@ -832,18 +839,18 @@ class FedoraPackagingTests(unittest.TestCase):
             (old_src / "dkms.conf").write_text("ok\n", encoding="utf-8")
             retained_file_path = state_dir / ".rpm_retained_versions"
             retained_file_path.mkdir()  # Force append redirection to fail (Is a directory).
-            subprocess.run(
+            _run(
                 ["sh", "-c", render("post", "9.9.9", headers_dir=missing_headers), "_", "2"],
                 env=base_env, capture_output=True, text=True, check=True,
             )
-            preun_unrec = subprocess.run(
+            preun_unrec = _run(
                 ["sh", "-c", render("preun", version), "_", "1"],
                 env=base_env, capture_output=True, text=True, check=False,
             )
             self.assertEqual(preun_unrec.returncode, 0, preun_unrec.stderr)
             self.assertIn("could not record retained version", preun_unrec.stderr)
             shutil.rmtree(old_src)
-            postun_unrec = subprocess.run(
+            postun_unrec = _run(
                 ["sh", "-c", render("postun", version), "_", "1"],
                 env=base_env, capture_output=True, text=True, check=False,
             )
@@ -854,7 +861,7 @@ class FedoraPackagingTests(unittest.TestCase):
             retained_file_path.rmdir()  # Remove directory; no record file exists at all.
             (state_dir / "reg-9.9.9").write_text("", encoding="utf-8")
             log_path.write_text("", encoding="utf-8")
-            erase_disc = subprocess.run(
+            erase_disc = _run(
                 ["sh", "-c", render("preun", "9.9.9"), "_", "0"],
                 env=base_env, capture_output=True, text=True, check=False,
             )
@@ -881,7 +888,7 @@ class FedoraPackagingTests(unittest.TestCase):
             (state_dir / ".retained-src" / "8.8.8").symlink_to(sym_target)
             (state_dir / ".rpm_retained_versions").write_text(f"{version}\n{version}\n", encoding="utf-8")
             log_path.write_text("", encoding="utf-8")
-            erase_dedup = subprocess.run(
+            erase_dedup = _run(
                 ["sh", "-c", render("preun", "9.9.9"), "_", "0"],
                 env=base_env, capture_output=True, text=True, check=False,
             )
@@ -900,7 +907,7 @@ class FedoraPackagingTests(unittest.TestCase):
             reset_state()
             (state_dir / "reg-9.9.9").write_text("", encoding="utf-8")
             (state_dir / ".retained-src" / "9.9.9").mkdir(parents=True)
-            erase_no_src = subprocess.run(
+            erase_no_src = _run(
                 ["sh", "-c", render("preun", "9.9.9"), "_", "0"],
                 env=dict(base_env, FAKE_DKMS_REMOVE_FAIL="1"),
                 capture_output=True, text=True, check=False,
@@ -910,7 +917,7 @@ class FedoraPackagingTests(unittest.TestCase):
             # Once DKMS has removed the version, neither the backup nor a source tree may be left.
             (state_dir / ".rpm_upgrade_keep").write_text("replace:10.0.0\n", encoding="utf-8")
             for section in ("preun", "postun"):
-                res = subprocess.run(
+                res = _run(
                     ["sh", "-c", render(section, "9.9.9"), "_", "1"],
                     env=base_env, capture_output=True, text=True, check=False,
                 )
@@ -925,7 +932,7 @@ class FedoraPackagingTests(unittest.TestCase):
             (state_dir / "reg-9.9.9").write_text("", encoding="utf-8")
             old_src.mkdir()
             (state_dir / ".retained-src" / version).mkdir(parents=True)
-            erase_disc_fail = subprocess.run(
+            erase_disc_fail = _run(
                 ["sh", "-c", render("preun", "9.9.9"), "_", "0"],
                 env=dict(base_env, FAKE_DKMS_REMOVE_FAIL="1"),
                 capture_output=True, text=True, check=False,
@@ -941,7 +948,7 @@ class FedoraPackagingTests(unittest.TestCase):
             (state_dir / f"reg-{version}").write_text("", encoding="utf-8")
             (state_dir / f"inst-{version}").write_text("", encoding="utf-8")
             (state_dir / ".rpm_upgrade_keep").write_text(f"keep:{version}\n", encoding="utf-8")
-            res_erase = subprocess.run(
+            res_erase = _run(
                 ["sh", "-c", render("preun", version), "_", "0"],
                 env=base_env, capture_output=True, text=True, check=False,
             )
@@ -952,7 +959,7 @@ class FedoraPackagingTests(unittest.TestCase):
 
             reset_state()
             (state_dir / f"reg-{version}").write_text("", encoding="utf-8")
-            res_erase_fail = subprocess.run(
+            res_erase_fail = _run(
                 ["sh", "-c", render("preun", version), "_", "0"],
                 env=dict(base_env, FAKE_DKMS_REMOVE_FAIL="1"),
                 capture_output=True, text=True, check=False,
@@ -965,7 +972,7 @@ class FedoraPackagingTests(unittest.TestCase):
             reset_state()
             (state_dir / f"reg-{version}").touch()
             (state_dir / f"inst-{version}").touch()
-            res = subprocess.run(
+            res = _run(
                 ["sh", "-c", render("post", version), "_", "2"],
                 env=dict(base_env, FAKE_DKMS_BUILD_FAIL="1", BAD_RESTORE="1"),
                 capture_output=True, text=True, check=False,
@@ -989,7 +996,7 @@ class FedoraPackagingTests(unittest.TestCase):
                     f"nvdriver/1.2.3, {other}, x86_64: installed\n"
                     f"nvdriver/0.3.0, {owned}, x86_64: installed"
                 )
-                res = subprocess.run(
+                res = _run(
                     ["sh", "-c", render("post", "9.9.9", modules_root=mods_root), "_", "2"],
                     env=dict(base_env, FAKE_EXTRA_INSTALLED=status), capture_output=True, text=True,
                 )
@@ -1002,7 +1009,7 @@ class FedoraPackagingTests(unittest.TestCase):
                     reset_state()
                     (state_dir / f"reg-{version}").touch()
                     (state_dir / f"inst-{version}").touch()
-                    res = subprocess.run(
+                    res = _run(
                         ["sh", "-c", render("post", version, modules_root=mods_root), "_", "2"],
                         env=dict(base_env, FAKE_EXTRA_INSTALLED=extra_status,
                                  FAIL_KERNEL="6.12.99-extra", FAKE_LOAD_FAIL=load_fail),
@@ -1027,7 +1034,7 @@ class FedoraPackagingTests(unittest.TestCase):
 
             reset_state()
             (state_dir / f"reg-{version}").write_text("", encoding="utf-8")
-            res_mk_ok = subprocess.run(
+            res_mk_ok = _run(
                 ["sh", "-c", render("post", "9.9.9", modules_root=mods_root), "_", "2"],
                 env=dict(base_env, FAKE_EXTRA_INSTALLED=extra_status +
                          f"\nnvdriver/{version}, 6.12.0-local@host, x86_64: installed"),
@@ -1053,7 +1060,7 @@ class FedoraPackagingTests(unittest.TestCase):
                 with self.subTest(multi_kernel_format=label):
                     reset_state()
                     (state_dir / f"reg-{version}").write_text("", encoding="utf-8")
-                    res_fmt = subprocess.run(
+                    res_fmt = _run(
                         ["sh", "-c", render("post", "9.9.9", modules_root=mods_root), "_", "2"],
                         env=dict(base_env, FAKE_EXTRA_INSTALLED=status_line),
                         capture_output=True, text=True, check=False,
@@ -1082,7 +1089,7 @@ class FedoraPackagingTests(unittest.TestCase):
                     (state_dir / f"reg-{version}").write_text("", encoding="utf-8")
                     old_src.mkdir()
                     (old_src / "dkms.conf").write_text("ok\n", encoding="utf-8")
-                    res_mk_keep = subprocess.run(
+                    res_mk_keep = _run(
                         ["sh", "-c", render("post", "9.9.9", modules_root=mods_root), "_", "2"],
                         env={**base_env, **extra_env},
                         capture_output=True, text=True, check=False,
@@ -1094,7 +1101,7 @@ class FedoraPackagingTests(unittest.TestCase):
                         (state_dir / ".rpm_upgrade_keep").read_text(encoding="utf-8").strip(),
                         "keep:9.9.9",
                     )
-                    preun_mk = subprocess.run(
+                    preun_mk = _run(
                         ["sh", "-c", render("preun", version), "_", "1"],
                         env={**base_env, **extra_env}, capture_output=True, text=True, check=False,
                     )
@@ -1110,7 +1117,7 @@ class FedoraPackagingTests(unittest.TestCase):
             (state_dir / ".retained-src" / version).mkdir(parents=True)
             (state_dir / ".retained-src" / version / "dkms.conf").write_text("ok\n", encoding="utf-8")
             (state_dir / ".rpm_retained_versions").write_text(f"{version}\n", encoding="utf-8")
-            erase_restore = subprocess.run(
+            erase_restore = _run(
                 ["sh", "-c", render("preun", "9.9.9"), "_", "0"],
                 env=dict(base_env, FAKE_DKMS_REMOVE_NEEDS_SRC="1"),
                 capture_output=True, text=True, check=False,
@@ -1127,7 +1134,7 @@ class FedoraPackagingTests(unittest.TestCase):
             old_src.mkdir()
             (state_dir / ".retained-src" / version).mkdir(parents=True)
             (state_dir / ".rpm_retained_versions").write_text(f"{version}\n", encoding="utf-8")
-            erase_stat_fail = subprocess.run(
+            erase_stat_fail = _run(
                 ["sh", "-c", render("preun", "9.9.9"), "_", "0"],
                 env=dict(base_env, FAKE_DKMS_STATUS_FAIL="1"),
                 capture_output=True, text=True, check=False,
@@ -1159,7 +1166,7 @@ class FedoraPackagingTests(unittest.TestCase):
         blocks = re.findall(r"```sh\n(.*?)```", readme, re.DOTALL)
         self.assertTrue(blocks, "README.md should contain sh code blocks")
         for idx, block in enumerate(blocks):
-            proc = subprocess.run(["sh", "-n"], input=block, text=True, capture_output=True, check=False)
+            proc = _run(["sh", "-n"], input=block, text=True, capture_output=True, check=False)
             self.assertEqual(proc.returncode, 0, f"README sh block {idx} failed sh -n: {proc.stderr}")
         for required in ("LICENSE", "dkms.conf", "install.sh", "Makefile", "Cargo.toml", "src", "kernel-open", "tools"):
             self.assertIn(required, blocks[0])
@@ -1188,7 +1195,7 @@ class FedoraPackagingTests(unittest.TestCase):
             (mods_dir / "6.12.3-other" / "modules.dep").touch()
 
             def run(kver, versions="0.4.0"):
-                return subprocess.run(
+                return _run(
                     ["sh", "-c", repair], env=dict(env, KVER=kver, VERSIONS=versions), capture_output=True, text=True
                 )
 
@@ -1213,12 +1220,12 @@ class FedoraPackagingTests(unittest.TestCase):
         rpmspec = shutil.which("rpmspec")
         if not rpmspec:
             self.skipTest("rpmspec not installed")
-        proc = subprocess.run([rpmspec, "-P", str(SPEC_PATH)], capture_output=True, text=True, check=False)
+        proc = _run([rpmspec, "-P", str(SPEC_PATH)], capture_output=True, text=True, check=False)
         self.assertEqual(proc.returncode, 0, proc.stderr)
         output = proc.stdout
         if "%{_udevrulesdir}" in output:
             # Non-Fedora hosts (e.g. Ubuntu CI) ship rpmspec without systemd-rpm-macros.
-            proc = subprocess.run(
+            proc = _run(
                 [rpmspec, "-P", "-D", "_udevrulesdir /usr/lib/udev/rules.d", str(SPEC_PATH)],
                 capture_output=True,
                 text=True,

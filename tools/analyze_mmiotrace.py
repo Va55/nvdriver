@@ -62,7 +62,7 @@ def bars(pci, *, resource_file=None):
     try:
         lines = path.read_text().splitlines()
     except OSError as error:
-        raise SystemExit(f"cannot read PCI resource map {path}: {error}")
+        raise SystemExit(f"cannot read PCI resource map {path}: {error}") from error
     for index, line in enumerate(lines[:6]):
         parts = line.split()
         if len(parts) < 3:
@@ -93,7 +93,7 @@ def parse(path, ranges):
     try:
         stream = open(path, errors="replace")
     except OSError as error:
-        raise SystemExit(f"cannot open trace {path}: {error}")
+        raise SystemExit(f"cannot open trace {path}: {error}") from error
     with stream:
         for line in stream:
             fields = line.split()

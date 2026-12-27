@@ -5938,6 +5938,11 @@ impl Backend for KernelUvmBackend {
             if let Err(st) = flushed {
                 return Ok(UnmapOutcome::PostUnmapUnconfirmed(st));
             }
+            // An earlier refused clear may be that of a piece cut off this mapping, whose record holds the only pin of
+            // the memory. No invalidate clears those PTEs, so the page tree has to keep the pin (SD-82).
+            if tree.clear_refused {
+                return Ok(UnmapOutcome::PostUnmapUnconfirmed(status::NO_MEMORY));
+            }
         }
         Ok(UnmapOutcome::Ok)
     }
@@ -18989,6 +18994,48 @@ mod tests {
         assert!(tree.tlb_rollback_pending);
         tree.pages.as_mut_slice()[big_pt].vid_gen = 0;
         assert_eq!(locked(|| tree.ensure_ready()), Err(status::INVALID_STATE), "an invalidate clears no PTE");
+    }
+
+    /// The rest of a mapping holds the only pin of a piece that was cut off it. When the clear of the piece was refused,
+    /// the unmap of the rest is not confirmed either, although its own clear and invalidate complete. When only the
+    /// invalidate of the piece failed, a later one that completes covers it.
+    #[test]
+    fn the_rest_of_an_external_mapping_is_not_confirmed_after_the_clear_of_a_piece_was_refused() {
+        const GPU: u32 = 38;
+        const TOKEN: u64 = 0xfeed_1005;
+        const VA: u64 = 0x2_0000_0000;
+        let refused = UnmapOutcome::PostUnmapUnconfirmed(status::NO_MEMORY);
+        for clear_refused in [true, false] {
+            let page_trees = PageTreesTestGuard::lock();
+            let _vid = fake_vid_mem::install(GPU, 1, 32);
+            let mut tree = tree_with_root(GPU);
+            tree.token = TOKEN;
+            {
+                let _tlb = TlbInvalidateGuard::completes();
+                let mapped = map_sysmem_from(&mut tree, VA, 32, true, |page| 0xa_0000_0000 + page * PAGE_4K);
+                assert_eq!(mapped, Ok(()));
+            }
+            page_trees.push(tree);
+
+            let mut backend = KernelUvmBackend::default();
+            let mut unmap = |va| locked(|| backend.unmap_external_checked(TOKEN, va, PAGE_64K)).unwrap();
+            if clear_refused {
+                let _tlb = TlbInvalidateGuard::completes();
+                fake_vid_mem::with(|f| f.fail_nth_batch_zero = Some(f.batch_zeros));
+                assert_eq!(unmap(VA + PAGE_64K), refused);
+                fake_vid_mem::with(|f| f.fail_nth_batch_zero = None);
+            } else {
+                let _tlb = TlbInvalidateGuard::fails();
+                assert!(matches!(unmap(VA + PAGE_64K), UnmapOutcome::PostUnmapUnconfirmed(_)));
+            }
+            let _tlb = TlbInvalidateGuard::completes();
+            assert_eq!(unmap(VA), if clear_refused { refused } else { UnmapOutcome::Ok });
+
+            let tree = find_tree_mut(TOKEN).unwrap();
+            assert_eq!(sysmem_pte_at(tree, VA), 0);
+            assert_eq!(sysmem_pte_at(tree, VA + PAGE_64K) != 0, clear_refused);
+            locked(|| tree.destroy(&mut SemaphorePoolTable::new()));
+        }
     }
 
     /// A client that exits after a system sleep: GSP-RM booted anew and does not know its VA space, so no UNSET is

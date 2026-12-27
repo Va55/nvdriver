@@ -8,6 +8,10 @@ Install the driver first: [INSTALL.md](INSTALL.md).
 - **Stage 1:** `nvidia_rs.ko` + modeset bridge + the stock `nvidia-modeset.ko`/`nvidia-drm.ko`.
 - **Stage 2:** `nvidia_rs.ko` + `nvidia_rs_modeset.ko` + `nvidia_rs_drm.ko`, no stock module at all (580 driver).
 
+Stage 2 is for DRM/KMS clients, such as Wayland compositors and Xorg's `modesetting` driver. It does not run NVIDIA's
+Xorg driver (`nvidia_drv.so`), which sets modes and flips through `/dev/nvidia-modeset`: `nvidia_rs_modeset.ko`
+refuses those commits with `ENODEV`, and Xorg stops with `No valid modes`. Use Stage 1 for `nvidia_drv.so`.
+
 `tools/install_desktop_boot.sh` adds GRUB entries for Stage 1 and, on the 580 driver, Stage 2 (a driver profile such
 as `615.71.09` gets the Stage 1 entry only). On Ubuntu and Debian it keeps the distribution's entry with the stock
 driver as the default (`GRUB_DEFAULT=saved`, the nvidia_rs entries are one-shot through `grub-reboot`), so a failed
