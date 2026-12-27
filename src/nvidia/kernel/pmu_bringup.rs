@@ -5986,12 +5986,18 @@ pub(crate) fn step_idle_pcie_speed(
         nv_rs_core::gpu::pcie_bif::PcieSpeed::Gen3,
     );
     let target = clamp_idle_pcie_target(target, upstream_max);
-    let (before, after) =
-        bif.transition_link_speed_with_retrain_tracked(regs, target, upstream_max, |us| {
-            // SAFETY: `nv_rs_os_busy_us` only busy-waits for `us` microseconds and
-            // takes no pointer or lock contract.
-            unsafe { nv_rs_os_busy_us(us) }
-        })
+    let (before, after) = bif
+        .transition_link_speed_with_retrain_tracked(
+            regs,
+            target,
+            upstream_max,
+            pex_fallback,
+            |us| {
+                // SAFETY: `nv_rs_os_busy_us` only busy-waits for `us` microseconds and
+                // takes no pointer or lock contract.
+                unsafe { nv_rs_os_busy_us(us) }
+            },
+        )
         .map_err(|(_, prior)| prior)?;
     if pex_fallback {
         // The config-mirror retrain alone does not move the GP102 PHY; stock's

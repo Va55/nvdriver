@@ -381,9 +381,9 @@ pub struct KernelGpu {
     retained_gv100_p0: Cell<Option<nv_rs_core::gpu::gv100_p0_boost::SavedP0State>>,
     retained_gv100_pmu_volt: Cell<Option<PendingPmuVoltRestore>>,
     retained_idle_pcie_gen: Cell<Option<nv_rs_core::gpu::pcie_bif::PcieSpeed>>,
-    // Set while a failed or interrupted opt-in PCIe override may still owe PEX
-    // command-idle / link-speed-hold cleanup on a later open.
-    pcie_override_cleanup_pending: Cell<bool>,
+    // Retained rollback/cleanup obligation from an interrupted opt-in PCIe
+    // override on this binding, cleared only after a later open verifies it.
+    pcie_override_pending: Cell<Option<nv_rs_core::gpu::pcie_bif::PcieOverridePending>>,
 }
 
 /// Exact `nv_pm_action_t` values from 580.178.04 `rm_power_management` (`0x6ee4bd0`)
@@ -940,6 +940,11 @@ impl GpuLease {
     }
     pub(crate) fn pci_token(&self) -> *mut c_void {
         unsafe { (*self.raw.as_ptr()).pci.as_ptr() }
+    }
+    pub(crate) fn pcie_override_pending(
+        &self,
+    ) -> Option<nv_rs_core::gpu::pcie_bif::PcieOverridePending> {
+        unsafe { (*self.raw.as_ptr()).pcie_override_pending.get() }
     }
     pub(crate) fn matches_storage(&self, storage: *mut KernelGpu) -> bool {
         self.raw.as_ptr() == storage
@@ -1772,13 +1777,18 @@ impl LockedGpuRegisters {
             sync_durable_gv100_recovery(gpu);
         }
     }
-    pub(crate) fn pcie_override_cleanup_pending(&self) -> bool {
-        unsafe { (*self.registers.gpu.raw.as_ptr()).pcie_override_cleanup_pending.get() }
+    pub(crate) fn pcie_override_pending(
+        &self,
+    ) -> Option<nv_rs_core::gpu::pcie_bif::PcieOverridePending> {
+        unsafe { (*self.registers.gpu.raw.as_ptr()).pcie_override_pending.get() }
     }
-    pub(crate) fn set_pcie_override_cleanup_pending(&mut self, pending: bool) {
+    pub(crate) fn set_pcie_override_pending(
+        &mut self,
+        pending: Option<nv_rs_core::gpu::pcie_bif::PcieOverridePending>,
+    ) {
         unsafe {
             (*self.registers.gpu.raw.as_ptr())
-                .pcie_override_cleanup_pending
+                .pcie_override_pending
                 .set(pending);
         }
     }
@@ -1990,7 +2000,7 @@ impl KernelGpu {
                 retained_gv100_p0: Cell::new(None),
                 retained_gv100_pmu_volt: Cell::new(None),
                 retained_idle_pcie_gen: Cell::new(None),
-                pcie_override_cleanup_pending: Cell::new(false),
+                pcie_override_pending: Cell::new(None),
             })
         }
     }
@@ -2207,8 +2217,8 @@ impl KernelGpu {
                 self.retained_idle_pcie_gen,
             );
             ptr::write(
-                ptr::addr_of_mut!((*storage).pcie_override_cleanup_pending),
-                self.pcie_override_cleanup_pending,
+                ptr::addr_of_mut!((*storage).pcie_override_pending),
+                self.pcie_override_pending,
             );
         }
     }
@@ -3753,6 +3763,7 @@ pub unsafe extern "C" fn nv_rs_gpu_retry_gv100_p0_restore(storage: *mut KernelGp
                     &mut io,
                     orig_speed,
                     orig_speed,
+                    (*storage).architecture == 0x13,
                     |us| nv_rs_os_busy_us(us),
                 ),
                 Ok((_, after)) if after >= orig_speed

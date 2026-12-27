@@ -2019,13 +2019,13 @@ pub(crate) fn apply_opt_in_pcie_gen_override<R: nv_rs_core::gpu::registers::Regi
     )>,
     i32,
 > {
-    let mut cleanup_pending = false;
+    let mut pending = None;
     apply_opt_in_pcie_gen_override_with_cleanup(
         pci,
         io,
         device_max,
         pex_fallback,
-        &mut cleanup_pending,
+        &mut pending,
         delay_us,
     )
 }
@@ -2038,7 +2038,7 @@ pub(crate) fn apply_opt_in_pcie_gen_override_with_cleanup<
     io: &mut R,
     device_max: nv_rs_core::gpu::pcie_bif::PcieSpeed,
     pex_fallback: bool,
-    cleanup_pending: &mut bool,
+    pending: &mut Option<nv_rs_core::gpu::pcie_bif::PcieOverridePending>,
     mut delay_us: impl FnMut(u32),
 ) -> Result<
     Option<(
@@ -2057,7 +2057,7 @@ pub(crate) fn apply_opt_in_pcie_gen_override_with_cleanup<
         || unsafe { nv_rs_pci_upstream_get_target_gen(pci) },
         |target_gen| unsafe { nv_rs_pci_upstream_set_target_gen(pci, target_gen) },
         pex_fallback,
-        cleanup_pending,
+        pending,
         io,
         &mut delay_us,
     )
@@ -2099,18 +2099,18 @@ fn run_first_open_stages(
     #[cfg(not(nv_rs_edu_guest))]
     if level >= 1 {
         let pci = lease.pci_token();
-        if effective_force_pcie_gen(pci) >= 2 {
+        if lease.pcie_override_pending().is_some() || effective_force_pcie_gen(pci) >= 2 {
             let mut guard = unsafe { lease.lock_register_io() }?;
-            let mut cleanup_pending = guard.pcie_override_cleanup_pending();
+            let mut pending = guard.pcie_override_pending();
             let result = apply_opt_in_pcie_gen_override_with_cleanup(
                 pci,
                 &mut guard,
                 nv_rs_core::gpu::pcie_bif::PcieSpeed::Gen3,
                 false,
-                &mut cleanup_pending,
+                &mut pending,
                 |us| unsafe { nv_rs_os_busy_us(us) },
             );
-            guard.set_pcie_override_cleanup_pending(cleanup_pending);
+            guard.set_pcie_override_pending(pending);
             result?;
         }
     }
@@ -3323,16 +3323,16 @@ fn boot_maxwell_pascal_pre_gsp_inner(
         }
     };
     // Opt-in PCIe link-speed override (Gen1->Gen2/Gen3 for P104-100/P106-100/CMP 100-100, #168).
-    let mut cleanup_pending = guard.pcie_override_cleanup_pending();
+    let mut pending = guard.pcie_override_pending();
     let override_result = apply_opt_in_pcie_gen_override_with_cleanup(
         pci,
         &mut guard,
         nv_rs_core::gpu::pcie_bif::PcieSpeed::Gen3,
         profile.id.is_pascal(),
-        &mut cleanup_pending,
+        &mut pending,
         |us| unsafe { nv_rs_os_busy_us(us) },
     );
-    guard.set_pcie_override_cleanup_pending(cleanup_pending);
+    guard.set_pcie_override_pending(pending);
     match override_result {
         Err(errno) => {
             // The override error returns before the tuning blocks below; still retry any
