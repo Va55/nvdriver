@@ -217,6 +217,10 @@ def layout_fingerprint(normalized_ptype: str) -> str:
     return hashlib.sha256(normalized_ptype.encode("utf-8")).hexdigest()[:16]
 
 
+TOOL_TIMEOUT = 120
+PROBE_TIMEOUT = 30
+
+
 def compile_and_measure(tree: Path, exports: dict[int, dict], headers: set[str], tag: str) -> dict[int, dict]:
     """Compile one probe for `tree`, run it for `sizeof`, and collect `gdb ptype /o` hashes."""
     tree = tree.resolve()
@@ -256,11 +260,24 @@ def compile_and_measure(tree: Path, exports: dict[int, dict], headers: set[str],
                 "-include", "stdatomic.h",
                 str(src), "-o", str(exe),
             ]
-            build = subprocess.run(cmd, cwd=rm, capture_output=True, text=True)
+            build = subprocess.run(
+                cmd,
+                cwd=rm,
+                capture_output=True,
+                text=True,
+                check=False,
+                timeout=TOOL_TIMEOUT,
+            )
             if build.returncode != 0:
                 raise RuntimeError(f"{tag} probe compile failed:\n{build.stderr[-4000:]}")
 
-            run = subprocess.run([str(exe)], capture_output=True, text=True, check=True)
+            run = subprocess.run(
+                [str(exe)],
+                capture_output=True,
+                text=True,
+                check=True,
+                timeout=PROBE_TIMEOUT,
+            )
             for line in run.stdout.splitlines():
                 name, sz_str = line.split()
                 sizes[name] = int(sz_str)
@@ -277,6 +294,8 @@ def compile_and_measure(tree: Path, exports: dict[int, dict], headers: set[str],
                 ["gdb", "-batch", "-nx", "-x", str(gdb_script), str(exe)],
                 capture_output=True,
                 text=True,
+                check=False,
+                timeout=TOOL_TIMEOUT,
             )
             if gdb.returncode != 0:
                 raise RuntimeError(f"{tag} gdb ptype failed:\n{gdb.stderr[-2000:]}")

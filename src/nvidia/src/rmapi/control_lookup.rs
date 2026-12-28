@@ -68,3 +68,70 @@ pub(super) fn first_by_id(cmd: u32) -> Option<&'static ControlMethod> {
         pos = (pos + 1) & MASK;
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn first_by_id_matches_linear_first_entry_for_all_methods() {
+        const {
+            assert!(
+                N > 8,
+                "METHODS should exercise both fast-path and hash-table entries"
+            );
+        }
+        for (idx, method) in METHODS.iter().enumerate() {
+            let linear_first = METHODS
+                .iter()
+                .find(|entry| entry.id == method.id)
+                .expect("method must appear in METHODS");
+            let indexed = first_by_id(method.id).expect("indexed lookup must find method");
+            assert!(
+                core::ptr::eq(indexed, linear_first),
+                "first_by_id({:#x}) at index {} did not return the first matching METHODS entry",
+                method.id,
+                idx
+            );
+        }
+        for &slot in BY_ID.iter() {
+            if slot != 0 {
+                let idx = usize::from(slot) - 1;
+                assert!(idx < N);
+                let id = METHODS[idx].id;
+                let first_idx = METHODS.iter().position(|m| m.id == id).unwrap();
+                assert_eq!(idx, first_idx);
+            }
+        }
+    }
+
+    #[test]
+    fn table_has_spare_capacity_and_absent_keys_including_collisions_return_none() {
+        // The open-addressing table must retain empty slots so absent probes always terminate.
+        let occupied = BY_ID.iter().filter(|&&slot| slot != 0).count();
+        assert!(occupied > 0 && occupied < SLOTS);
+        assert!(SLOTS.is_power_of_two());
+        assert_eq!(MASK, SLOTS - 1);
+
+        // Absent sentinel keys return None.
+        for absent in [0u32, u32::MAX, 0xdead_beef, 0x7fff_ffff] {
+            if !METHODS.iter().any(|m| m.id == absent) {
+                assert!(first_by_id(absent).is_none());
+            }
+        }
+
+        // Probe synthetic absent keys that hash into occupied buckets (exercising linear probe miss).
+        let target_bucket = bucket(METHODS[N - 1].id);
+        let mut checked_collision = 0usize;
+        for candidate in 0x9000_0000u32..0x9002_0000u32 {
+            if bucket(candidate) == target_bucket && !METHODS.iter().any(|m| m.id == candidate) {
+                assert!(first_by_id(candidate).is_none());
+                checked_collision += 1;
+                if checked_collision >= 4 {
+                    break;
+                }
+            }
+        }
+        assert!(checked_collision >= 1);
+    }
+}

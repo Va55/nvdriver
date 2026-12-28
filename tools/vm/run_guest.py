@@ -99,7 +99,14 @@ def run_guest(R, O, options, build_busy=False):
             validation_errors.append(f"missing EDU guest artifact: {rel}")
     else:
         try:
-            p = subprocess.run(args, capture_output=True, encoding="utf-8", errors="replace", timeout=90)
+            p = subprocess.run(
+                args,
+                check=False,
+                capture_output=True,
+                encoding="utf-8",
+                errors="replace",
+                timeout=90,
+            )
             stderr = p.stderr
             out = p.stdout + stderr
             code = p.returncode

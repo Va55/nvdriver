@@ -213,11 +213,11 @@ class ProbeTests(unittest.TestCase):
                     vanished = Path(p, "asound/card1", name)
                     runner = mock.Mock()
 
-                    def read_after_removal(path, *args, **kwargs):
-                        if path == vanished:
+                    def read_after_removal(path, *args, _vanished=vanished, _read_errno=read_errno, **kwargs):
+                        if path == _vanished:
                             path.unlink()  # already discovered by glob, but gone when opened
-                            if read_errno != errno.ENOENT:
-                                raise OSError(read_errno, os.strerror(read_errno), str(path))
+                            if _read_errno != errno.ENOENT:
+                                raise OSError(_read_errno, os.strerror(_read_errno), str(path))
                         return read_text(path, *args, **kwargs)
 
                     with mock.patch.object(Path, "read_text", read_after_removal):

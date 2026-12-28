@@ -149,6 +149,7 @@ def formatted(text):
         check=True,
         capture_output=True,
         cwd=ROOT,
+        timeout=60,
     ).stdout
 
 

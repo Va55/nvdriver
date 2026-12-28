@@ -9,14 +9,15 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
 TOOLS = ROOT / "tools"
+OFFLINE = ROOT / "tests/offline"
 PROFILE = ROOT / "src/nvidia/src/profile"
 
 
 def registry_modules():
-    """tools/driver_profile.py and the tools/ modules it imports."""
-    finder = modulefinder.ModuleFinder(path=[str(TOOLS)])
+    """tools/driver_profile.py and the tools/ and tests/offline/ modules it imports."""
+    finder = modulefinder.ModuleFinder(path=[str(TOOLS), str(OFFLINE)])
     finder.run_script(str(TOOLS / "driver_profile.py"))
-    found = {Path(m.__file__) for m in finder.modules.values() if m.__file__ and Path(m.__file__).parent == TOOLS}
+    found = {Path(m.__file__) for m in finder.modules.values() if m.__file__ and Path(m.__file__).parent in (TOOLS, OFFLINE)}
     return sorted(found | {TOOLS / "driver_profile.py"})
 
 
@@ -24,6 +25,6 @@ def profile_registry_binds(at="/work"):
     """The bwrap arguments; they follow the bind of AT, so the files land inside it."""
     args = []
     for path in registry_modules():
-        args += ["--ro-bind", str(path), f"{at}/tools/{path.name}"]
+        args += ["--ro-bind", str(path), f"{at}/{path.relative_to(ROOT)}"]
     return args + ["--ro-bind", str(PROFILE), f"{at}/src/nvidia/src/profile",
                    "--ro-bind", str(PROFILE.with_suffix(".rs")), f"{at}/src/nvidia/src/profile.rs"]

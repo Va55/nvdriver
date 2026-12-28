@@ -123,13 +123,13 @@ def capture(state, read):
             raise ValueError("GPFIFO slot changed during snapshot")
         result["push_words"] = [hex(word) for word in words]
         result["packet_matches"] = size == 32 and all(
-            want is None or have == want for have, want in zip(words, CE_PACKET)
+            want is None or have == want for have, want in zip(words, CE_PACKET, strict=True)
         )
         if label == LATE_STAGE:
             result.update(decode_segment(words))
             result["packet_shape_matches"] = size == 32 and all(
                 index == 5 or want is None or have == want
-                for index, (have, want) in enumerate(zip(words, CE_PACKET))
+                for index, (have, want) in enumerate(zip(words, CE_PACKET, strict=True))
             )
             if result["packet_shape_matches"]:
                 result["semaphore_payload"] = hex(words[5])

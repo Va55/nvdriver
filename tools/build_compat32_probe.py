@@ -27,6 +27,7 @@ def main(argv=None) -> None:
             '-DCONTROL_NODE="' + args.node + '"', str(source), '-o', str(args.out),
         ],
         check=True,
+        timeout=120,
     )
     print(args.out)
 

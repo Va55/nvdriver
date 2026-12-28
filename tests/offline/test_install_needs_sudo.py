@@ -1,5 +1,4 @@
 """install.sh and uninstall.sh say that sudo is missing, before they build or change anything (#1981)."""
-import os
 import shutil
 import subprocess
 import tempfile
@@ -29,7 +28,7 @@ class NeedsSudo(unittest.TestCase):
             # "not a mount point": uninstall.sh asks this first on a host that has /dev/nvidia* nodes
             (tools / "mountpoint").write_text(f"#!{shutil.which('bash')}\nexit 32\n")
             (tools / "mountpoint").chmod(0o755)
-            r = subprocess.run([str(tools / "bash"), str(top / name)], env={"PATH": str(tools), "HOME": td},
+            r = subprocess.run([str(tools / "bash"), str(top / name)], check=False, env={"PATH": str(tools), "HOME": td},
                                stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=60)
             return r, log.read_text().split() if log.exists() else []
 

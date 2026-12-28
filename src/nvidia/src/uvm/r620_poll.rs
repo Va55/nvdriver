@@ -190,3 +190,146 @@ const fn sat32(v: u64) -> u64 {
         v
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn next_poll_encode_decode_and_window_boundaries() {
+        assert_eq!(NextPoll::Jiffy.encode(), 0);
+        assert_eq!(NextPoll::Now.encode(), 1);
+        assert_eq!(NextPoll::Short(0).encode(), POLL_SHORT_FLAG);
+        assert_eq!(
+            NextPoll::Short(SHORT_POLL_US).encode(),
+            POLL_SHORT_FLAG | SHORT_POLL_US
+        );
+        // High bit in Short payload is masked off during encode (re-applied as POLL_SHORT_FLAG).
+        assert_eq!(
+            NextPoll::Short(POLL_SHORT_FLAG | 0x42).encode(),
+            POLL_SHORT_FLAG | 0x42
+        );
+        assert_eq!(NextPoll::Short(u32::MAX).encode(), u32::MAX);
+        assert_eq!(
+            NextPoll::decode(NextPoll::Short(u32::MAX).encode()),
+            NextPoll::Short(!POLL_SHORT_FLAG)
+        );
+
+        assert_eq!(NextPoll::decode(0), NextPoll::Jiffy);
+        assert_eq!(NextPoll::decode(1), NextPoll::Now);
+        assert_eq!(NextPoll::decode(2), NextPoll::Now);
+        assert_eq!(NextPoll::decode(0x7fff_ffff), NextPoll::Now);
+        assert_eq!(NextPoll::decode(POLL_SHORT_FLAG), NextPoll::Short(0));
+        assert_eq!(
+            NextPoll::decode(POLL_SHORT_FLAG | SHORT_POLL_US),
+            NextPoll::Short(SHORT_POLL_US)
+        );
+
+        // Fetched always returns Now regardless of last_active_ns.
+        assert_eq!(next_poll(None, 10_000, true), NextPoll::Now);
+        assert_eq!(
+            next_poll(Some(0), ACTIVE_WINDOW_NS + 500, true),
+            NextPoll::Now
+        );
+
+        // No prior active pass -> Jiffy.
+        assert_eq!(next_poll(None, 0, false), NextPoll::Jiffy);
+        // Strictly inside window -> Short; exact boundary -> Jiffy.
+        assert_eq!(
+            next_poll(Some(1_000), 1_000 + ACTIVE_WINDOW_NS - 1, false),
+            NextPoll::Short(SHORT_POLL_US)
+        );
+        assert_eq!(
+            next_poll(Some(1_000), 1_000 + ACTIVE_WINDOW_NS, false),
+            NextPoll::Jiffy
+        );
+        // Backwards clock saturates elapsed time to 0 (< ACTIVE_WINDOW_NS) -> Short.
+        assert_eq!(
+            next_poll(Some(5_000), 4_000, false),
+            NextPoll::Short(SHORT_POLL_US)
+        );
+    }
+
+    #[test]
+    fn poll_stats_tracks_waits_enforces_max_short_streak_and_saturates_summary() {
+        let mut s = PollStats::EMPTY;
+
+        // 1. Initial empty pass -> Jiffy sleep.
+        assert_eq!(s.after_pass(1_000, 1_500, false), NextPoll::Jiffy);
+        assert_eq!(s.empty_passes, 1);
+        assert_eq!(s.jiffy_sleeps, 1);
+        assert_eq!(s.short_polls, 0);
+        assert_eq!(s.slept_from, Some((1_500, false)));
+
+        // 2. Fetch after jiffy sleep -> wait = 500_000 ns (500 us).
+        assert_eq!(s.after_pass(501_500, 502_000, true), NextPoll::Now);
+        assert_eq!(s.found_after_jiffy, 1);
+        assert_eq!(s.found_after_short, 0);
+        assert_eq!(s.max_wait_ns, 500_000);
+        assert_eq!(s.short_wait_ns, 0);
+        assert_eq!(s.slept_from, None);
+
+        // 3. Empty pass inside active window -> Short poll; fetch after short records wait = 25_000 ns (25 us).
+        assert_eq!(
+            s.after_pass(502_500, 503_000, false),
+            NextPoll::Short(SHORT_POLL_US)
+        );
+        assert_eq!(s.short_streak, 1);
+        assert_eq!(s.short_polls, 1);
+        assert_eq!(s.after_pass(528_000, 529_000, true), NextPoll::Now);
+        assert_eq!(s.found_after_short, 1);
+        assert_eq!(s.short_wait_ns, 25_000);
+        assert_eq!(s.max_wait_ns, 500_000);
+        assert_eq!(s.short_streak, 0);
+
+        // 4. MAX_SHORT_STREAK consecutive empty passes stay Short; next empty pass forces Jiffy and resets streak.
+        let mut now = 530_000u64;
+        for step in 1..=MAX_SHORT_STREAK {
+            assert_eq!(
+                s.after_pass(now, now + 100, false),
+                NextPoll::Short(SHORT_POLL_US)
+            );
+            assert_eq!(s.short_streak, step);
+            now += 1_000;
+        }
+        // Still well within ACTIVE_WINDOW_NS (529_000 + 2_000_000), yet streak cap forces Jiffy.
+        assert_eq!(s.after_pass(now, now + 100, false), NextPoll::Jiffy);
+        assert_eq!(s.short_streak, 0);
+        assert_eq!(s.jiffy_sleeps, 2);
+        assert_eq!(s.short_polls, 1 + u64::from(MAX_SHORT_STREAK));
+        assert_eq!(s.empty_passes, 3 + u64::from(MAX_SHORT_STREAK));
+
+        let sum = s.summary();
+        assert_eq!(sum[0], s.empty_passes);
+        assert_eq!(sum[1], s.short_polls | (2u64 << 32));
+        assert_eq!(sum[2], 1u64 | (1u64 << 32));
+        let split = PollStats {
+            found_after_short: 3,
+            found_after_jiffy: 5,
+            ..PollStats::EMPTY
+        };
+        assert_eq!(split.summary()[2], 3u64 | (5u64 << 32));
+        assert_eq!(sum[3], 500u64 | (25u64 << 32));
+
+        // 5. Summary saturates 32-bit fields at u32::MAX.
+        let overflow = PollStats {
+            empty_passes: u64::MAX,
+            short_polls: u64::from(u32::MAX) + 10,
+            jiffy_sleeps: u64::from(u32::MAX) + 20,
+            found_after_short: u64::from(u32::MAX) + 30,
+            found_after_jiffy: u64::from(u32::MAX) + 40,
+            max_wait_ns: (u64::from(u32::MAX) + 5) * 1_000,
+            short_wait_ns: (u64::from(u32::MAX) + 9) * 1_000,
+            ..PollStats::EMPTY
+        };
+        assert_eq!(
+            overflow.summary(),
+            [
+                u64::MAX,
+                u64::from(u32::MAX) | (u64::from(u32::MAX) << 32),
+                u64::from(u32::MAX) | (u64::from(u32::MAX) << 32),
+                u64::from(u32::MAX) | (u64::from(u32::MAX) << 32),
+            ]
+        );
+    }
+}

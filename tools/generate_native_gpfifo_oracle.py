@@ -165,8 +165,9 @@ if(result!=(lo|((NvU64)hi<<32))){fprintf(stderr,"C36F mismatch\\n");return 1;}pr
                 str(path / "oracle"),
             ],
             check=True,
+            timeout=120,
         )
-        rows = subprocess.check_output([str(path / "oracle")], text=True)
+        rows = subprocess.check_output([str(path / "oracle")], text=True, timeout=60)
 
     generated = (
         "// Actual shipped580 Volta inherited kernel setter and C36F class macros.\n"

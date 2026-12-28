@@ -172,6 +172,7 @@ pub fn service<S: Io>(
     } else {
         Ok(())
     };
+    transport.pass_halt_err = halt.err();
     let serviced = dispatch?;
     halt?;
     io.write32(IRQSCLR, pass.pending)?;

@@ -399,11 +399,11 @@ class PreflightTest(unittest.TestCase):
                 if location == "cargo":
                     rustup = self.put(home, ".cargo/bin/rustup", "not executed")
                     rustup.chmod(0o700)
-                def which(name):
+                def which(name, _location=location):
                     if name == "rustc":
                         return None
                     if name == "rustup":
-                        return "/fake/rustup" if location == "path" else None
+                        return "/fake/rustup" if _location == "path" else None
                     return "/fake/tool"
                 with mock.patch.object(Path, "home", return_value=home):
                     result = self.report(which=which)

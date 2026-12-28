@@ -122,7 +122,11 @@ int main(int argc, char **argv)
 	size_t bits_len = 0;
 
 	for (i = 1; i < argc; i++) {
-		if (!strcmp(argv[i], "--card") && i + 1 < argc) {
+		if (!strcmp(argv[i], "--card")) {
+			if (i + 1 >= argc || argv[i + 1][0] == '\0') {
+				fprintf(stderr, "missing or empty value for --card\n");
+				return 2;
+			}
 			card = argv[++i];
 		} else if (!strcmp(argv[i], "-h") || !strcmp(argv[i], "--help")) {
 			fprintf(stderr, "usage: %s [--card /dev/dri/cardN]\n",
@@ -163,9 +167,14 @@ int main(int argc, char **argv)
 				     &status);
 		printf("BIT %2u dpyId=0x%08x connectorId=%u name=%s status=%s\n",
 		       bit, dpy_id, p.connectorId, name, status);
-		if (bits_len < sizeof(bits))
-			bits_len += snprintf(bits + bits_len, sizeof(bits) - bits_len,
-					     "%s%u", bits_len ? "," : "", bit);
+		if (bits_len < sizeof(bits) - 1) {
+			int n = snprintf(bits + bits_len, sizeof(bits) - bits_len,
+					 "%s%u", bits_len ? "," : "", bit);
+			if (n > 0) {
+				size_t avail = sizeof(bits) - 1 - bits_len;
+				bits_len += (size_t)n < avail ? (size_t)n : avail;
+			}
+		}
 	}
 
 	if (first_errno != -1) {
@@ -183,7 +192,7 @@ int main(int argc, char **argv)
 				"driver rejected the ioctl with EOPNOTSUPP: nvidia_rs_modeset is not ready\n");
 			return 4;
 		}
-		fprintf(stderr, "no dpy-id matched any connector (last errno=%d %s)\n",
+		fprintf(stderr, "no dpy-id matched any connector (first errno=%d %s)\n",
 			err, strerror(err));
 		return 5;
 	}

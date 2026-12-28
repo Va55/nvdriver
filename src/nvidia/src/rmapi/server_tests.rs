@@ -29,7 +29,7 @@ impl Objects for AnyClass {
     fn destruct(&mut self, object: &ObjectRef) {
         self.destroyed.push(object.handle);
     }
-    fn control(&mut self, _: &ObjectRef, _: &ControlMethod, _: &mut [u8]) -> NvStatus {
+    fn control(&mut self, _: &Caller, _: &ObjectRef, _: &ControlMethod, _: &mut [u8]) -> NvStatus {
         status::NOT_SUPPORTED
     }
 }
@@ -251,7 +251,7 @@ impl<F: Fn(u32, u32) -> bool> Objects for Edges<F> {
     fn destruct(&mut self, object: &ObjectRef) {
         self.destroyed.push(object.handle);
     }
-    fn control(&mut self, _: &ObjectRef, _: &ControlMethod, _: &mut [u8]) -> NvStatus {
+    fn control(&mut self, _: &Caller, _: &ObjectRef, _: &ControlMethod, _: &mut [u8]) -> NvStatus {
         status::NOT_SUPPORTED
     }
     fn depends_on(&self, candidate: &ObjectRef, object: &ObjectRef) -> bool {
@@ -711,7 +711,13 @@ impl Objects for Dependant {
         status::OK
     }
     fn destruct(&mut self, _: &ObjectRef) {}
-    fn control(&mut self, object: &ObjectRef, _: &ControlMethod, _: &mut [u8]) -> NvStatus {
+    fn control(
+        &mut self,
+        _: &Caller,
+        object: &ObjectRef,
+        _: &ControlMethod,
+        _: &mut [u8],
+    ) -> NvStatus {
         self.controlled.push(object.handle);
         status::OK
     }
@@ -828,6 +834,80 @@ fn client_for<const C: usize, const R: usize>(
         status::OK
     );
     request.new
+}
+
+fn marked_client_pids<const C: usize, const R: usize>(
+    server: &mut Server<C, R>,
+    handles: &[u32],
+) -> Vec<u32> {
+    for &handle in handles {
+        server.mark_pid_client(handle, None);
+    }
+    let mut params = std::vec![0xa5; super::pid_info::GET_PIDS_PARAMS];
+    server.finish_pid_query(&mut params, |pid| pid);
+    let count = crate::le::idx::u32(&params, 8) as usize;
+    assert!(params[12 + 4 * count..].iter().all(|&b| b == 0xa5));
+    (0..count)
+        .map(|i| crate::le::idx::u32(&params, 12 + 4 * i))
+        .collect()
+}
+
+#[test]
+fn get_pids_follows_client_creation_across_slot_and_handle_reuse() {
+    let mut server = Server::<4, 64>::new();
+    let add = |server: &mut Server<4, 64>, handle, pid| {
+        let who = Caller { pid, ..CALLER };
+        assert_eq!(
+            alloc_as(server, &mut NoObjects, &who, (handle, 0, 0, 0x41), &mut []),
+            (status::OK, handle)
+        );
+    };
+    let [a, b, c, d] = [0xc1d0_0040, 0xc1d0_0030, 0xc1d0_0020, 0xc1d0_0010];
+    for (handle, pid) in [(a, 40), (b, 10), (c, 30), (d, 20)] {
+        add(&mut server, handle, pid);
+    }
+    // With all four slots in use, the replacement takes the middle slot and the old
+    // handle, but joins the end of the list and inherits no pending match.
+    server.mark_pid_client(b, None);
+    assert!(server.free_client_by_handle(b, &mut NoObjects));
+    add(&mut server, b, 50);
+    assert_eq!(marked_client_pids(&mut server, &[d, a, c]), [40, 30, 20]);
+    assert_eq!(
+        marked_client_pids(&mut server, &[b, c, a, d, b]),
+        [40, 30, 20, 50]
+    );
+
+    // Remove the head and tail, then append again.
+    assert!(server.free_client_by_handle(a, &mut NoObjects));
+    assert!(server.free_client_by_handle(b, &mut NoObjects));
+    add(&mut server, a, 60);
+    assert_eq!(marked_client_pids(&mut server, &[a, d, c]), [30, 20, 60]);
+    assert_eq!(server.close_owner(CALLER.owner, &mut NoObjects), 3);
+    assert!(marked_client_pids(&mut server, &[]).is_empty());
+    add(&mut server, d, 70);
+    assert_eq!(marked_client_pids(&mut server, &[d]), [70]);
+    assert!(server.free_client_by_handle(d, &mut NoObjects));
+    add(&mut server, b, 80);
+    assert_eq!(marked_client_pids(&mut server, &[b]), [80]);
+}
+
+#[test]
+fn get_pids_clears_matches_beyond_the_result_limit() {
+    let mut server = Server::<0, 0>::new();
+    let mut objects = AnyClass {
+        destroyed: Vec::new(),
+    };
+    let limit = super::pid_info::GET_PIDS_MAX as u32;
+    let mut handles: Vec<_> = (1..=limit + 1)
+        .map(|pid| client_for(&mut server, &mut objects, &Caller { pid, ..CALLER }))
+        .collect();
+    handles.reverse();
+    assert_eq!(
+        marked_client_pids(&mut server, &handles),
+        (1..=limit).collect::<Vec<_>>()
+    );
+    assert!(marked_client_pids(&mut server, &[]).is_empty());
+    assert_eq!(marked_client_pids(&mut server, &handles[..1]), [limit + 1]);
 }
 
 fn escape_top(words: &[u32]) -> Vec<u8> {
@@ -1428,7 +1508,7 @@ impl Objects for Reached {
         status::OK
     }
     fn destruct(&mut self, _: &ObjectRef) {}
-    fn control(&mut self, _: &ObjectRef, _: &ControlMethod, _: &mut [u8]) -> NvStatus {
+    fn control(&mut self, _: &Caller, _: &ObjectRef, _: &ControlMethod, _: &mut [u8]) -> NvStatus {
         self.0 += 1;
         status::OK
     }
@@ -2603,7 +2683,7 @@ impl Objects for WithChildren {
         status::OK
     }
     fn destruct(&mut self, _: &ObjectRef) {}
-    fn control(&mut self, _: &ObjectRef, _: &ControlMethod, _: &mut [u8]) -> NvStatus {
+    fn control(&mut self, _: &Caller, _: &ObjectRef, _: &ControlMethod, _: &mut [u8]) -> NvStatus {
         status::NOT_SUPPORTED
     }
 }
@@ -3023,7 +3103,13 @@ fn constructor_internal_children_enforce_max_resource_depth() {
         fn destruct(&mut self, object: &ObjectRef) {
             self.destroyed.push(object.handle);
         }
-        fn control(&mut self, _: &ObjectRef, _: &ControlMethod, _: &mut [u8]) -> NvStatus {
+        fn control(
+            &mut self,
+            _: &Caller,
+            _: &ObjectRef,
+            _: &ControlMethod,
+            _: &mut [u8],
+        ) -> NvStatus {
             status::OK
         }
     }
@@ -3418,11 +3504,12 @@ impl Objects for WithEuid {
     }
     fn control(
         &mut self,
+        caller: &Caller,
         object: &ObjectRef,
         method: &ControlMethod,
         params: &mut [u8],
     ) -> NvStatus {
-        self.0.control(object, method, params)
+        self.0.control(caller, object, method, params)
     }
     fn caller_euid(&self) -> u32 {
         self.1

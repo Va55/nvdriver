@@ -142,6 +142,11 @@ out:
     return result;
 }
 
+bool nv_rs_gate_closing(void)
+{
+    return smp_load_acquire(&nv_rs_gate_closed);
+}
+
 unsigned int nv_rs_gate_timeouts(void)
 {
     unsigned int count;

@@ -382,7 +382,7 @@ def main(argv=None) -> int:
     def call(name, params):
         for reg in clear_regs:
             u.reg_write(reg, 0)
-        for reg, val in zip((x86.UC_X86_REG_RDI, x86.UC_X86_REG_RSI, x86.UC_X86_REG_RDX), params):
+        for reg, val in zip((x86.UC_X86_REG_RDI, x86.UC_X86_REG_RSI, x86.UC_X86_REG_RDX), params, strict=False):
             u.reg_write(reg, val)
         w64(STACK + 0xFF00, STOP)
         u.reg_write(x86.UC_X86_REG_RSP, STACK + 0xFF00)

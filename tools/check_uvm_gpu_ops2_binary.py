@@ -29,8 +29,7 @@ def _require(condition, message=None):
     if not condition:
         raise AssertionError(message if message is not None else 'check failed')
 
-from unicorn import UC_HOOK_CODE
-from unicorn.x86_const import UC_X86_REG_RAX, UC_X86_REG_RSP
+from unicorn.x86_const import UC_X86_REG_RSP
 
 import check_rmapi_binary as R
 import check_uvm_gpu_ops_binary as S1

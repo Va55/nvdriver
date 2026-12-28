@@ -8,6 +8,8 @@ from pathlib import Path
 
 R = Path(__file__).resolve().parents[1]
 D = R / "abi/mmu"
+COMPILE_TIMEOUT = 60
+ORACLE_TIMEOUT = 30
 
 
 def verify_provenance(mmu_dir=D):
@@ -104,8 +106,9 @@ def main():
             subprocess.run(
                 ["cc", "-std=c11", "-Wall", "-Werror", "-O2", str(p / "oracle.c"), "-o", str(p / "oracle")],
                 check=True,
+                timeout=COMPILE_TIMEOUT,
             )
-            out = subprocess.check_output([str(p / "oracle")], text=True)
+            out = subprocess.check_output([str(p / "oracle")], text=True, timeout=ORACLE_TIMEOUT)
         for line in out.splitlines():
             ap, prot, flags, addr, bits = map(int, line.split())
             vectors.append((idx, ap, prot, flags, addr, bits))
@@ -151,8 +154,9 @@ def main():
         subprocess.run(
             ["cc", "-std=c11", "-Wall", "-Werror", "-O2", str(p / "pde.c"), "-o", str(p / "pde")],
             check=True,
+            timeout=COMPILE_TIMEOUT,
         )
-        out = subprocess.check_output([str(p / "pde")], text=True)
+        out = subprocess.check_output([str(p / "pde")], text=True, timeout=ORACLE_TIMEOUT)
     pdes = [tuple(map(int, line.split())) for line in out.splitlines()]
     (R / "src/nvidia/src/mmu/pde_oracle_vectors.rs").write_text(
         "// Actual shipped Volta C PDE helpers\npub const PDE_VECTORS:&[(u8,u8,u8,u8,u64)]=&[\n"

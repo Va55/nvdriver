@@ -104,8 +104,9 @@ def main() -> None:
         subprocess.run(
             ['cc', '-std=c11', '-UNDEBUG', '-Wall', '-Werror', '-O2', str(p / 'oracle.c'), '-o', str(p / 'oracle')],
             check=True,
+            timeout=120,
         )
-        rows = subprocess.check_output([str(p / 'oracle')], text=True).splitlines()
+        rows = subprocess.check_output([str(p / 'oracle')], text=True, timeout=60).splitlines()
     lines = [
         '// Exact580 original shared-root callback clipping with memory-only normal callbacks.',
         'pub type Vector = (u32,u32,u32,u32,&\'static [u64]);',

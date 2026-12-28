@@ -35,9 +35,9 @@ class RouteTests(unittest.TestCase):
         functions += "\n" + helper(drm, "bool nv_rs_boot_topology_valid")
         with tempfile.TemporaryDirectory() as tmp:
             exe = Path(tmp) / 'test'
-            subprocess.run([*cc_cmd(), '-std=gnu11', '-Wall', '-Werror',
+            subprocess.run([*cc_cmd(), "-UNDEBUG", '-std=gnu11', '-Wall', '-Werror',
                             '-x', 'c', '-', '-o', str(exe)], check=True, text=True,
-                           input=FIXTURE.replace('HELPERS', functions))
+                           input=FIXTURE.replace('HELPERS', functions), timeout=60)
             run_probe(exe, 'ca7d_route')
 
 

@@ -55,7 +55,6 @@ target/gpu-stage/original-acr-hs-image-gv100.bin) without writing the oracle.
 """
 import hashlib
 import itertools
-import json
 from pathlib import Path
 import struct
 import sys
@@ -705,7 +704,7 @@ def init_case(registered=None, addresses=(V100["primary"], V100["shadow"], 0x7fd
         label = "lsfm"
     else:
         begin(TRACED_READS, addresses, (), settings)
-        for index, request in enumerate(registered):
+        for _index, request in enumerate(registered):
             cpu.mem_write(SCRATCH + 0x100, struct.pack("<6I", *request))
             require(call("_nv016949rm", GPU, ACR, SCRATCH + 0x100, 0) == 0)
         label = ";".join(":".join(f"{value:x}" for value in request) for request in registered)
@@ -743,7 +742,7 @@ def restore_loaded(saved):
 
 
 def content(address, size):
-    for backing, length, base in state["ranges"]:
+    for backing, _length, base in state["ranges"]:
         if base == address:
             return hashlib.sha256(bytes(cpu.mem_read(backing, size))).hexdigest()
     return "-"

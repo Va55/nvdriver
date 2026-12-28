@@ -17,12 +17,17 @@ as Linux does, so code that steps from entry to entry without `sg_next()` fails.
 
 from __future__ import annotations
 
-import os
 from pathlib import Path
 import re
 import subprocess
+import sys
 import tempfile
 import unittest
+
+_VM_TESTS = str(Path(__file__).resolve().parents[2] / "tests/vm")
+if _VM_TESTS not in sys.path:
+    sys.path.insert(0, _VM_TESTS)
+from cc_helper import cc_cmd  # noqa: E402
 
 ROOT = Path(__file__).resolve().parents[2]
 RMAPI_NODE_C = ROOT / "kernel-open/nvidia/rmapi_node.c"
@@ -1965,14 +1970,15 @@ class TestRmapiAmdv1Nl7Guard(unittest.TestCase):
             src_path = Path(tmp) / "rmapi_amdv1_nl7_test.c"
             bin_path = Path(work) / "rmapi_amdv1_nl7_test"
             src_path.write_text(full_src, encoding="utf-8")
-            cc = os.environ.get("CC", "cc")
             compile_proc = subprocess.run(
-                [cc, "-std=c11", "-Wall", "-Wextra", "-Werror", *extra_cflags, str(src_path), "-o", str(bin_path)],
+                [*cc_cmd(), "-UNDEBUG", "-std=c11", "-Wall", "-Wextra", "-Werror", *extra_cflags, str(src_path), "-o", str(bin_path)],
                 capture_output=True,
                 text=True,
+                check=False,
+                timeout=60,
             )
             self.assertEqual(compile_proc.returncode, 0, compile_proc.stderr)
-            run_proc = subprocess.run([str(bin_path)], capture_output=True, text=True, timeout=10)
+            run_proc = subprocess.run([str(bin_path)], capture_output=True, text=True, check=False, timeout=10)
             self.assertEqual(run_proc.returncode, 0, run_proc.stderr)
 
     def test_with_iommu_api(self) -> None:

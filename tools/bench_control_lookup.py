@@ -17,7 +17,19 @@ import platform
 import re
 import statistics
 import subprocess
+import sys
 import tempfile
+
+_TOOLS_DIR = str(Path(__file__).resolve().parent)
+if _TOOLS_DIR not in sys.path:
+    sys.path.insert(0, _TOOLS_DIR)
+from _bench_subprocess import (  # noqa: E402
+    BENCH_TIMEOUT,
+    COMPILE_TIMEOUT,
+    GIT_TIMEOUT,
+    TOOL_TIMEOUT,
+    run_in_process_group,
+)
 
 ROOT = Path(__file__).resolve().parents[1]
 TABLE = "src/nvidia/src/rmapi/control_table.rs"
@@ -144,13 +156,17 @@ def main():
     if args.cpu is not None and (allowed is None or args.cpu not in allowed):
         parser.error("--cpu must be within the current process affinity mask")
     base = subprocess.check_output(
-        ["git", "rev-parse", args.base_ref], cwd=ROOT, text=True
+        ["git", "rev-parse", args.base_ref], cwd=ROOT, text=True, timeout=GIT_TIMEOUT
     ).strip()
-    base_server = subprocess.check_output(["git", "show", f"{base}:{SERVER}"], cwd=ROOT)
+    base_server = subprocess.check_output(
+        ["git", "show", f"{base}:{SERVER}"], cwd=ROOT, timeout=GIT_TIMEOUT
+    )
     if not linear_baseline(base_server):
         parser.error("baseline does not use the linear fallback under test")
     table = (ROOT / TABLE).read_bytes()
-    if table != subprocess.check_output(["git", "show", f"{base}:{TABLE}"], cwd=ROOT):
+    if table != subprocess.check_output(
+        ["git", "show", f"{base}:{TABLE}"], cwd=ROOT, timeout=GIT_TIMEOUT
+    ):
         parser.error("control method tables differ; choose a matching baseline")
     lookup = (ROOT / LOOKUP).read_bytes()
     with tempfile.TemporaryDirectory(prefix="nvdriver-control-bench-") as tmp:
@@ -159,16 +175,17 @@ def main():
         (work / "control_lookup.rs").write_bytes(lookup)
         (work / "rmapi").mkdir()
         (work / "bench.rs").write_text(HARNESS)
-        subprocess.run([
+        run_in_process_group([
             "rustc", "--edition", "2024", "-C", "opt-level=2",
             "-C", "overflow-checks=yes", "-C", "codegen-units=1",
             str(work / "bench.rs"), "-o", str(work / "bench"),
-        ], cwd=ROOT, check=True)
+        ], cwd=ROOT, timeout=COMPILE_TIMEOUT)
         def pin():
             os.sched_setaffinity(0, {args.cpu})
         raw = subprocess.check_output(
             [str(work / "bench")], text=True,
             preexec_fn=pin if args.cpu is not None else None,
+            timeout=BENCH_TIMEOUT,
         )
     groups = {}
     for name, rep, old, new, digest in csv.reader(io.StringIO(raw)):
@@ -190,7 +207,9 @@ def main():
         "candidate_sha256": hashlib.sha256(lookup).hexdigest(),
         "architecture": platform.machine(), "cpu_model": cpu_model(), "cpu_affinity": args.cpu,
         "kernel_release": platform.release(),
-        "rustc": subprocess.check_output(["rustc", "--version"], cwd=ROOT, text=True).strip(),
+        "rustc": subprocess.check_output(
+            ["rustc", "--version"], cwd=ROOT, text=True, timeout=TOOL_TIMEOUT
+        ).strip(),
         "operations_per_sample": 250000, "results": results,
     }, indent=2))
 

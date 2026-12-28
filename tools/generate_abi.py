@@ -120,10 +120,10 @@ def render_source() -> str:
         code.append(f'assert_eq!(size_of::<{name}>(),{n});')
         align = 8 if any(t == 'u64' or t.startswith('[u64') for f, t, o in fields) else 4
         code.append(f'assert_eq!(align_of::<{name}>(),{align});')
-        for f, t, o in fields:
+        for f, _t, o in fields:
             code.append(f'assert_eq!(offset_of!({name},{f}),{o});')
     code += ['}', '#[test] fn malformed_lengths_and_roundtrip() {']
-    for name, n, fields in S:
+    for name, n, _fields in S:
         code.append(
             f'assert!({name}::decode(&[0; {n-1}]).is_err()); '
             f'let value={name}::decode(&[0xa5; {n}]).unwrap(); '
@@ -137,7 +137,7 @@ def render_source() -> str:
 def main() -> None:
     formatted = subprocess.check_output(
         [find_rustfmt(), '--edition', '2024', '--emit', 'stdout', '--config-path', str(ROOT / 'rustfmt.toml')],
-        input=render_source(), text=True,
+        input=render_source(), text=True, timeout=60,
     )
     TARGET.write_text(formatted, encoding='utf-8')
 

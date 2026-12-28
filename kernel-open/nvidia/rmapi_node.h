@@ -106,9 +106,10 @@ void nv_rs_rmapi_engine_events_later(void);
 u64 nv_rs_rmapi_pgraph_rc_reserve_slot(u32 gpu_id, bool mark_poll_retry);
 void nv_rs_rmapi_pgraph_rc_release_slots(u32 gpu_id, u64 reservation_epoch, u32 slots);
 void nv_rs_rmapi_pgraph_rc_request_poll(u32 gpu_id);
+void nv_rs_rmapi_pgraph_rc_request_poll_delayed(u32 gpu_id, u32 delay_ms);
 void nv_rs_rmapi_schedule_pgraph_rc_fault(u32 gpu_id, u64 runtime_gen, u64 inst_ptr,
                                           u32 xid_code, u32 ex_mask, u32 detail, u32 warp_esr,
-                                          u64 reservation_epoch);
+                                          u64 restarts, u64 reservation_epoch);
 void nv_rs_rmapi_purge_pgraph_rc_gpu(u32 gpu_id);
 void nv_rs_rmapi_cancel_pgraph_rc_faults_for_inst(u32 gpu_id, u64 inst_ptr);
 #else

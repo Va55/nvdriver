@@ -49,6 +49,12 @@ int nv_rs_irq_arm(struct nv_rs_irq *irq);
 /* The matching one-shot unmask runs with the top-half lock held and must not sleep. */
 int nv_rs_irq_arm_with(struct nv_rs_irq *irq, int (*bound)(void *), int (*unmask)(void *));
 int nv_rs_irq_quiesce(struct nv_rs_irq *irq);
+/* Fail-closed disarm after a caller-side PMC mask failure (inhibits INTx and latches mask_required). */
+int nv_rs_irq_fail_closed(struct nv_rs_irq *irq);
+/* Clears caller-side all-bank PMC fail-closed latch once all PMC banks are confirmed masked. */
+void nv_rs_irq_clear_all_bank_fail_closed(struct nv_rs_irq *irq);
+/* Returns true while a caller-side all-bank PMC mask failure remains unverified. */
+bool nv_rs_irq_is_all_bank_fail_closed(struct nv_rs_irq *irq);
 /* Failed mask retains every handler/vector/PCI/module lease for retry. */
 int nv_rs_irq_close(struct nv_rs_irq *irq);
 int nv_rs_irq_close_lost(struct nv_rs_irq *irq);
@@ -56,4 +62,9 @@ int nv_rs_irq_close_lost(struct nv_rs_irq *irq);
 int nv_rs_irq_close_notify(struct nv_rs_irq *irq, void (*retire)(void *));
 unsigned int nv_rs_irq_vectors(const struct nv_rs_irq *irq);
 unsigned int nv_rs_irq_mode(const struct nv_rs_irq *irq);
+unsigned long nv_rs_irq_top_lock(struct nv_rs_irq *irq);
+void nv_rs_irq_top_unlock(struct nv_rs_irq *irq, unsigned long flags);
+/* Preemption-safe spinlock protecting the deferred cold-IRQ close / DMA-retention table. */
+unsigned long nv_rs_deferred_irq_lock(void);
+void nv_rs_deferred_irq_unlock(unsigned long flags);
 #endif

@@ -157,8 +157,11 @@ predecessor and would replace a report made against another base.
 
 A report compares a release with its base only. What is still open in the base's report (and, in turn, its base's)
 is open in the release as well: `open_items` adds those items, each id once, and they are closed in the
-`reviewed.json` of the release whose report raised them (for 621.73.03's inherited items, 620.85.02's), not in the
-release's own. 621.73.03 against 620.85.02 lists no item of its own, but carries the 24 still open in 620.85.02.
+`reviewed.json` of the release whose report raised them (for 621.73.03's inherited items, 620.85.02's or 615.71.09's), not in the
+release's own. For example, 621.73.03 against 620.85.02 lists no blocking item of its own (4 data and 1
+informational hardware line). All four compiled-in profiles (`615.71.09`, `620.73.04`, `620.85.02`, `621.73.03`)
+currently have `open_items: 0` offline, while bare-`master` silicon trial runs are to be recorded in
+[docs/PARITY_AND_UNLOCKS.md](PARITY_AND_UNLOCKS.md).
 
 Then: `python3 tools/driver_profile.py generate --check` (also run by `make check`; it reports a profile whose
 Rust files do not match its data and report, e.g. after a `report` or `add` that stopped before `generate` ended),
@@ -245,8 +248,9 @@ when a step fails, the list stops there.
    digest) and write down each difference.
 6. **Desktop (optional, display GPU).** Build the modeset bridge after `prepare`, whose `make clean` removes it:
    `make modeset-bridge NV_RS_MODESET_RELEASE=<release>` with the release's own driver installed, so that its
-   conformance check compares the bridge with the symbols and CRCs of that stock release. Then Stage 1 through
-   `tools/install_desktop_boot.sh`; the scripts need no change. Stage 2 is 580-only.
+   conformance check compares the bridge with the symbols and CRCs of that stock release. Then
+   `tools/install_desktop_boot.sh` adds the entries for Stage 1 and Stage 2; the scripts need no change. Stage 2 does
+   not need the bridge, but a driver profile's install refuses without a matching one.
 7. **Evidence.** Record the run in `docs/PARITY_AND_UNLOCKS.md` next to the GPU's architecture:
    - the release and the GPU;
    - the commit the module was built from, and whether the tree was clean;

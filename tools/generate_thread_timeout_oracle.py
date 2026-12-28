@@ -146,9 +146,11 @@ def main(argv=None) -> int:
             + HARNESS
         )
         subprocess.run(
-            ["cc", "-std=c11", "-Werror", str(c), "-o", str(binary)], check=True
+            ["cc", "-std=c11", "-Werror", str(c), "-o", str(binary)],
+            check=True,
+            timeout=120,
         )
-        rows = subprocess.check_output([str(binary)], text=True).splitlines()
+        rows = subprocess.check_output([str(binary)], text=True, timeout=60).splitlines()
 
     generated = "// Unchanged original-public thread policy; service calls are mocked.\n"
     for kind, name, width in (("I", "INIT", 9), ("C", "CHECK", 13)):
@@ -172,7 +174,7 @@ def main(argv=None) -> int:
                 "tests/oracles/timeout-shim.h",
             )
         },
-        "compiler_version": subprocess.check_output(["cc", "--version"], text=True),
+        "compiler_version": subprocess.check_output(["cc", "--version"], text=True, timeout=30),
         "compile_flags": ["-std=c11", "-Werror"],
         "limitations": [
             "Unchanged matching public policy functions with mocked clock/current-node/logging services.",

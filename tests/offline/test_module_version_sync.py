@@ -128,6 +128,7 @@ def _parse_module_version(text: str) -> str:
         check=True,
         capture_output=True,
         text=True,
+        timeout=60,
     )
     preprocessed = proc.stdout
     matches: list[str] = []

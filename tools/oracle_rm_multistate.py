@@ -21,6 +21,9 @@ import sys
 import tempfile
 from pathlib import Path
 
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "tests/offline"))
+from _process_group import run_process_group  # noqa: E402
+
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "tools"))
 
@@ -76,6 +79,14 @@ def make_state_input(state_name: str, psz: int) -> bytes:
     raise ValueError(f"unknown state {state_name}")
 
 
+CARGO_BUILD_TIMEOUT = 300
+BATCH_TIMEOUT = 120
+
+
+def _run_cargo_capture(cmd: list[str], *, env: dict[str, str], timeout: int) -> str:
+    return run_process_group(cmd, env=env, stdout=subprocess.PIPE, text=True, timeout=timeout, check=True).stdout
+
+
 def find_rust_test_binary() -> Path:
     """Build (if needed) and locate the compiled nv-rs-core unittest binary."""
     env = dict(os.environ)
@@ -91,7 +102,7 @@ def find_rust_test_binary() -> Path:
         "--no-run",
         "--message-format=json",
     ]
-    out = subprocess.check_output(cmd, env=env, text=True)
+    out = _run_cargo_capture(cmd, env=env, timeout=CARGO_BUILD_TIMEOUT)
     for line in out.splitlines():
         if not line.startswith("{"):
             continue
@@ -126,6 +137,7 @@ def run_rust_batch(requests: list[tuple[int, int, bytes]]) -> list[tuple[bool, i
             check=True,
             stdout=subprocess.DEVNULL,
             stderr=subprocess.PIPE,
+            timeout=BATCH_TIMEOUT,
         )
         results: list[tuple[bool, int, bytes]] = []
         with out_file.open() as f:
@@ -473,7 +485,7 @@ def run_checks(discover_only: bool = False) -> list[dict]:
     uni_results: dict[int, tuple[bool, str, int, bytes]] = {}
     pass2_indices: list[int] = []
 
-    for idx, (cid, psz, sym, st_name, in_bytes) in enumerate(cases):
+    for idx, (cid, psz, sym, _st_name, in_bytes) in enumerate(cases):
         ok, mode, st, out = exec_one_unicorn(world, cid, psz, sym, in_bytes, allow_guard=False)
         if ok:
             uni_results[idx] = (ok, mode, st, out)

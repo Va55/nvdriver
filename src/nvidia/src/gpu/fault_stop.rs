@@ -1,8 +1,7 @@
 //! Stops GPU work on a GV100 after a power-balancing or PMU fault.
 //!
 //! Nothing here talks to the PMU or takes a lock; the caller lowers the clock and sets the
-//! runlist fault hold before calling [`stop_runlists`]. Wired into the runtime tick by a later
-//! change.
+//! runlist fault hold before calling [`stop_runlists`].
 
 use super::{
     bar0_poll::is_pri_fault_word,
@@ -10,7 +9,7 @@ use super::{
     hbm_clock::{pause_gv100_runlists, RunlistPause},
     registers::RegisterIo,
 };
-use crate::fifo::preempt::PREEMPT;
+use crate::fifo::{load::SCHEDULING_DISABLE, preempt::PREEMPT};
 
 /// Result of [`stop_runlists`].
 pub struct Stopped {
@@ -47,6 +46,28 @@ pub fn stop_runlists(io: &mut impl RegisterIo, pending: &mut Option<u32>) -> Sto
         due,
         preempted,
     }
+}
+
+/// Releases a confirmed fault pause after runtime retirement, keeping other owners' holds.
+/// An unconfirmed release refuses startup even if the original mask can be restored.
+pub fn release_runlists(io: &mut impl RegisterIo, keep: u32) -> bool {
+    let pause = pause_gv100_runlists(io);
+    let Some(original) = pause.readback.filter(|_| pause.paused) else {
+        return false;
+    };
+    if original == keep {
+        return true;
+    }
+    if set_sched_mask(io, keep) {
+        return true;
+    }
+    // A refused or unconfirmed release may already have changed the mask.
+    let _ = (0..3).any(|_| set_sched_mask(io, original));
+    false
+}
+
+fn set_sched_mask(io: &mut impl RegisterIo, mask: u32) -> bool {
+    io.write32(SCHEDULING_DISABLE, mask).is_ok() && io.read32(SCHEDULING_DISABLE).ok() == Some(mask)
 }
 
 /// Result of [`wait_quiet`].

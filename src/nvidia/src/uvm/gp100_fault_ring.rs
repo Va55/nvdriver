@@ -150,3 +150,200 @@ pub fn read_cursors(io: &mut impl RegisterIo, entries: u32) -> Result<(u32, u32)
 pub fn write_get(io: &mut impl RegisterIo, index: u32) -> Result<(), NvStatus> {
     io.write32(REGS.get, index)
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    struct MockRegs {
+        entries: u32,
+        lo: u32,
+        hi: u32,
+        get: u32,
+        put: u32,
+        info: u32,
+        lo_sticky: Option<u32>,
+        writes: [(u32, u32); 16],
+        write_len: usize,
+    }
+
+    impl MockRegs {
+        fn new(entries: u32) -> Self {
+            Self {
+                entries,
+                lo: 0,
+                hi: 0,
+                get: 0,
+                put: 0,
+                info: 0,
+                lo_sticky: None,
+                writes: [(0, 0); 16],
+                write_len: 0,
+            }
+        }
+
+        fn writes(&self) -> &[(u32, u32)] {
+            &self.writes[..self.write_len]
+        }
+    }
+
+    impl RegisterIo for MockRegs {
+        fn read32(&mut self, offset: u32) -> Result<u32, NvStatus> {
+            match offset {
+                o if o == FAULT_BUFFER_ENTRIES => Ok(self.entries),
+                FAULT_BUFFER_LO => Ok(self.lo_sticky.unwrap_or(self.lo)),
+                FAULT_BUFFER_HI => Ok(self.hi),
+                o if o == REGS.get => Ok(self.get),
+                o if o == REGS.put => Ok(self.put),
+                o if o == REGS.info => Ok(self.info),
+                _ => Err(INVALID_ARGUMENT),
+            }
+        }
+
+        fn write32(&mut self, offset: u32, value: u32) -> Result<(), NvStatus> {
+            self.writes[self.write_len] = (offset, value);
+            self.write_len += 1;
+            match offset {
+                FAULT_BUFFER_LO => self.lo = value,
+                FAULT_BUFFER_HI => self.hi = value,
+                o if o == REGS.get => self.get = value,
+                o if o == REGS.info => self.info &= !value,
+                _ => {}
+            }
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn hardware_entries_and_check_enforce_bounds_alignment_pri_word_and_zero_writes() {
+        for bad_entries in [0u32, INDEX_MASK + 1, 0xbadf_1200] {
+            let mut regs = MockRegs::new(bad_entries);
+            assert_eq!(hardware_entries(&mut regs), Err(INVALID_STATE));
+        }
+
+        let mut regs = MockRegs::new(0x1200);
+        assert_eq!(hardware_entries(&mut regs), Ok(0x1200));
+
+        // Unaligned, >= BASE_LIMIT, crossing BASE_LIMIT, PRI-error low bits, and count mismatch.
+        assert_eq!(check(&mut regs, 0x1001, 0x1200), Err(INVALID_ARGUMENT));
+        assert_eq!(check(&mut regs, BASE_LIMIT, 0x1200), Err(INVALID_ARGUMENT));
+        assert_eq!(
+            check(&mut regs, BASE_LIMIT - 0x1000, 0x1200),
+            Err(INVALID_ARGUMENT)
+        );
+        assert_eq!(
+            check(&mut regs, 0x1_bad0_0000, 0x1200),
+            Err(INVALID_ARGUMENT)
+        );
+        assert_eq!(check(&mut regs, 0x0020_0000, 0x1000), Err(INVALID_ARGUMENT));
+        assert_eq!(check(&mut regs, 0x12_3456_7000, 0x1200), Ok(()));
+        assert_eq!(regs.writes(), &[]);
+    }
+
+    #[test]
+    fn start_and_disable_program_registers_in_order_and_verify_readback() {
+        // Start with GET != PUT and enable_intr = true programs HI, LO, LO|EN, INFO, GET, INTR.
+        let mut regs = MockRegs::new(64);
+        regs.get = 3;
+        regs.put = 11;
+        let va = 0xab_cdef_0000u64;
+        assert_eq!(start(&mut regs, va, 64, true), Ok(11));
+        assert_eq!(
+            regs.writes(),
+            &[
+                (FAULT_BUFFER_HI, 0xab),
+                (FAULT_BUFFER_LO, 0xcdef_0000),
+                (FAULT_BUFFER_LO, 0xcdef_0000 | LO_ENABLE),
+                (REGS.info, INFO_LOST_FAULT),
+                (REGS.get, 11),
+                (REGS.intr_en_set, REGS.replayable_mask),
+            ]
+        );
+
+        // Start with GET == PUT and enable_intr = false skips GET and INTR writes.
+        let mut regs = MockRegs::new(64);
+        regs.get = 5;
+        regs.put = 5;
+        assert_eq!(start(&mut regs, va, 64, false), Ok(5));
+        assert_eq!(
+            regs.writes(),
+            &[
+                (FAULT_BUFFER_HI, 0xab),
+                (FAULT_BUFFER_LO, 0xcdef_0000),
+                (FAULT_BUFFER_LO, 0xcdef_0000 | LO_ENABLE),
+                (REGS.info, INFO_LOST_FAULT),
+            ]
+        );
+
+        // Disable masks interrupt and clears LO_ENABLE preserving base address bits.
+        regs.write_len = 0;
+        assert_eq!(disable(&mut regs), Ok(()));
+        assert_eq!(
+            regs.writes(),
+            &[
+                (REGS.intr_en_clear, REGS.replayable_mask),
+                (FAULT_BUFFER_LO, 0xcdef_0000),
+            ]
+        );
+
+        // Readback mismatch on start or sticky LO_ENABLE on disable returns INVALID_STATE.
+        let mut stuck_off = MockRegs::new(64);
+        stuck_off.lo_sticky = Some(0xcdef_0000);
+        assert_eq!(start(&mut stuck_off, va, 64, false), Err(INVALID_STATE));
+
+        let mut stuck_on = MockRegs::new(64);
+        stuck_on.lo_sticky = Some(0xcdef_0000 | LO_ENABLE);
+        assert_eq!(disable(&mut stuck_on), Err(INVALID_STATE));
+
+        // Out-of-range PUT during start returns INVALID_STATE.
+        let mut bad_put = MockRegs::new(64);
+        bad_put.put = 64;
+        assert_eq!(start(&mut bad_put, va, 64, false), Err(INVALID_STATE));
+    }
+
+    #[test]
+    fn read_put_read_cursors_and_write_get_handle_overflow_and_bounds() {
+        // Non-lost INFO bits do not trigger overflow or INFO write.
+        let mut regs = MockRegs::new(32);
+        regs.get = 4;
+        regs.put = 9;
+        regs.info = 1 << 8;
+        assert_eq!(read_cursors(&mut regs, 32), Ok((4, 9)));
+        assert_eq!(regs.writes(), &[]);
+
+        assert_eq!(
+            read_put(&mut regs, 32),
+            Ok(PutStatus {
+                index: 9,
+                getptr_corrupted: false,
+                overflow: false,
+            })
+        );
+        assert_eq!(regs.writes(), &[]);
+
+        // Lost-fault bits set overflow = true and write back only the set lost bits.
+        regs.info = INFO_OVERFLOW | INFO_WRITE_NACK | (1 << 8);
+        assert_eq!(
+            read_put(&mut regs, 32),
+            Ok(PutStatus {
+                index: 9,
+                getptr_corrupted: false,
+                overflow: true,
+            })
+        );
+        assert_eq!(
+            regs.writes(),
+            &[(REGS.info, INFO_OVERFLOW | INFO_WRITE_NACK)]
+        );
+        assert_eq!(regs.info, 1 << 8);
+
+        // write_get updates GET; out-of-range GET/PUT fails with INVALID_STATE.
+        assert_eq!(write_get(&mut regs, 9), Ok(()));
+        assert_eq!(regs.get, 9);
+        regs.get = 32;
+        assert_eq!(read_cursors(&mut regs, 32), Err(INVALID_STATE));
+        regs.get = 0;
+        regs.put = 32;
+        assert_eq!(read_put(&mut regs, 32), Err(INVALID_STATE));
+    }
+}

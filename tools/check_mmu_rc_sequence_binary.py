@@ -96,7 +96,7 @@ for control_error in [False,True]:
       for i in range(len(descriptors)):put(NODES+i*0x20,OBJECTS+i*0x100)
       for reg in [UC_X86_REG_RAX,UC_X86_REG_RBX,UC_X86_REG_RCX,UC_X86_REG_RDX,UC_X86_REG_RSI,UC_X86_REG_RDI,UC_X86_REG_R8,UC_X86_REG_R9,UC_X86_REG_R12,UC_X86_REG_R13,UC_X86_REG_R14,UC_X86_REG_R15]:uc.reg_write(reg,0)
       uc.reg_write(UC_X86_REG_RSP,STACK+0x1fff8);put(STACK+0x1fff8,STOP);uc.reg_write(UC_X86_REG_RBP,STACK+0x10000)
-      for reg,val in zip([UC_X86_REG_RDI,UC_X86_REG_RSI,UC_X86_REG_RDX,UC_X86_REG_RCX,UC_X86_REG_R8],[GPU,RC,REQUEST,int(alternate),TIMER]):uc.reg_write(reg,val)
+      for reg,val in zip([UC_X86_REG_RDI,UC_X86_REG_RSI,UC_X86_REG_RDX,UC_X86_REG_RCX,UC_X86_REG_R8],[GPU,RC,REQUEST,int(alternate),TIMER],strict=True):uc.reg_write(reg,val)
       uc.emu_start(TEXT+functions['_nv053812rm'][0],STOP,count=100000);assert uc.reg_read(UC_X86_REG_RIP)==STOP
       assert set_access_calls==2 and len(direct_init)==2
       assert all(value==TIMER for value in operation_timeouts)

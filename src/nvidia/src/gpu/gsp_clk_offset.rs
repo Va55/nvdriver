@@ -44,23 +44,27 @@ const CTRL_STRIDE: usize = 48;
 
 pub const CLK_DOMAIN_GPCCLK: u32 = 0x0000_0001;
 pub const CLK_DOMAIN_MCLK: u32 = 0x0000_0010;
+pub const CLK_DOMAIN_GPC2CLK: u32 = 0x0000_1000;
 
-// GV100 exposes the graphics and memory domains through the client VF controls.
-const GV100_CLOCK_DOMAINS: [(u32, u32); 2] = [(CLK_DOMAIN_GPCCLK, 1), (CLK_DOMAIN_MCLK, 4)];
-const GV100_PROG_MASK: u32 = (1 << GV100_CLOCK_DOMAINS.len()) - 1;
-const GV100_GROUP_TYPE: u8 = 0xff;
+// GV100 (`CLK_DOMAIN_GPCCLK`) and Tesla Pascal P4/P40 (`CLK_DOMAIN_GPC2CLK`) expose the graphics
+// and memory domains through the client VF controls with static zero offset bounds.
+const PRE_GSP_DOMAIN_COUNT: usize = 2;
+const PRE_GSP_PROG_MASK: u32 = (1 << PRE_GSP_DOMAIN_COUNT) - 1;
+const PRE_GSP_GROUP_TYPE: u8 = 0xff;
 const DOMAIN_PRESENT: u16 = 0x0101;
 
-/// GV100 client clock-domain info (`_nv057515rm`, `0x20809029`).
+/// Pre-GSP client clock-domain info (`_nv057515rm`, `0x20809029`), in the 580 layout, or the 620
+/// one for a block of the 620 size (`r620_translate::SIZE_620_CLK_CLIENT_DOMAINS_INFO`).
 #[inline(never)]
-pub(crate) fn gv100_clk_domains_info(params: &mut [u8]) -> nv_rs_abi::NvStatus {
+pub(crate) fn pre_gsp_clk_domains_info(gpc_domain: u32, params: &mut [u8]) -> nv_rs_abi::NvStatus {
     use crate::rmapi::status;
     if params.len() < GET_INFO_BYTES {
         return status::INVALID_PARAM_STRUCT;
     }
-    params[0] = GV100_GROUP_TYPE;
-    idx::put_u32(params, 4, GV100_PROG_MASK);
-    for (index, (domain, clock)) in GV100_CLOCK_DOMAINS.into_iter().enumerate() {
+    params[0] = PRE_GSP_GROUP_TYPE;
+    idx::put_u32(params, 4, PRE_GSP_PROG_MASK);
+    let domains = [(gpc_domain, 1u32), (CLK_DOMAIN_MCLK, 4u32)];
+    for (index, (domain, clock)) in domains.into_iter().enumerate() {
         let start = HEADER_BYTES + index * INFO_STRIDE;
         idx::put_u16(params, start, DOMAIN_PRESENT);
         idx::put_u32(params, start + 4, domain);
@@ -70,22 +74,28 @@ pub(crate) fn gv100_clk_domains_info(params: &mut [u8]) -> nv_rs_abi::NvStatus {
         // There are no linked client VF points (stock divergence SD-281).
         idx::put_u16(params, start + 24, u16::MAX);
     }
+    // A 620 caller's block (908 B) has its records 4 bytes further on, and the byte at +0x08 says
+    // whether the offsets go through the client controls. 620 has Pascal/GV100 disabled
+    // (`g_hal_archimpl.h:65` of 620.85.02), so there is no stock answer to follow: it is set
+    // because this driver answers `0x2080_9030` (`pre_gsp_clk_domains_control`).
+    crate::rmapi::r620_translate::clk_client_domains_info_580_to_620(params);
+    crate::rmapi::r620_translate::clk_client_domains_info_set_client_path(params, true);
     status::OK
 }
 
-/// GV100 client clock-domain offsets (`_nv057514rm`, `0x20809030`).
+/// Pre-GSP client clock-domain offsets (`_nv057514rm`, `0x20809030`).
 #[inline(never)]
-pub(crate) fn gv100_clk_domains_control(params: &mut [u8]) -> nv_rs_abi::NvStatus {
+pub(crate) fn pre_gsp_clk_domains_control(params: &mut [u8]) -> nv_rs_abi::NvStatus {
     use crate::rmapi::status;
     if params.len() < CONTROL_BYTES {
         return status::INVALID_PARAM_STRUCT;
     }
-    params[0] = GV100_GROUP_TYPE;
+    params[0] = PRE_GSP_GROUP_TYPE;
     let mask = idx::u32(params, 4);
-    if mask & !GV100_PROG_MASK != 0 {
+    if mask & !PRE_GSP_PROG_MASK != 0 {
         return status::INVALID_DATA;
     }
-    for index in 0..GV100_CLOCK_DOMAINS.len() {
+    for index in 0..PRE_GSP_DOMAIN_COUNT {
         if mask & (1 << index) != 0 {
             let start = HEADER_BYTES + index * CTRL_STRIDE;
             idx::put_u16(params, start, DOMAIN_PRESENT);

@@ -78,6 +78,7 @@ struct nv_rs_hmm_block {
     u32 gpu_id;
     u64 start, end;
     int invalidating;
+    u64 invalidations;
     bool lost;
     struct list_head link;
     /* fixture: the range retired by the last pass, the passes (or unmaps) and the releases after a confirmation */

@@ -327,7 +327,7 @@ def image_lists(random):
                       (199168, 56832, 0xe0), (256000, 4096, 0x70), (260096, 66048, 0x70)]
         h.cpu.mem_write(VBIOS, bytes(0x2000))
         nodes = [h.allocate(0x18) for unused in images]
-        for index, (node, (offset, length, code)) in enumerate(zip(nodes, images)):
+        for index, (node, (offset, length, code)) in enumerate(zip(nodes, images, strict=True)):
             h.wd(node, offset)
             h.wd(node + 4, length)
             h.wb(node + 0xc, code)
@@ -346,7 +346,7 @@ def bit_parser(image, bit):
 
 
 def bit_images(random):
-    for number in range(120):
+    for _number in range(120):
         size = 0x800
         image = bytearray(random.word() & 0xff for unused in range(size))
         bit = random.pick((0x10, 0x33))

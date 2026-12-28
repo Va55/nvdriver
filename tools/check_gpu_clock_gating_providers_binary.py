@@ -316,7 +316,7 @@ for hooked in HOOKED:
 
 
 def call(name, *arguments):
-    for register, argument in zip(ARGUMENTS, arguments):
+    for register, argument in zip(ARGUMENTS, arguments, strict=False):
         cpu.reg_write(register, argument)
     rsp = STACK + 0xff00
     cpu.reg_write(UC_X86_REG_RSP, rsp)

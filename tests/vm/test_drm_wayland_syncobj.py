@@ -943,7 +943,21 @@ static int nv_rs_kms_semsurf_advance(struct nv_rs_kms_semsurf *ss, u64 idx, u64 
     g_signal_calls++;
     return g_signal_rc;
 }
-static int mock_semsurf_read(struct nv_rs_kms_semsurf *ss, u64 idx, u64 *v) { (void)ss; (void)idx; *v = 0; return 0; }
+static u64 mock_held;
+static int mock_read_result;
+static struct nv_rs_semsurf_fence *during_read;
+static void nv_rs_semsurf_waiter_fired(void *ctx, int err);
+static int mock_semsurf_read(struct nv_rs_kms_semsurf *ss, u64 idx, u64 *v) {
+    (void)ss; (void)idx;
+    if (during_read) {
+        /* Callback wins the race against timeout work, with its own status. */
+        assert(!during_read->lock && g_waiter_live);
+        g_waiter_live = false;
+        nv_rs_semsurf_waiter_fired(during_read, -ENODEV);
+    }
+    *v = mock_held;
+    return mock_read_result;
+}
 static struct {
     int (*semsurf_register_waiter)(struct nv_rs_kms_semsurf *, u64, u64,
                                    void (*)(void *, int), void *,
@@ -1130,6 +1144,35 @@ int main(void) {
         assert(gem.base.refs == 1 && g_mod_refs == 0 && g_live_allocs == 0);
         if (!g_reg_waiter_err)
             break;
+    }
+
+    /* The callback may lag behind the semaphore value at the deadline.
+     * Keep the high word significant, including when a read fails. */
+    const u64 target = (1ULL << 32) + 5;
+    const struct { u64 held; int rc; bool fire; int expected; } cases[] = {
+        {target,     0,      false, 0},
+        {target + 1, 0,      false, 0},
+        {target - 1, 0,      false, -ETIMEDOUT},
+        {6,          0,      false, -ETIMEDOUT},
+        {target,     -EBUSY, false, -ETIMEDOUT},
+        {target,     0,      true,  -ENODEV},
+    };
+    for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
+        init_semsurf_ctx(&gem, &ss);
+        sf = nv_rs_create_semsurf_fence(&gem, target, 5000U);
+        assert(!IS_ERR(sf) && !sf->signaled && g_waiter_live);
+        struct nv_rs_semsurf_fence *snf = container_of(sf, struct nv_rs_semsurf_fence, base);
+        mock_held = cases[i].held;
+        mock_read_result = cases[i].rc;
+        during_read = cases[i].fire ? snf : NULL;
+        snf->timeout_work.pending = false;
+        nv_rs_semsurf_timeout_work(&snf->timeout_work.work);
+        during_read = NULL;
+        assert(sf->signaled && sf->error == cases[i].expected);
+        assert(sf->refs == 1 && !g_waiter_live);
+        dma_fence_put(sf);
+        flush_workqueue(nv_rs_fence_wq);
+        assert(gem.base.refs == 1 && !g_live_allocs && !g_mod_refs && list_empty(&nv_rs_active_fences));
     }
 
     /* 7b. LEAK #3b: concurrent close during semsurf_register_waiter cancels timeout & waiter! */
@@ -2769,6 +2812,7 @@ int run_tests(void) {
                 extract_function(source, "static void nv_rs_fbdev_revoke_bar1("),
                 extract_function(source, "static bool nv_rs_has_c97e_window("),
                 extract_function(source, "static void nv_rs_free_fbdev_sgt("),
+                extract_function(source, "static void *nv_rs_kms_pages_vmap("),
                 extract_function(source, "static int nv_rs_gem_vmap_locked("),
                 extract_function(source, "static void nv_rs_gem_vunmap("),
                 extract_function(source, "static struct dma_buf *nv_rs_gem_prime_export("),
@@ -2982,6 +3026,8 @@ static void *vmap(struct page **p, unsigned int n, unsigned long fl, pgprot_t pg
     (void)p; (void)n; (void)fl; (void)pg;
     return (void *)(uintptr_t)0x55550000ULL;
 }
+static void vunmap(void *addr) { (void)addr; }
+#define cmpxchg(p, old, nv) __sync_val_compare_and_swap((p), (old), (nv))
 static void nv_rs_gem_zap_mappings(struct drm_gem_object *obj) {
     (void)obj;
     zap_calls++;

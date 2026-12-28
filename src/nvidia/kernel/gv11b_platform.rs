@@ -128,11 +128,14 @@ struct CbIo {
 
 impl CbIo {
     /// # Safety
-    /// `io` must be null or point to a valid `Gv11bRegIo` whose callbacks accept `ctx`.
+    /// `io` must be null or point to a valid `Gv11bRegIo`. The register callbacks
+    /// must accept `ctx` and any supplied delay routine must remain callable while in use.
     unsafe fn from_ffi(io: *const Gv11bRegIo) -> Option<Self> {
         if io.is_null() || !io.is_aligned() {
             return None;
         }
+        // SAFETY: `io` was checked non-null and aligned above, and the caller's
+        // `# Safety` contract guarantees it points to a valid `Gv11bRegIo`.
         let io = unsafe { &*io };
         Some(Self {
             ctx: io.ctx,
@@ -162,6 +165,9 @@ impl CbIo {
 impl registers::RegisterIo for CbIo {
     fn read32(&mut self, offset: u32) -> Result<u32, NvStatus> {
         let mut value = 0u32;
+        // SAFETY: `CbIo::from_ffi` verified `self.read` is non-null and its
+        // `# Safety` contract guarantees the callback accepts `self.ctx`;
+        // `&mut value` is a valid, aligned out-pointer.
         let rc = unsafe { (self.read)(self.ctx, offset, &mut value) };
         if rc != 0 {
             self.record(rc);
@@ -171,6 +177,8 @@ impl registers::RegisterIo for CbIo {
     }
 
     fn write32(&mut self, offset: u32, value: u32) -> Result<(), NvStatus> {
+        // SAFETY: `CbIo::from_ffi` verified `self.write` is non-null and its
+        // `# Safety` contract guarantees the callback accepts `self.ctx`.
         let rc = unsafe { (self.write)(self.ctx, offset, value) };
         if rc != 0 {
             self.record(rc);
@@ -202,6 +210,8 @@ impl gr_golden::Io for CbIo {
             return;
         }
         if let Some(delay) = self.delay {
+            // SAFETY: `CbIo::from_ffi`'s `# Safety` contract guarantees any
+            // non-null `delay_us` callback is a valid C delay routine.
             unsafe { delay(microseconds) };
         }
     }
@@ -257,17 +267,31 @@ fn valid_opt_out<T>(out: *mut T) -> bool {
     out.is_null() || out.is_aligned()
 }
 
+/// # Safety
+/// If `bytes` is non-null and `len` is non-zero, `bytes` must point to `len`
+/// initialized, readable bytes within a single allocated object that are not
+/// mutated for the entire lifetime `'a`.
 unsafe fn byte_slice<'a>(bytes: *const u8, len: usize) -> Option<&'a [u8]> {
     if bytes.is_null() || len == 0 || len > isize::MAX as usize {
         return None;
     }
+    // SAFETY: Non-null and `0 < len <= isize::MAX` were verified above, and the
+    // caller's `# Safety` contract guarantees `len` initialized, readable bytes
+    // within a single allocated object that remain immutable for `'a`.
     Some(unsafe { slice::from_raw_parts(bytes, len) })
 }
 
+/// # Safety
+/// If `bytes` is non-null and `len` is non-zero, `bytes` must point to `len`
+/// initialized, writable bytes within a single allocated object with exclusive
+/// access for the entire lifetime `'a`.
 unsafe fn byte_slice_mut<'a>(bytes: *mut u8, len: usize) -> Option<&'a mut [u8]> {
     if bytes.is_null() || len == 0 || len > isize::MAX as usize {
         return None;
     }
+    // SAFETY: Non-null and `0 < len <= isize::MAX` were verified above, and the
+    // caller's `# Safety` contract guarantees exclusive access to `len`
+    // initialized, writable bytes within a single allocated object for `'a`.
     Some(unsafe { slice::from_raw_parts_mut(bytes, len) })
 }
 
@@ -283,6 +307,8 @@ pub unsafe extern "C" fn nv_rs_gv11b_validate_acr(
     if !valid_opt_out(out_data_offset) || !valid_opt_out(out_data_size) {
         return EINVAL;
     }
+    // SAFETY: Caller's `# Safety` contract guarantees `bytes` is readable for
+    // `len` bytes; `byte_slice` validates non-null and `isize::MAX` bounds.
     let Some(data) = (unsafe { byte_slice(bytes, len) }) else {
         return EINVAL;
     };
@@ -290,9 +316,13 @@ pub unsafe extern "C" fn nv_rs_gv11b_validate_acr(
         return EINVAL;
     };
     if !out_data_offset.is_null() {
+        // SAFETY: `out_data_offset` is non-null, alignment was checked by
+        // `valid_opt_out`, and the caller guarantees writable storage.
         unsafe { out_data_offset.write(hdr.data_offset) };
     }
     if !out_data_size.is_null() {
+        // SAFETY: `out_data_size` is non-null, alignment was checked by
+        // `valid_opt_out`, and the caller guarantees writable storage.
         unsafe { out_data_size.write(hdr.data_size) };
     }
     0
@@ -310,6 +340,8 @@ pub unsafe extern "C" fn nv_rs_gv11b_validate_falcon_desc(
     if !valid_opt_out(out_imem_offset) || !valid_opt_out(out_entry) {
         return EINVAL;
     }
+    // SAFETY: Caller's `# Safety` contract guarantees `bytes` is readable for
+    // `len` bytes; `byte_slice` validates non-null and `isize::MAX` bounds.
     let Some(data) = (unsafe { byte_slice(bytes, len) }) else {
         return EINVAL;
     };
@@ -317,9 +349,13 @@ pub unsafe extern "C" fn nv_rs_gv11b_validate_falcon_desc(
         return EINVAL;
     };
     if !out_imem_offset.is_null() {
+        // SAFETY: `out_imem_offset` is non-null, alignment was checked by
+        // `valid_opt_out`, and the caller guarantees writable storage.
         unsafe { out_imem_offset.write(desc.imem_offset) };
     }
     if !out_entry.is_null() {
+        // SAFETY: `out_entry` is non-null, alignment was checked by
+        // `valid_opt_out`, and the caller guarantees writable storage.
         unsafe { out_entry.write(desc.entry_point) };
     }
     0
@@ -337,6 +373,8 @@ pub unsafe extern "C" fn nv_rs_gv11b_validate_pmu_desc(
     if !valid_opt_out(out_image_size) {
         return EINVAL;
     }
+    // SAFETY: Caller's `# Safety` contract guarantees `bytes` is readable for
+    // `len` bytes; `byte_slice` validates non-null and `isize::MAX` bounds.
     let Some(data) = (unsafe { byte_slice(bytes, len) }) else {
         return EINVAL;
     };
@@ -350,6 +388,8 @@ pub unsafe extern "C" fn nv_rs_gv11b_validate_pmu_desc(
         return EINVAL;
     }
     if !out_image_size.is_null() {
+        // SAFETY: `out_image_size` is non-null, alignment was checked by
+        // `valid_opt_out`, and the caller guarantees writable storage.
         unsafe { out_image_size.write(desc.image_size) };
     }
     0
@@ -366,6 +406,8 @@ pub unsafe extern "C" fn nv_rs_gv11b_validate_netlist(
     if !valid_opt_out(out_regions) {
         return EINVAL;
     }
+    // SAFETY: Caller's `# Safety` contract guarantees `bytes` is readable for
+    // `len` bytes; `byte_slice` validates non-null and `isize::MAX` bounds.
     let Some(data) = (unsafe { byte_slice(bytes, len) }) else {
         return EINVAL;
     };
@@ -373,6 +415,8 @@ pub unsafe extern "C" fn nv_rs_gv11b_validate_netlist(
         return EINVAL;
     };
     if !out_regions.is_null() {
+        // SAFETY: `out_regions` is non-null, alignment was checked by
+        // `valid_opt_out`, and the caller guarantees writable storage.
         unsafe { out_regions.write(net.region_count()) };
     }
     0
@@ -388,6 +432,8 @@ pub unsafe extern "C" fn nv_rs_gv11b_encode_bar2_bind(inst_dma: u64, out_reg: *m
     let Ok(reg) = bar2::encode_gv11b_sysmem_bind(inst_dma) else {
         return EINVAL;
     };
+    // SAFETY: `out_reg` was checked non-null and aligned above, and the
+    // caller's `# Safety` contract guarantees it points to writable storage.
     unsafe { out_reg.write(reg) };
     0
 }
@@ -400,6 +446,7 @@ pub unsafe extern "C" fn nv_rs_gv11b_encode_bar2_bind(inst_dma: u64, out_reg: *m
 ///
 /// # Safety
 /// `io`, `cfg`, `out` and `out_published` must be valid, aligned pointers for the duration of the call.
+/// `io` must satisfy `CbIo::from_ffi` throughout bring-up.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn nv_rs_gv11b_fb_bringup(
     io: *const Gv11bRegIo,
@@ -410,18 +457,26 @@ pub unsafe extern "C" fn nv_rs_gv11b_fb_bringup(
     if out_published.is_null() {
         return EINVAL;
     }
+    // SAFETY: `out_published` was checked non-null above, and the caller's
+    // `# Safety` contract guarantees it points to valid writable storage.
     unsafe { out_published.write(0) };
     if cfg.is_null() || !cfg.is_aligned() || out.is_null() || !out.is_aligned() {
         return EINVAL;
     }
+    // SAFETY: Caller's `# Safety` contract guarantees `io` points to a valid
+    // `Gv11bRegIo` for the duration of the call; `from_ffi` checks null/alignment.
     let Some(mut io) = (unsafe { CbIo::from_ffi(io) }) else {
         return EINVAL;
     };
     let Some(delay) = io.delay else {
         return EINVAL;
     };
+    // SAFETY: `cfg` was checked non-null and aligned above, and the caller's
+    // `# Safety` contract guarantees it points to a valid `Gv11bFbCfg`.
     let cfg = unsafe { &*cfg };
     if let Err(e) =
+        // SAFETY: `Some(delay)` was required above, and the
+        // caller guarantees `io`'s callbacks are valid for the call duration.
         gv11b_fb::privring_enumerate_with_delay(&mut io, gv11b_fb::PRIVRING_POLLS, |us| unsafe {
             delay(us)
         })
@@ -452,6 +507,7 @@ pub unsafe extern "C" fn nv_rs_gv11b_fb_bringup(
     if let Err(e) = fb.validate() {
         return fb_errno(e, &io);
     }
+    // SAFETY: Entry checks that `out_published` is non-null; the caller guarantees writable storage.
     unsafe { out_published.write(1) };
     if let Err(e) = gv11b_fb::fb_init_sysmem(&mut io, &fb) {
         return fb_errno(e, &io);
@@ -461,6 +517,8 @@ pub unsafe extern "C" fn nv_rs_gv11b_fb_bringup(
         Err(gv11b_acr::Error::InvalidWpr | gv11b_acr::Error::DmaOutOfRange) => None,
         Err(e) => return acr_errno(e, &io),
     };
+    // SAFETY: `out` was checked non-null and aligned above, and the caller's
+    // `# Safety` contract guarantees it points to valid writable storage.
     unsafe {
         out.write(Gv11bSecState {
             wpr1_start: wpr.map_or(0, |w| w.start),
@@ -542,7 +600,11 @@ pub unsafe extern "C" fn nv_rs_gv11b_compose_ls_blob(
     if fw.is_null() || !fw.is_aligned() || out_size.is_null() || !out_size.is_aligned() {
         return EINVAL;
     }
+    // SAFETY: `fw` was checked non-null and aligned above, and the caller's
+    // `# Safety` contract guarantees it points to a valid `Gv11bLsFw`.
     let fw = unsafe { &*fw };
+    // SAFETY: Caller's `# Safety` contract guarantees each slice pointer/len in
+    // `fw` describes valid initialized bytes; `byte_slice` validates null/bounds.
     let inputs = unsafe {
         (
             byte_slice(fw.fecs, fw.fecs_len),
@@ -585,6 +647,8 @@ pub unsafe extern "C" fn nv_rs_gv11b_compose_ls_blob(
         }
         &mut []
     } else {
+        // SAFETY: Caller's `# Safety` contract guarantees `out_blob` points to
+        // `out_cap` exclusively writable initialized bytes and does not overlap any borrowed firmware input.
         let Some(dst) = (unsafe { byte_slice_mut(out_blob, out_cap) }) else {
             return EINVAL;
         };
@@ -596,6 +660,8 @@ pub unsafe extern "C" fn nv_rs_gv11b_compose_ls_blob(
     };
     match compose_blob(dst, &[gpccs, fecs], &wpr) {
         Ok(size) => {
+            // SAFETY: `out_size` was checked non-null and aligned above, and
+            // the caller's `# Safety` contract guarantees valid writable storage.
             unsafe { out_size.write(size) };
             0
         }
@@ -646,9 +712,10 @@ fn enable_gr_engine(io: &mut CbIo) -> Result<(), NvStatus> {
 /// keep the blob and instance block pinned.
 ///
 /// # Safety
-/// `io`, `out` and `out_published` must be valid, aligned pointers; `acr` must be writable for
-/// `acr_len` bytes; the blob at `blob_dma` and the instance block at `inst_dma` must stay pinned
-/// and device-visible.
+/// `io`, `out` and `out_published` must be valid, aligned pointers. `io` must satisfy
+/// `CbIo::from_ffi` throughout bring-up. `acr` must provide exclusive access to `acr_len`
+/// initialized, writable bytes, including during callbacks. The blob at `blob_dma` and
+/// the instance block at `inst_dma` must stay pinned and device-visible.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn nv_rs_gv11b_acr_run_pmu(
     io: *const Gv11bRegIo,
@@ -664,16 +731,22 @@ pub unsafe extern "C" fn nv_rs_gv11b_acr_run_pmu(
     if out_published.is_null() {
         return EINVAL;
     }
+    // SAFETY: `out_published` was checked non-null above, and the caller's
+    // `# Safety` contract guarantees it points to valid writable storage.
     unsafe { out_published.write(0) };
     if out.is_null() || !out.is_aligned() || blob_size == 0 {
         return EINVAL;
     }
+    // SAFETY: Caller's `# Safety` contract guarantees `io` points to a valid
+    // `Gv11bRegIo` for the duration of the call; `from_ffi` checks null/alignment.
     let Some(mut io) = (unsafe { CbIo::from_ffi(io) }) else {
         return EINVAL;
     };
     let Some(delay) = io.delay else {
         return EINVAL;
     };
+    // SAFETY: Caller's `# Safety` contract guarantees `acr` is writable for
+    // `acr_len` initialized bytes; `byte_slice_mut` validates null/bounds.
     let Some(file) = (unsafe { byte_slice_mut(acr, acr_len) }) else {
         return EINVAL;
     };
@@ -704,17 +777,22 @@ pub unsafe extern "C" fn nv_rs_gv11b_acr_run_pmu(
     };
     let ret = gv11b_acr::run_pmu_hs_acr_with_publish(
         &mut io,
+        // SAFETY: `Some(delay)` was required above, and the
+        // caller guarantees `io`'s callbacks remain valid for the call.
         |us| unsafe { delay(us) },
         file,
         &img,
         sec.image(),
         &inst,
+        // SAFETY: Entry checks that `out_published` is non-null; the caller guarantees writable storage.
         || unsafe { out_published.write(1) },
     );
     let status = match ret {
         Ok(st) | Err(gv11b_acr::Error::AcrFailed(st)) => st,
         Err(e) => return acr_errno(e, &io),
     };
+    // SAFETY: `out` was checked non-null and aligned above, and the caller's
+    // `# Safety` contract guarantees it points to valid writable storage.
     unsafe {
         out.write(Gv11bAcrStatus {
             mailbox0: status.mailbox0,
@@ -741,6 +819,7 @@ pub unsafe extern "C" fn nv_rs_gv11b_acr_run_pmu(
 ///
 /// # Safety
 /// `io` and `out` must be valid, aligned pointers for the duration of the call.
+/// `io` must satisfy `CbIo::from_ffi` throughout bring-up.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn nv_rs_gv11b_gr_bringup(
     io: *const Gv11bRegIo,
@@ -749,6 +828,8 @@ pub unsafe extern "C" fn nv_rs_gv11b_gr_bringup(
     if out.is_null() || !out.is_aligned() {
         return EINVAL;
     }
+    // SAFETY: Caller's `# Safety` contract guarantees `io` points to a valid
+    // `Gv11bRegIo` for the duration of the call; `from_ffi` checks null/alignment.
     let Some(mut io) = (unsafe { CbIo::from_ffi(io) }) else {
         return EINVAL;
     };
@@ -760,6 +841,8 @@ pub unsafe extern "C" fn nv_rs_gv11b_gr_bringup(
         Ok(false) => {}
         Ok(true) => {
             state.ecc_enabled = 1;
+            // SAFETY: `out` was checked non-null and aligned above, and the
+            // caller's `# Safety` contract guarantees valid writable storage.
             unsafe { out.write(state) };
             return EOPNOTSUPP;
         }
@@ -789,10 +872,15 @@ pub unsafe extern "C" fn nv_rs_gv11b_gr_bringup(
         }
         Err(st) => return gr_errno(st, &io),
     }
+    // SAFETY: `out` was checked non-null and aligned above, and the caller's
+    // `# Safety` contract guarantees valid writable storage.
     unsafe { out.write(state) };
     0
 }
 
+/// # Safety
+/// Each non-null out pointer must point to valid, aligned, writable storage
+/// for the duration of the call.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn nv_rs_gv11b_dvfs_hwmon_sample(
     gpc_khz: u32,
@@ -813,6 +901,9 @@ pub unsafe extern "C" fn nv_rs_gv11b_dvfs_hwmon_sample(
     }
     let gpc = (gpc_khz > 0).then_some(gpc_khz);
     let sample = gv11b_dvfs::build_gv11b_hwmon_sample(gpc, None, None, power_cap_mw);
+    // SAFETY: Every out pointer was alignment-checked by `valid_opt_out` above,
+    // each write is guarded by `!is_null()`, and the caller's `# Safety`
+    // contract guarantees writable storage for non-null pointers.
     unsafe {
         if !out_gpc_mhz.is_null() {
             out_gpc_mhz.write(sample.gpc_mhz);

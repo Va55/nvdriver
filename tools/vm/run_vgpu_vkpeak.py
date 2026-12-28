@@ -274,21 +274,18 @@ def collect_9p_kmods(kver: str, kmods_dir: Path) -> list[str]:
         if not src.is_file():
             raise FileNotFoundError(f"Missing kernel module: {src}")
         name = src.name
-        if name.endswith(".ko.zst"):
-            out_name = name[:-4]
+        decompressors = (
+            (".ko.zst", 4, ["zstd", "-d", "-c"]),
+            (".ko.xz", 3, ["xz", "-d", "-c"]),
+            (".ko.gz", 3, ["gzip", "-d", "-c"]),
+        )
+        matched = next(((trim, cmd) for suffix, trim, cmd in decompressors if name.endswith(suffix)), None)
+        if matched is not None:
+            trim, cmd = matched
+            out_name = name[:-trim]
             out_path = kmods_dir / out_name
             with out_path.open("wb") as out_f:
-                subprocess.run(["zstd", "-d", "-c", str(src)], stdout=out_f, check=True)
-        elif name.endswith(".ko.xz"):
-            out_name = name[:-3]
-            out_path = kmods_dir / out_name
-            with out_path.open("wb") as out_f:
-                subprocess.run(["xz", "-d", "-c", str(src)], stdout=out_f, check=True)
-        elif name.endswith(".ko.gz"):
-            out_name = name[:-3]
-            out_path = kmods_dir / out_name
-            with out_path.open("wb") as out_f:
-                subprocess.run(["gzip", "-d", "-c", str(src)], stdout=out_f, check=True)
+                subprocess.run([*cmd, str(src)], stdout=out_f, check=True, timeout=60)
         else:
             out_name = name
             shutil.copy2(src, kmods_dir / out_name)

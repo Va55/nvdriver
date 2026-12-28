@@ -272,13 +272,23 @@ static uint32_t rm_control(int fd, uint32_t client, uint32_t obj, uint32_t cmd,
     return p.status;
 }
 
-static void rm_free(int fd, uint32_t root, uint32_t parent, uint32_t obj) {
+static uint32_t rm_free(int fd, uint32_t root, uint32_t parent, uint32_t obj) {
     NVOS00_PARAMS p;
     memset(&p, 0, sizeof(p));
     p.hRoot = root;
     p.hObjectParent = parent;
     p.hObjectOld = obj;
-    (void)ioctl(fd, _IOWR(NV_IOCTL_MAGIC, NV_ESC_RM_FREE, NVOS00_PARAMS), &p);
+    if (ioctl(fd, _IOWR(NV_IOCTL_MAGIC, NV_ESC_RM_FREE, NVOS00_PARAMS), &p) < 0) {
+        return 0xffff0000u | (uint32_t)errno;
+    }
+    return p.status;
+}
+
+static void record_rm_free(uint32_t *first_err, int fd, uint32_t root, uint32_t parent, uint32_t obj) {
+    uint32_t fr = rm_free(fd, root, parent, obj);
+    if (fr != 0 && *first_err == 0) {
+        *first_err = fr;
+    }
 }
 
 int main(int argc, char **argv) {
@@ -310,7 +320,7 @@ int main(int argc, char **argv) {
     CUcontext ctx = NULL;
     char dev_name[128] = {0};
     if (cr == 0) cr = p_cuDeviceGet(&dev, 0);
-    if (cr == 0) p_cuDeviceGetName(dev_name, sizeof(dev_name), dev);
+    if (cr == 0) cr = p_cuDeviceGetName(dev_name, sizeof(dev_name), dev);
     if (cr == 0) cr = p_cuCtxCreate(&ctx, 0, dev);
     if (cr != 0) {
         printf("{\"passed\":false,\"error\":\"cuda_init_failed\",\"cu_rc\":%d}\n", cr);
@@ -336,6 +346,7 @@ int main(int argc, char **argv) {
     int cuvid_lock_rc = -1;
     int cuvid_create_rc = -1;
     int cuvid_destroy_rc = -1;
+    int cuvid_lock_destroy_rc = -1;
 
     if (libcuvid) {
         fn_cuvidGetDecoderCaps p_getCaps = (fn_cuvidGetDecoderCaps)dlsym(libcuvid, "cuvidGetDecoderCaps");
@@ -383,9 +394,10 @@ int main(int argc, char **argv) {
             if (cuvid_create_rc == 0 && dec) {
                 cuvid_destroy_rc = p_destroyDec ? p_destroyDec(dec) : -999;
             }
-            if (p_lockDestroy) p_lockDestroy(lock);
+            cuvid_lock_destroy_rc = p_lockDestroy ? p_lockDestroy(lock) : -999;
         }
-        if (cuvid_lock_rc != 0 || cuvid_create_rc != 0 || cuvid_destroy_rc != 0) {
+        if (cuvid_lock_rc != 0 || cuvid_create_rc != 0 ||
+            cuvid_destroy_rc != 0 || cuvid_lock_destroy_rc != 0) {
             passed = 0;
         }
     } else {
@@ -495,6 +507,7 @@ int main(int argc, char **argv) {
     uint32_t rm_caps_status = 0xffffffffu;
     uint32_t rm_status_status = 0xffffffffu;
     uint32_t rm_bus_status = 0xffffffffu;
+    uint32_t rm_free_status = 0;
     uint32_t nvlink_caps_words[12] = {0};
     uint32_t nvlink_status_enabled_mask = 0;
     uint32_t nvlink_status_mask_len = 0;
@@ -561,26 +574,29 @@ int main(int argc, char **argv) {
                             memcpy(&bus_vals[i], bus_buf + 8 + 8 * i, 4);
                         }
 
-                        rm_free(ctl_fd, hClient, hDev, hSub);
+                        record_rm_free(&rm_free_status, ctl_fd, hClient, hDev, hSub);
                     }
-                    rm_free(ctl_fd, hClient, hClient, hDev);
+                    record_rm_free(&rm_free_status, ctl_fd, hClient, hClient, hDev);
                 }
             }
-            rm_free(ctl_fd, hClient, hClient, hClient);
+            record_rm_free(&rm_free_status, ctl_fd, hClient, hClient, hClient);
         }
         close(ctl_fd);
     }
-    if (rm_caps_status != 0 || rm_status_status != 0 || rm_bus_status != 0) {
+    if (rm_caps_status != 0 || rm_status_status != 0 || rm_bus_status != 0 || rm_free_status != 0) {
         passed = 0;
     }
 
-    p_cuCtxDestroy(ctx);
+    CUresult ctx_destroy_rc = p_cuCtxDestroy(ctx);
+    if (ctx_destroy_rc != 0) {
+        passed = 0;
+    }
 
     /* Emit compact single-line JSON for run_vfio_guest.py */
-    printf("{\"passed\":%s,\"device\":\"%s\",\"nvdec\":{\"loaded\":%s,\"lock_rc\":%d,\"create_rc\":%d,\"destroy_rc\":%d,\"caps\":{",
-           passed ? "true" : "false", dev_name,
+    printf("{\"passed\":%s,\"device\":\"%s\",\"ctx_destroy_rc\":%d,\"rm_free_rc\":%u,\"nvdec\":{\"loaded\":%s,\"lock_rc\":%d,\"create_rc\":%d,\"destroy_rc\":%d,\"lock_destroy_rc\":%d,\"caps\":{",
+           passed ? "true" : "false", dev_name, ctx_destroy_rc, rm_free_status,
            cuvid_loaded ? "true" : "false",
-           cuvid_lock_rc, cuvid_create_rc, cuvid_destroy_rc);
+           cuvid_lock_rc, cuvid_create_rc, cuvid_destroy_rc, cuvid_lock_destroy_rc);
     for (int i = 0; i < 5; i++) {
         const CUVIDDECODECAPS_LOCAL *c = &dec_queries[i].caps;
         printf("%s\"%s\":{\"rc\":%d,\"supported\":%u,\"num_nvdecs\":%u,\"out_mask\":%u,\"max_w\":%u,\"max_h\":%u,\"max_mb\":%u,\"min_w\":%u,\"min_h\":%u}",

@@ -47,9 +47,54 @@ import os
 from pathlib import Path
 import re
 import shutil
+import signal
 import subprocess
 import sys
 import tempfile
+
+EXTRACT_TIMEOUT = 120
+DECODE_TIMEOUT = 300
+ORACLE_TIMEOUT = 180
+RUSTFMT_TIMEOUT = 60
+
+
+def _run_bounded(cmd, *, timeout, cwd=None, input=None):
+    proc = subprocess.Popen(
+        cmd,
+        cwd=cwd,
+        stdin=subprocess.PIPE if input is not None else None,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+        start_new_session=True,
+    )
+    try:
+        stdout, stderr = proc.communicate(input=input, timeout=timeout)
+    except BaseException:
+        try:
+            try:
+                os.killpg(proc.pid, signal.SIGTERM)
+            except ProcessLookupError:
+                pass
+            try:
+                proc.communicate(timeout=5)
+            except (subprocess.TimeoutExpired, ValueError):
+                pass
+        finally:
+            try:
+                os.killpg(proc.pid, signal.SIGKILL)
+            except ProcessLookupError:
+                pass
+            for stream in (proc.stdin, proc.stdout, proc.stderr):
+                if stream is not None:
+                    stream.close()
+            try:
+                proc.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                pass
+        raise
+    return subprocess.CompletedProcess(cmd, proc.returncode, stdout, stderr)
+
 
 TOOLS = Path(__file__).resolve().parent
 ROOT = TOOLS.parent
@@ -263,7 +308,10 @@ def unpack_run(run: Path, tmp: Path, expected_sha256: str) -> "tuple[Path, str]"
     if digest != expected_sha256.strip().lower():
         die(f"{run}: sha256 {digest} is not the expected {expected_sha256}: not executed")
     target = tmp / "run"
-    r = subprocess.run(["sh", str(copy), "--extract-only", "--target", str(target)], capture_output=True, text=True)
+    r = _run_bounded(
+        ["sh", str(copy), "--extract-only", "--target", str(target)],
+        timeout=EXTRACT_TIMEOUT,
+    )
     if r.returncode != 0 or not target.is_dir():
         die(f"{run}: --extract-only failed: {r.stderr[-2000:]}")
     copy.unlink()
@@ -271,8 +319,11 @@ def unpack_run(run: Path, tmp: Path, expected_sha256: str) -> "tuple[Path, str]"
 
 
 def decode_tables(obj: Path, tree: Path, out: Path, label: str):
-    r = subprocess.run([sys.executable, str(TOOLS / "decode_rmapi_tables.py"), str(obj), "--out", str(out),
-                        "--names", str(tree)], capture_output=True, text=True)
+    r = _run_bounded(
+        [sys.executable, str(TOOLS / "decode_rmapi_tables.py"), str(obj), "--out", str(out),
+         "--names", str(tree)],
+        timeout=DECODE_TIMEOUT,
+    )
     if r.returncode != 0:
         die(f"decode_rmapi_tables.py failed: {r.stdout[-2000:]}{r.stderr[-2000:]}")
     # the decoder records the object's path, here a temporary directory (`--run`) or a local file: the published
@@ -593,8 +644,11 @@ def cmd_add(args) -> int:
         staged_vectors.mkdir()
         for tool, name in ORACLES.items():
             print(f"  oracle vectors: {name}")
-            r = subprocess.run([sys.executable, str(TOOLS / f"oracle_gmc_{tool}.py"), "--root", str(tree),
-                                "--out", str(staged_vectors / name)], capture_output=True, text=True)
+            r = _run_bounded(
+                [sys.executable, str(TOOLS / f"oracle_gmc_{tool}.py"), "--root", str(tree),
+                 "--out", str(staged_vectors / name)],
+                timeout=ORACLE_TIMEOUT,
+            )
             if r.returncode != 0:
                 print(r.stdout[-3000:] + r.stderr[-3000:])
                 die(f"oracle_gmc_{tool}.py failed on {version}: the reference code changed shape; port it first")
@@ -1183,8 +1237,12 @@ def render_modinfo_header(versions: list) -> str:
 def rustfmt(files: list):
     """Formats each file through stdin, so rustfmt does not go looking for the `mod x;` children of a profile."""
     for path in files:
-        r = subprocess.run(["rustfmt", "--edition", "2024", "--config-path", str(ROOT / "rustfmt.toml")],
-                           input=path.read_text(), capture_output=True, text=True, cwd=ROOT)
+        r = _run_bounded(
+            ["rustfmt", "--edition", "2024", "--config-path", str(ROOT / "rustfmt.toml")],
+            input=path.read_text(),
+            cwd=ROOT,
+            timeout=RUSTFMT_TIMEOUT,
+        )
         if r.returncode != 0:
             die(f"rustfmt failed on {path.name}: {r.stderr[-3000:]}")
         path.write_text(r.stdout)

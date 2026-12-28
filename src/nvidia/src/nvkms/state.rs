@@ -28,8 +28,11 @@ pub const MAX_DPY_ATTR_ID: u32 = 34; // 0x22 verified from `_nv002969kms`
 pub const MAX_DISP_ATTR_ID: u32 = 8;
 pub const MAX_EVENTS_PER_QUEUE: usize = 16;
 
-/// Valid NVKMS event interest bitmask (`bits 0..=5`, matching `enum NvKmsEventType`).
+/// Valid NVKMS event interest bitmask (`bits 0..=5`, matching `enum NvKmsEventType` of 580).
 pub const NVKMS_EVENT_INTEREST_VALID_MASK: u32 = 0x3f;
+/// Since 615 also bit 6, DPY_CONTENT_PROTECTION_CHANGED. Bit 7, DPY_CP_TOPOLOGY_CHANGED, is refused to
+/// user space (`NVKMS_USER_SPACE_DISALLOWED_EVENTS_MASK`, 615.71.09 `nvkms.c:79`). Neither is ever sent here.
+pub const NVKMS_EVENT_INTEREST_VALID_MASK_615: u32 = 0x7f;
 
 // =========================================================================
 // Permissions Registry (cmds 40, 41, 42 + DRM GRANT/REVOKE_PERMISSIONS)
@@ -2179,7 +2182,7 @@ impl DisplayControlState {
         if rm_device_id >= MAX_RM_DEVICES || dpy_id == 0 {
             return Err(EINVAL);
         }
-        let (_, spec) = dpy_attr_spec(attr).ok_or(EINVAL)?;
+        let (default_val, spec) = dpy_attr_spec(attr).ok_or(EINVAL)?;
         if (spec.flags & ATTR_FLAG_WRITE) == 0 {
             return Err(EPERM);
         }
@@ -2187,7 +2190,8 @@ impl DisplayControlState {
             return Err(EINVAL);
         }
         // DPMS (attr 29) is backed by live GSP monitor-power control (kms_set_monitor_power_gsp);
-        // record the committed value so GET_DPY_ATTRIBUTE(29) reflects the active state.
+        // record the committed value so GET_DPY_ATTRIBUTE(29) reflects the active state. The default is what
+        // get_dpy_attr() answers without an entry: it takes no slot, and going back to it frees the display's.
         if attr == 29 {
             let mut free_idx = None;
             for (idx, e) in self.dpy_attrs.iter_mut().enumerate() {
@@ -2197,11 +2201,15 @@ impl DisplayControlState {
                     && e.attr == attr
                 {
                     e.value = value;
+                    e.in_use = value != default_val;
                     return Ok(());
                 }
                 if !e.in_use && free_idx.is_none() {
                     free_idx = Some(idx);
                 }
+            }
+            if value == default_val {
+                return Ok(());
             }
             let idx = free_idx.ok_or(ENOSPC)?;
             self.dpy_attrs[idx] = DpyAttrOverride {
@@ -2404,12 +2412,22 @@ impl DisplayControlState {
     }
 }
 
-/// Validates `NVKMS_IOCTL_DECLARE_EVENT_INTEREST` (`cmd = 33`) with full 580 event mask support.
-pub const fn validate_event_interest_mask(address: u64, size: u32, mask: u32) -> Result<(), i32> {
+/// Validates `NVKMS_IOCTL_DECLARE_EVENT_INTEREST` (`cmd = 33`) with the full event mask of the client's release.
+pub const fn validate_event_interest_mask(
+    address: u64,
+    size: u32,
+    since_615: bool,
+    mask: u32,
+) -> Result<(), i32> {
     if address == 0 || size != 8 {
         return Err(EINVAL);
     }
-    if (mask & !NVKMS_EVENT_INTEREST_VALID_MASK) != 0 {
+    let valid = if since_615 {
+        NVKMS_EVENT_INTEREST_VALID_MASK_615
+    } else {
+        NVKMS_EVENT_INTEREST_VALID_MASK
+    };
+    if (mask & !valid) != 0 {
         return Err(EINVAL);
     }
     Ok(())
@@ -2738,6 +2756,26 @@ mod tests {
         assert_eq!(sg.acquire(20, 4, 0, 100), Err(EINVAL));
         sg.commit_acquire(100, tok3);
         assert_eq!(sg.grant_rm_device(100), Err(EINVAL));
+    }
+
+    #[test]
+    fn dpms_table_holds_only_displays_away_from_the_default() {
+        let mut st = DisplayControlState::new();
+        let (on, _) = dpy_attr_spec(29).unwrap();
+        let off = on + 2;
+        // every slot in use, by distinct (device, display) pairs
+        for i in 0..64u32 {
+            assert_eq!(st.set_dpy_attr(i / 32, 1 << (i % 32), 29, off), Ok(()));
+        }
+        assert_eq!(st.set_dpy_attr(2, 1, 29, off), Err(ENOSPC));
+        // the default needs no slot, and no write of it can fail for lack of one
+        assert_eq!(st.set_dpy_attr(2, 1, 29, on), Ok(()));
+        // a display put back to the default (a failed power call, or DPMS on) gives its slot to the next one
+        assert_eq!(st.set_dpy_attr(0, 1, 29, on), Ok(()));
+        assert_eq!(st.get_dpy_attr(0, 1, 29), Ok(on));
+        assert_eq!(st.set_dpy_attr(2, 1, 29, off), Ok(()));
+        assert_eq!(st.get_dpy_attr(2, 1, 29), Ok(off));
+        assert_eq!(st.get_dpy_attr(0, 2, 29), Ok(off));
     }
 
     #[test]

@@ -16,7 +16,7 @@ class PoweroffMarkerTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as root:
             for status, reason in ((0, "guest still running"), (1, "poweroff failed")):
                 with self.subTest(status=status):
-                    run = subprocess.run(["sh", "-s"], cwd=root, text=True, timeout=5,
+                    run = subprocess.run(["sh", "-s"], cwd=root, text=True, check=False, timeout=5,
                                          input=f"status={status}\n" + stub + script + "\nguest_poweroff\n",
                                          capture_output=True)
                     self.assertEqual(run.returncode, 1)

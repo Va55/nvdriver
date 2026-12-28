@@ -122,10 +122,11 @@ def main(argv=None) -> int:
         subprocess.run(
             ["cc", "-std=c11", "-Wall", "-Wextra", "-Werror", str(c_path), "-o", str(exe)],
             check=True,
+            timeout=120,
         )
         rows = [
             tuple(map(int, line.split(",")))
-            for line in subprocess.check_output([str(exe)], text=True).splitlines()
+            for line in subprocess.check_output([str(exe)], text=True, timeout=60).splitlines()
         ]
 
     if len(rows) != 400:

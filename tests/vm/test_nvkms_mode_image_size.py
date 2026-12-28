@@ -65,10 +65,10 @@ class DetailedTimingImageSizeTest(unittest.TestCase):
             (tmp / "modes.rs").symlink_to(MODES)
             (tmp / "probe.rs").write_text(RUST_PROBE)
             subprocess.run([*cc_cmd(), "-std=c11", "-Wall", "-Werror", "-c", "-x", "c", "-",
-                            "-o", "encoder.o"], cwd=tmp, input=c, text=True, check=True)
+                            "-o", "encoder.o"], cwd=tmp, input=c, text=True, check=True, timeout=60)
             subprocess.run(["rustc", "--edition=2024", tmp / "probe.rs", "-C",
                             f"link-arg={tmp / 'encoder.o'}", "-o", tmp / "probe"],
-                           cwd=ROOT, check=True)
+                           cwd=ROOT, check=True, timeout=60)
 
             # 148.5 MHz, 1920x1080p60. Stock 580.178.04 _nv003335kms decodes
             # DTD bytes 12-14. _nv000614kms returns this 48-byte NvModeTimings.

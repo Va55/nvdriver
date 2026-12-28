@@ -104,7 +104,7 @@ def profile(bdf, count, interval, sysfs=Path("/sys"), *, clock=time.monotonic,
         samples.append({"elapsed_s": start - t0,
                         "monotonic_start_s": start, "monotonic_end_s": end,
                         "known_path_ceiling_GBps": ceiling,
-                        "known_ceiling_bdfs": [link["bdf"] for link, rate in zip(links, observed)
+                        "known_ceiling_bdfs": [link["bdf"] for link, rate in zip(links, observed, strict=True)
                                                if rate is not None and rate == ceiling],
                         "all_path_links_known": len(known) == len(observed),
                         "links": links})

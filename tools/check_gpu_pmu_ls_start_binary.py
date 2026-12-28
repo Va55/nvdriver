@@ -49,7 +49,6 @@ runs after the light-secure manager's Load, so the byte Falcon+3a4 that Load
 stores is restored after InitLocked.
 """
 import hashlib
-import json
 from pathlib import Path
 import sys
 
@@ -151,7 +150,7 @@ expected = [token for line, token in transcript_numbered(FIRST, LAST)
 if registers != expected:
     mismatch = next(
         (index, a, e)
-        for index, (a, e) in enumerate(zip(registers + [None], expected + [None]))
+        for index, (a, e) in enumerate(zip(registers + [None], expected + [None], strict=False))
         if a != e
     )
     require(False, mismatch)

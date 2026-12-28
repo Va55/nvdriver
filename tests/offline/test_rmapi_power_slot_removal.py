@@ -197,5 +197,5 @@ class PowerSlotRemovalTests(unittest.TestCase):
             src, exe = f"{tmp}/t.c", f"{tmp}/t"
             with open(src, "w", encoding="utf-8") as fh:
                 fh.write(harness)
-            subprocess.run(cc_cmd() + ["-O2", "-Wall", "-Wextra", src, "-o", exe], check=True)
-            subprocess.run([exe], check=True)
+            subprocess.run(cc_cmd() + ["-UNDEBUG", "-O2", "-Wall", "-Wextra", src, "-o", exe], check=True, timeout=60)
+            subprocess.run([exe], check=True, timeout=60)

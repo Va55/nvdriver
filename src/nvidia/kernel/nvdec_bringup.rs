@@ -214,9 +214,9 @@ impl Notes {
     /// Diagnostic only: the value of each register of `list` that reads,
     /// noted under `code` plus its index in the list.
     #[inline(never)]
-    pub(crate) fn registers(&self, guard: &mut LockedGpuRegisters, list: &[u32], code: u32) {
+    pub(crate) fn registers(&self, guard: &mut impl RegisterIo, list: &[u32], code: u32) {
         for (index, &offset) in list.iter().enumerate() {
-            if let Ok(value) = guard.read(offset) {
+            if let Ok(value) = RegisterIo::read32(guard, offset) {
                 self.note(code + index as u32, value);
             }
         }
@@ -253,7 +253,7 @@ impl Registry<'_, '_, '_> {
             return Err(NvStatus(0x40));
         }
         nv_rs_core::le::idx::copy(&mut bytes[..name.len()], name);
-        let name = core::ffi::CStr::from_bytes_until_nul(&bytes).map_err(|_| NvStatus(0x40))?;
+        let name = crate::registry::cstr_prefix(&bytes).ok_or(NvStatus(0x40))?;
         let read = self.complete.read(name)?;
         Ok((read.status == NvStatus::OK).then_some(read.value))
     }
@@ -364,8 +364,7 @@ pub(crate) fn software(
                     nv_rs_core::le::get::u32(image, 0xd00).unwrap_or(0);
                 mask_values.chip.implementation_d04 =
                     nv_rs_core::le::get::u32(image, 0xd04).unwrap_or(0);
-                mask_values.chip.selector_9e8 =
-                    nv_rs_core::le::get::u32(image, 0x9e8).unwrap_or(0);
+                mask_values.chip.selector_9e8 = nv_rs_core::le::get::u32(image, 0x9e8).unwrap_or(0);
                 mask_values.gpu_5308 = nv_rs_core::le::get::u32(image, 0x5308);
             })?;
             let mut nbsi = InitialNbsi(view.platform);

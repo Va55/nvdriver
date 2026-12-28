@@ -25,7 +25,10 @@ class GspWarning(unittest.TestCase):
                 path.parent.mkdir(parents=True, exist_ok=True)
                 path.touch()
             block = block.replace("/sys/bus/pci/devices", str(pci)).replace("/lib/firmware", str(firmware))
-            r = subprocess.run(["bash", "-euo", "pipefail", "-c", block], capture_output=True, text=True, timeout=30)
+            r = subprocess.run(
+                ["bash", "--norc", "-euo", "pipefail", "-c", block],
+                capture_output=True, text=True, check=False, timeout=30,
+            )
             self.assertEqual((r.returncode, r.stdout), (0, ""), r.stderr)
             return r.stderr.replace(str(firmware), "/lib/firmware")
 

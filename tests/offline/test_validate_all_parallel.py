@@ -50,7 +50,7 @@ class ParallelTests(unittest.TestCase):
 
     def run_all(self, *args, **patterns):
         argv, env = self.command(*args, **patterns)
-        return subprocess.run(argv, env=env, capture_output=True, text=True, timeout=120)
+        return subprocess.run(argv, env=env, capture_output=True, text=True, check=False, timeout=120)
 
     def spans(self):
         """{command line: (start, end)}"""
@@ -112,7 +112,7 @@ read() {
         # ac_unplug is listed with cpus=0: with one job it must still run alone
         self.assertEqual(self.run_all("--jobs", "1", SLOW="ac_unplug|fmt").returncode, 0)
         spans = sorted(self.spans().values())
-        for before, after in zip(spans, spans[1:]):
+        for before, after in zip(spans, spans[1:], strict=False):
             self.assertLessEqual(before[1], after[0])
 
     def test_independent_steps_overlap_and_dependent_ones_do_not(self):
@@ -198,7 +198,7 @@ fi
 """
         for recorded, later, expected in (("", "", "stopped"), ("9", "", "alive"), ("", "1", "stopped")):
             with self.subTest(recorded=recorded, later=later):
-                run = subprocess.run(["/bin/bash", "-c", check], capture_output=True, text=True, timeout=60,
+                run = subprocess.run(["/bin/bash", "-c", check], capture_output=True, text=True, check=False, timeout=60,
                                      env=dict(os.environ, RECORDED=recorded, LATER=later, PIDFILE=str(self.root / "pid")))
                 self.assertEqual(run.stdout.split(), [expected], run.stderr)
 
@@ -231,7 +231,9 @@ fi
     def test_job_control_variables_of_the_caller_are_ignored(self):
         argv, env = self.command("--jobs", "8")
         env.update(needs="nothing", gate="nothing", lock="x", cpus="99", gib="99", secs="x")
-        self.assertEqual(subprocess.run(argv, env=env, capture_output=True, timeout=120).returncode, 0)
+        self.assertEqual(
+            subprocess.run(argv, env=env, capture_output=True, check=False, timeout=120).returncode, 0
+        )
 
 
 if __name__ == "__main__":

@@ -115,7 +115,14 @@ def main(argv=None) -> None:
         _, st_value, st_size, _ = symbols[name]
         disk[name] = text[st_value:st_value + st_size]
     verify_module_matches_capture(raw_mod, sections, by_name, symbols, lookup, target_fns)
-    assembly = {name: subprocess.check_output(['objdump', '-d', '--disassemble=' + name, str(module_path)], text=True) for name in disk}
+    assembly = {
+        name: subprocess.check_output(
+            ['objdump', '-d', '--disassemble=' + name, str(module_path)],
+            text=True,
+            timeout=60,
+        )
+        for name in disk
+    }
 
     with kcore_path.open('rb') as f:
         segments = _load_pt_load_segments(f)

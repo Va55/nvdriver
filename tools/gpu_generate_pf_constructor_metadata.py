@@ -242,7 +242,7 @@ def main(argv: list[str] | None = None) -> int:
     def call(name: str, args: list[int]) -> None:
         for reg in zero_regs:
             uc.reg_write(reg, 0)
-        for reg, value in zip(arg_regs, args):
+        for reg, value in zip(arg_regs, args, strict=False):
             uc.reg_write(reg, value)
         uc.mem_write(STACK, bytes(0x10000))
         uc.reg_write(x86.UC_X86_REG_RBP, STACK + 0x8000)

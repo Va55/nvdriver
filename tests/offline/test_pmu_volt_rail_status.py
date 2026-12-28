@@ -57,6 +57,8 @@ FUNCTIONS = [
     "pmu_fan_load_on",
     "teardown_gv100_pmu_fan",
     "show_fan_in_hwmon",
+    "runtime_pmu_fan_on_active",
+    "publish_fan_to_rm",
     "runtime_pmu_fan_status",
     "pmu_fan_cooler_status",
     "pmu_surface_at",
@@ -88,9 +90,11 @@ FUNCTIONS = [
     "runtime_pmu_volt_ask",
     "runtime_pmu_volt_load",
     "runtime_pmu_volt_load_for_power",
-    "pmu_encode_clk_group",
+    "pmu_stage_clk_group",
     "pmu_send_clk_group",
     "runtime_pmu_clk_load_groups",
+    "pmu_read_vf_status",
+    "runtime_pmu_perf_load",
     "runtime_pmu_volt_init_and_scale",
     "runtime_pmu_volt_restore_to",
     "transport_has_failed",
@@ -99,6 +103,7 @@ FUNCTIONS = [
     "active_safety_ndiv_cap",
     "volt_ceiling_uv",
     "volt_bounds_allow",
+    "volt_rollback_profile_allowed",
     "cap_ndiv_for_pmu_volt_ceiling",
     "runtime_vbios_volt_bounds",
     "compute_startup_gpc_and_volt",
@@ -127,7 +132,7 @@ def on_host_io(body: str) -> str:
 
 def extract_tick(source: str) -> str:
     """The whole runtime tick, without its HBM part, which writes no GPC clock and sends nothing to the PMU."""
-    head = "\n" + " " * 32 + "let mut on_tick = |regs: &mut LockedGpuRegisters| {\n"
+    head = re.search(r"^ {32}let mut on_tick = \|regs: &mut LockedGpuRegisters[^|]*\| {\n", source, re.M)[0]
     start = source.index(head) + len(head)
     body = source[start:source.index("\n" + " " * 32 + "};\n", start)]
     hbm = body.index(" " * 36 + "let hbm_activity_seen =")
@@ -219,6 +224,7 @@ def extract_production(bringup_path: Path) -> str:
     assert "(&raw mut (*place).transport).write(pmu_fbq::Transport::default());" in source
     assert "(&raw mut (*place).volt_groups_loaded).write(None);" in source
     assert "(&raw mut (*place).clk_groups_loaded).write(false);" in source
+    assert "(&raw mut (*place).perf_loaded).write(false);" in source
     # A failed fan start raises no clock and skips the runtime. Its error then takes the way of a failed CE set-up.
     for check in ("if runtime_result.is_ok() && (!hbm_verified || !fan_alive) {\n"
                   "        *runtime_result = Err(crate::bar1_bringup::RuntimeHoldError::Startup(-5));\n    }\n"
@@ -245,8 +251,9 @@ def extract_production(bringup_path: Path) -> str:
     )
     on_active_src = source[source.index("                                    let on_active = |"):]
     on_active_src = on_active_src[:on_active_src.index("                                    *runtime_result =")]
-    assert "pmu_fan_startup_pmu_alive(&pio)" in on_active_src
+    assert "runtime_pmu_fan_on_active(&mut pio)" in on_active_src
     assert "&on_active," in source
+    assert "runtime_pmu_fan_status(" not in on_active_src
     chunks.extend(re.findall(r"^const (?:START_VOLT_TRIES|TICK_PMU_US|POWER_READ_US): \w+ = \w+;$", source, re.M))
     start = source.index("struct RuntimeP0State {")
     state = source[start:source.index("\n}", start) + 2].replace("crate::gpu::", "gpu::")
@@ -264,6 +271,7 @@ def extract_production(bringup_path: Path) -> str:
     # The fan start in the start-up, through the shared failure assignment after power polling.
     start = source.index("    let fan_ok = runtime_pmu_fan_start(io);")
     tail = source[start:source.index("    result\n}", start)].replace("unsafe { nv_rs_v100_pmu_power() }", "true")
+    tail = tail.replace("unsafe { nv_rs_v100_power_balance() }", "nv_rs_v100_power_balance()")
     chunks.append(
         "fn startup_fan(io: &mut PmuIo<'_, '_>, has_ina3221: bool, st: &mut StartP0,\n"
         "    runtime_result: &mut Result<(), crate::bar1_bringup::RuntimeHoldError>) -> Option<(u32, u16, u32)> {\n" + tail + "    power\n}"
@@ -306,6 +314,12 @@ class VoltRailStatusCallerTests(unittest.TestCase):
             source,
         )
         self.assertEqual(source.count("volt_raised = true;"), 1)
+        # A live 0 asks for the boot clock once the driver has raised the clock, so the power cap keeps a target.
+        self.assertIn(
+            "let raw_new_req_gpc = gpc_lock.live_request( effective_v100_p0_gpc_ndiv(regs.pci_token(), vbios_vf), "
+            "p0_state.restore.is_some(), );",
+            source,
+        )
         # The start-up stores the limits, and the tick gives the governor what they make of the limit.
         self.assertIn("*field!(io, input_limits) = input_limits;", source)
         # The log says which limited input nobody watches.
@@ -320,7 +334,8 @@ class VoltRailStatusCallerTests(unittest.TestCase):
             "inputs_unwatched = board_inputs_unwatched(&mut pio, ina3221_loc.is_some()); "
             "let floor_holds = inputs_unwatched && effective_pl_mw != 0; "
             "// What is asked for now: while the card is idle, `last_req_gpc` is older. "
-            "let req_gpc = if floor_holds { effective_v100_p0_gpc_ndiv(pio.registers.pci_token(), vbios_vf) } "
+            "let req_gpc = if floor_holds { gpc_lock.live_request( "
+            "effective_v100_p0_gpc_ndiv(pio.registers.pci_token(), vbios_vf), p0_state.restore.is_some(), ) } "
             "else { 0 }; "
             "pmu_log_power_floor(&mut pio, floor_holds, req_gpc); "
             "let Some(mw) = reading else { "
@@ -341,6 +356,10 @@ class VoltRailStatusCallerTests(unittest.TestCase):
         init_aux = source.split("fn runtime_init_tick_aux(", 1)[1].split("struct RuntimeP0State", 1)[0]
         seed = "seed_power_cap_gov(io, ina3221_loc.is_some(), &mut aux.power_cap_gov, applied_gpc_ndiv);"
         self.assertLess(init_aux.index(".or_else(|| pmu_power_read(io))"), init_aux.index(seed))
+        # A new worker resets energy, seeds it with the first reading and includes startup time.
+        self.assertIn("reset_live_energy_mj(init_gpu_id);", init_aux)
+        self.assertIn("EnergyAccumulator::new( init_power_ns, init_power_mw, )", init_aux)
+        self.assertIn("add_live_energy_mj( gpu_id, tick_aux.energy.record_startup_interval(now), );", source)
         # A floor that was set while idle also holds for the thermal restoration in the tick of the wake.
         restore = (
             "eff_max = eff_max.min( tick_aux.power_cap_gov.ceiling(effective_pl_mw), ); "

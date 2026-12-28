@@ -107,7 +107,7 @@ BYTE_REG = {"al", "ah", "bl", "bh", "cl", "ch", "dl", "dh"} | {
 def read_symbols(binary: Path) -> tuple[dict[str, tuple[int, int]], dict[int, str]]:
     """Return name -> (st_value, size) and exact st_value -> `_nv...rm` name."""
     env = dict(os.environ, LC_ALL="C")
-    out = subprocess.check_output(["readelf", "-sW", str(binary)], env=env, text=True)
+    out = subprocess.check_output(["readelf", "-sW", str(binary)], env=env, text=True, timeout=60)
     by_name: dict[str, tuple[int, int]] = {}
     by_addr: dict[int, str] = {}
     for line in out.splitlines():
@@ -141,6 +141,7 @@ def objdump_window(binary: Path, start: int, stop: int) -> list[dict]:
         ],
         env=env,
         text=True,
+        timeout=60,
     )
     ins: list[dict] = []
     for line in out.splitlines():
@@ -326,15 +327,21 @@ def extract_override_branches(
         ws_label: dict[int, int] = {}
         ws_kill: set[int] = set()
 
-        def source_label(block: int, value: int) -> None:
-            if block in ws_kill:
+        def source_label(
+            block: int,
+            value: int,
+            *,
+            _ws_label: dict[int, int] = ws_label,
+            _ws_kill: set[int] = ws_kill,
+        ) -> None:
+            if block in _ws_kill:
                 return
-            prev = ws_label.get(block)
+            prev = _ws_label.get(block)
             if prev is None:
-                ws_label[block] = value
+                _ws_label[block] = value
             elif prev != value:
-                del ws_label[block]
-                ws_kill.add(block)
+                del _ws_label[block]
+                _ws_kill.add(block)
 
         for q in range(len(body) - 2):
             tq = body[q]["text"]
@@ -387,31 +394,47 @@ def extract_override_branches(
         # that unanimously load from the same field (bounded graph walk).
         memo_field: dict[int, int | None] = {}
 
-        def block_field(b: int, depth: int = 0) -> int | None:
-            if b in memo_field:
-                return memo_field[b]
+        def block_field(
+            b: int,
+            depth: int = 0,
+            *,
+            _memo_field: dict[int, int | None] = memo_field,
+            _bs_k=bs_k,
+            _be_k=be_k,
+            _body=body,
+            _pred=pred,
+        ) -> int | None:
+            if b in _memo_field:
+                return _memo_field[b]
             if depth > 10:
                 return None
             flds = []
-            for k in range(bs_k[b], be_k[b]):
+            for k in range(_bs_k[b], _be_k[b]):
                 mz = re.search(
                     r"movzx\s+[a-z0-9]+,WORD PTR \[[a-z0-9]+\+(0x10|0x12)\]",
-                    body[k]["text"],
+                    _body[k]["text"],
                 )
                 if mz:
                     flds.append(int(mz.group(1), 16))
             if flds:
-                memo_field[b] = flds[-1]
+                _memo_field[b] = flds[-1]
                 return flds[-1]
-            pf = {block_field(p, depth + 1) for p in pred[b] if p != b}
+            pf = {block_field(p, depth + 1) for p in _pred[b] if p != b}
             pf.discard(None)
             res = next(iter(pf)) if len(pf) == 1 else None
-            memo_field[b] = res
+            _memo_field[b] = res
             return res
 
-        def guard_info(end_k: int):
+        def guard_info(
+            end_k: int,
+            *,
+            _body=body,
+            _block_of=block_of,
+            _ws_label: dict[int, int] = ws_label,
+            _block_field=block_field,
+        ):
             for gk in range(end_k - 1, max(-1, end_k - 17), -1):
-                t = body[gk]["text"]
+                t = _body[gk]["text"]
                 if t.startswith(("j", "ret")) or t.startswith("repz"):
                     break
                 mm = re.match(
@@ -420,13 +443,13 @@ def extract_override_branches(
                 if mm:
                     mreg = mm.group(2)
                     mask = int(mm.group(3), 16)
-                    so = block_field(block_of[gk])
+                    so = _block_field(_block_of[gk])
                     if mreg in BYTE_REG:
                         so = 0x12
                     elif so is None:
                         so = 0x10
                     # An unresolved word selector is not attributable (never default to word 0).
-                    ws = ws_label.get(block_of[gk]) if so == 0x10 else 0
+                    ws = _ws_label.get(_block_of[gk]) if so == 0x10 else 0
                     return mask, so, ws
             return None
 

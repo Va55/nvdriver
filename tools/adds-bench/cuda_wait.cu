@@ -8,6 +8,7 @@
 #include <cuda_runtime.h>
 #include <stdexcept>
 #include <string>
+#include <strings.h>
 #include <sys/resource.h>
 #include <thread>
 #include <time.h>
@@ -42,9 +43,9 @@ static int parse(const char *s, int lo, int hi) {
   return int(n);
 }
 int main(int argc, char **argv) try {
-  if (argc != 5)
+  if (argc != 6)
     throw std::runtime_error(
-        "usage: cuda_wait stream|event 1|8|64|512 idle|sparse|dense samples");
+        "usage: cuda_wait stream|event 1|8|64|512 idle|sparse|dense samples dddd:bb:dd.f");
   std::string mode = argv[1], pattern = argv[3];
   int n = parse(argv[2], 1, 512), rounds = parse(argv[4], 1, 10000);
   if ((n != 1 && n != 8 && n != 64 && n != 512) ||
@@ -52,14 +53,18 @@ int main(int argc, char **argv) try {
       (pattern != "idle" && pattern != "sparse" && pattern != "dense"))
     throw std::runtime_error("invalid case");
   int device = 0, driver = 0, runtime = 0;
-  CUDA(cudaGetDevice(&device));
+  // Resolve only among CUDA-visible devices. Ordinals can differ from NVML.
+  CUDA(cudaDeviceGetByPCIBusId(&device, argv[5]));
+  char pci[32]{};
+  CUDA(cudaDeviceGetPCIBusId(pci, sizeof(pci), device));
+  fprintf(stderr, "pci_bdf=%s\n", pci);
+  if (strcasecmp(pci, argv[5]) != 0)
+    throw std::runtime_error("CUDA PCI address does not match requested GPU");
+  CUDA(cudaSetDevice(device));
   CUDA(cudaDriverGetVersion(&driver));
   CUDA(cudaRuntimeGetVersion(&runtime));
   cudaDeviceProp props{};
   CUDA(cudaGetDeviceProperties(&props, device));
-  char pci[32]{};
-  CUDA(cudaDeviceGetPCIBusId(pci, sizeof(pci), device));
-  fprintf(stderr, "pci_bdf=%s\n", pci);
   fprintf(
       stderr,
       "device=%s driver_api=%d runtime_api=%d mode=%s waiters=%d pattern=%s\n",

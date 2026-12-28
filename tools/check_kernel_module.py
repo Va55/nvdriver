@@ -5,13 +5,14 @@ from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 root=Path(__file__).resolve().parents[1]
 args=sys.argv[1:];pos=[a for a in args if a!='--object-only'];obj=Path(pos[0]) if pos else root/'kernel-open/nvidia/nv-rust.o_binary';module=Path(pos[1]) if len(pos)>1 else root/'kernel-open/nvidia_rs.ko';object_only='--object-only' in args;committed_run=not args
+TOOL_TIMEOUT=300
 # Binutils headings are parsed below; keep their output independent of the user locale.
 def run(*args):
  if args[0]=='modinfo':
   executable=shutil.which('modinfo') or shutil.which('modinfo',path='/usr/sbin:/sbin')
   if executable is None:raise SystemExit('modinfo is required for module checks; install kmod or add modinfo to PATH')
   args=(executable,*args[1:])
- return subprocess.check_output(args,text=True,env=dict(os.environ,LC_ALL="C"))
+ return subprocess.check_output(args,text=True,env=dict(os.environ,LC_ALL="C"),timeout=TOOL_TIMEOUT)
 EXEC,ALLOC,SYMTAB,RELA,REL,SHN_UNDEF,SHN_LORESERVE,SHN_XINDEX,SHT_SYMTAB_SHNDX,STT_FUNC,STT_SECTION=4,2,2,4,9,0,0xff00,0xffff,18,2,3
 # A relocation target's identity comes from the ELF tables, not from the names a tool prints: a
 # printed string can be another entity's 256-character truncation, so it attributes nothing. objdump
@@ -49,7 +50,7 @@ def disassemble(jobs):
  # objdump is single-threaded and takes most of this check, so contiguous runs of code sections are disassembled by
  # several processes and joined in file order: the same text as one `objdump -dr`. Anything unexpected (a repeated
  # name, which -j cannot tell apart, or a part that does not list exactly its sections) falls back to that one call.
- code=[(n,s[5]) for s,(n,_,_) in zip(shlist,sections) if s[2]&EXEC and s[1]!=8 and s[5]]
+ code=[(n,s[5]) for s,(n,_,_) in zip(shlist,sections,strict=True) if s[2]&EXEC and s[1]!=8 and s[5]]
  names=[n for n,_ in code]
  if jobs<2 or len(code)<64 or len(set(names))!=len(names):return run('objdump','-dr',str(obj))
  total=sum(z for _,z in code);parts=[[] for _ in range(jobs)];done=0
@@ -59,10 +60,10 @@ def disassemble(jobs):
   with ThreadPoolExecutor(jobs) as pool:texts=list(pool.map(lambda p:run('objdump','-dr',*(a for n in p for a in ('-j',n)),str(obj)),parts))
  except (OSError,subprocess.CalledProcessError):return run('objdump','-dr',str(obj))
  mark='\nDisassembly of section ';heads=[t.find(mark) for t in texts]
- if any(re.findall(r'^Disassembly of section (.+):$',t,re.M)!=p for t,p in zip(texts,parts)) or len({t[:h] for t,h in zip(texts,heads)})!=1:return run('objdump','-dr',str(obj))
- return texts[0]+''.join(t[h:] for t,h in zip(texts[1:],heads[1:]))
+ if any(re.findall(r'^Disassembly of section (.+):$',t,re.M)!=p for t,p in zip(texts,parts,strict=True)) or len({t[:h] for t,h in zip(texts,heads,strict=True)})!=1:return run('objdump','-dr',str(obj))
+ return texts[0]+''.join(t[h:] for t,h in zip(texts[1:],heads[1:],strict=True))
 assembly=disassemble(min(4,len(os.sched_getaffinity(0))));reloc_text=run('readelf','-rW',str(module)) if not object_only and module.exists() else '';undefined=run('nm','-u',str(module)) if not object_only and module.exists() else '';frames={};fn='';first_instr={};instr_at={};ambiguous=set();unattributable=set();duplicate_names=set();name_map={}
-for i,(n,f,inf) in enumerate(sections):
+for i,(n,_f,_inf) in enumerate(sections):
  name_map.setdefault(n,[]).append(i)
 for n,c in name_map.items():
  if len(c)>1:duplicate_names.add(n);unattributable.update(c)
@@ -126,7 +127,7 @@ for line in assembly.splitlines():
  if 'push' in line and _re_push.search(line):frames[fn]=frames.get(fn,0)+8
 if prev_was_ret:unhardened_sls_ret.add(fn)
 data_relocs=[];unresolved=[];ambiguous_targets=[]
-for sec,sym,off,addend in elf_relocs:
+for sec,sym,_off,addend in elf_relocs:
  if not sections[sec][1]&ALLOC or sections[sec][1]&EXEC:continue
  # __patchable_function_entries is kernel call-padding metadata (CONFIG_CALL_PADDING),
  # pointing to the pre-entry NOP prefix rather than an indirect-call target.

@@ -13,7 +13,7 @@ R = Path(__file__).resolve().parents[2]
 
 
 def run(*args):
-    return subprocess.check_output(args, text=True, env=dict(os.environ, LC_ALL="C"))
+    return subprocess.check_output(args, text=True, env=dict(os.environ, LC_ALL="C"), timeout=120)
 
 
 def resolve_rustc():

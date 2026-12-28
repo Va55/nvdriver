@@ -124,8 +124,8 @@ runtime owner, not a hang: it drops `nv_rs_rm_api_lock`, completes
 `wait_event_idle_timeout(..., 1 s)`. That state is `TASK_IDLE`
 (`TASK_UNINTERRUPTIBLE | TASK_NOLOAD`), not `D`, so the parked worker does not
 inflate the load average and an observed `D`-state task is **not** the
-expected owner. It wakes on `runtime_stop_req`, `runtime_gr_reset_req`, or
-`runtime_hshub_req`; the 1 s timeout is only a liveness re-check.
+expected owner. It wakes on `runtime_stop_req`, `runtime_gr_reset_state`, or
+`runtime_hshub_pending_seq`; the 1 s timeout is only a liveness re-check.
 
 The teardown hazard is **unresolved**: level 9 (runtime) is also selected for a
 direct `/dev/nvidia-rs-<bdf>` open when no runtime thread exists yet, and

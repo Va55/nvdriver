@@ -125,6 +125,27 @@ class TestVfioGuestHelpers(unittest.TestCase):
         )
         self.assertFalse(vfio.check_clean_unload(gsp_ok + "Oops: 0000 [#1]\n", "rust"))
 
+    def test_quarantine_overrides_module_removal(self) -> None:
+        # AD102 can report these before the final 120 lines of dmesg.
+        init = render_init(self, "rust")
+        capture = next(line for line in init.splitlines() if line.startswith("dmesg | grep ") and "4752001a" in line)
+        for message in (
+            "ga10x: booter-unload: failed (mbox0, mbox1, WPR2 lo, hi) 88 ff 5f28000 5ff2e00",
+            "ga10x: booter-unload: transport failed (errno, WPR2 lo, hi)",
+            "ga10x: booter-unload: WPR2 still up after unload (lo, hi)",
+            "nvidia_rs: quarantined DMA context retaining 13 allocations",
+            "ga10x: GSP-RM slot quarantined after unconfirmed stop",
+            "ga10x: GSP-RM slot quarantined after skipped or failed teardown",
+        ):
+            with self.subTest(message=message):
+                self.assertFalse(vfio.check_clean_unload(message + "\nNV_RS_VFIO_RMMOD_OK\n", "rust"))
+                # Replay only the generated grep against the fixture, never host dmesg.
+                command = shlex.split(capture.split("|", 1)[1].split(" ||", 1)[0])
+                self.assertEqual(command[0], "grep")
+                result = subprocess.run(command, input=message + "\n", capture_output=True, text=True,
+                                        check=False, timeout=10)
+                self.assertEqual(result.stdout, message + "\n")
+
     def test_check_no_active_gpu_clients_blocks_held_node_and_allows_free_node(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             root = Path(td)

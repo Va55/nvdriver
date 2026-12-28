@@ -95,7 +95,7 @@ def generate(path, chip):
         return struct.unpack("<Q", cpu.mem_read(address, 8))[0]
 
     def invoke(address, *args):
-        for register, value in zip((UC_X86_REG_RDI, UC_X86_REG_RSI, UC_X86_REG_RDX), args):
+        for register, value in zip((UC_X86_REG_RDI, UC_X86_REG_RSI, UC_X86_REG_RDX), args, strict=False):
             cpu.reg_write(register, value)
         cpu.reg_write(UC_X86_REG_RBP, STACK + 0x8000)
         cpu.reg_write(UC_X86_REG_RSP, STACK + 0xfff8)

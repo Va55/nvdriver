@@ -10,7 +10,6 @@ at +88 of the Graphics+15f0 object) and the context unload _nv033702rm are fixtu
 rows; one row records what the original Falcon functions do on the emulated objects.
 """
 import hashlib
-import json
 from pathlib import Path
 import sys
 

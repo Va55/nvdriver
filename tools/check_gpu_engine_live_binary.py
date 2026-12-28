@@ -908,7 +908,7 @@ def compare_with_transcript(key):
     if mine == theirs:
         differing = [f"{offset:x}:{value:x}/{other:x}"
                      for (_kind, offset, value), (_k, _o, other)
-                     in zip(emulated, physical) if value != other]
+                     in zip(emulated, physical, strict=True) if value != other]
         verdict = ("same-accesses-other-values " + " ".join(differing) if differing
                    else "equal")
     else:
@@ -1363,7 +1363,6 @@ def _survey_with_snapshot(snapshot_fd, snapshot_digest):
     process (a stopped emulation does not leak into the next). Writes
     reports/gv100-engine-callback-survey.json."""
     import concurrent.futures
-    import os
     import subprocess
     original_transcript = R.TRANSCRIPT
     R.TRANSCRIPT = Path(f"/proc/self/fd/{snapshot_fd}")
@@ -1382,7 +1381,7 @@ def _survey_with_snapshot(snapshot_fd, snapshot_digest):
         expected_from_spine = CHILDREN[class_id]["gv100_instances"]
         try:
             done = subprocess.run([sys.executable, __file__, "SURVEY-ONE", f"{class_id:x}", slot],
-                                  capture_output=True, text=True,
+                                  check=False, capture_output=True, text=True,
                                   timeout=WORKER_TIMEOUT_SECONDS,
                                   pass_fds=(snapshot_fd,))
         except subprocess.TimeoutExpired:

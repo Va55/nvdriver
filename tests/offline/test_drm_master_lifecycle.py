@@ -534,7 +534,7 @@ class TestDrmMasterLifecycle(unittest.TestCase):
             )
             compile_res = subprocess.run(
                 [*cc_cmd(), "-Wall", "-Wextra", "-Werror", str(src_path), "-o", str(bin_path)],
-                capture_output=True,
+                check=False, capture_output=True,
                 text=True,
             )
             self.assertEqual(

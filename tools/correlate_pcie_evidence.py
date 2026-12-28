@@ -73,7 +73,7 @@ def correlate(transfers, profile):
             raise ValueError("unknown or duplicate phase")
         names.add(name)
         intervals = [interval(row) for row in phase["samples"]]
-        if not intervals or any(a >= b for a,b in intervals) or any(x[1] > y[0] for x,y in zip(intervals, intervals[1:])):
+        if not intervals or any(a >= b for a,b in intervals) or any(x[1] > y[0] for x,y in zip(intervals, intervals[1:], strict=False)):
             raise ValueError("invalid transfer intervals")
         if name == "d2d":
             # D2D may use on-device memory rather than the PCIe link.

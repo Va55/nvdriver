@@ -22,6 +22,35 @@ sys.path.insert(0, str(ROOT / "tools/vm"))
 import run_vgpu_vkpeak as harness  # noqa: E402
 
 
+class Collect9pModulesTests(unittest.TestCase):
+    def test_each_decompressor_is_bounded_and_timeout_stops_staging(self):
+        for suffix, exe in (("zst", "zstd"), ("xz", "xz"), ("gz", "gzip")):
+            with self.subTest(suffix=suffix), tempfile.TemporaryDirectory() as tmp:
+                base = Path(tmp)
+                out = base / "out"
+                out.mkdir()
+                compressed = base / f"9pnet_virtio.ko.{suffix}"
+                compressed.touch()
+                (base / "9p.ko").touch()
+                (base / "modules.dep").write_text(f"{compressed.name}:\n9p.ko:\n")
+
+                def kernel_path(value, base=base):
+                    return base if value == "/lib/modules/fake" else Path(value)
+
+                def timeout(argv, *, stdout, check, timeout, exe=exe, compressed=compressed):
+                    self.assertEqual(argv, [exe, "-d", "-c", str(compressed)])
+                    self.assertTrue(check)
+                    self.assertEqual(timeout, 60)
+                    raise subprocess.TimeoutExpired(argv, timeout)
+
+                with mock.patch.object(harness, "Path", side_effect=kernel_path), \
+                        mock.patch.object(subprocess, "run", side_effect=timeout) as run, \
+                        self.assertRaises(subprocess.TimeoutExpired):
+                    harness.collect_9p_kmods("fake", out)
+                self.assertEqual(run.call_count, 1)
+                self.assertFalse((out / "9p.ko").exists())
+
+
 def _make_fake_bzimage(path: Path, version_str: str) -> None:
     buf = bytearray(0x600)
     buf[0x202:0x206] = b"HdrS"
@@ -88,7 +117,11 @@ class RunVgpuVkpeakTests(unittest.TestCase):
             for package, error in ((damaged, zipfile.BadZipFile), (ambiguous, ValueError)):
                 with self.subTest(error=error):
                     binary.write_bytes(b"known good")
-                    with mock.patch.object(harness, "download_file", side_effect=lambda url, p: p.write_bytes(package)):
+                    with mock.patch.object(
+                        harness,
+                        "download_file",
+                        side_effect=lambda url, p, package=package: p.write_bytes(package),
+                    ):
                         with self.assertRaises(error):
                             harness.ensure_vkpeak(cache, force_fetch=True)
                     self.assertEqual(harness.ensure_vkpeak(cache).read_bytes(), b"known good")

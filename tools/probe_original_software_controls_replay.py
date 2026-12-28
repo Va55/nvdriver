@@ -25,8 +25,8 @@ def main():
         module_file = pathlib.Path(__file__).resolve().parent.parent / 'kernel-open/nvidia_rs.ko'
     else:
         try:
-            module_file = pathlib.Path(subprocess.check_output([_find_modinfo(), '-n', 'nvidia'], text=True).strip())
-        except (OSError, subprocess.CalledProcessError) as error:
+            module_file = pathlib.Path(subprocess.check_output([_find_modinfo(), '-n', 'nvidia'], text=True, timeout=30).strip())
+        except (OSError, subprocess.CalledProcessError, subprocess.TimeoutExpired) as error:
             raise SystemExit(f'failed to locate nvidia module via modinfo: {error}') from error
     module_identity = {
         'name': module_name,

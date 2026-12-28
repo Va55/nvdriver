@@ -29,6 +29,7 @@
 //! or depth attributes.
 use super::mem_mapper::ObjectIdentities;
 use crate::gpu::gv100_ce_scrub::scrub_seq_reached;
+use crate::rmapi::backing_set::BackingSet;
 use crate::rmapi::channel::Engine;
 use crate::rmapi::slab::{DefaultAlloc, DynVec, HandleIndex, RmAlloc, Slab};
 use crate::rmapi::status;
@@ -70,6 +71,11 @@ pub const CMD_P2P_UNREGISTER_VIDMEM: u32 = 0x503c_0105;
 pub const CMD_MEM_SURFACE_INFO: u32 = 0x0041_0110;
 /// 0x410118 `NV0041_CTRL_CMD_GET_MEM_PAGE_SIZE` (8 bytes; `_nv043651rm`).
 pub const CMD_MEM_PAGE_SIZE: u32 = 0x0041_0118;
+/// 0x410103 `NV0041_CTRL_CMD_GET_SURFACE_PHYS_ATTR` (48 bytes; `memCtrlCmdGetSurfacePhysAttrLvm`). Exported by the
+/// GMCAPI releases' tables, not by 580.178.04's; nvidia-modeset's EVO4 (Blackwell display) surface descriptors use it.
+pub const CMD_MEM_SURFACE_PHYS_ATTR: u32 = 0x0041_0103;
+/// Its parameter block's size (`NV0041_CTRL_GET_SURFACE_PHYS_ATTR_PARAMS`).
+pub const SURFACE_PHYS_ATTR_PARAMS: u32 = 48;
 pub const ADDR_SPACE_SYSMEM: u32 = 1;
 pub const ADDR_SPACE_FBMEM: u32 = 2;
 pub const ADDR_SPACE_REGMEM: u32 = 3;
@@ -281,6 +287,15 @@ pub enum Space {
     Virtual,
 }
 
+/// `NVOS32_ATTR_PAGE_SIZE` for `page`.
+fn page_attr(page: u64) -> u32 {
+    match page {
+        PAGE_4K => 1 << 23,
+        PAGE_2M => 3 << 23,
+        _ => 2 << 23,
+    }
+}
+
 /// `memmgrDeterminePageSize` for an RM API client using the chip's [`PageGeometry`], with
 /// its write-back into the attributes. 0 means no usable page size.
 pub fn page_size_for(
@@ -311,12 +326,7 @@ pub fn page_size_for(
             _ => big,
         },
     };
-    let field = match page {
-        PAGE_4K => 1,
-        PAGE_2M => 3,
-        _ => 2,
-    };
-    *attr = *attr & !(3 << 23) | field << 23;
+    *attr = *attr & !(3 << 23) | page_attr(page);
     if page == PAGE_2M {
         *attr2 = *attr2 & !(3 << 20) | 1 << 20;
     }
@@ -1985,6 +1995,83 @@ pub fn gtt_request(
     Ok(grant)
 }
 
+/// A request for as much video memory as `old` has, with its page size, in one piece or several.
+pub(super) fn request_like(old: Backing) -> Option<[u8; PARAMS]> {
+    let Backing::Video { bytes, page, .. } = old else {
+        return None;
+    };
+    let mut block = [0; PARAMS];
+    // The driver asks for a client that has the memory already; 0 would be no owner at all.
+    put(&mut block, 0, 1);
+    put(&mut block, 24, page_attr(page) | 3 << 27);
+    put_quad(&mut block, 64, bytes);
+    Some(block)
+}
+
+/// `video` as the note of a return keeps it. Its pieces do not outlive the move, and their numbers are given out again:
+/// the old place of such memory is one range from its first piece on, taken only when all of that is free.
+fn noted(mut video: Backing) -> Backing {
+    if let Backing::Video { scatter_id, .. } = &mut video {
+        *scatter_id = 0;
+    }
+    video
+}
+
+/// The grant for [`request_like`] as a backing with the page kind of `old`.
+pub(super) fn placed_like(old: Backing, grant: Video) -> Option<Backing> {
+    let Backing::Video {
+        bytes,
+        page,
+        pte_kind,
+        ..
+    } = old
+    else {
+        return None;
+    };
+    Some(Backing::Video {
+        offset: grant.offset,
+        bytes,
+        page,
+        pte_kind,
+        scatter_id: grant.scatter_id,
+    })
+}
+
+/// The mappings of a memory object: the pins of UVM's, and how many the RM API made.
+pub type MapUsers<'a> = (&'a [u32], u32);
+
+/// Why a program's video memory stays where it is. The number is its place in [`StayBytes`]; 0 there is what can move.
+#[repr(usize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Stay {
+    /// The request named a place, a protection, a display use, or contiguous memory; or it was made without `gtt_evict`.
+    /// Or a memory mapper has mapped it.
+    Requested = 1,
+    /// Compressed.
+    PageKind,
+    CpuMapped,
+    /// A second handle, an export, a peer device, or memory that overlaps it.
+    OtherUser,
+    /// No GPU mapping: `gtt_evict` moves it, not `gtt_evict_mapped`.
+    Unmapped,
+    /// Mapped by both UVM and the RM API, in two address spaces, or in a way that cannot be written again.
+    Mapping,
+    /// The driver or the hardware uses it: a channel, a notifier, the display.
+    Driver,
+    /// Another program holds the address space, or its channels wait for a start.
+    SpaceShared,
+    TooLarge,
+    /// Of libcuda, or of the graphics libraries.
+    Library,
+    /// Of the reader, or of a program that works or cannot be judged.
+    InUse,
+}
+impl Stay {
+    pub const COUNT: usize = Self::InUse as usize;
+}
+/// Bytes that can move, then those that stay by [`Stay`].
+pub type StayBytes = [u64; Stay::COUNT + 1];
+
 impl Params {
     fn gtt_eligible(&self, turing_plus: bool) -> bool {
         let excluded = FLAG_FIXED
@@ -1997,8 +2084,9 @@ impl Params {
             | FLAG_KERNEL_PRIVILEGED;
         self.flags & excluded == 0
             && self.physicality() != 2
-            // Only ordinary images, textures, fonts and shader programs.
-            && matches!(self.kind, 0 | 2 | 4 | 11)
+            // Only ordinary images, textures, fonts and shader programs; depth buffers (1) from Turing on, where
+            // system memory can have their page kinds too.
+            && (matches!(self.kind, 0 | 2 | 4 | 11) || (turing_plus && self.kind == 1))
             // Pre-Turing default sysmem mappings force pitch, losing the block-linear kind.
             && (turing_plus || self.attr & 0x2_0000 == 0)
             && self.attr2 & 0x5_0000 == 0 // ISO or NISO_DISPLAY
@@ -2415,30 +2503,61 @@ pub struct System {
     pub smmu_refused: bool,
 }
 
-impl System {
-    /// Resolve every page before the first CE push; the token owns the DMA mappings.
+/// System pages for a move out of video memory, with their addresses for the GPU. Getting them takes most of the time of
+/// a move and needs none of the RM API's state.
+pub struct MovePages<A: RmAlloc> {
+    pub gpu: u32,
+    pub size: u64,
+    pages: OsToken,
+    dma: DynVec<u64, A>,
+}
+
+impl<A: RmAlloc> MovePages<A> {
+    /// Resolves every page before the first copy; the token owns the DMA mappings.
     #[inline(never)]
-    pub(super) fn prepare_eviction<A: RmAlloc>(
-        os: &mut dyn OsMemory,
-        gpu: u32,
-        size: u64,
-        pte_kind: u8,
-    ) -> Result<(Backing, DynVec<u64, A>), NvStatus> {
-        let request = Self::gtt(size);
+    pub fn get(os: &mut dyn OsMemory, gpu: u32, size: u64) -> Result<Self, NvStatus> {
+        let request = System::gtt(size);
         if size == 0 || !size.is_multiple_of(request.page) {
             return Err(status::INVALID_ARGUMENT);
         }
-        let count = size / request.page;
-        let pages = os.alloc_gtt_pages(gpu, count)?;
-        match Self::migration_dma(os, gpu, pages, size) {
-            Ok(dma) => Ok((request.backing(pages, pte_kind, true), dma)),
+        let mut got = Self {
+            gpu,
+            size,
+            pages: os.alloc_gtt_pages(gpu, size / request.page)?,
+            dma: DynVec::new(),
+        };
+        match System::migration_dma(os, gpu, got.pages, size) {
+            Ok(dma) => {
+                got.dma = dma;
+                Ok(got)
+            }
             Err(st) => {
-                os.free_pages(gpu, pages, count, request.contiguous, request.cache);
+                got.free(os);
                 Err(st)
             }
         }
     }
 
+    /// For a move that does not happen.
+    pub fn free(self, os: &mut dyn OsMemory) {
+        let request = System::gtt(self.size);
+        let count = self.size / request.page;
+        os.free_pages(
+            self.gpu,
+            self.pages,
+            count,
+            request.contiguous,
+            request.cache,
+        );
+    }
+
+    pub(super) fn into_target(self, pte_kind: u8) -> (Backing, DynVec<u64, A>) {
+        let target = System::gtt(self.size).backing(self.pages, pte_kind, true);
+        (target, self.dma)
+    }
+}
+
+impl System {
     #[inline(never)]
     pub(super) fn migration_dma<A: RmAlloc>(
         os: &mut dyn OsMemory,
@@ -3261,12 +3380,6 @@ pub trait OsMemory {
     }
     /// Hardware: the end of a BAR0 register-window mapping.
     fn unmap_register(&mut self, _gpu: u32, _address: u64) {}
-    /// Returns `true` when [`Self::kernel_write`] already performs bounded timed retries on
-    /// `BUSY_RETRY` (as in production `KernelOs`), so callers make a single attempt instead of
-    /// multiplying retry loops while holding the RMAPI node mutex.
-    fn kernel_write_retries_busy(&self) -> bool {
-        false
-    }
     /// Stores `bytes` at byte `offset` of a page allocation through its kernel mapping
     /// (`memdescGetKernelMapping`, else `memmgrMemBeginTransfer`/`EndTransfer`): how the
     /// channel code writes a notification record into a client's notifier (0xc36f0108,
@@ -3575,6 +3688,8 @@ pub enum Backing {
         pages: OsToken,
         writable: bool,
         gpu_cacheable: bool,
+        /// Uncompressed layout of the imported pages. Zero uses the mapping GPU's default.
+        pte_kind: u8,
     },
 }
 
@@ -3742,8 +3857,8 @@ pub struct Object {
     /// Bytes of the object (`Memory::Length`).
     pub size: u64,
     pub backing: Backing,
-    /// The ThirdPartyP2P object the video memory is registered with (0x503c0104), 0 for none. A copy of the object
-    /// starts without a registration. The registered address is not kept (stock divergence SD-273).
+    /// One-based head of this handle's ThirdPartyP2P registrations. Zero means none.
+    /// A copy of the object starts without registrations.
     pub p2p: u32,
     /// True when allocated with `NVOS32_ATTR2_PROTECTION_DEVICE_READ_ONLY`.
     pub device_read_only: bool,
@@ -3887,6 +4002,145 @@ impl DmaMapping {
 pub const OBJECTS: usize = 2560;
 pub const MAPPINGS: usize = 3072;
 
+/// One memory handle can be registered once per ThirdPartyP2P object. The slab
+/// keeps indices stable when the VA index moves. Both links are one-based.
+struct P2pRegistration {
+    memory: usize,
+    owner: usize,
+    range: Extent,
+    prev: u32,
+    next: u32,
+}
+
+/// The client owns a stable slab for its memory-handle links. An owner's sorted
+/// VA list moves only its own slot numbers. Both levels are dropped when empty.
+struct P2pClient<A: RmAlloc> {
+    client: u32,
+    // Keep the one-based links representable even on a 64-bit host.
+    ranges: Slab<P2pRegistration, { u32::MAX as usize }, A>,
+    owners: Slab<P2pOwner<A>, 0, A>,
+}
+
+struct P2pOwner<A: RmAlloc> {
+    handle: u32,
+    slots: DynVec<usize, A>,
+}
+
+impl<A: RmAlloc> P2pClient<A> {
+    fn owner_slot(&self, handle: u32) -> Option<usize> {
+        self.owners
+            .iter()
+            .position(|o| o.as_ref().is_some_and(|o| o.handle == handle))
+    }
+
+    // Search just the registrations of this handle. libcuda normally has one.
+    fn registration(&self, mut link: u32, owner: u32) -> Option<&P2pRegistration> {
+        while link != 0 {
+            let reg = self.ranges[link as usize - 1].as_ref().unwrap();
+            if self.owners[reg.owner].as_ref().unwrap().handle == owner {
+                return Some(reg);
+            }
+            link = reg.next;
+        }
+        None
+    }
+
+    // Disjoint inclusive ranges sort identically by base and last. Only the
+    // first range ending at or after the proposed start can overlap it.
+    fn position(&self, owner: usize, base: u64) -> usize {
+        self.owners[owner]
+            .as_ref()
+            .unwrap()
+            .slots
+            .partition_point(|&idx| self.ranges[idx].as_ref().unwrap().range.last < base)
+    }
+
+    /// Prepare all fallible storage before publishing a range or changing either link.
+    #[inline(never)]
+    fn register(&mut self, memory: usize, head: &mut u32, handle: u32, range: Extent) -> NvStatus {
+        if self.registration(*head, handle).is_some() {
+            return status::INSERT_DUPLICATE_NAME;
+        }
+        let existing = self.owner_slot(handle);
+        let pos = if let Some(owner) = existing {
+            let pos = self.position(owner, range.base);
+            if let Some(&other) = self.owners[owner].as_ref().unwrap().slots.get(pos)
+                && self.ranges[other].as_ref().unwrap().range.base <= range.last
+            {
+                return status::INSERT_DUPLICATE_NAME;
+            }
+            pos
+        } else {
+            0
+        };
+        let Some(idx) = self.ranges.alloc_slot() else {
+            return status::NO_MEMORY;
+        };
+        let mut fresh = P2pOwner {
+            handle,
+            slots: DynVec::new(),
+        };
+        let slots = match existing {
+            Some(owner) => &mut self.owners[owner].as_mut().unwrap().slots,
+            None => &mut fresh.slots,
+        };
+        let len = slots.len();
+        if !slots.try_push(idx) {
+            self.ranges.release_empty(idx);
+            return status::NO_MEMORY;
+        }
+        crate::le::idx::copy_within(slots.as_mut_slice(), pos, len - pos, pos + 1);
+        slots[pos] = idx;
+        let Some(owner) = existing.or_else(|| self.owners.insert(fresh)) else {
+            self.ranges.release_empty(idx);
+            return status::NO_MEMORY;
+        };
+        let link = idx as u32 + 1;
+        if *head != 0 {
+            self.ranges[*head as usize - 1].as_mut().unwrap().prev = link;
+        }
+        self.ranges[idx] = Some(P2pRegistration {
+            memory,
+            owner,
+            range,
+            prev: 0,
+            next: *head,
+        });
+        *head = link;
+        status::OK
+    }
+
+    /// Remove one registration or the whole owner without allocating.
+    fn erase(&mut self, objects: &mut Slab<Object, 0, A>, owner: usize, base: Option<u64>) {
+        let start = base.map_or(0, |va| self.position(owner, va));
+        let slots = &mut self.owners[owner].as_mut().unwrap().slots;
+        let end = if base.is_some() {
+            start + 1
+        } else {
+            slots.len()
+        };
+        for &idx in &slots.as_slice()[start..end] {
+            let reg = self.ranges.clear_slot(idx).unwrap();
+            if reg.prev == 0 {
+                objects[reg.memory].as_mut().unwrap().p2p = reg.next;
+            } else {
+                self.ranges[reg.prev as usize - 1].as_mut().unwrap().next = reg.next;
+            }
+            if reg.next != 0 {
+                self.ranges[reg.next as usize - 1].as_mut().unwrap().prev = reg.prev;
+            }
+        }
+        if end - start == slots.len() {
+            self.owners.clear_slot(owner);
+            self.owners.trim_end();
+        } else {
+            let tail = slots.len() - end;
+            crate::le::idx::copy_within(slots.as_mut_slice(), end, tail, start);
+            slots.pop();
+        }
+    }
+}
+
 /// The memory objects and CPU mappings of a node.
 pub struct Table<A: RmAlloc = DefaultAlloc> {
     pub objects: Slab<Object, 0, A>,
@@ -3897,6 +4151,8 @@ pub struct Table<A: RmAlloc = DefaultAlloc> {
     /// Count of live `objects` whose `backing_index_key` is `Some`.
     backing_objects_live: usize,
     object_ids: ObjectIdentities<A>,
+    p2p_clients: Slab<P2pClient<A>, 0, A>,
+    p2p_client_index: HandleIndex<A>,
     // Zero disables tracking. Only explicitly admitted local grants have nonzero stamps.
     video_clock: u64,
     video_use: DynVec<u64, A>,
@@ -3955,9 +4211,9 @@ pub struct Table<A: RmAlloc = DefaultAlloc> {
     /// Backings currently pinned by in-flight FD export slots (prevents premature release
     /// when the exporting handle is freed before the peer imports the FD).
     export_pins: Slab<(u32, Backing), 0, A>,
-    /// `(file owner, gpu, backing)` of user BAR1 video maps. The OS keeps the mmap record
-    /// of such a map on the device file until that file is released, so the frames stay
-    /// out of the allocator until then.
+    /// `(file owner, gpu, backing)` of user BAR1 video maps: the whole backing of the mapped
+    /// object. The OS keeps the mmap record of such a map on the device file until that
+    /// file is released, so the frames stay out of the allocator until then.
     cpu_map_pins: Slab<(u64, u32, Backing), 0, A>,
     /// O(1) chained hash index over `export_pins` keyed by `backing_index_key(gpu, backing)`.
     export_pin_index: HandleIndex<A>,
@@ -4132,6 +4388,8 @@ impl<A: RmAlloc> Table<A> {
             backing_index: HandleIndex::new(),
             backing_objects_live: 0,
             object_ids: ObjectIdentities::new(),
+            p2p_clients: Slab::new(),
+            p2p_client_index: HandleIndex::new(),
             video_clock: 0,
             video_use: DynVec::new(),
             promotions: DynVec::new(),
@@ -4416,8 +4674,10 @@ impl<A: RmAlloc> Table<A> {
     }
 
     /// The device file `owner` was released, with its mmap record and its last VMA: its
-    /// CPU map pins end. A scatter chain no object or pin holds any more is released.
-    pub fn release_cpu_map_pins(&mut self, owner: u64) {
+    /// CPU map pins end. Video memory no object or pin holds any more is released as the
+    /// free of its last handle would have: that free staged no scrub while a pin held the
+    /// memory, so the frames are scrubbed here before the allocator may grant them again.
+    pub fn release_cpu_map_pins(&mut self, owner: u64, engine: &mut dyn Engine) {
         for i in 0..self.cpu_map_pins.len() {
             if !self.cpu_map_pins[i].is_some_and(|(o, _, _)| o == owner) {
                 continue;
@@ -4426,10 +4686,8 @@ impl<A: RmAlloc> Table<A> {
                 continue;
             };
             self.video_cache_on_remove(gpu, backing);
-            if matches!(backing, Backing::Video { scatter_id, .. } if scatter_id != 0)
-                && !self.has_backing_ref(gpu, backing)
-            {
-                self.release_video_scatter(backing);
+            if !self.has_backing_ref(gpu, backing) {
+                super::channel::release_video_final(self, engine, gpu, backing);
             }
         }
     }
@@ -4477,14 +4735,16 @@ impl<A: RmAlloc> Table<A> {
     }
 
     /// nvidia_rs: drops a pin [`Table::pin_object`] gave and releases the memory when no
-    /// object or pin holds it any more (as the free of its last handle would have).
+    /// object or pin holds it any more (as the free of its last handle would have). The
+    /// free of a pinned handle staged no scrub, so video frames are scrubbed here before
+    /// the allocator may grant them again.
     pub fn unpin_object(&mut self, pin: u32, os: &mut dyn OsMemory, engine: &mut dyn Engine) {
         if pin & 0xf000_0000 != PIN_HANDLES {
             return;
         }
         if let Some(object) = self.remove(0, pin) {
             if !self.has_backing_ref(object.gpu, object.backing) {
-                self.release_video_scatter(object.backing);
+                super::channel::release_video_final(self, engine, object.gpu, object.backing);
                 release(&object, os, engine);
             }
         }
@@ -4807,6 +5067,66 @@ impl<A: RmAlloc> Table<A> {
         Ok(shared_scatter)
     }
 
+    /// The most backings that [`Self::visit_used_video`] can find now.
+    pub fn used_video_backings(&self) -> usize {
+        self.objects.len() + self.export_pins.len() + self.cpu_map_pins.len()
+    }
+
+    /// Passes the used video memory of `gpu` to `visit`: what [`Self::collect_video_extents`] finds for objects and
+    /// pins, and the pinned spans, whose frames a BAR1 translation still reaches. Not the retired pages: nobody gets
+    /// them, and a copy of a bad page can fault. In no order, and it can overlap, but the memory that
+    /// objects, export pins and CPU map pins share comes once: `seen`, empty, is for that. It allocates nothing and
+    /// leaves the cache alone, for a system sleep that must not fail once the programs are frozen. False when `visit`
+    /// returned false, `seen` has too little room or a scatter chain is broken.
+    #[inline(never)]
+    pub fn visit_used_video(
+        &self,
+        gpu: u32,
+        seen: &mut BackingSet<'_>,
+        visit: &mut dyn FnMut(Extent) -> bool,
+    ) -> bool {
+        let objects = self.objects.iter().flatten().map(|o| (o.gpu, o.backing));
+        let exports = self.export_pins.iter().flatten().copied();
+        let maps = self.cpu_map_pins.iter().flatten();
+        for (owner, backing) in objects
+            .chain(exports)
+            .chain(maps.map(|&(_, pin_gpu, backing)| (pin_gpu, backing)))
+        {
+            let Backing::Video {
+                offset,
+                bytes: bytes @ 1..,
+                scatter_id,
+                ..
+            } = backing
+            else {
+                continue;
+            };
+            if owner != gpu {
+                continue;
+            }
+            match seen.insert(offset, bytes, scatter_id) {
+                Some(true) => {}
+                Some(false) => continue,
+                None => return false,
+            }
+            let visited = self.visit_video_extents(offset, bytes, scatter_id, |extent| {
+                if visit(extent) {
+                    Ok(())
+                } else {
+                    Err(status::INVALID_STATE)
+                }
+            });
+            if visited.is_err() {
+                return false;
+            }
+        }
+        self.scrub_spans
+            .iter()
+            .flatten()
+            .filter(|span| span.gpu == gpu && span.pinned)
+            .all(|span| visit(span.extent()))
+    }
+
     /// Ensures `self.video_cache[..self.video_cache_len]` holds the exact sorted, disjoint,
     /// maximally-merged occupied video extents for `gpu`.
     fn ensure_video_cache(&mut self, gpu: u32) -> Result<(), NvStatus> {
@@ -4959,7 +5279,9 @@ impl<A: RmAlloc> Table<A> {
         }
         if let (Backing::System { pages, .. }, Backing::Video { .. }) = (target, source.backing) {
             // Without room for the note the memory stays in system RAM.
-            let _ = self.promotions.try_push((user, pages, source.backing));
+            let _ = self
+                .promotions
+                .try_push((user, pages, noted(source.backing)));
         }
         self.video_epoch = self.video_epoch.wrapping_add(1);
         self.video_cache_valid = false;
@@ -4980,7 +5302,9 @@ impl<A: RmAlloc> Table<A> {
         self.retarget_slot(slot, target)?;
         if let Backing::System { pages, .. } = target {
             // Metadata OOM leaves this grant in system RAM; the copy already succeeded.
-            let _ = self.promotions.try_push((slot, pages, source.backing));
+            let _ = self
+                .promotions
+                .try_push((slot, pages, noted(source.backing)));
             self.video_use[slot] = 0;
         } else {
             self.video_use[slot] = 1;
@@ -5008,12 +5332,14 @@ impl<A: RmAlloc> Table<A> {
             || !matches!(source.backing, Backing::System { pages, .. } if pages == token)
             || source.duped
             || source.p2p != 0
-            // Memory that UVM has mapped only returns with its page table entries (`select_return`).
+            // Mapped memory only returns with its page table entries (`select_return`).
+            || self.dma_refs_disabled
+            || self.dma_refs[slot] != 0
             || self.objects.iter().flatten().filter(shares).count() != 1
         {
             return None;
         }
-        self.free_place(engine, source.gpu, slot, target, heap)
+        self.free_place(engine, source.gpu, target, heap)
     }
 
     /// Whether any memory could return to video memory, now or later.
@@ -5021,20 +5347,23 @@ impl<A: RmAlloc> Table<A> {
         !self.promotions.is_empty()
     }
 
-    /// A mapped object that [`Table::retarget_mapped`], or [`Table::commit_eviction`] before it was mapped, took from
-    /// video memory and whose place there is free again: the object, that place, and in `pins` its mappings' pins. Any
-    /// other user it got since then has ended its note. `exclude` sees the object as it would be there and refuses pins
-    /// that are not of mappings.
+    /// The first mapped object from note `next` on that [`Table::retarget_mapped`], or [`Table::commit_eviction`] before
+    /// it was mapped, took from video memory: the object, its old place, and in `pins` its mappings' pins. Any other user
+    /// it got since then has ended its note. `exclude` sees the object as it was there and refuses pins that are not of
+    /// mappings. `next` is then the note after it. None while the number of mappings is not known: one more would keep
+    /// pointing to the system pages.
     pub(super) fn select_return(
-        &mut self,
-        engine: &dyn super::channel::Engine,
+        &self,
+        next: &mut usize,
         gpu: u32,
-        heap: VideoRegion,
         pins: &mut DynVec<u32, A>,
-        exclude: impl Fn(&Object, &[u32]) -> bool,
+        exclude: impl Fn(&Object, MapUsers<'_>) -> Option<Stay>,
     ) -> Result<Option<(Object, Backing)>, NvStatus> {
-        for i in 0..self.promotions.len() {
-            let (slot, token, target) = self.promotions[i];
+        if self.dma_refs_disabled || self.video_held(gpu) {
+            return Ok(None);
+        }
+        while let Some(&(slot, token, target)) = self.promotions.as_slice().get(*next) {
+            *next += 1;
             let noted = |o: &Object| {
                 o.gpu == gpu && matches!(o.backing, Backing::System { pages, .. } if pages == token)
             };
@@ -5047,9 +5376,9 @@ impl<A: RmAlloc> Table<A> {
                 backing: target,
                 ..source
             };
-            if !pins.is_empty()
-                && !exclude(&returned, pins.as_slice())
-                && let Some(target) = self.free_place(engine, gpu, slot, target, heap)
+            let rm_maps = self.dma_refs.get(slot).copied().unwrap_or(0);
+            if self.mapped_one_way(slot, gpu, source.backing, pins.as_slice())
+                && exclude(&returned, (pins.as_slice(), rm_maps)).is_none()
             {
                 return Ok(Some((source, target)));
             }
@@ -5057,12 +5386,11 @@ impl<A: RmAlloc> Table<A> {
         Ok(None)
     }
 
-    /// `target`, the video memory that the object in `slot` had, when nothing uses any of it.
-    fn free_place(
+    /// `target`, the video memory that an object had, when nothing uses any of it.
+    pub(super) fn free_place(
         &mut self,
         engine: &dyn super::channel::Engine,
         gpu: u32,
-        slot: usize,
         target: Backing,
         heap: VideoRegion,
     ) -> Option<Backing> {
@@ -5071,7 +5399,6 @@ impl<A: RmAlloc> Table<A> {
         };
         let last = offset.checked_add(bytes.checked_sub(1)?)?;
         if self.dma_refs_disabled
-            || self.dma_refs[slot] != 0
             || offset < heap.base
             || last > heap.last
             || self.video_held(gpu)
@@ -5088,6 +5415,12 @@ impl<A: RmAlloc> Table<A> {
             .iter()
             .any(|s| s.base <= last && offset <= s.last))
         .then_some(target)
+    }
+
+    /// As after a record of a mapping that found no kernel memory.
+    #[cfg(test)]
+    pub(super) fn lose_dma_refs(&mut self) {
+        self.dma_refs_disabled = true;
     }
 
     pub fn enable_eviction_tracking(&mut self) {
@@ -5116,6 +5449,16 @@ impl<A: RmAlloc> Table<A> {
         }
         self.video_use[slot] = 1;
         self.touch_video(slot);
+    }
+
+    /// The memory of `backing` stays where it is from now on: page table entries point to it that have no record.
+    /// `pin_export` has already ended its return to video memory.
+    pub(super) fn keep_in_place(&mut self, gpu: u32, backing: Backing) {
+        for (object, stamp) in self.objects.iter().zip(self.video_use.iter_mut()) {
+            if object.is_some_and(|o| backing_shares_resource(o.gpu, o.backing, gpu, backing)) {
+                *stamp = 0;
+            }
+        }
     }
 
     fn forget_promotion(&mut self, matches: impl Fn(usize, OsToken) -> bool) {
@@ -5154,22 +5497,33 @@ impl<A: RmAlloc> Table<A> {
         gpu: u32,
         exclude: impl Fn(&Object) -> bool,
     ) -> Result<Option<Object>, NvStatus> {
-        self.oldest_video(engine, gpu, None, |source, _| exclude(source))
+        self.oldest_video(engine, gpu, None, |source, _| {
+            exclude(source).then_some(Stay::Driver)
+        })
     }
 
-    /// The bytes of every object that [`Self::select_mapped_victim`] could answer.
-    pub(super) fn mapped_victim_bytes(
+    /// The bytes of every object that [`Self::select_mapped_victim`] could answer, and of the others by their reason.
+    pub(super) fn video_by_stay(
         &mut self,
         engine: &dyn super::channel::Engine,
         gpu: u32,
-        exclude: impl Fn(&Object, &[u32]) -> bool,
-    ) -> Result<u64, NvStatus> {
-        let (mut pins, mut sum) = (DynVec::new(), 0u64);
-        self.each_victim(engine, gpu, Some(&mut pins), exclude, |obj, _| {
-            sum = sum.saturating_add(obj.size);
-            u64::MAX
-        })?;
-        Ok(sum)
+        exclude: impl Fn(&Object, MapUsers<'_>) -> Option<Stay>,
+        out: &mut StayBytes,
+    ) -> Result<(), NvStatus> {
+        *out = [0; Stay::COUNT + 1];
+        let mut pins = DynVec::new();
+        self.each_victim(
+            engine,
+            gpu,
+            Some(&mut pins),
+            true,
+            exclude,
+            |obj, _, why| {
+                let sum = &mut out[why.map_or(0, |why| why as usize)];
+                *sum = sum.saturating_add(obj.size);
+                u64::MAX
+            },
+        )
     }
 
     /// The oldest memory object that only its own handle and UVM's mappings use, and in `pins` those mappings'
@@ -5181,7 +5535,7 @@ impl<A: RmAlloc> Table<A> {
         engine: &dyn super::channel::Engine,
         gpu: u32,
         pins: &mut DynVec<u32, A>,
-        exclude: impl Fn(&Object, &[u32]) -> bool,
+        exclude: impl Fn(&Object, MapUsers<'_>) -> Option<Stay>,
     ) -> Result<Option<Object>, NvStatus> {
         let victim = self.oldest_video(engine, gpu, Some(&mut *pins), exclude)?;
         pins.clear();
@@ -5191,30 +5545,60 @@ impl<A: RmAlloc> Table<A> {
         Ok(victim)
     }
 
-    /// The kernel's own objects on the memory of `source`.
-    fn collect_pins(&self, source: &Object, pins: &mut DynVec<u32, A>) -> Result<(), NvStatus> {
-        let Some((k0, k1)) = backing_index_key(source.gpu, source.backing) else {
-            return Ok(());
-        };
-        let mut full = false;
-        let mut collect = |slot: usize| {
-            if let Some(object) = self.objects[slot] {
-                full |= object.client == 0
-                    && backing_shares_resource(
-                        object.gpu,
-                        object.backing,
-                        source.gpu,
-                        source.backing,
-                    )
-                    && !pins.try_push(object.handle);
+    /// Whether the memory `backing` of the object in `slot` has mappings, and either all made by UVM (`pins`) or all by
+    /// the RM API. Each of the latter holds one export pin: any other holder of one shows in the count.
+    fn mapped_one_way(&self, slot: usize, gpu: u32, backing: Backing, pins: &[u32]) -> bool {
+        let rm_maps = self.dma_refs.get(slot).copied().unwrap_or(0);
+        if rm_maps == 0 || !pins.is_empty() {
+            return rm_maps == 0 && !pins.is_empty();
+        }
+        let holds = |&(g, b): &(u32, Backing)| backing_shares_resource(g, b, gpu, backing);
+        let count = match backing_index_key(gpu, backing) {
+            Some((k0, k1)) if self.export_pin_index.is_active() => {
+                let mut count = 0;
+                self.export_pin_index.find(k0, k1, |slot| {
+                    count += usize::from(self.export_pins[slot].as_ref().is_some_and(holds));
+                    false
+                });
+                count
             }
-            full
+            _ => self
+                .export_pins
+                .iter()
+                .flatten()
+                .filter(|pin| holds(pin))
+                .count(),
+        };
+        count == rm_maps as usize
+    }
+
+    /// Whether `test` holds for any object, with its slot, that has the memory of `source`.
+    fn any_on_memory_of(
+        &self,
+        source: &Object,
+        mut test: impl FnMut(usize, &Object) -> bool,
+    ) -> bool {
+        let Some((k0, k1)) = backing_index_key(source.gpu, source.backing) else {
+            return false;
+        };
+        let mut found = |slot: usize| {
+            self.objects[slot].as_ref().is_some_and(|object| {
+                backing_shares_resource(object.gpu, object.backing, source.gpu, source.backing)
+                    && test(slot, object)
+            })
         };
         if self.backing_index.is_active() {
-            self.backing_index.find(k0, k1, &mut collect);
+            self.backing_index.find(k0, k1, found).is_some()
         } else {
-            (0..self.objects.len()).any(&mut collect);
+            (0..self.objects.len()).any(&mut found)
         }
+    }
+
+    /// The kernel's own objects on the memory of `source`.
+    fn collect_pins(&self, source: &Object, pins: &mut DynVec<u32, A>) -> Result<(), NvStatus> {
+        let full = self.any_on_memory_of(source, |_, object| {
+            object.client == 0 && !pins.try_push(object.handle)
+        });
         if full {
             return Err(status::INSUFFICIENT_RESOURCES);
         }
@@ -5235,10 +5619,10 @@ impl<A: RmAlloc> Table<A> {
         engine: &dyn super::channel::Engine,
         gpu: u32,
         pins: Option<&mut DynVec<u32, A>>,
-        exclude: impl Fn(&Object, &[u32]) -> bool,
+        exclude: impl Fn(&Object, MapUsers<'_>) -> Option<Stay>,
     ) -> Result<Option<Object>, NvStatus> {
         let mut oldest = None;
-        self.each_victim(engine, gpu, pins, exclude, |obj, stamp| {
+        self.each_victim(engine, gpu, pins, false, exclude, |obj, stamp, _| {
             oldest = Some(*obj);
             stamp
         })?;
@@ -5246,17 +5630,27 @@ impl<A: RmAlloc> Table<A> {
     }
 
     /// Calls `take` with each object that can move and its time of last use. Objects not older than what `take` last
-    /// answered are left out. With `pins`: memory that UVM has mapped, else memory without any other user.
+    /// answered are left out. With `pins`: memory that UVM or the RM API has mapped (then `pins` is empty), else memory
+    /// without any other user. With `all` also the video memory that stays, each with its reason.
     #[inline(never)]
     fn each_victim(
         &mut self,
         engine: &dyn super::channel::Engine,
         gpu: u32,
         mut pins: Option<&mut DynVec<u32, A>>,
-        exclude: impl Fn(&Object, &[u32]) -> bool,
-        mut take: impl FnMut(&Object, u64) -> u64,
+        all: bool,
+        exclude: impl Fn(&Object, MapUsers<'_>) -> Option<Stay>,
+        mut take: impl FnMut(&Object, u64, Option<Stay>) -> u64,
     ) -> Result<(), NvStatus> {
-        if self.video_use.is_empty() || self.video_held(gpu) || self.dma_refs_disabled {
+        if self.video_held(gpu) || self.dma_refs_disabled {
+            // Nothing moves, and nobody can say why each object stays.
+            return if all {
+                Err(status::INVALID_STATE)
+            } else {
+                Ok(())
+            };
+        }
+        if self.video_use.is_empty() && !all {
             return Ok(());
         }
         self.collect_video_extents(gpu)?;
@@ -5264,7 +5658,7 @@ impl<A: RmAlloc> Table<A> {
         // Add CPU aliases once rather than scanning all mappings per candidate.
         for mapping in self.mappings.iter().flatten() {
             if let Some(obj) = self.find(mapping.client, mapping.memory) {
-                if obj.gpu == gpu && matches!(obj.backing, Backing::Video { scatter_id: 0, .. }) {
+                if obj.gpu == gpu {
                     collect_backing_extent_or_scatter(
                         obj.backing,
                         &mut self.scratch,
@@ -5273,7 +5667,9 @@ impl<A: RmAlloc> Table<A> {
                 }
             }
         }
-        // Every user of the memory has added its extent. Keep the groups of equal extents that nothing else overlaps.
+        heapsort_by_key(self.scatter_id_scratch.as_mut_slice(), |&id| id);
+        // Every user of the memory has added its extent, or for memory in pieces the number of its first piece; the
+        // extents of the pieces are there once. Keep the groups of equal extents that nothing else overlaps.
         // A long enclosing alias may start many entries earlier.
         let spans = self.scratch.as_mut_slice();
         sort_extents_by_base(spans);
@@ -5297,55 +5693,143 @@ impl<A: RmAlloc> Table<A> {
         }
         let spans = &self.scratch.as_slice()[..count];
         let mut before = u64::MAX;
-        for (slot, &stamp) in self.video_use.as_slice().iter().enumerate() {
-            if stamp == 0 || stamp >= before || self.dma_refs[slot] != 0 {
+        for slot in 0..self.objects.len() {
+            let stamp = self.video_use.as_slice().get(slot).copied().unwrap_or(0);
+            if !all && (stamp == 0 || stamp >= before) {
                 continue;
             }
-            let Some(obj) = self.objects[slot] else {
+            let Some(obj) = self.objects[slot].filter(|o| o.gpu == gpu && o.handle != 0) else {
                 continue;
             };
-            let Backing::Video {
-                offset,
-                bytes,
-                scatter_id: 0,
-                pte_kind: 0 | 0x06,
-                ..
-            } = obj.backing
-            else {
+            if !matches!(obj.backing, Backing::Video { .. }) {
                 continue;
+            }
+            // A second handle is not memory of its own; once the first is freed, the report counts one of them.
+            let first = |other_slot, other: &Object| !other.duped || other_slot < slot;
+            if obj.duped && (!all || self.any_on_memory_of(&obj, first)) {
+                continue;
+            }
+            let why = if obj.duped {
+                Some(Stay::OtherUser)
+            } else if stamp == 0 {
+                Some(Stay::Requested)
+            } else {
+                self.stay_reason(slot, &obj, spans, pins.as_deref_mut(), &exclude)?
             };
-            if obj.gpu != gpu
-                || obj.handle == 0
-                || obj.duped
-                || (obj.p2p != 0 && pins.is_none())
-                || bytes == 0
-                || bytes != obj.size
-                || (offset | bytes) & 0xfff != 0
-            {
-                continue;
+            if all || why.is_none() {
+                before = take(&obj, stamp, why);
             }
-            let group = &spans[spans.partition_point(|ext| ext.base < offset)..];
-            let users = group.partition_point(|ext| ext.base == offset);
-            if users == 0 || offset.checked_add(bytes - 1) != Some(group[0].last) {
-                continue;
-            }
-            let held: &[u32] = match pins.as_deref_mut() {
-                Some(pins) => {
-                    pins.clear();
-                    self.collect_pins(&obj, pins)?;
-                    if pins.is_empty() {
-                        continue;
-                    }
-                    pins.as_slice()
-                }
-                None => &[],
-            };
-            if users != held.len() + 1 || exclude(&obj, held) {
-                continue;
-            }
-            before = take(&obj, stamp);
         }
         Ok(())
+    }
+
+    /// Why `obj` in `slot` stays in video memory; `None`: it can move. `spans`: the extents of all users of video memory
+    /// that overlap in no other way than being equal. `exclude` sees the object with each piece of its memory.
+    fn stay_reason(
+        &self,
+        slot: usize,
+        obj: &Object,
+        spans: &[Extent],
+        pins: Option<&mut DynVec<u32, A>>,
+        exclude: &impl Fn(&Object, MapUsers<'_>) -> Option<Stay>,
+    ) -> Result<Option<Stay>, NvStatus> {
+        let rm_maps = self.dma_refs.get(slot).copied().unwrap_or(0);
+        let Backing::Video {
+            offset,
+            bytes,
+            // The uncompressed kinds from Turing on (`dev_mmu.h`), before which no mapped memory moves: plain, depth and
+            // stencil. The copy takes the bytes as they are, and system memory gets the same kind.
+            pte_kind: 0..=0x06,
+            scatter_id,
+            ..
+        } = obj.backing
+        else {
+            return Ok(Some(Stay::PageKind));
+        };
+        let mapped = pins.is_some();
+        if (obj.p2p != 0 && !mapped)
+            || bytes == 0
+            || bytes != obj.size
+            || (offset | bytes) & 0xfff != 0
+        {
+            return Ok(Some(Stay::OtherUser));
+        }
+        if rm_maps != 0 && !mapped {
+            return Ok(Some(Stay::Mapping));
+        }
+        let held: &[u32] = match pins {
+            Some(pins) => {
+                pins.clear();
+                self.collect_pins(obj, pins)?;
+                pins.as_slice()
+            }
+            None => &[],
+        };
+        // The object, UVM's pins, and the export pin of each RM API mapping.
+        let known = 1 + held.len() + rm_maps as usize;
+        let ids = self.scatter_id_scratch.as_slice();
+        let ids = &ids[ids.partition_point(|&id| id < scatter_id)..];
+        let users = ids.partition_point(|&id| id == scatter_id);
+        let (known, alone) = if scatter_id == 0 {
+            (known, true)
+        } else {
+            (1, users == known)
+        };
+        let shared = |piece: Extent| {
+            let group = &spans[spans.partition_point(|ext| ext.base < piece.base)..];
+            let users = group.partition_point(|ext| ext.base == piece.base);
+            users != known || group[0].last != piece.last
+        };
+        let pieces = self.visit_video_extents(offset, bytes, scatter_id, |piece| {
+            (!shared(piece)).then_some(()).ok_or(status::STATE_IN_USE)
+        });
+        if !alone || pieces.is_err() {
+            let of_obj = |m: &Mapping| (m.client, m.memory) == (obj.client, obj.handle);
+            return Ok(Some(if self.mappings.iter().flatten().any(of_obj) {
+                Stay::CpuMapped
+            } else {
+                Stay::OtherUser
+            }));
+        }
+        if mapped && !self.mapped_one_way(slot, obj.gpu, obj.backing, held) {
+            return Ok(Some(if rm_maps == 0 {
+                Stay::Unmapped
+            } else {
+                Stay::Mapping
+            }));
+        }
+        let mut why = None;
+        self.any_piece(obj, |piece| {
+            why = exclude(piece, (held, rm_maps));
+            why.is_some()
+        });
+        Ok(why)
+    }
+
+    /// Whether `test` holds for `object` with one of the pieces of its video memory as its backing; stops there.
+    pub(super) fn any_piece(&self, object: &Object, mut test: impl FnMut(&Object) -> bool) -> bool {
+        let Backing::Video {
+            offset,
+            bytes,
+            page,
+            pte_kind,
+            scatter_id,
+        } = object.backing
+        else {
+            return test(object);
+        };
+        self.visit_video_extents(offset, bytes, scatter_id, |piece| {
+            let backing = Backing::Video {
+                offset: piece.base,
+                bytes: piece.last - piece.base + 1,
+                page,
+                pte_kind,
+                scatter_id: 0,
+            };
+            let hit = test(&Object { backing, ..*object });
+            (!hit).then_some(()).ok_or(status::STATE_IN_USE)
+        })
+        .is_err()
     }
 
     /// Allocates a video-memory extent (or scatter chain for non-contiguous requests) using
@@ -5566,12 +6050,10 @@ impl<A: RmAlloc> Table<A> {
     ) -> Result<Option<Extent>, NvStatus> {
         self.ensure_video_cache(gpu)?;
         let mut cur = from.max(heap.base);
-        for ext in &self.video_cache.as_slice()[..self.video_cache_len] {
+        let occupied = &self.video_cache.as_slice()[..self.video_cache_len];
+        for ext in &occupied[occupied.partition_point(|e| e.last < cur)..] {
             if cur > heap.last {
                 return Ok(None);
-            }
-            if ext.last < cur {
-                continue;
             }
             if ext.base > cur {
                 let last = (ext.base - 1).min(heap.last);
@@ -8295,12 +8777,111 @@ impl<A: RmAlloc> Table<A> {
         let slot = self.obj_slot(client, handle)?;
         self.objects[slot].as_mut()
     }
-    /// Ends every registration with the ThirdPartyP2P object `p2p` of `client`, which is being freed
-    /// (`thirdpartyp2pDestruct_IMPL`, 580.178.04 `third_party_p2p.c`).
+    fn p2p_client_slot(&self, client: u32) -> Option<usize> {
+        let matches =
+            |entry: &Option<P2pClient<A>>| entry.as_ref().is_some_and(|c| c.client == client);
+        if self.p2p_client_index.is_active() {
+            self.p2p_client_index
+                .find(client, 0, |slot| matches(&self.p2p_clients[slot]))
+        } else {
+            self.p2p_clients.iter().position(matches)
+        }
+    }
+
+    /// Dropping this client's tables frees the range storage even if other clients are active.
+    fn drop_empty_p2p_client(&mut self, slot: usize) {
+        let entry = self.p2p_clients[slot].as_ref().unwrap();
+        if entry.owners.is_empty() {
+            self.p2p_client_index.remove(entry.client, 0, slot);
+            self.p2p_clients.clear_slot(slot);
+            self.p2p_clients.trim_end();
+            // A failed index can contain stale links. Once the slab drains we
+            // can retry on the next insert without rebuilding under the RM lock.
+            if self.p2p_clients.is_empty() && !self.p2p_client_index.is_active() {
+                self.p2p_client_index = HandleIndex::new();
+            }
+        }
+    }
+
+    #[inline(never)]
+    pub(super) fn register_p2p_range(
+        &mut self,
+        client: u32,
+        p2p: u32,
+        handle: u32,
+        range: Extent,
+    ) -> NvStatus {
+        let Some(slot) = self.obj_slot(client, handle) else {
+            return status::OBJECT_NOT_FOUND;
+        };
+        if p2p == 0 {
+            return status::OBJECT_NOT_FOUND;
+        }
+        let index = if let Some(index) = self.p2p_client_slot(client) {
+            index
+        } else {
+            let Some(index) = self.p2p_clients.insert(P2pClient {
+                client,
+                ranges: Slab::new(),
+                owners: Slab::new(),
+            }) else {
+                return status::NO_MEMORY;
+            };
+            self.p2p_client_index.insert(client, 0, index);
+            index
+        };
+        let head = &mut self.objects[slot].as_mut().unwrap().p2p;
+        let result = self.p2p_clients[index]
+            .as_mut()
+            .unwrap()
+            .register(slot, head, p2p, range);
+        if result != status::OK {
+            self.drop_empty_p2p_client(index);
+        }
+        result
+    }
+
+    fn unlink_p2p_slot(&mut self, slot: usize) {
+        let object = self.objects[slot].as_ref().unwrap();
+        if object.p2p == 0 {
+            return;
+        }
+        let index = self.p2p_client_slot(object.client).unwrap();
+        let client = self.p2p_clients[index].as_mut().unwrap();
+        loop {
+            let link = self.objects[slot].as_ref().unwrap().p2p;
+            if link == 0 {
+                break;
+            }
+            let reg = client.ranges[link as usize - 1].as_ref().unwrap();
+            client.erase(&mut self.objects, reg.owner, Some(reg.range.base));
+        }
+        self.drop_empty_p2p_client(index);
+    }
+
+    pub(super) fn unregister_p2p_range(&mut self, client: u32, p2p: u32, handle: u32) -> NvStatus {
+        let Some(slot) = self.obj_slot(client, handle) else {
+            return status::OBJECT_NOT_FOUND;
+        };
+        let Some(index) = self.p2p_client_slot(client) else {
+            return status::OBJECT_NOT_FOUND;
+        };
+        let state = self.p2p_clients[index].as_mut().unwrap();
+        let Some(reg) = state.registration(self.objects[slot].as_ref().unwrap().p2p, p2p) else {
+            return status::OBJECT_NOT_FOUND;
+        };
+        state.erase(&mut self.objects, reg.owner, Some(reg.range.base));
+        self.drop_empty_p2p_client(index);
+        status::OK
+    }
+
+    /// Ends every registration with the ThirdPartyP2P object being freed (R580 thirdpartyp2pDestruct_IMPL).
     pub(super) fn end_p2p_registrations(&mut self, client: u32, p2p: u32) {
-        for object in self.objects.iter_mut().flatten() {
-            if object.client == client && object.p2p == p2p {
-                object.p2p = 0;
+        if let Some(index) = self.p2p_client_slot(client) {
+            let state = self.p2p_clients[index].as_mut().unwrap();
+            if let Some(owner) = state.owner_slot(p2p) {
+                state.erase(&mut self.objects, owner, None);
+                self.drop_empty_p2p_client(index);
             }
         }
     }
@@ -8332,7 +8913,9 @@ impl<A: RmAlloc> Table<A> {
         if slot < self.video_use.len() {
             self.video_use[slot] = 0;
         }
-        self.objects[slot] = Some(object);
+        // Pins, semaphore imports and orphans can copy a registered Object. The VA
+        // belongs to the original handle, never to a new handle on the same backing.
+        self.objects[slot] = Some(Object { p2p: 0, ..object });
         self.obj_index.insert(object.client, object.handle, slot);
         if let Some((k0, k1)) = backing_index_key(object.gpu, object.backing) {
             self.backing_index.insert(k0, k1, slot);
@@ -8444,6 +9027,7 @@ impl<A: RmAlloc> Table<A> {
             }
         }
         let slot = obj_slot?;
+        self.unlink_p2p_slot(slot);
         let removed = self.objects.clear_slot(slot)?;
         self.forget_promotion(|i, _| i == slot);
         self.obj_index.remove(client, handle, slot);
@@ -10164,6 +10748,7 @@ mod tests {
             pages: 0x5678,
             writable: true,
             gpu_cacheable: false,
+            pte_kind: 0,
         };
         let object = |handle| Object {
             client: 1,
@@ -10188,6 +10773,7 @@ mod tests {
                 pages: 0x5678,
                 writable: true,
                 gpu_cacheable: false,
+                pte_kind: 0,
             }
         ));
         assert!(!table.has_backing_ref(
@@ -10884,12 +11470,368 @@ mod tests {
     fn mapped_victim(table: &mut Table) -> Option<(Object, std::vec::Vec<u32>)> {
         let mut pins = DynVec::new();
         table
-            .select_mapped_victim(&crate::rmapi::channel::NoEngine, 7, &mut pins, |_, held| {
-                assert!(!held.is_empty());
-                false
-            })
+            .select_mapped_victim(
+                &crate::rmapi::channel::NoEngine,
+                7,
+                &mut pins,
+                |_, (held, _)| {
+                    assert!(!held.is_empty());
+                    None
+                },
+            )
             .unwrap()
             .map(|victim| (victim, pins.as_slice().to_vec()))
+    }
+
+    #[test]
+    fn p2p_range_index_orders_owners_and_survives_slot_reuse() {
+        let (mut table, original, _) = tracked_eviction_pair();
+        let span = |i: u32| {
+            let base = u64::from(i) * PAGE_64K;
+            Extent {
+                base,
+                last: base + PAGE_64K - 1,
+            }
+        };
+        assert_eq!(
+            table.register_p2p_range(1, 0, 10, span(0)),
+            status::OBJECT_NOT_FOUND
+        );
+        assert_eq!(
+            table.unregister_p2p_range(1, 0, 10),
+            status::OBJECT_NOT_FOUND
+        );
+        // Insert a permutation of adjacent ranges. Each handle owns exactly one page.
+        for i in 0..1024 {
+            let page = (i * 613) % 1024;
+            let handle = page + 100;
+            table
+                .insert(Object {
+                    handle,
+                    size: PAGE_64K,
+                    ..original
+                })
+                .unwrap();
+            assert_eq!(
+                table.register_p2p_range(1, 7, handle, span(page)),
+                status::OK
+            );
+        }
+        // A range covering several entries conflicts. Other owners may reuse the same VA.
+        let entire = Extent {
+            base: 0,
+            last: span(1023).last,
+        };
+        assert_eq!(
+            table.register_p2p_range(1, 7, 10, entire),
+            status::INSERT_DUPLICATE_NAME
+        );
+        assert_eq!(table.register_p2p_range(1, 6, 10, entire), status::OK);
+        assert_eq!(table.register_p2p_range(2, 7, 10, entire), status::OK);
+        for page in (0..1024).step_by(2) {
+            let handle = page + 100;
+            let old = table.remove(1, handle).unwrap();
+            assert_eq!(old.p2p, 0);
+            table.insert(old).unwrap();
+            assert_eq!(
+                table.register_p2p_range(1, 7, handle, span(page)),
+                status::OK
+            );
+        }
+        table.end_p2p_registrations(1, 7);
+        for client in [1, 2] {
+            let index = table.p2p_client_slot(client).unwrap();
+            assert_eq!(table.p2p_clients[index].as_ref().unwrap().ranges.count(), 1);
+        }
+        for handle in 100..1124 {
+            assert_eq!(table.find(1, handle).unwrap().p2p, 0);
+        }
+        assert_eq!(table.unregister_p2p_range(2, 7, 10), status::OK);
+        assert_eq!(table.unregister_p2p_range(1, 6, 10), status::OK);
+        assert!(table.p2p_clients.is_empty());
+    }
+
+    #[test]
+    fn p2p_siblings_share_memory_without_sharing_registrations() {
+        let (mut table, a, _) = tracked_eviction_pair();
+        let page = Extent {
+            base: 0,
+            last: PAGE_64K - 1,
+        };
+        let next = Extent {
+            base: PAGE_64K,
+            last: 2 * PAGE_64K - 1,
+        };
+        let alias = a.handle + 1;
+        table.insert(Object { handle: alias, ..a }).unwrap();
+        for owner in [7, 8, 9] {
+            assert_eq!(
+                table.register_p2p_range(a.client, owner, a.handle, page),
+                status::OK
+            );
+            assert_eq!(
+                table.register_p2p_range(a.client, owner, a.handle, next),
+                status::INSERT_DUPLICATE_NAME
+            );
+            assert_eq!(
+                table.register_p2p_range(a.client, owner, alias, page),
+                status::INSERT_DUPLICATE_NAME
+            );
+        }
+        // Drop the middle owner, then reuse its slots without touching either neighbor.
+        table.end_p2p_registrations(a.client, 8);
+        assert_eq!(
+            table.unregister_p2p_range(a.client, 8, a.handle),
+            status::OBJECT_NOT_FOUND
+        );
+        assert_eq!(
+            table.register_p2p_range(a.client, 8, alias, page),
+            status::OK
+        );
+        assert_eq!(
+            table.unregister_p2p_range(a.client, 7, a.handle),
+            status::OK
+        );
+        assert_eq!(
+            table.register_p2p_range(a.client, 7, a.handle, next),
+            status::OK
+        );
+        assert_eq!(
+            table.register_p2p_range(a.client, 9, alias, page),
+            status::INSERT_DUPLICATE_NAME
+        );
+        assert_eq!(table.remove(a.client, a.handle).unwrap().p2p, 0);
+        table.insert(a).unwrap();
+        for (owner, span) in [(7, next), (9, page)] {
+            assert_eq!(
+                table.unregister_p2p_range(a.client, owner, a.handle),
+                status::OBJECT_NOT_FOUND
+            );
+            assert_eq!(
+                table.register_p2p_range(a.client, owner, alias, span),
+                status::OK
+            );
+        }
+        for owner in [9, 8, 7] {
+            assert_eq!(
+                table.unregister_p2p_range(a.client, owner, alias),
+                status::OK
+            );
+        }
+        assert!(table.p2p_clients.is_empty());
+        assert_eq!(table.find(a.client, alias).unwrap().p2p, 0);
+    }
+
+    #[test]
+    fn p2p_client_storage_retires_without_moving_another_clients_ranges() {
+        let (mut table, a, b) = tracked_eviction_pair();
+        let page = Extent {
+            base: 0,
+            last: PAGE_64K - 1,
+        };
+        let storage = |table: &Table, client, owner| {
+            let index = table.p2p_client_slot(client)?;
+            let state = table.p2p_clients[index].as_ref()?;
+            let slot = state.owner_slot(owner)?;
+            let entries = &state.owners[slot].as_ref()?.slots;
+            Some((
+                state.ranges.as_slice().as_ptr(),
+                entries.as_slice().as_ptr(),
+                entries[0],
+            ))
+        };
+        for obj in [a, b] {
+            assert_eq!(
+                table.register_p2p_range(obj.client, 7, obj.handle, page),
+                status::OK
+            );
+        }
+        let other = storage(&table, b.client, 7).unwrap();
+        let first = storage(&table, a.client, 7).unwrap();
+        // A sibling with an earlier handle gets its own VA index.
+        assert_eq!(
+            table.register_p2p_range(a.client, 6, a.handle, page),
+            status::OK
+        );
+        let sibling = storage(&table, a.client, 6).unwrap();
+        assert_ne!(first.1, sibling.1);
+        table.end_p2p_registrations(a.client, 6);
+        assert_eq!(storage(&table, a.client, 6), None);
+        assert_eq!(storage(&table, a.client, 7).unwrap().1, first.1);
+        assert_eq!(
+            table.unregister_p2p_range(a.client, 7, a.handle),
+            status::OK
+        );
+        assert_eq!(table.p2p_client_slot(a.client), None);
+        // The vacated client slot can be reused and retired via memory destruction too.
+        assert_eq!(
+            table.register_p2p_range(a.client, 7, a.handle, page),
+            status::OK
+        );
+        table.remove(a.client, a.handle).unwrap();
+        assert_eq!(table.p2p_client_slot(a.client), None);
+        assert_eq!(storage(&table, b.client, 7), Some(other));
+        table.end_p2p_registrations(b.client, 7);
+        assert!(table.p2p_clients.is_empty());
+    }
+
+    #[test]
+    fn p2p_client_creation_is_atomic_and_the_lookup_index_is_optional() {
+        use crate::rmapi::slab::fail;
+        let page = Extent {
+            base: 0,
+            last: PAGE_64K - 1,
+        };
+        for denied in [
+            "P2pClient",
+            "P2pRegistration",
+            "P2pOwner",
+            "Vec<usize>",
+            "Vec<u32>",
+        ] {
+            let (mut table, a, b) = tracked_eviction_pair();
+            assert_eq!(
+                table.register_p2p_range(a.client, 7, a.handle, page),
+                status::OK
+            );
+            fail::set(Some(denied));
+            let result = table.register_p2p_range(b.client, 7, b.handle, page);
+            let hits = fail::hits();
+            fail::set(None);
+            assert_ne!(hits, 0, "{denied}");
+            if denied == "Vec<u32>" {
+                // HandleIndex falls back to the authoritative client slab.
+                assert_eq!(result, status::OK);
+                assert!(!table.p2p_client_index.is_active());
+            } else {
+                assert_eq!(result, status::NO_MEMORY, "{denied}");
+                assert_eq!(table.p2p_client_slot(b.client), None);
+                assert_eq!(table.find(b.client, b.handle).unwrap().p2p, 0);
+                assert_eq!(
+                    table.register_p2p_range(b.client, 7, b.handle, page),
+                    status::OK
+                );
+            }
+            for obj in [a, b] {
+                assert_eq!(
+                    table.unregister_p2p_range(obj.client, 7, obj.handle),
+                    status::OK
+                );
+            }
+            assert!(table.p2p_clients.is_empty());
+        }
+    }
+
+    #[test]
+    fn p2p_client_index_recovers_after_the_last_client_leaves() {
+        use crate::rmapi::slab::fail;
+        let page = Extent {
+            base: 0,
+            last: PAGE_64K - 1,
+        };
+        // Fail the initial buckets or the links for a second client.
+        for failed_slot in 0..2 {
+            let (mut table, a, b) = tracked_eviction_pair();
+            for (slot, obj) in [a, b].into_iter().enumerate() {
+                let deny = slot == failed_slot;
+                fail::set(deny.then_some("Vec<u32>"));
+                let result = table.register_p2p_range(obj.client, 7, obj.handle, page);
+                let hits = fail::hits();
+                fail::set(None);
+                assert_eq!(result, status::OK);
+                if deny {
+                    assert_ne!(hits, 0);
+                    assert!(!table.p2p_client_index.is_active());
+                }
+            }
+            // Reuse a hole with a live client that the failed index never linked.
+            table.end_p2p_registrations(a.client, 7);
+            assert_eq!(
+                table.register_p2p_range(a.client, 7, a.handle, page),
+                status::OK
+            );
+            for obj in [b, a] {
+                assert_eq!(
+                    table.unregister_p2p_range(obj.client, 7, obj.handle),
+                    status::OK
+                );
+            }
+            assert!(table.p2p_clients.is_empty());
+            assert_eq!(
+                table.register_p2p_range(b.client, 7, b.handle, page),
+                status::OK
+            );
+            assert!(table.p2p_client_index.is_active());
+            assert_eq!(table.p2p_client_slot(b.client), Some(0));
+            assert_eq!(table.p2p_client_slot(a.client), None);
+        }
+    }
+
+    #[test]
+    fn failed_sibling_registration_preserves_the_first_owner() {
+        use crate::rmapi::slab::fail;
+        for denied in ["P2pRegistration", "P2pOwner", "Vec<usize>"] {
+            let (mut table, a, _) = tracked_eviction_pair();
+            let page = Extent {
+                base: 0,
+                last: PAGE_64K - 1,
+            };
+            assert_eq!(
+                table.register_p2p_range(a.client, 7, a.handle, page),
+                status::OK
+            );
+            fail::set(Some(denied));
+            let result = table.register_p2p_range(a.client, 8, a.handle, page);
+            fail::set(None);
+            assert_eq!(result, status::NO_MEMORY, "{denied}");
+            assert_eq!(
+                table.unregister_p2p_range(a.client, 8, a.handle),
+                status::OBJECT_NOT_FOUND
+            );
+            assert_eq!(
+                table.register_p2p_range(a.client, 7, a.handle, page),
+                status::INSERT_DUPLICATE_NAME
+            );
+            assert_eq!(
+                table.register_p2p_range(a.client, 8, a.handle, page),
+                status::OK
+            );
+            let index = table.p2p_client_slot(a.client).unwrap();
+            assert_eq!(table.p2p_clients[index].as_ref().unwrap().ranges.len(), 2);
+            table.end_p2p_registrations(a.client, 8);
+            assert_eq!(
+                table.unregister_p2p_range(a.client, 7, a.handle),
+                status::OK
+            );
+            assert!(table.p2p_clients.is_empty());
+        }
+    }
+
+    #[test]
+    fn p2p_range_oom_leaves_the_handle_unregistered() {
+        struct NoVectors;
+        impl RmAlloc for NoVectors {
+            type Slots<T> = std::vec::Vec<Option<T>>;
+            type Vec<T> = crate::rmapi::slab::EmptyVec<T>;
+        }
+        let (_, obj, _) = tracked_eviction_pair();
+        let mut table = Table::<NoVectors>::new();
+        // Model the already allocated object without requiring an object-ID vector.
+        table.objects.insert(obj).unwrap();
+        assert_eq!(
+            table.register_p2p_range(
+                1,
+                7,
+                10,
+                Extent {
+                    base: 0,
+                    last: PAGE_64K - 1
+                }
+            ),
+            status::NO_MEMORY
+        );
+        assert_eq!(table.find(1, 10).unwrap().p2p, 0);
+        assert!(table.p2p_clients.is_empty());
     }
 
     #[test]
@@ -10898,11 +11840,23 @@ mod tests {
         assert_eq!(mapped_victim(&mut table), None, "nothing is mapped");
         // libcuda registers each of its allocations.
         for obj in [a, b] {
-            table.find_mut(obj.client, obj.handle).unwrap().p2p = 0x55;
+            assert_eq!(
+                table.register_p2p_range(
+                    obj.client,
+                    0x55,
+                    obj.handle,
+                    Extent {
+                        base: 0,
+                        last: obj.size - 1
+                    }
+                ),
+                status::OK
+            );
         }
-        let a = Object { p2p: 0x55, ..a };
-        let b = Object { p2p: 0x55, ..b };
+        let a = table.find(a.client, a.handle).unwrap();
+        let b = table.find(b.client, b.handle).unwrap();
         let mut of_b = std::vec![table.pin_object(b.client, b.handle).unwrap()];
+        assert_eq!(table.find(0, of_b[0]).unwrap().p2p, 0);
         assert_eq!(mapped_victim(&mut table), Some((b, of_b.clone())));
         let mut of_a: std::vec::Vec<u32> = (0..2)
             .map(|_| table.pin_object(a.client, a.handle).unwrap())
@@ -10941,11 +11895,16 @@ mod tests {
     fn the_movable_bytes_are_those_of_every_possible_victim() {
         let (mut table, a, b) = tracked_eviction_pair();
         let bytes = |table: &mut Table, leave: u32| {
+            let mut out = [0; Stay::COUNT + 1];
             table
-                .mapped_victim_bytes(&crate::rmapi::channel::NoEngine, 7, |obj, _| {
-                    obj.client == leave
-                })
-                .unwrap()
+                .video_by_stay(
+                    &crate::rmapi::channel::NoEngine,
+                    7,
+                    |obj, _| (obj.client == leave).then_some(Stay::InUse),
+                    &mut out,
+                )
+                .unwrap();
+            out[0]
         };
         assert_eq!(bytes(&mut table, 0), 0, "nothing is mapped");
         table.pin_object(a.client, a.handle).unwrap();
@@ -10957,6 +11916,65 @@ mod tests {
         let host = System::gtt(victim.size).backing(0x77, 0, true);
         table.retarget_mapped(victim, host, &pins).unwrap();
         assert_eq!(bytes(&mut table, 0), a.size + b.size - victim.size);
+    }
+
+    #[test]
+    fn compressed_memory_stays_mapped_or_not() {
+        for kind in 0..=0x0f {
+            let (mut table, a, b) = tracked_eviction_pair();
+            table.remove(b.client, b.handle).unwrap();
+            let object = table.find_mut(a.client, a.handle).unwrap();
+            let Backing::Video { pte_kind, .. } = &mut object.backing else {
+                panic!("not video memory");
+            };
+            *pte_kind = kind;
+            let moves = kind <= 0x06;
+            let unmapped = table
+                .select_eviction_victim(&crate::rmapi::channel::NoEngine, 7, |_| false)
+                .unwrap();
+            assert_eq!(unmapped.is_some(), moves, "{kind:#x}");
+            table.pin_object(a.client, a.handle).unwrap();
+            assert_eq!(mapped_victim(&mut table).is_some(), moves, "{kind:#x}");
+            let mut bytes = [0; Stay::COUNT + 1];
+            table
+                .video_by_stay(&crate::rmapi::channel::NoEngine, 7, |_, _| None, &mut bytes)
+                .unwrap();
+            let place = if moves { 0 } else { Stay::PageKind as usize };
+            assert_eq!(bytes[place], a.size, "{kind:#x}");
+        }
+    }
+
+    #[test]
+    fn the_report_counts_memory_without_a_record_or_a_first_handle_once() {
+        let report = |table: &mut Table| {
+            let mut bytes = [0; Stay::COUNT + 1];
+            let engine = &crate::rmapi::channel::NoEngine;
+            let known = table.video_by_stay(engine, 7, |_, _| None, &mut bytes);
+            known.map(|()| {
+                let of = |why: Stay| bytes[why as usize];
+                let sum: u64 = bytes.iter().sum();
+                (of(Stay::Requested), of(Stay::OtherUser), sum)
+            })
+        };
+        let (mut table, a, b) = tracked_eviction_pair();
+        table.remove(b.client, b.handle).unwrap();
+        table.video_use = DynVec::new();
+        assert_eq!(report(&mut table), Ok((a.size, 0, a.size)), "no record");
+        for handle in [11, 12] {
+            table
+                .insert(Object {
+                    handle,
+                    duped: true,
+                    ..a
+                })
+                .unwrap();
+        }
+        assert_eq!(report(&mut table), Ok((a.size, 0, a.size)), "all handles");
+        table.remove(a.client, a.handle).unwrap();
+        assert_eq!(report(&mut table), Ok((0, a.size, a.size)), "without it");
+        assert_eq!(mapped_victim(&mut table), None);
+        assert!(table.scrub_hold.try_push(7));
+        assert_eq!(report(&mut table), Err(status::INVALID_STATE));
     }
 
     #[test]
@@ -11004,6 +12022,102 @@ mod tests {
                 _ => assert!(table.record_dma_va(a.client, 3, 4, a.handle, 0x10000, a.size, true)),
             }
             assert_eq!(mapped_victim(&mut table), None, "{case}");
+            let mut bytes = [0; Stay::COUNT + 1];
+            table
+                .video_by_stay(&crate::rmapi::channel::NoEngine, 7, |_, _| None, &mut bytes)
+                .unwrap();
+            let why = if case == "CPU mapping" {
+                Stay::CpuMapped
+            } else {
+                Stay::OtherUser
+            };
+            assert_eq!(bytes[why as usize], a.size, "{case}");
+            assert_eq!(bytes[0], 0, "{case}");
+        }
+    }
+
+    #[test]
+    fn memory_in_pieces_moves_unless_someone_else_uses_any_of_it() {
+        for case in [
+            "nobody",
+            "export",
+            "piece exported",
+            "part exported",
+            "CPU map",
+            "second handle",
+        ] {
+            let (mut table, a, b) = tracked_eviction_pair();
+            table.remove(a.client, a.handle).unwrap();
+            // Half of it lies on either side of `b`.
+            for (next, base) in [(2, 0x6000), (0, 0xc000)] {
+                let at = table.scatter_segments.alloc_slot().unwrap();
+                table.scatter_segments[at] = Some(ScatterSegment {
+                    logical_offset: if next == 0 { 0x2000 } else { 0 },
+                    extent: Extent {
+                        base,
+                        last: base + 0x1fff,
+                    },
+                    next,
+                });
+            }
+            let mut a = Object {
+                backing: eviction_video(0x6000, 0x4000),
+                ..a
+            };
+            if let Backing::Video { scatter_id, .. } = &mut a.backing {
+                *scatter_id = 1;
+            }
+            table.insert(a).unwrap();
+            table.track_video(
+                a.client,
+                a.handle,
+                &make_video_block(0x4000, 0, 0, 0),
+                false,
+            );
+            table.pin_object(a.client, a.handle).unwrap();
+            match case {
+                "nobody" => {}
+                "export" => assert!(table.pin_export(a.gpu, a.backing)),
+                "piece exported" => {
+                    assert!(table.pin_export(a.gpu, eviction_video(0xc000, 0x2000)))
+                }
+                "part exported" => assert!(table.pin_export(a.gpu, eviction_video(0xd000, 0x1000))),
+                "CPU map" => {
+                    let slot = table.reserve_cpu_map_pin().unwrap();
+                    table.commit_cpu_map_pin(slot, 42, a.gpu, a.backing);
+                }
+                _ => table
+                    .insert(Object {
+                        handle: 11,
+                        duped: true,
+                        ..a
+                    })
+                    .unwrap(),
+            }
+            let victim = mapped_victim(&mut table).map(|(victim, _)| victim);
+            assert_eq!(victim, (case == "nobody").then_some(a), "{case}");
+            if case != "nobody" {
+                continue;
+            }
+            // Each piece is asked about.
+            for (piece, moves) in [(0x6000, false), (0xc000, false), (b.size, true)] {
+                let mut pins = DynVec::new();
+                let engine = &crate::rmapi::channel::NoEngine;
+                let found = table.select_mapped_victim(engine, 7, &mut pins, |object, _| {
+                    let Backing::Video { offset, bytes, .. } = object.backing else {
+                        panic!("not in video memory")
+                    };
+                    assert_eq!((bytes, object.size), (0x2000, 0x4000));
+                    (offset == piece).then_some(Stay::Driver)
+                });
+                assert_eq!(found.unwrap().is_some(), moves, "{piece:x}");
+            }
+            // The note names no piece: their numbers are given out again.
+            let host = System::gtt(a.size).backing(0x77, 0, true);
+            let pin = mapped_victim(&mut table).unwrap().1;
+            table.retarget_mapped(a, host, &pin).unwrap();
+            let (_, _, old) = table.promotions[0];
+            assert_eq!(old, eviction_video(0x6000, 0x4000));
         }
     }
 
@@ -11145,20 +12259,10 @@ mod tests {
     fn memory_that_moved_unmapped_can_return_after_uvm_maps_it() {
         let (mut table, a, _) = displaced_pair();
         let host = table.find(a.client, a.handle).unwrap();
-        let heap = VideoRegion {
-            base: 0,
-            last: 0xffff,
-        };
         let select = |table: &mut Table| {
             let mut pins = DynVec::new();
             let found = table
-                .select_return(
-                    &crate::rmapi::channel::NoEngine,
-                    7,
-                    heap,
-                    &mut pins,
-                    |_, _| false,
-                )
+                .select_return(&mut 0, 7, &mut pins, |_, _| None)
                 .unwrap();
             let mut pins = pins.as_slice().to_vec();
             pins.sort_unstable();
@@ -11252,7 +12356,7 @@ mod tests {
         table.commit_cpu_map_pin(slot, 42, 7, eviction_video(0, 0xc000));
         table.unpin_export(7, partial);
         assert_eq!(pick(&mut table), None);
-        table.release_cpu_map_pins(42);
+        table.release_cpu_map_pins(42, &mut crate::rmapi::channel::NoEngine);
         assert_eq!(pick(&mut table), Some(b));
         table
             .add_mapping(Mapping {
@@ -11725,11 +12829,11 @@ mod tests {
             0x00e0_0000
         );
         // Another file's release changes nothing.
-        table.release_cpu_map_pins(0x66);
+        table.release_cpu_map_pins(0x66, &mut crate::rmapi::channel::NoEngine);
         assert!(table.has_backing_ref(5, backing));
         assert_eq!(table.video_allocated_bytes(5), Ok(0x00e0_0000));
         // The release of the file: the chain and its frames are free.
-        table.release_cpu_map_pins(0x55);
+        table.release_cpu_map_pins(0x55, &mut crate::rmapi::channel::NoEngine);
         assert!(!table.has_backing_ref(5, backing));
         assert_eq!(table.scatter_segment_count(), 0);
         assert_eq!(table.video_allocated_bytes(5), Ok(0x0040_0000));
@@ -13606,6 +14710,7 @@ mod tests {
                 pages: 2,
                 writable: true,
                 gpu_cacheable: false,
+                pte_kind: 0,
             },
             p2p: 0,
             device_read_only: false,
@@ -13646,6 +14751,7 @@ mod tests {
                 pages: 0x5678,
                 writable: true,
                 gpu_cacheable: false,
+                pte_kind: 0,
             },
             p2p: 0,
             device_read_only: false,
@@ -13867,6 +14973,7 @@ mod tests {
             pages: 16,
             writable: true,
             gpu_cacheable: false,
+            pte_kind: 0,
         };
         let empty_vid = Backing::Video {
             offset: 0,

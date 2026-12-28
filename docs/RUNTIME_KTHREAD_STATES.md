@@ -11,7 +11,7 @@ This page is for people who run external watchdogs, launchers or health checks t
 | `59190a5d` (#614) and later | `wait_event_idle_timeout(…, 1000 ms)`: `TASK_IDLE` | `I` | not counted |
 | before #614 | `wait_event_timeout(…)`: `TASK_UNINTERRUPTIBLE` | `D` | +1 per GPU |
 
-The thread wakes at least once a second (the 1000 ms timeout) and re-checks `runtime_stop_req`, `runtime_gr_reset_req` and `runtime_hshub_req`. A park that lasts hours is normal while no work arrives.
+The thread wakes at least once a second (the 1000 ms timeout) and re-checks `runtime_stop_req`, `runtime_gr_reset_state` and `runtime_hshub_pending_seq`. A park that lasts hours is normal while no work arrives.
 
 ## Unloading
 

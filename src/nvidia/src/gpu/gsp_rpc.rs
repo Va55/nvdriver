@@ -1352,7 +1352,10 @@ pub fn encode_packed_registry(
 /// - `EnableResizableBar = 1`
 /// - `RMDynBar1P2PEnable = 1` (dynamic BAR1 P2P even when VRAM > BAR1 aperture)
 /// - `RMDisableFeatureDisablement = 1`
-/// - `RMForceP2PType = 2` (BAR1 P2P)
+/// - `RMForceP2PType = 2`: `NV_REG_STR_RM_FORCE_P2P_TYPE_NVLINK`, not a BAR1 type (`nvrm_registry.h:1063-1068`
+///   (580.178.04): 0 default, 1 PCIe P2P, 2 NVLink, 3 C2C). Stock reads the key on CPU-RM only
+///   (`kernel_bif.c:770`), where 2 keeps NVLink P2P (`p2p_caps.c:138/190`) and refuses C2C and PCIe P2P
+///   (`:285/:720`); what GSP-RM does with it is not known.
 /// - `RMRestrictProfilingToAdminUsers = 0` (unprivileged CUPTI / `ncu` / `nsys`)
 /// - `RMEnableEcc = 0` (when `disable_ecc = true`)
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

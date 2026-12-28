@@ -625,7 +625,7 @@ def video_placement():
     live = []
     sizes = (0x10000, 0x10000, 0x20000, 0x50000, 0x100000, 0x1f0000, 0x200000, 0x200000,
              0x400000, 0x600000, 0xa00000, 0x1e00000, 0x4000000)
-    for step in range(420):
+    for _step in range(420):
         if live and (generator.below(100) < 42 or len(live) > 40):
             handle = live.pop(generator.below(len(live)))
             _require(case.free(CLIENT, 0, handle) == 0)

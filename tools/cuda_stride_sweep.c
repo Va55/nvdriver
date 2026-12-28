@@ -317,6 +317,7 @@ static double started, deadline;
 /* What the run holds on the device. main() sets a flag when it acquires a resource and
  * clears it just before it releases that resource itself. */
 static struct {
+    void *lib;
     CUcontext context;
     CUmodule module;
     CUdeviceptr out, words, table;
@@ -340,6 +341,10 @@ static void fatal(void) {
             cu.module_unload(held.module);
         if (held.has_context)
             cu.ctx_destroy(held.context);
+        if (held.lib) {
+            dlclose(held.lib);
+            held.lib = NULL;
+        }
     }
     exit(1);
 }
@@ -366,6 +371,9 @@ static void *must_sym(void *lib, const char *name) {
     void *symbol = dlsym(lib, name);
     if (!symbol) {
         fprintf(stderr, "error: libcuda has no %s\n", name);
+        dlclose(lib);
+        if (held.lib == lib)
+            held.lib = NULL;
         exit(1);
     }
     return symbol;
@@ -1017,8 +1025,8 @@ int main(int argc, char **argv) {
             }
             i++;
         } else if (v && (!strcmp(a, "--pattern-span") || !strcmp(a, "--pattern-group"))) {
-            uint64_t *size = a[10] == 's' ? &o.pattern_span : &o.pattern_group;
-            if (!parse_size(v, size) || !power_of_two(*size)) {
+            uint64_t *target_size = a[10] == 's' ? &o.pattern_span : &o.pattern_group;
+            if (!parse_size(v, target_size) || !power_of_two(*target_size)) {
                 fprintf(stderr, "error: %s needs a power-of-two size\n", a);
                 return 2;
             }
@@ -1052,8 +1060,8 @@ int main(int argc, char **argv) {
             }
             i++;
         } else if (v && (!strcmp(a, "--launch-span") || !strcmp(a, "--launch-stride"))) {
-            uint64_t *size = a[9] == 's' && a[10] == 'p' ? &o.launch_span : &o.launch_stride;
-            if (!parse_size(v, size) || !power_of_two(*size)) {
+            uint64_t *target_size = a[9] == 's' && a[10] == 'p' ? &o.launch_span : &o.launch_stride;
+            if (!parse_size(v, target_size) || !power_of_two(*target_size)) {
                 fprintf(stderr, "error: %s needs a power-of-two size\n", a);
                 return 2;
             }
@@ -1129,6 +1137,7 @@ int main(int argc, char **argv) {
         fprintf(stderr, "error: dlopen(%s): %s\n", o.libcuda, dlerror());
         return 1;
     }
+    held.lib = lib;
     cu.init = must_sym(lib, "cuInit");
     cu.device_get = must_sym(lib, "cuDeviceGet");
     cu.device_by_bdf = must_sym(lib, "cuDeviceGetByPCIBusId");
@@ -1154,6 +1163,8 @@ int main(int argc, char **argv) {
     csv = stdout;
     if (o.csv && !(csv = fopen(o.csv, "w"))) {
         perror(o.csv);
+        dlclose(lib);
+        held.lib = NULL;
         return 1;
     }
     started = now();
@@ -1349,6 +1360,8 @@ int main(int argc, char **argv) {
     CU(cu.module_unload(module));
     held.has_context = 0;
     CU(cu.ctx_destroy(context));
+    dlclose(lib);
+    held.lib = NULL;
     /* Last line, after the teardown: a failed teardown leaves no completion record. */
     fprintf(csv, "# complete=%d elapsed_seconds=%.1f\n", !failed && !stopped, now() - started);
     csv_check();

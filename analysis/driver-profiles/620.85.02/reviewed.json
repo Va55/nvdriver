@@ -20,12 +20,12 @@
   "note": "FB_GET_INFO_V2 added RMCTRL_FLAGS_CACHEABLE_BY_INPUT (0x20000: flags 0x10118 -> 0x30118, size 1028 B unchanged) for per-index caching of TOTAL_RAM_SIZE in stock rmapi_cache.c:722-731. gsp_route::validate ignores 0x20000, and nvdriver's ControlCache only hits by-input on CMD_BYTE_TABLE so 0x2080_1303 safely misses cache and always reaches live GSP/host handling (never returning stale HEAP_FREE). Verified in abi_tests.rs."
  },
  "control:0x4b01b3:0x20803001": {
-  "evidence": "da7a9a3bab9fb673",
-  "note": "NVLINK_GET_NVLINK_CAPS grew 48 -> 64 B (NV2080_CTRL_NVLINK_MAX_MASK_SIZE 1 -> 2, two NV2080_CTRL_NVLINK_LINK_MASK fields grew 16 -> 24 B each). Profile table validates 64 B and forwards to GSP-RM 620+; abi::native_body_applies(Abi::Gmc, 0x2080_3001, 64) is false so the 580 48 B handler never runs. Covered in abi_tests.rs."
+  "evidence": "447d081c6c03b970",
+  "note": "NVLINK_GET_NVLINK_CAPS grew 48 -> 64 B (NV2080_CTRL_NVLINK_MAX_MASK_SIZE 1 -> 2, two NV2080_CTRL_NVLINK_LINK_MASK fields grew 16 -> 24 B each). Profile table validates 64 B and forwards to GSP-RM 620+; abi::native_body_applies(Abi::Gmc, 0x2080_3001, 64) is false so the 580 48 B handler never runs. Covered in abi_tests.rs. Re-reviewed for the GA10x GSP route: NVLINK_GET_NVLINK_CAPS grew 48 -> 64 B (NV2080_CTRL_NVLINK_LINK_MASK one word -> two, ctrl2080nvlink_common.h 580.178.04 :37-42, 620.85.02 :38-43). nvdriver answers it on the kernel side by the caller's size (nvlink_gsp_ctrl.rs CapsLayout::for_len: 48 Mask1, 64 Mask2), so a 620 caller gets the 620 layout."
  },
  "control:0x4b01b3:0x20803002": {
-  "evidence": "9ffc787a39d7e12f",
-  "note": "NVLINK_GET_NVLINK_STATUS grew 13864 -> 27704 B (NV2080_CTRL_NVLINK_MAX_ARR_SIZE doubled to 128). Profile table validates 27704 B and forwards to GSP-RM 620+ (stock 620 returns NV_OK in captures/golden/controls.tsv); abi::native_body_applies(Abi::Gmc, 0x2080_3002, 27704) is false so the 580 13344 B handler never runs. Covered in abi_tests.rs."
+  "evidence": "d0108d76ad277c1c",
+  "note": "NVLINK_GET_NVLINK_STATUS grew 13864 -> 27704 B (NV2080_CTRL_NVLINK_MAX_ARR_SIZE doubled to 128). Profile table validates 27704 B and forwards to GSP-RM 620+ (stock 620 returns NV_OK in captures/golden/controls.tsv); abi::native_body_applies(Abi::Gmc, 0x2080_3002, 27704) is false so the 580 13344 B handler never runs. Covered in abi_tests.rs. Re-reviewed for the GA10x GSP route: NVLINK_GET_NVLINK_STATUS grew 13864 -> 27704 B (link array 64 -> 128 and two-word link masks, 620.85.02 ctrl2080nvlink.h). nvdriver answers it on the kernel side by the caller's size (nvlink_gsp_ctrl.rs StatusLayout::for_len: 13344 R580, 13864 R595, 27704 R620); checked with 620.85.02 nvidia-smi nvlink -s on a 3090."
  },
  "control:0x4b01b3:0x2080300c": {
   "evidence": "666d21c84d3babb6",
@@ -158,5 +158,13 @@
  "function:vgpuGspSetupBuffers": {
   "evidence": "674bfe9780795653",
   "note": "[OGKM 615.71.09 / 620.85.02] kernel/vgpu/rpc.c: 620 adds the vGPU guest's MCTP RPC setup, GSP RPC path configuration and MCTP event enable. vGPU guest only. vgpu_mediator.rs is a protocol engine with no kernel-side user and cites the function for the buffer layout only; the new steps are not modelled and nvidia_rs runs no vGPU guest. No code change; to be ported with any 6xx vGPU guest support."
+ },
+ "control:0x4b01b3:0x20800a87": {
+  "evidence": "903d228d780e4ac6",
+  "note": "INTERNAL_NVLINK_GET_NVLINK_DEVICE_INFO grew 1056 -> 2136 B (NV2080_CTRL_INTERNAL_NVLINK_MAX_ARR_SIZE 64 -> 128, ctrl2080internal.h 580.178.04 :4963, 620.85.02 :5045). nvdriver sends it only to GSP-RM from the kernel (ga10x_nvlink=probe), never from a userspace caller, and picks the 580 or 620 layout by the booted GSP-RM firmware (nvlink_gsp.rs Layout::for_firmware), so the userspace release's size does not apply."
+ },
+ "control:0x4b01b3:0x20800a93": {
+  "evidence": "482a849142e7ee4b",
+  "note": "INTERNAL_NVLINK_GET_LINK_AND_CLOCK_INFO grew 3880 -> 7728 B (link arrays 64 -> 128, ctrl2080internal.h 580.178.04 :5163, 620.85.02 :5254). nvdriver sends it only to GSP-RM from the kernel (ga10x_nvlink probe/status), never on a userspace caller's behalf, in the layout of the booted GSP-RM firmware (nvlink_gsp.rs Layout::for_firmware). Size correction: 3880 B is the size in the base release 615.71.09; 580.178.04 is 3616 B (linkInfo[64] of 56 B at +32), 620.85.02 7728 B (two-word links mask, enabledNvlpwMask at +32, linkInfo[128] of 60 B at +48). nvlink_gsp.rs sends 3616 B to 580 firmware and 7728 B to 620 firmware (Layout lc_bytes); no userspace size reaches it."
  }
 }

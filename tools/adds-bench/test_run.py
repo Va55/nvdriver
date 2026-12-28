@@ -53,10 +53,10 @@ class Tests(unittest.TestCase):
         for signum in (signal.SIGTERM, signal.SIGINT, signal.SIGHUP):
             with self.subTest(signum=signum):
                 children = []
-                def launch(*args, **kwargs):
+                def launch(*args, _children=children, _signum=signum, **kwargs):
                     child = real_popen(*args, **kwargs)
-                    children.append(child)
-                    os.kill(os.getpid(), signum)
+                    _children.append(child)
+                    os.kill(os.getpid(), _signum)
                     return child
                 previous = signal.getsignal(signum)
                 try:
@@ -137,6 +137,56 @@ class Tests(unittest.TestCase):
             with patch("sys.argv", args), patch("run.binding", side_effect=RuntimeError("device reached")):
                 with self.assertRaisesRegex(RuntimeError, "device reached"):
                     run.main()
+
+    def test_physical_target_passed_to_cuda_only(self):
+        bdf = "0000:c5:00.0"
+        rows = ("00000000:41:00.0, GPU-a, Quadro RTX 6000, 620.73.04, 98, 1, 2, 40\n"
+                "00000000:C5:00.0, GPU-b, GeForce RTX 4090, 620.73.04, 0, 1, 2, 40\n")
+        query = subprocess.CompletedProcess([], 0, stdout=rows)
+        for mode, actual in (("stream", bdf), ("event", bdf), ("timeline", bdf),
+                             ("stream", "0000:41:00.0")):
+            with self.subTest(mode=mode, actual=actual), tempfile.TemporaryDirectory() as tmp:
+                base = Path(tmp)
+                output = base / "run"
+                for filename in ("run.py", "cuda_wait", "cuda_wait.cu",
+                                 "vulkan_wait", "vulkan_wait.cpp", "dependency.spv"):
+                    (base / filename).touch()
+                args = ["run.py", "--mode", mode, "--waiters", "1", "--rounds", "1",
+                        "--pattern", "idle", "--label", "test", "--pci-bdf", "00000000:C5:00.0",
+                        "--expect-pci-driver", "nvidia", "--output", str(output)]
+
+                def simulate(cmd, *, stdout, stderr, **kwargs):
+                    self.assertEqual(cmd[1:], [mode, "1", "idle", "1"] +
+                                     ([] if mode == "timeline" else [bdf]))
+                    self.assertEqual(kwargs.get("env", os.environ)["CUDA_VISIBLE_DEVICES"], "GPU-a,GPU-b")
+                    stdout.write(HEADER + "0,0,100,50,2,5,1\n")
+                    stderr.write(f"pci_bdf={actual.upper()}\n")
+                    return subprocess.CompletedProcess(cmd, 0)
+
+                with patch("sys.argv", args), patch("run.__file__", str(base / "run.py")), \
+                     patch.dict(os.environ, CUDA_VISIBLE_DEVICES="GPU-a,GPU-b"), \
+                     patch("run.binding", return_value={"pci_driver": "nvidia"}), \
+                     patch.object(Path, "is_file", return_value=False), \
+                     patch("run.subprocess.run", return_value=query), \
+                     patch("run.run_child", side_effect=simulate) as launch:
+                    if actual != bdf:
+                        with self.assertRaisesRegex(RuntimeError, "physical device or PCI binding mismatch"):
+                            run.main()
+                        self.assertFalse((output / "summary.json").exists())
+                    else:
+                        run.main()
+                    launch.assert_called_once()
+                metadata = json.loads((output / "metadata.json").read_text())
+                self.assertEqual(metadata["status"], "validated" if actual == bdf else "failed")
+
+    def test_cuda_verifies_target_before_activation(self):
+        source = Path(__file__).with_name("cuda_wait.cu").read_text()
+        steps = ("cudaDeviceGetByPCIBusId(&device, argv[5])", "cudaDeviceGetPCIBusId(",
+                 "if (strcasecmp(pci, argv[5]) != 0)", "throw std::runtime_error",
+                 "cudaSetDevice(device)", "cudaMalloc(")
+        start = 0
+        for step in steps:
+            start = source.index(step, start) + len(step)
 
     def test_native_round_order(self):
         # Structural regression check; does not claim physical GPU idle.

@@ -93,8 +93,14 @@ class CudaTwoGpuToolsPreVoltaTests(unittest.TestCase):
         exe = Path(self.tmp.name) / tool
         if not exe.exists():
             src = exe.with_suffix(".c")
+            staged = exe.with_suffix(".tmp")
             src.write_text(HARNESS.replace("TOOL_PATH", str(ROOT / "tools" / (tool + ".c"))), encoding="utf-8")
-            subprocess.run(["cc", "-O1", "-Wall", str(src), "-ldl", "-lm", "-o", str(exe)], check=True)
+            try:
+                subprocess.run(["cc", "-O1", "-Wall", str(src), "-ldl", "-lm", "-o", str(staged)], check=True, timeout=60)
+                staged.replace(exe)
+            except BaseException:
+                staged.unlink(missing_ok=True)
+                raise
         run = subprocess.run([str(exe)], env={**os.environ, "CC0": cc0, "CC1": cc1, **env},
                              capture_output=True, text=True, timeout=10, check=False)
         self.assertEqual(run.returncode, 1, run.stderr)

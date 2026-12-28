@@ -35,6 +35,8 @@ mod gpu_registry_test;
 mod gr_bringup;
 #[path = "../../src/nvidia/kernel/gsp_bringup.rs"]
 mod gsp_bringup;
+#[path = "../../src/nvidia/kernel/gsp_quarantine.rs"]
+mod gsp_quarantine;
 #[path = "../../src/nvidia/kernel/hypervisor.rs"]
 mod hypervisor;
 #[path = "../../src/nvidia/kernel/instance.rs"]

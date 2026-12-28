@@ -14,8 +14,9 @@ from git_isolation import fixture_env, isolate_git_env
 HERE = Path(__file__).resolve().parent
 
 
-def git(*args, **kw):
-    return subprocess.run(["git", *args], env=fixture_env(), capture_output=True, text=True, **kw)
+def git(*args, timeout=60, check=False, **kw):
+    return subprocess.run(["git", *args], env=fixture_env(), capture_output=True, text=True,
+                          check=check, timeout=timeout, **kw)
 
 
 def snapshot(root):
@@ -82,7 +83,7 @@ class GitIsolationTests(unittest.TestCase):
     def run_under(self, args, exported):
         env = dict(fixture_env(), **exported, GIT_AUTHOR_NAME="x", GIT_AUTHOR_EMAIL="x@example.invalid",
                    GIT_COMMITTER_NAME="x", GIT_COMMITTER_EMAIL="x@example.invalid")
-        return subprocess.run([sys.executable, *args], cwd=HERE, env=env, capture_output=True, text=True, timeout=600)
+        return subprocess.run([sys.executable, *args], cwd=HERE, env=env, capture_output=True, text=True, check=False, timeout=600)
 
     def check_module(self, module, linked):
         with tempfile.TemporaryDirectory() as tmp:

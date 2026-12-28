@@ -562,6 +562,8 @@ impl PowerPolicyState {
 ///   according to `limit_mw / max_tdp_mw`.
 /// - A board with limits on single power inputs that has no reading gets the floor
 ///   ([`Self::tick_without_reading`]).
+/// - Until something lowers the cap, a reading within the limit sets it to `target_ndiv`, also to one that was raised
+///   after the start (SD-136).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct PowerCapGovernor {
     max_tdp_mw: u32,
@@ -572,7 +574,9 @@ pub struct PowerCapGovernor {
     /// A lowered cap cannot rise in this tick: the power is too close to the limit (or above it), or a reading is
     /// missing after there was one.
     holding: bool,
-    /// Power above the limit or an outside cap has lowered `closed_loop_cap` at least once, also if it climbed back.
+    /// At least once the power was above the limit, or something else held `closed_loop_cap` below the target: an outside
+    /// cap, the estimate from the limit, a refused [`Self::follow_late_raise`] or, at the first reading, the clock of the
+    /// start. Also if it climbed back.
     lowered: bool,
     /// The next tick may raise the cap to its target in one step ([`Self::follow_late_raise`]).
     late_raise: bool,
@@ -700,6 +704,10 @@ impl PowerCapGovernor {
             return cap;
         }
         if hw_power_mw.is_some() {
+            // The start was held below the target, for example at the floor because it got no reading (SD-186). 0 is no cap.
+            self.lowered |= !self.measured
+                && !self.late_raise
+                && (1..target_ndiv).contains(&self.closed_loop_cap);
             self.measured = true;
             // On from the clock that was last allowed, so that the cap rises in the usual steps.
             self.closed_loop_cap = self.closed_loop_cap.min(self.limit_cap);
@@ -712,6 +720,7 @@ impl PowerCapGovernor {
         self.holding = cap < target_ndiv
             && hw_power_mw.is_some_and(|mw| mw.saturating_add(Self::HOLD_BAND_MW) >= limit_mw);
         let above = limit_mw != 0 && hw_power_mw.is_some_and(|mw| mw > limit_mw);
+        self.lowered |= above;
         self.stepping_down = above && cap > self.floor_ndiv;
         self.found_by_load = (self.found_by_load || above) && cap < target_ndiv;
         self.idle = work_us == 0 && !above && hw_power_mw.is_some();
@@ -775,7 +784,9 @@ impl PowerCapGovernor {
             return target_ndiv;
         }
         if let Some(mw) = hw_power_mw {
-            if self.closed_loop_cap == 0 || self.closed_loop_cap > target_ndiv {
+            // A target that was raised applies at once if nothing has lowered the cap, but not above the limit.
+            let follows = !self.lowered && !late_raise && mw <= limit_mw;
+            if self.closed_loop_cap == 0 || self.closed_loop_cap > target_ndiv || follows {
                 self.closed_loop_cap = target_ndiv;
             }
             let below_band = mw.saturating_add(Self::HOLD_BAND_MW) < limit_mw;
@@ -785,7 +796,6 @@ impl PowerCapGovernor {
                 0
             };
             if mw > limit_mw {
-                self.lowered = true;
                 let overshoot_mw = mw - limit_mw;
                 let step = (overshoot_mw / 4_000).clamp(2, 24) as u16;
                 self.closed_loop_cap = self
@@ -804,6 +814,9 @@ impl PowerCapGovernor {
                     (headroom_mw / 15_000).clamp(2, 6) as u16
                 };
                 self.closed_loop_cap = self.closed_loop_cap.saturating_add(step).min(target_ndiv);
+            } else if late_raise {
+                // Too close to the limit: the cap stays and goes on in steps.
+                self.lowered |= self.closed_loop_cap < target_ndiv;
             }
             return self.closed_loop_cap;
         }
@@ -811,6 +824,7 @@ impl PowerCapGovernor {
         self.closed_loop_cap = self
             .limit_estimate(limit_mw, target_ndiv)
             .unwrap_or(target_ndiv);
+        self.lowered |= self.closed_loop_cap < target_ndiv;
         self.closed_loop_cap
     }
 
@@ -869,6 +883,8 @@ impl PowerCapGovernor {
     /// start with that voltage does. The power must be below the limit as for each raise.
     pub fn follow_late_raise(&mut self, boot_ndiv: u16) {
         self.late_raise = !self.lowered && self.closed_loop_cap >= boot_ndiv;
+        // From a cap below that clock (a clock lock) it goes on in steps.
+        self.lowered |= !self.late_raise;
     }
 
     /// `idle_ndiv` within [`Self::ceiling`]. An idle clock at or below the floor stays as it is.
@@ -1000,6 +1016,79 @@ impl TickPace {
         let changed = self.fast != fast;
         self.fast = fast;
         changed
+    }
+}
+
+/// Plausible live board power range in milliwatts (`100 mW ..= 450 W`).
+pub const VALID_POWER_MW_MIN: u32 = 100;
+pub const VALID_POWER_MW_MAX: u32 = 450_000;
+
+/// Returns `true` when `mw` is a plausible live board power reading.
+pub const fn is_valid_power_mw(mw: u32) -> bool {
+    mw >= VALID_POWER_MW_MIN && mw <= VALID_POWER_MW_MAX
+}
+
+/// Integrates periodic milliwatt power readings over monotonic nanosecond intervals into
+/// cumulative millijoules (`stock divergence SD-3278`).
+///
+/// Missing or out-of-range readings (`None`) never count as `0 W`: while readings are absent
+/// [`Self::record`] returns `0` without overwriting the last valid power sample. A valid reading
+/// arriving within [`Self::MAX_GAP_NS`] (1 s) spans the short gap trapezoidally; after a longer
+/// outage (`> MAX_GAP_NS`) the stale anchor is discarded so a blind period is never extrapolated.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct EnergyAccumulator {
+    last: Option<(u64, u32)>,
+    rem_n_mj: u64,
+}
+
+impl EnergyAccumulator {
+    /// Longest gap between valid power readings that is still integrated (1 s).
+    pub const MAX_GAP_NS: u64 = 1_000_000_000;
+
+    /// Seeds the accumulator with an optional initial power reading at `now_ns`.
+    pub const fn new(now_ns: u64, power_mw: Option<u32>) -> Self {
+        let last = match power_mw {
+            Some(mw) if is_valid_power_mw(mw) => Some((now_ns, mw)),
+            _ => None,
+        };
+        Self { last, rem_n_mj: 0 }
+    }
+
+    /// Counts elapsed startup time at the first valid sample, before the worker admits clients.
+    pub fn record_startup_interval(&mut self, now_ns: u64) -> u64 {
+        self.record(now_ns, self.last.map(|(_, mw)| mw))
+    }
+
+    /// Records a reading at `now_ns` and returns whole millijoules added since the previous valid
+    /// reading (0 on the first reading, on a missing/invalid reading, on a non-advancing clock, or
+    /// after an outage longer than [`Self::MAX_GAP_NS`]).
+    #[inline(never)]
+    pub fn record(&mut self, now_ns: u64, power_mw: Option<u32>) -> u64 {
+        let Some(mw) = power_mw.filter(|&v| is_valid_power_mw(v)) else {
+            return 0;
+        };
+        let added = match self.last {
+            Some((prev_ns, prev_mw)) => {
+                if now_ns <= prev_ns {
+                    return 0;
+                }
+                let dt_ns = now_ns - prev_ns;
+                if dt_ns > Self::MAX_GAP_NS {
+                    0
+                } else {
+                    // Trapezoidal area: ((prev_mw + mw) / 2) * (dt_ns / 1e9) mJ.
+                    // Max sum_mw is 900_000 and max dt_ns is 1e9, so numer <= 9e14 + 2e9 << u64::MAX.
+                    const DENOM: u64 = 2_000_000_000;
+                    let sum_mw = u64::from(prev_mw) + u64::from(mw);
+                    let numer = sum_mw * dt_ns + self.rem_n_mj;
+                    self.rem_n_mj = numer % DENOM;
+                    numer / DENOM
+                }
+            }
+            None => 0,
+        };
+        self.last = Some((now_ns, mw));
+        added
     }
 }
 
@@ -2062,8 +2151,9 @@ mod tests {
         assert_eq!(raised(None, 110_000, 120_000).0, 122);
         // A cap that the power limit has lowered goes on in steps.
         assert_eq!(raised(Some(258_000), 250_000, 120_000).0, 122 + 6);
-        // Only the next tick can do it.
+        // Only the next tick can do it. If that is near the limit, the cap is held from then on.
         let (_, mut gov) = raised(None, 125_000, 120_000);
+        assert_eq!(gov.tick(125_000, 172, Some(120_000)), 124);
         assert_eq!(gov.tick(250_000, 172, Some(120_000)), 124 + 6);
         // From the floor of a failed reading the cap goes on in steps.
         gov.follow_late_raise(124);
@@ -2088,6 +2178,83 @@ mod tests {
         );
         gov.follow_late_raise(148);
         assert_eq!(gov.tick(250_000, 172, Some(100_000)), 154);
+    }
+
+    #[test]
+    fn a_raised_target_applies_at_the_next_reading_until_something_lowers_the_cap() {
+        const P: u32 = CLOCK_REASON_SW_POWER_CAP;
+        // Rows of (target, power; cap, reasons) at 250 W, from a start at 172. 242 W is in the band that holds a
+        // lowered cap. `None`: a failed reading. After each tick, `ceiling` is the cap.
+        let run = |rows: &[(u16, Option<u32>, u16, u32)]| {
+            let mut gov = PowerCapGovernor::new(250_000, 74, 172);
+            for (i, &(target, mw, cap, reasons)) in rows.iter().enumerate() {
+                let got = gov.tick(250_000, target, mw);
+                let why = gov.clock_reasons(target, got, u16::MAX);
+                let want = (cap, reasons, cap);
+                assert_eq!((got, why, gov.ceiling(250_000)), want, "{rows:?} {i}");
+            }
+            gov
+        };
+        // Up twice, once with the power at the limit, then above it: from there the cap is held near the limit, also for
+        // a new target.
+        run(&[
+            (172, Some(242_000), 172, 0),
+            (190, Some(250_000), 190, 0),
+            (204, Some(100_000), 204, 0),
+            (204, Some(258_000), 202, P),
+            (204, Some(242_000), 202, P),
+            (210, Some(242_000), 202, P),
+            (210, Some(100_000), 202 + 6, P),
+        ]);
+        let mut gov = run(&[(90, Some(242_000), 90, 0), (172, Some(242_000), 172, 0)]);
+        // A short tick is enough.
+        assert_eq!(gov.tick_with_work(250_000, 190, Some(242_000), 50_000), 190);
+        // A start below the target was held back: the cap goes on in steps, also near the limit and for a new target.
+        run(&[(190, Some(242_000), 172, P), (190, Some(100_000), 178, 0)]);
+        let mut gov = PowerCapGovernor::new(250_000, 74, 74);
+        assert_eq!(gov.tick(250_000, 172, Some(100_000)), 80);
+        assert_eq!(gov.tick(250_000, 172, Some(100_000)), 86);
+        // With the power above the limit nothing goes up. That also counts at the lowest target, where no cap can fall.
+        run(&[(172, Some(242_000), 172, 0), (190, Some(250_001), 170, P)]);
+        run(&[(74, Some(258_000), 74, 0), (172, Some(258_000), 74, P)]);
+        run(&[(74, Some(258_000), 74, 0), (172, Some(242_000), 74, P)]);
+        // Without a reading the cap of the last one stays, until the next one.
+        run(&[
+            (172, Some(242_000), 172, 0),
+            (190, None, 172, P),
+            (190, Some(242_000), 190, 0),
+        ]);
+        run(&[(74, Some(258_000), 74, 0), (172, None, 74, P)]);
+        // The estimate from a lower limit, before the first reading, has lowered the cap, also for a target that was
+        // lower in between.
+        let caps = |rows: [(u16, Option<u32>); 3]| {
+            let mut gov = PowerCapGovernor::new(300_000, 74, 172);
+            rows.map(|(target, mw)| gov.tick(200_000, target, mw))
+        };
+        let (near, below) = (Some(195_000), Some(189_000));
+        assert_eq!(
+            caps([(172, None), (172, near), (172, below)]),
+            [123, 123, 125]
+        );
+        assert_eq!(caps([(172, None), (90, near), (172, near)]), [123, 90, 90]);
+        // Not a start whose clock step failed, so that there is no cap yet.
+        let mut gov = PowerCapGovernor::new(250_000, 74, 0);
+        assert_eq!(gov.tick(250_000, 172, Some(242_000)), 172);
+        assert_eq!(gov.tick(250_000, 190, Some(242_000)), 190);
+        // Nor a start on the boot rail, if the voltage for more comes before the first reading.
+        let mut gov = PowerCapGovernor::new(250_000, 74, 124);
+        gov.follow_late_raise(124);
+        assert_eq!(gov.tick(250_000, 172, Some(100_000)), 172);
+        assert_eq!(gov.tick(250_000, 190, Some(242_000)), 190);
+        // The voltage for more came late: the next reading decides, and holds only a cap below the target.
+        let mut gov = run(&[(172, Some(242_000), 172, 0)]);
+        gov.follow_late_raise(172);
+        assert_eq!(gov.tick(250_000, 172, Some(242_000)), 172);
+        assert_eq!(gov.tick(250_000, 190, Some(242_000)), 190);
+        // It came while a clock lock kept the cap below the clock of the boot rail: that cap goes on in steps.
+        let mut gov = run(&[(90, Some(242_000), 90, 0)]);
+        gov.follow_late_raise(124);
+        assert_eq!(gov.tick(250_000, 172, Some(242_000)), 90);
     }
 
     #[test]
@@ -2185,5 +2352,50 @@ mod tests {
             0xbadf_1100,
             u32::MAX
         ));
+    }
+
+    #[test]
+    fn energy_accumulator_integrates_and_never_counts_missing_readings_as_zero() {
+        const MS: u64 = 1_000_000;
+        assert_eq!(EnergyAccumulator::new(0, Some(0)), Default::default());
+        // Ten 100 ms ticks at 333 mW preserve the fractional remainder.
+        let mut frac = EnergyAccumulator::new(0, Some(333));
+        let mut sum_f = 0u64;
+        for step in 1..=10u64 {
+            sum_f += frac.record(step * 100 * MS, Some(333));
+        }
+        assert_eq!(sum_f, 333);
+
+        let mut ramp = EnergyAccumulator::new(0, Some(40_000));
+        assert_eq!(ramp.record_startup_interval(5 * MS), 200);
+        assert_eq!(ramp.record(205 * MS, Some(100_000)), 14_000);
+
+        // A single missing or out-of-range reading must NOT count as 0 W or poison the anchor:
+        // 100 W at 0 ms, None at 200 ms, 0 at 300 ms, 100 W at 400 ms -> 40,000 mJ across 400 ms.
+        let mut gap = EnergyAccumulator::new(0, Some(100_000));
+        assert_eq!(gap.record(200 * MS, None), 0);
+        assert_eq!(gap.record(300 * MS, Some(0)), 0);
+        assert_eq!(gap.record(350 * MS, Some(500_000)), 0);
+        assert_eq!(gap.record(400 * MS, Some(100_000)), 40_000);
+
+        // Sustained outage (> 1 s) adds 0 while absent and discards the stale anchor on recovery.
+        let mut outage = EnergyAccumulator::new(0, Some(200_000));
+        assert_eq!(outage.record(1_500 * MS, None), 0);
+        assert_eq!(outage.record(2_000 * MS, Some(50_000)), 0);
+        assert_eq!(outage.record(2_200 * MS, Some(50_000)), 10_000);
+
+        let mut same_time = EnergyAccumulator::new(0, Some(40_000));
+        assert_eq!(same_time.record(0, Some(100_000)), 0);
+        assert_eq!(same_time.record(200 * MS, Some(40_000)), 8_000);
+
+        // Non-advancing clock and max valid power (450 W over 1 s) never overflow or panic.
+        let mut maxp = EnergyAccumulator::new(5_000 * MS, Some(VALID_POWER_MW_MAX));
+        assert_eq!(maxp.record(4_900 * MS, Some(VALID_POWER_MW_MAX)), 0);
+        assert_eq!(maxp.record(6_000 * MS, Some(VALID_POWER_MW_MAX)), 450_000);
+
+        let mut first = EnergyAccumulator::new(0, None);
+        assert_eq!(first.record_startup_interval(5 * MS), 0);
+        assert_eq!(first.record(700 * MS, Some(40_000)), 0);
+        assert_eq!(first.record(800 * MS, Some(40_000)), 4_000);
     }
 }

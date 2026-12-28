@@ -88,7 +88,7 @@ class ModuleRunsFileTests(unittest.TestCase):
                       f"nv_rs_module_runs_file {module} {work / 'file.ko'} {work / 'sys'}\n")
             return subprocess.run(["bash", "-c", script], env={"PATH": "/usr/bin:/bin",
                                   "NV_RS_SYS_MODULE": str(work / "absent")},
-                                  capture_output=True, text=True, timeout=10).returncode
+                                  capture_output=True, text=True, check=False, timeout=10).returncode
 
     def test_the_same_build_runs(self):
         self.assertEqual(self.runs("nvidia_rs_modeset", "sha1"), 0)
@@ -128,7 +128,7 @@ class PublishPairTests(unittest.TestCase):
             script = (f"source {ROOT / 'tools/desktop_release.sh'}\n{refuse}{check}{link}"
                       f"rc=0; nv_rs_publish_pair {first} {second} 0644 {'pairs' if pairs else ''} || rc=$?; echo $rc\n")
             result = subprocess.run(["bash", "-c", script], env={"PATH": "/usr/bin:/bin"},
-                                    capture_output=True, text=True, timeout=10)
+                                    capture_output=True, text=True, check=False, timeout=10)
             self.assertEqual(result.returncode, 0, result.stderr)
             files = {p.name: p.read_bytes() for p in work.iterdir()}
             return int(result.stdout.split()[-1]), files
@@ -336,7 +336,9 @@ class RestoreBridgeTests(unittest.TestCase):
                 f'insmod() {{\n    echo "insmod $*"\n    case "$1" in\n{refused_cases}    esac\n}}\n'
                 f"{restore_fn}\nrc=0; restore_module nvidia_rs_modeset_bridge || rc=$?\necho rc=$rc\n"
             )
-            result = subprocess.run(["bash", "-c", script], capture_output=True, text=True, timeout=10, cwd=work)
+            result = subprocess.run(
+                ["bash", "-c", script], capture_output=True, text=True, check=False, timeout=10, cwd=work
+            )
             self.assertEqual(result.returncode, 0, result.stderr)
             self.running_copy = running.read_bytes() if running.exists() else None
             self.assertFalse(Path(f"{running}.new").exists())
@@ -368,6 +370,75 @@ class RestoreBridgeTests(unittest.TestCase):
         self.assertIsNone(self.running_copy)
         # an absolute path stays as it is (`Path.__truediv__`)
         self.assertEqual(self.restore(0, refused=["/stage/bridge.ko"]), ["insmod /stage/bridge.ko", "rc=1"])
+
+
+@unittest.skipUnless(sandbox_works(), "requires bubblewrap and a usable namespace")
+class RunningStage2Tests(unittest.TestCase):
+    """The Stage 2 modules are the same build for every release, so a running Stage 2 is only reloaded, and restored
+    after a failure, on a core of the form it runs."""
+
+    def reload(self, **core_parameters):
+        return run_reload("quiet", installed=("nvidia_rs_modeset.ko", "nvidia_rs_drm.ko"),
+                          running={"nvidia_rs": core_parameters, "nvidia_rs_modeset": {}, "nvidia_rs_drm": {}})
+
+    def test_a_running_core_of_another_form_is_refused_before_any_change(self):
+        for running, parameters in (
+            ("620.85.02", {"ga10x_gsp": "Y", "ga10x_gsp_rm": "620.85.02"}),
+            ("580", {"ga10x_gsp": "Y", "ga10x_gsp_rm": ""}),
+            ("580", {"ga10x_gsp": "N", "ga10x_gsp_rm": "615.71.09"}),
+        ):
+            with self.subTest(running=running, parameters=parameters):
+                result, ops = self.reload(**parameters)
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn(f"runs {running}, this reload loads 615.71.09", result.stderr)
+                self.assertEqual(ops, [], ops)
+
+    def test_a_running_core_of_the_same_form_gets_to_the_build_id_check(self):
+        # the next check: the empty files here have no build ID, so it refuses them
+        result, ops = self.reload(ga10x_gsp="Y", ga10x_gsp_rm="615.71.09")
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("the running nvidia_rs_modeset is not the installed", result.stderr)
+        self.assertNotIn("this reload loads", result.stderr)
+        self.assertEqual(ops, [], ops)
+
+
+class RestoreMaskTests(unittest.TestCase):
+    """A recovery puts the modprobe mask of the running stack back before the first module it restores."""
+
+    def rollback(self, running_mask, prepare=""):
+        """Runs rollback_teardown after the Stage 1 mask went in place; returns the mask each restored module met, the
+        argument finish_recovery got and the mask left behind (None: no file)."""
+        source = (ROOT / "tools/reload_stage1.sh").read_text()
+        start = source.index("restore_mask() {")
+        functions = source[start:source.index("\n# After the old core is removed", start)]
+        with tempfile.TemporaryDirectory() as tmp:
+            work = Path(tmp)
+            (work / "mask.conf").write_text("stage1")
+            if running_mask is not None:
+                (work / "running-mask.conf").write_text(running_mask)
+            script = (
+                f'MODPROBE_MASK="{work}/mask.conf"\n'
+                f'RUNNING_MASK="{work / "running-mask.conf" if running_mask is not None else ""}"\n'
+                "UNBOUND_NVIDIA_RS=0\nREMOVED_MODS=(nvidia_rs_drm nvidia_rs_modeset)\n"
+                'restore_module() { echo "$1 $(cat "${MODPROBE_MASK}" 2>/dev/null || echo none)"; }\n'
+                'finish_recovery() { echo "failed=$1"; exit 1; }\n'
+                f"{prepare}\n{functions}\nrollback_teardown reason\n"
+            )
+            result = subprocess.run(["bash", "-c", script], capture_output=True, text=True, check=False, timeout=10)
+            self.assertEqual(result.returncode, 1, result.stderr)
+            mask = work / "mask.conf"
+            return result.stdout.splitlines(), mask.read_text() if mask.exists() else None
+
+    def test_stage2_gets_its_own_mask_back(self):
+        self.assertEqual(self.rollback("stage2"),
+                         (["nvidia_rs_modeset stage2", "nvidia_rs_drm stage2", "failed=0"], "stage2"))
+
+    def test_a_stack_without_a_mask_is_left_without_one(self):
+        self.assertEqual(self.rollback(None), (["nvidia_rs_modeset none", "nvidia_rs_drm none", "failed=0"], None))
+
+    def test_a_mask_that_cannot_be_restored_is_no_complete_recovery(self):
+        self.assertEqual(self.rollback("stage2", prepare="mv() { return 1; }"),
+                         (["nvidia_rs_modeset stage1", "nvidia_rs_drm stage1", "failed=1"], "stage1"))
 
 
 if __name__ == "__main__":

@@ -74,7 +74,7 @@ cpu.mem_write(RM + 0x10, struct.pack("<H", 2))
 def call(name, *arguments):
     registers = (UC_X86_REG_RDI, UC_X86_REG_RSI, UC_X86_REG_RDX, UC_X86_REG_RCX,
                  UC_X86_REG_R8, UC_X86_REG_R9)
-    for register, argument in zip(registers, arguments):
+    for register, argument in zip(registers, arguments, strict=False):
         cpu.reg_write(register, argument)
     rsp = STACK + 0xffc8
     cpu.reg_write(UC_X86_REG_RSP, rsp)

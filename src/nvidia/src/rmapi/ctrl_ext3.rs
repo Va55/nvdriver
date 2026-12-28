@@ -625,8 +625,8 @@ fn dev_gr_1110(params: &mut [u8]) -> NvStatus {
     }
 }
 
-/// `0x20800124` without a class database of the GPU (`gpu.rs` answers it on chips before
-/// Turing): `u32@0 == 0 || u32@0 == 0xffffffff` -> `INVALID_ARGUMENT`,
+/// `0x20800124` without a class database for this engine (`gpu.rs` answers pre-Turing
+/// and R580 AD10x GR0): `u32@0 == 0 || u32@0 == 0xffffffff` -> `INVALID_ARGUMENT`,
 /// else `INVALID_POINTER`.
 #[inline(never)]
 fn gpu_0124_ms(params: &mut [u8]) -> NvStatus {

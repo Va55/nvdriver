@@ -70,7 +70,7 @@ class ReloadSnapshotTests(unittest.TestCase):
                  "--setenv", "CP_VANISH", "1" if vanish else "0",
                  "--setenv", "BASH_ENV", "/work/hooks.sh",
                  "/bin/bash", "/work/tools/reload_stage1.sh"],
-                capture_output=True, text=True, timeout=15,
+                check=False, capture_output=True, text=True, timeout=15,
             )
             ops = (work / "ops").read_text().splitlines() if (work / "ops").exists() else []
             return result, ops, (work / "stock/nvidia-drm.ko").exists()

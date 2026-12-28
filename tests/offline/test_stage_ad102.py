@@ -11,6 +11,9 @@ else:
     from test_extract_gsp_boot_ucode import ROOT, _make_elf64, _make_full_chip_entries
 
 
+SUBPROCESS_TIMEOUT = 60
+
+
 class StageAdaTests(unittest.TestCase):
     def setUp(self):
         temp = tempfile.TemporaryDirectory()
@@ -36,7 +39,7 @@ class StageAdaTests(unittest.TestCase):
              'source tools/stage_ad102_firmware.sh; sudo() { command "$@"; }; '
              'stage_ad102_firmware "$1/pci" "$1/src" "$1/firmware" "$2"', "stage", self.root, args],
             env={**os.environ, "GSP_RM_OBJECT": "", "NV_RS_KERNEL_CONFIG": str(self.config), **extra},
-            cwd=cwd, text=True, capture_output=True,
+            cwd=cwd, text=True, capture_output=True, check=False, timeout=SUBPROCESS_TIMEOUT,
         )
 
     def test_stage_and_preserve_packaged_files(self):
@@ -47,7 +50,7 @@ class StageAdaTests(unittest.TestCase):
         reference = self.root / "reference"
         subprocess.run(["python3", "tools/extract_gsp_boot_ucode.py", "--chip", "ad102",
                         "--rm-object", self.obj, "--out-dir", reference], check=True,
-                       cwd=ROOT, capture_output=True)
+                       cwd=ROOT, capture_output=True, timeout=SUBPROCESS_TIMEOUT)
         for name in expected:
             self.assertEqual((self.dest / name).read_bytes(), (reference / "ad102/gsp" / name).read_bytes())
         (self.dest / "bootloader-580.bin").write_bytes(b"distribution file")

@@ -79,7 +79,7 @@ def main() -> None:
                 'cc', flag, '-std=c11', '-Wall', '-Wextra', '-Werror',
                 '-I', str(inc), '-c', str(cfile), '-o', str(Path(directory) / (abi + '.o')),
             ]
-            subprocess.run(command, check=True, capture_output=True, text=True)
+            subprocess.run(command, check=True, capture_output=True, text=True, timeout=120)
             results.append({'abi': abi, 'status': 'passed'})
     report = {'header': str(inc / 'nvos.h'), 'size': 128, 'offsets': FIELDS, 'compiler_checks': results}
     out = ROOT / 'reports/system-memory-abi.json'

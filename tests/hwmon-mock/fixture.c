@@ -1877,6 +1877,57 @@ static void test_fan_pwm_and_rpm_channels(void)
     nv_rs_hwmon_unregister_dev(&mock_dev_other);
 }
 
+static void test_incremental_mirror_poll_preserves_other_channels_and_fails_closed_on_eio(void)
+{
+    struct nv_rs_hwmon_sample m;
+
+    reset_slot();
+    CHECK(nv_rs_hwmon_register_dev(&mock_dev, 66) == 0, "incremental poll register");
+    memset(&m, 0, sizeof(m));
+    m.temp_mc = 31000;
+    m.power_uw = 28000000u;
+    m.valid_mask = NV_RS_HWMON_VALID_TEMP | NV_RS_HWMON_VALID_POWER;
+    nv_rs_hwmon_update_sample(66, &m);
+
+    /* Provider publishes temp incrementally via nv_rs_hwmon_update_sample and returns -ENODEV:
+     * hwmon_adapter.c must serve the refreshed temp, preserve mirrored power, and rate-limit
+     * immediate repeat reads via last_poll_jiffies/attempted. */
+    mock_poll_publishes = 1;
+    mock_poll_rc = -ENODEV;
+    mock_jiffies += 500;
+    CHECK(read_temp() == 42000, "incremental poll refreshes temp_mc");
+    CHECK(mock_poll_calls == 1, "incremental poll ran once");
+    CHECK(read_power() == 28000000, "incremental poll preserves mirrored power_uw");
+    CHECK(mock_poll_calls == 1, "immediate power read is rate-limited after -ENODEV");
+    CHECK(read_temp() == 42000, "immediate repeat temp read stays fresh");
+    CHECK(mock_poll_calls == 1, "immediate repeat temp read is rate-limited");
+
+    /* Continued incremental temp-only polls keep temp_mc fresh past the 2000 ms mirror TTL
+     * without extending power_uw's independent age bound. */
+    for (int step = 0; step < 3; step++) {
+        mock_jiffies += 600;
+        CHECK(read_temp() == 42000, "continued incremental poll refreshes temp_mc");
+    }
+    CHECK(mock_poll_calls == 4, "each interval triggered one incremental poll");
+    CHECK(read_power() == -ENODATA, "untouched power_uw expires independently despite temp refreshes");
+
+    /* Re-mirror fresh power_uw, then verify -EIO fails closed and invalidates both live channels. */
+    memset(&m, 0, sizeof(m));
+    m.power_uw = 28000000u;
+    m.valid_mask = NV_RS_HWMON_VALID_POWER;
+    nv_rs_hwmon_update_sample(66, &m);
+    CHECK(read_power() == 28000000, "re-mirrored power_uw is readable before -EIO");
+
+    mock_poll_publishes = 0;
+    mock_poll_rc = -5;
+    mock_jiffies += 500;
+    CHECK(read_temp() == -ENODATA, "eio after incremental poll invalidates temp_mc");
+    CHECK(mock_poll_calls == 5, "eio poll attempted after interval");
+    CHECK(read_power() == -ENODATA, "eio after incremental poll invalidates power_uw");
+
+    nv_rs_hwmon_unregister_dev(&mock_dev);
+}
+
 #else /* !IS_ENABLED(CONFIG_HWMON) */
 
 static int failures;
@@ -1960,6 +2011,7 @@ int main(void)
     test_reregister_does_not_reinit_sample_lock();
     test_preempted_direct_publishers_recheck_slot_under_lock();
     test_fan_pwm_and_rpm_channels();
+    test_incremental_mirror_poll_preserves_other_channels_and_fails_closed_on_eio();
 #else
     test_disabled_hwmon_stubs();
 #endif

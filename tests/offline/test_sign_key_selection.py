@@ -45,7 +45,7 @@ class SigningKeyTests(unittest.TestCase):
                          "--clearenv", "--setenv", "PATH", "/work/bin:/usr/bin:/bin", *overrides,
                          "--setenv", "SIGN_FILE", "/work/sign-file",
                          "/bin/sh", "/work/tools/sign_modules.sh", "/work/module.ko"],
-                        capture_output=True, text=True, timeout=5,
+                        capture_output=True, text=True, check=False, timeout=5,
                     )
                     if expected is None:
                         self.assertNotEqual(proc.returncode, 0)

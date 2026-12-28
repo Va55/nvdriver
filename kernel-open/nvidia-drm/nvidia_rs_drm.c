@@ -947,20 +947,63 @@ static pgprot_t nv_rs_kms_pages_prot(const struct nv_rs_kms_memory *mem, pgprot_
 	}
 }
 
+/* The kernel mapping of the memory's system pages, made on first use and kept until the memory's final free, or NULL.
+ * GEM objects of one import token share the memory (kms_import_memory) but no lock, so two first mappings may meet:
+ * the one published first stays and the other goes. */
+static void *nv_rs_kms_pages_vmap(struct nv_rs_kms_memory *mem)
+{
+	void *vaddr = READ_ONCE(mem->kmap_addr);
+	void *first;
+
+	if (vaddr)
+		return vaddr;
+	vaddr = vmap(mem->pages, mem->page_count, VM_MAP, nv_rs_kms_pages_prot(mem, PAGE_KERNEL));
+	if (!vaddr)
+		return NULL;
+	first = cmpxchg(&mem->kmap_addr, NULL, vaddr);
+	if (first) {
+		vunmap(vaddr);
+		return first;
+	}
+	return vaddr;
+}
+
+/* An NVKMS object's memory while the section lasts, or NULL; nv_rs_kms_exit() ends the section in either case. After
+ * the GPU's removal only system memory is left: the removal disowns it and its pages stay with the object until its
+ * final release (nv_rs_drm_detach_kms), which the caller's reference holds off, so it needs no device. An importer of
+ * the exported DMA-BUF can still map it then, as stock builds the table from the pages the object keeps (615.71.09
+ * nvidia-drm-gem-nvkms-memory.c:371-392). gem_lock keeps the removal from freeing video memory while its kind is
+ * read. */
+static struct nv_rs_kms_memory *nv_rs_gem_enter_memory(struct nv_rs_gem_object *nv_gem, int *idx)
+{
+	struct nv_rs_kms_memory *mem;
+
+	if (nv_rs_kms_enter(nv_gem->nv_dev, idx))
+		return nv_gem->kms_mem;
+	mutex_lock(&nv_gem->nv_dev->gem_lock);
+	mem = nv_gem->kms_mem;
+	if (mem && (mem->is_vidmem || !mem->pages))
+		mem = NULL;
+	mutex_unlock(&nv_gem->nv_dev->gem_lock);
+	return mem;
+}
+
 /* Runs when another device attaches to the exported DMA-BUF. Memory without system pages is refused here, where the
  * importer's import fails: refused later, in nv_rs_gem_get_sg_table(), it fails the GPU work of a compositor that had
  * accepted the buffer. An import by this device does not attach and is not affected (stock divergence SD-95). */
 static int nv_rs_gem_pin(struct drm_gem_object *obj)
 {
 	struct nv_rs_gem_object *nv_gem = to_nv_gem(obj);
+	struct nv_rs_kms_memory *mem;
 	int idx, ret = -ENODEV;
 
 	if (nv_gem->kind == NV_RS_GEM_USERMEMORY)
 		return nv_gem->user_pages ? 0 : -EINVAL;
 	if (nv_gem->kind != NV_RS_GEM_NVKMS)
 		return -EINVAL;
-	if (nv_rs_kms_enter(nv_gem->nv_dev, &idx) && nv_gem->kms_mem)
-		ret = nv_gem->kms_mem->pages ? 0 : -EOPNOTSUPP;
+	mem = nv_rs_gem_enter_memory(nv_gem, &idx);
+	if (mem)
+		ret = mem->pages ? 0 : -EOPNOTSUPP;
 	nv_rs_kms_exit(idx);
 	return ret;
 }
@@ -971,14 +1014,14 @@ static struct sg_table *nv_rs_gem_get_sg_table(struct drm_gem_object *obj)
 
 	if (nv_gem->kind == NV_RS_GEM_NVKMS) {
 		struct sg_table *sgt = ERR_PTR(-ENODEV);
+		struct nv_rs_kms_memory *mem;
 		int idx;
 
-		if (nv_rs_kms_enter(nv_gem->nv_dev, &idx) && nv_gem->kms_mem) {
-			if (nv_gem->kms_mem->pages)
-				sgt = drm_prime_pages_to_sg(obj->dev,
-							    nv_gem->kms_mem->pages,
-							    nv_gem->kms_mem->page_count);
-			else if (nv_gem->kms_mem->is_vidmem)
+		mem = nv_rs_gem_enter_memory(nv_gem, &idx);
+		if (mem) {
+			if (mem->pages)
+				sgt = drm_prime_pages_to_sg(obj->dev, mem->pages, mem->page_count);
+			else if (mem->is_vidmem)
 				sgt = ERR_PTR(-EOPNOTSUPP);
 			else
 				sgt = ERR_PTR(-EINVAL);
@@ -1001,15 +1044,22 @@ static int nv_rs_gem_vmap(struct drm_gem_object *obj, struct iosys_map *map)
 {
 	struct nv_rs_gem_object *nv_gem = to_nv_gem(obj);
 	int idx, ret = -ENODEV;
+	bool entered;
 
-	if (nv_rs_kms_enter(nv_gem->nv_dev, &idx))
+	/* the other kinds have no memory of their own to outlive the device: -EINVAL with it, -ENODEV without */
+	if (nv_gem->kind == NV_RS_GEM_NVKMS)
+		entered = nv_rs_gem_enter_memory(nv_gem, &idx) != NULL;
+	else
+		entered = nv_rs_kms_enter(nv_gem->nv_dev, &idx) != NULL;
+	if (entered)
 		ret = nv_rs_gem_vmap_locked(nv_gem, map);
 	nv_rs_kms_exit(idx);
 	return ret;
 }
 
-/* Inside a section that returned a device. A system-memory mapping stays cached with the memory and goes with it:
- * at the object's final release, also when the GPU's removal disowned the memory (nv_rs_drm_detach_kms). */
+/* Inside a section that returned the object's memory, or the device for a kind without KMS memory. A system-memory
+ * mapping stays cached with the memory and goes with it: at the object's final release, also when the GPU's removal
+ * disowned the memory (nv_rs_drm_detach_kms). */
 static int nv_rs_gem_vmap_locked(struct nv_rs_gem_object *nv_gem, struct iosys_map *map)
 {
 	void *vaddr;
@@ -1053,15 +1103,10 @@ static int nv_rs_gem_vmap_locked(struct nv_rs_gem_object *nv_gem, struct iosys_m
 			return 0;
 		}
 		if (mem->pages) {
-			if (!mem->kmap_addr) {
-				vaddr = vmap(mem->pages,
-					     mem->page_count,
-					     VM_MAP, nv_rs_kms_pages_prot(mem, PAGE_KERNEL));
-				if (!vaddr)
-					return -ENOMEM;
-				mem->kmap_addr = vaddr;
-			}
-			iosys_map_set_vaddr(map, mem->kmap_addr);
+			vaddr = nv_rs_kms_pages_vmap(mem);
+			if (!vaddr)
+				return -ENOMEM;
+			iosys_map_set_vaddr(map, vaddr);
 			return 0;
 		}
 	}
@@ -1668,8 +1713,19 @@ static void nv_rs_semsurf_force_complete(struct nv_rs_semsurf_fence *nf, bool ex
 {
 	struct nv_rs_kms_semsurf_waiter *w;
 	unsigned long flags;
-	bool do_signal;
+	bool do_signal, reached;
+	u64 value = 0;
+	int rc = -ENODEV;
 
+	/* The GPU may have finished while its callback is still queued. Stock
+	 * __nv_drm_semsurf_ctx_process_completed checks the value before the
+	 * deadline. The work reference keeps the context alive during this
+	 * best-effort read. Never take the RM locks under the fence lock. */
+	if (expired && nf->semsurf && !READ_ONCE(nf->done))
+		rc = nv_kms.semsurf_read(nf->semsurf, nf->sem_index, &value);
+	reached = !rc && value >= nf->wait_value;
+
+	/* A callback that won during the read owns the result. */
 	spin_lock_irqsave(&nf->lock, flags);
 	do_signal = !nf->done;
 	w = do_signal ? nf->waiter : NULL;
@@ -1680,16 +1736,14 @@ static void nv_rs_semsurf_force_complete(struct nv_rs_semsurf_fence *nf, bool ex
 	if (w && nf->semsurf && nv_kms.semsurf_cancel_waiter(nf->semsurf, w))
 		dma_fence_put(&nf->base); /* Waiter unlinked before firing: drop waiter ref. */
 	if (do_signal) {
-		dma_fence_set_error(&nf->base, -ETIMEDOUT);
+		if (!reached)
+			dma_fence_set_error(&nf->base, -ETIMEDOUT);
 		dma_fence_signal(&nf->base);
 	}
-	if (do_signal && !expired)
+	if (do_signal && (!expired || reached))
 		nv_rs_trace_semsurf(NV_RS_SEMSURF_FENCE_SIGNAL, nf->base.context, nf->sem_index,
-				    nf->wait_value, nf->base.seqno, -ECANCELED);
-	if (do_signal && expired) {
-		/* After signaling: a best-effort read that does not wait for the RM locks. */
-		u64 value = 0;
-		int rc = nf->semsurf ? nv_kms.semsurf_read(nf->semsurf, nf->sem_index, &value) : -ENODEV;
+				    nf->wait_value, nf->base.seqno, reached ? 0 : -ECANCELED);
+	if (do_signal && expired && !reached) {
 		char held[24] = "unknown";
 
 		if (!rc)
@@ -3120,16 +3174,10 @@ static int nv_rs_ioctl_prime_fence_ctx_create(struct drm_device *dev, void *data
 		nv_gem->prime_bar1_io = io;
 		mutex_unlock(&mem->bar1_lock);
 	} else if (mem->pages) {
-		if (!mem->kmap_addr) {
-			void *vaddr = vmap(mem->pages, mem->page_count,
-					   VM_MAP, nv_rs_kms_pages_prot(mem, PAGE_KERNEL));
-
-			if (!vaddr) {
-				kfree(nv_gem);
-				ret = -ENOMEM;
-				goto err_free_mem;
-			}
-			mem->kmap_addr = vaddr;
+		if (!nv_rs_kms_pages_vmap(mem)) {
+			kfree(nv_gem);
+			ret = -ENOMEM;
+			goto err_free_mem;
 		}
 	} else {
 		kfree(nv_gem);

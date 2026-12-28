@@ -1,5 +1,6 @@
 import importlib.util
 import os
+import signal
 import subprocess
 import sys
 import tempfile
@@ -27,6 +28,37 @@ def _load_module(relpath: str, name: str):
     return mod
 
 
+def _run_bounded(cmd: list[str], *, timeout: float = 120) -> subprocess.CompletedProcess[str]:
+    with tempfile.TemporaryDirectory() as tmpdir:
+        env = dict(os.environ, TMPDIR=tmpdir)
+        with subprocess.Popen(
+            cmd,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            env=env,
+            start_new_session=True,
+        ) as proc:
+            try:
+                stdout, stderr = proc.communicate(timeout=timeout)
+            except BaseException:
+                try:
+                    os.killpg(proc.pid, signal.SIGTERM)
+                except ProcessLookupError:
+                    pass
+                try:
+                    proc.communicate(timeout=5)
+                except subprocess.TimeoutExpired:
+                    pass
+                try:
+                    os.killpg(proc.pid, signal.SIGKILL)
+                except ProcessLookupError:
+                    pass
+                proc.wait()
+                raise
+            return subprocess.CompletedProcess(cmd, proc.returncode, stdout, stderr)
+
+
 class TestGpfifoHostTimeRunlistAndTimeoutOracles(unittest.TestCase):
     def test_modules_import_cleanly(self):
         for i, rel in enumerate(SCRIPTS):
@@ -45,10 +77,9 @@ class TestGpfifoHostTimeRunlistAndTimeoutOracles(unittest.TestCase):
     def test_runlist_check_passes_live_under_python_O_without_clobbering_report(self):
         report_path = ROOT / "reports/native-fifo-runlist-header-oracle.json"
         before = report_path.read_bytes()
-        proc = subprocess.run(
+        proc = _run_bounded(
             [sys.executable, "-O", str(ROOT / "tools/generate_native_runlist_oracle.py"), "--check"],
-            capture_output=True,
-            text=True,
+            timeout=120,
         )
         self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
         self.assertEqual(report_path.read_bytes(), before)
@@ -67,11 +98,7 @@ class TestGpfifoHostTimeRunlistAndTimeoutOracles(unittest.TestCase):
             "tools/generate_host_time_oracle.py",
             "tools/generate_native_gpfifo_oracle.py",
         ):
-            proc = subprocess.run(
-                [sys.executable, "-O", str(ROOT / rel), "--check"],
-                capture_output=True,
-                text=True,
-            )
+            proc = _run_bounded([sys.executable, "-O", str(ROOT / rel), "--check"], timeout=120)
             self.assertEqual(
                 proc.returncode,
                 0,

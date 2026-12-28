@@ -58,7 +58,6 @@ No hardware is involved. The physical transcript does not contain an unload:
 this harness is instruction-emulation evidence only.
 """
 import hashlib
-import json
 from pathlib import Path
 import struct
 import sys

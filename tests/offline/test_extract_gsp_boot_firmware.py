@@ -90,7 +90,7 @@ def _make_bindata_pvt_elf64(chip_key: str) -> tuple[bytes, dict[int, bytes]]:
     pvt_shndx = 2
 
     # First reserve all payload symbols in .rodata and record relocs into g_bindata_pvt[].
-    for idx, (_kind, sym, plain, stored, flags) in enumerate(payloads, start=1):
+    for _idx, (_kind, sym, plain, stored, flags) in enumerate(payloads, start=1):
         data_off = len(rodata)
         # Pad array to 8-byte alignment to verify compressedSize truncation works.
         padded = stored + b"\x00" * ((-len(stored)) & 7)
@@ -496,6 +496,7 @@ class ExtractGspBootFirmwareTests(unittest.TestCase):
                     stderr=subprocess.PIPE,
                     text=True,
                     check=False,
+                    timeout=60,
                 )
             finally:
                 os.close(w_fd)

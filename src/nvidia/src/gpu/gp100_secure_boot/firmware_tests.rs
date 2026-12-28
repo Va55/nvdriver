@@ -844,3 +844,19 @@ fn the_580_records_fit_the_start() {
     assert_eq!(composed.count, 3);
     assert!(boot_vector(&region).is_some_and(|vector| vector < 0xc000));
 }
+
+#[test]
+fn refused_message_after_request_reply_fails_boot() {
+    for index in [2, 0, 1] {
+        let mut card = Card::with(Wrong::TrailingRefused(index));
+        with_start(&mut card, |card, session, _, result| {
+            assert_eq!(result, Err(Error::PmuFirmware));
+            assert_eq!(
+                card.note_values(note::FAILED_STAGE),
+                [Stage::Requests as u32]
+            );
+            assert_eq!(card.requests.len(), index + 1);
+            assert!(session.distrusted());
+        });
+    }
+}

@@ -310,7 +310,7 @@ def envy_dcb(t):
     if not m:
         return None
     ev = []
-    for idx, ty, rest in re.findall(r"^DCB (\d+): type (\d+)(.*)$", t, re.MULTILINE):
+    for _idx, ty, rest in re.findall(r"^DCB (\d+): type (\d+)(.*)$", t, re.MULTILINE):
         ty = int(ty)
         if ty == 14:
             break
@@ -411,7 +411,7 @@ def cmp_dcb(p, envy):
     ev, outs = envy["entries"], d["outputs"]
     if len(ev) != d["count"]:
         iss.append(f"entry count envytools {len(ev)}, parser {d['count']}")
-    for i, (e, o) in enumerate(zip(ev, outs)):
+    for i, (e, o) in enumerate(zip(ev, outs, strict=False)):
         for k in ("type", "i2c", "heads", "conn", "ctype", "bus", "loc", "links"):
             # A 0xff CONN record is the documented skip sentinel; the parser correctly
             # represents that connector as absent (-1) rather than as a physical connector.
@@ -462,7 +462,7 @@ def cmp_bit(p, envy, view, ref_shift=0):
     got = [tuple(t) for t in b["tokens"]]
     want = [(i, v, sz, ptr) for i, v, ptr, sz in envy["tokens"]]
     if got != want:
-        first = next((k for k, (x, y) in enumerate(zip(want, got)) if x != y), min(len(want), len(got)))
+        first = next((k for k, (x, y) in enumerate(zip(want, got, strict=False)) if x != y), min(len(want), len(got)))
         iss.append(f"tokens differ: {len(want)} from envytools, {len(got)} from parser, first difference at {first}")
     return ("semantic-discrepancy" if iss else "agree"), iss
 
@@ -761,8 +761,8 @@ def run_harness(tree, listfile, outfile, fuzzlist, fuzzout, fuzz, seed, lock):
 def fuzz_summary(fz, seed, per, images):
     """The report's "fuzz" object from the harness's mutation output."""
     return {"seed": f"{seed:#x}", "attempts_per_image_and_region": per, "images": images,
-            "attempts": dict(zip(("dcb", "bit"), fz["attempts"])),
-            "distinct_mutated_inputs": dict(zip(("dcb", "bit"), fz["distinct"])), "panics": fz["panics"]}
+            "attempts": dict(zip(("dcb", "bit"), fz["attempts"], strict=True)),
+            "distinct_mutated_inputs": dict(zip(("dcb", "bit"), fz["distinct"], strict=True)), "panics": fz["panics"]}
 
 
 def parse_seed(s):

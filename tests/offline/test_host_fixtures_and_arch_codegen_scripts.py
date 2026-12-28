@@ -14,7 +14,7 @@ class TestHostFixturesAndArchCodegenScripts(unittest.TestCase):
             "src/nvidia/kernel/run-host-fixtures.sh",
             "tools/test_gpu_arch_codegen.sh",
         ):
-            proc = subprocess.run(["sh", "-n", str(ROOT / rel)], capture_output=True, text=True)
+            proc = subprocess.run(["sh", "-n", str(ROOT / rel)], capture_output=True, text=True, check=False, timeout=60)
             self.assertEqual(proc.returncode, 0, f"{rel}: {proc.stderr}")
 
     def test_missing_rustc_fails_loudly_instead_of_false_green(self):
@@ -42,6 +42,8 @@ class TestHostFixturesAndArchCodegenScripts(unittest.TestCase):
                     env=env,
                     capture_output=True,
                     text=True,
+                    check=False,
+                    timeout=60,
                 )
                 self.assertNotEqual(proc.returncode, 0, f"{rel} unexpectedly succeeded without rustc")
                 self.assertIn("rustc not found", proc.stderr)

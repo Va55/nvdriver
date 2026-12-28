@@ -158,7 +158,7 @@ def module_snapshot(module):
         snapshot = Path(tmp) / 'nvidia_rs.ko'
         shutil.copyfile(module, snapshot)
         digest = hashlib.sha256(snapshot.read_bytes()).hexdigest()
-        raw = subprocess.check_output(['nm', '--defined-only', str(snapshot)], text=True)
+        raw = subprocess.check_output(['nm', '--defined-only', str(snapshot)], text=True, timeout=60)
         return raw, digest
 
 

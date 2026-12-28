@@ -88,6 +88,91 @@ fn acquire_word(p: RamfcParameters) -> u32 {
     let mantissa = (ticks >> exponent).min(65535) as u32;
     0x80000102 | (exponent << 11) | (mantissa << 15)
 }
+/// Encoded RAMFC words of `_nv028300rm` derived from [`RamfcParameters`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct RamfcWords {
+    pub gp_base: u32,
+    pub gp_base_hi: u32,
+    pub signature: u32,
+    pub pb_header: u32,
+    pub subdevice: u32,
+    pub acquire: u32,
+    pub timeslice: u32,
+    pub channel_id: u32,
+    pub hce_ctrl: u32,
+    pub veid_word: u32,
+    pub config_init: u32,
+    pub config_final: u32,
+    pub target_ce: u32,
+    pub method_buffer: Option<(u32, u32)>,
+}
+
+impl RamfcWords {
+    /// Look up the 32-bit word at a RAMFC byte offset for a freshly zeroed `[0..0x200)` image.
+    pub fn word(&self, offset: u32) -> u32 {
+        match offset {
+            0x00 | 0x14 => 0,
+            0x10 => self.signature,
+            0x30 => self.acquire,
+            0x48 => self.gp_base,
+            0x4c => self.gp_base_hi,
+            0x84 => self.pb_header,
+            0x94 => self.subdevice,
+            0xac => self.target_ce,
+            0xe4 => self.hce_ctrl,
+            0xe8 => self.channel_id,
+            0xf4 => self.config_final,
+            0xf8 => self.timeslice,
+            0xfc => self.veid_word,
+            0x220 => self.method_buffer.map_or(0, |(lo, _)| lo),
+            0x224 => self.method_buffer.map_or(0, |(_, hi)| hi),
+            _ => 0,
+        }
+    }
+}
+
+/// Validate `p` and compute its `_nv028300rm` RAMFC words without requiring a 552-byte image buffer.
+pub fn ramfc_words(p: RamfcParameters) -> Result<RamfcWords, Error> {
+    if p.channel_id >= 4096
+        || p.veid >= 64
+        || p.default_device >= 32
+        || !p.gpfifo_entries.is_power_of_two()
+    {
+        return Err(Error::Argument);
+    }
+    let mask = if p.device_mask == 0 {
+        1u32 << p.default_device
+    } else {
+        p.device_mask
+    };
+    let config_init = if p.flag_3f9 { 0x100 } else { 0 };
+    let config_final = config_init
+        | 0x1000
+        | if p.engine_mode_84c == Some(2) {
+            0x20
+        } else {
+            0
+        };
+    Ok(RamfcWords {
+        gp_base: p.gpfifo_va as u32,
+        gp_base_hi: ((p.gpfifo_va >> 32) as u32 & 0xff) | (p.gpfifo_entries.trailing_zeros() << 16),
+        signature: 0xface,
+        pb_header: 0x20400000,
+        subdevice: 0x30000000 | (mask & 0xfff),
+        acquire: acquire_word(p),
+        timeslice: 0x10003080,
+        channel_id: u32::from(p.channel_id),
+        hce_ctrl: if p.privileged { 0x20 } else { 0 },
+        veid_word: u32::from(p.veid) << 8,
+        config_init,
+        config_final,
+        target_ce: 0x20000,
+        method_buffer: p
+            .method_buffer
+            .map(|pointer| (pointer as u32, (pointer >> 32) as u32)),
+    })
+}
+
 /// Original028300's selected ordinary creation path. Preserves MMU-owned PDB,
 /// VA-limit/ATS/subcontext words. Failure preserves all already-written bytes;
 /// the caller retains the unpublished instance for recovery, never schedules it.
@@ -96,63 +181,40 @@ pub fn initialize_ramfc(
     p: RamfcParameters,
     services: &mut impl RamfcServices,
 ) -> Result<RamfcCompletion, Error> {
-    if memory.len() < 0x228
-        || p.channel_id >= 4096
-        || p.veid >= 64
-        || p.default_device >= 32
-        || !p.gpfifo_entries.is_power_of_two()
-    {
+    if memory.len() < 0x228 {
         return Err(Error::Argument);
     }
-    memory[..0x200].fill(0);
-    put(memory, 0x48, p.gpfifo_va as u32);
-    put(
-        memory,
-        0x4c,
-        ((p.gpfifo_va >> 32) as u32 & 0xff) | (p.gpfifo_entries.trailing_zeros() << 16),
-    );
-    put(memory, 0x10, 0xface);
-    put(memory, 0x84, 0x20400000);
-    let mask = if p.device_mask == 0 {
-        1u32 << p.default_device
-    } else {
-        p.device_mask
-    };
-    put(memory, 0x94, 0x30000000 | (mask & 0xfff));
-    put(memory, 0x30, acquire_word(p));
+    let words = ramfc_words(p)?;
+    crate::le::idx::zero(&mut memory[..0x200]);
+    put(memory, 0x48, words.gp_base);
+    put(memory, 0x4c, words.gp_base_hi);
+    put(memory, 0x10, words.signature);
+    put(memory, 0x84, words.pb_header);
+    put(memory, 0x94, words.subdevice);
+    put(memory, 0x30, words.acquire);
     let timeslice_status = service(services.register_timeslice())?;
     //028021 logs/ignores an executed registration error, then still writes f8.
-    put(memory, 0xf8, 0x10003080);
-    put(memory, 0xe8, u32::from(p.channel_id));
-    put(memory, 0xe4, if p.privileged { 0x20 } else { 0 });
-    put(memory, 0xfc, u32::from(p.veid) << 8);
+    put(memory, 0xf8, words.timeslice);
+    put(memory, 0xe8, words.channel_id);
+    put(memory, 0xe4, words.hce_ctrl);
+    put(memory, 0xfc, words.veid_word);
     put(
         memory,
         0x218,
         (get(memory, 0x218) & !0x3f) | u32::from(p.veid),
     );
-    put(memory, 0xf4, if p.flag_3f9 { 0x100 } else { 0 });
-    if let Some(pointer) = p.method_buffer {
-        put(memory, 0x220, pointer as u32);
-        put(memory, 0x224, (pointer >> 32) as u32);
+    put(memory, 0xf4, words.config_init);
+    if let Some((lo, hi)) = words.method_buffer {
+        put(memory, 0x220, lo);
+        put(memory, 0x224, hi);
     }
-    put(
-        memory,
-        0xf4,
-        get(memory, 0xf4)
-            | 0x1000
-            | if p.engine_mode_84c == Some(2) {
-                0x20
-            } else {
-                0
-            },
-    );
+    put(memory, 0xf4, words.config_final);
     let status = service(services.resolve_copy_engine_runlist())?;
     if status != NvStatus::OK {
         return Err(Error::Executed(status));
     }
     //Original028292 creation=true skips preempt/FBflush before setting CE valid.
-    put(memory, 0xac, get(memory, 0xac) | 0x20000);
+    put(memory, 0xac, get(memory, 0xac) | words.target_ce);
     let flush_status = service(services.flush_system_memory(memory))?;
     Ok(RamfcCompletion {
         timeslice_status,

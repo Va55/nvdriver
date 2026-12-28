@@ -79,6 +79,7 @@ def _run_smi(args):
     try:
         result = subprocess.run(
             ["nvidia-smi", *args],
+            check=False,
             capture_output=True,
             text=True,
             timeout=120,
@@ -223,6 +224,7 @@ def main(argv=None):
         started = time.monotonic()
         result = subprocess.run(
             [str(hello_bin), str(hello_cubin), bdf, str(0x12F04321)],
+            check=False,
             capture_output=True,
             text=True,
             timeout=3600,

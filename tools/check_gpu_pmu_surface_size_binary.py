@@ -123,7 +123,7 @@ for name in loaded:
 
 def call(name, *arguments):
     for register, argument in zip((UC_X86_REG_RDI, UC_X86_REG_RSI, UC_X86_REG_RDX,
-                                   UC_X86_REG_RCX), arguments):
+                                   UC_X86_REG_RCX), arguments, strict=False):
         cpu.reg_write(register, argument)
     rsp = STACK + 0xffc8
     cpu.reg_write(UC_X86_REG_RSP, rsp)

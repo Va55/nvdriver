@@ -3482,6 +3482,7 @@ class RmapiWbHoPoolTests(unittest.TestCase):
             subprocess.run(
                 [*compiler, "-std=gnu11", "-Wall", "-Wextra", "-Werror", *extra_cflags, source, "-o", binary],
                 check=True,
+                timeout=60,
             )
             run_probe(binary, f"rmapi_wb_ho_pool:{self._testMethodName}", timeout=60)
 

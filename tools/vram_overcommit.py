@@ -22,8 +22,13 @@ import sys
 import tempfile
 import threading
 
+sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[1] / "tests/offline"))
+from _process_group import run_process_group  # noqa: E402
+
 SOURCE = pathlib.Path(__file__).with_suffix(".c")
 TIMEOUT = 60  # seconds for one step of a program
+COMPILE_TIMEOUT = 120
+BESIDE_TIMEOUT = 600  # seconds for a --beside workload
 SMI = ["name", "driver_version", "memory.total", "memory.reserved", "memory.used", "memory.free", "pcie.link.gen.max",
        "pcie.link.width.current"]
 
@@ -39,7 +44,7 @@ def environment():
         sys.exit("this test needs exactly one NVIDIA GPU with a UUID")
     gpu = match[1]
     row = output("nvidia-smi", "-i", gpu, f"--query-gpu={','.join(SMI)}", "--format=csv,noheader,nounits")
-    env = dict(zip(SMI, (v.strip() for v in row.split(","))), uuid=gpu)
+    env = dict(zip(SMI, (v.strip() for v in row.split(",")), strict=True), uuid=gpu)
     bar1 = output("nvidia-smi", "-i", gpu, "-q", "-d", "MEMORY").split("BAR1 Memory Usage", 1)[1]
     env["bar1_total"] = bar1.split("Total", 1)[1].splitlines()[0].strip(" :")
     env["module"] = pathlib.Path("/proc/driver/nvidia/version").read_text().splitlines()[0]
@@ -95,6 +100,10 @@ class Program:
         self.process.wait(TIMEOUT)
 
 
+def _run_beside(beside, timeout=BESIDE_TIMEOUT):
+    return run_process_group(beside, shell=True, stdout=sys.stderr, check=False, timeout=timeout).returncode
+
+
 def together(binary, apis, limit=None, beside=None, *, gpu):
     """Fills one program after the other, then checks them all while all hold their memory."""
     programs = []
@@ -106,7 +115,7 @@ def together(binary, apis, limit=None, beside=None, *, gpu):
             if not programs[0].result["held_mib"]:
                 result["error"] = "skipped --beside: no test chunks held"
             else:
-                status = subprocess.run(beside, shell=True, stdout=sys.stderr).returncode
+                status = _run_beside(beside)
                 result["beside"] = {"command": beside, "exit": status}
         for p in programs:
             p.check()
@@ -147,7 +156,11 @@ def main():
     failed = False
     with tempfile.TemporaryDirectory() as tmp:
         binary = f"{tmp}/vram_overcommit"
-        subprocess.run(["cc", "-O2", "-Wall", "-Wextra", SOURCE, "-o", binary, "-lcuda", "-lvulkan", "-lEGL", "-lOpenGL"], check=True)
+        run_process_group(
+            ["cc", "-O2", "-Wall", "-Wextra", SOURCE, "-o", binary, "-lcuda", "-lvulkan", "-lEGL", "-lOpenGL"],
+            check=True,
+            timeout=COMPILE_TIMEOUT,
+        )
         for name, scenario in scenarios.items():
             r = results[name] = together(binary, *scenario, gpu=results["environment"]["uuid"])
             failed |= "error" in r or any(p["exit"] for p in r["programs"]) or r.get("beside", {}).get("exit", 0) != 0

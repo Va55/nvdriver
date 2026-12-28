@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: MIT
 NVCC ?= nvcc
-CUDA_ARCH_FLAGS ?= -gencode arch=compute_86,code=sm_86 -gencode arch=compute_89,code=sm_89 -gencode arch=compute_86,code=compute_86
+CUDA_ARCH_FLAGS ?= -gencode arch=compute_75,code=sm_75 -gencode arch=compute_86,code=sm_86 \
+                   -gencode arch=compute_89,code=sm_89 -gencode arch=compute_86,code=compute_86
 CXX ?= c++
 .PHONY: all clean
 all: cuda_wait

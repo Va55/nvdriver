@@ -114,11 +114,11 @@ fi
 # (the GPU itself plus its audio/USB-C/UCSI companions on consumer boards).
 foreign=""
 for port in $ports; do
-  for d in $(find "/sys/bus/pci/devices/$port/" -mindepth 2 -maxdepth 8 -name 'vendor' 2>/dev/null); do
+  while IFS= read -r -d '' d; do
     dev=$(basename "$(dirname "$d")"); vendor=$(cat "$d")
     [ "$vendor" = "0x10de" ] && continue
     foreign="$foreign $dev($vendor under $port)"
-  done
+  done < <(find "/sys/bus/pci/devices/$port/" -mindepth 2 -maxdepth 8 -name 'vendor' -print0 2>/dev/null)
 done
 if [ -n "$foreign" ] && [ "${RESIZE_BAR1_FORCE:-0}" != "1" ]; then
   echo "ABORT: non-NVIDIA devices share a GPU root port and would be removed too:$foreign"
@@ -143,7 +143,7 @@ bad=0
 for dev in $(lspci -d 10de: -D | awk '$2 ~ /^(VGA|3D)/ {print $1}'); do
   res="/sys/bus/pci/devices/$dev/resource"
   [ -r "$res" ] || { echo "  $dev: gone after rescan"; bad=1; continue; }
-  read -r start end flags < <(sed -n 2p "$res")
+  read -r start end _ < <(sed -n 2p "$res")
   if [ "$start" = "0x0000000000000000" ] && [ "$end" = "0x0000000000000000" ]; then
     echo "  $dev: BAR1 NOT ASSIGNED (kernel could not fit it; enlarge the MMIO aperture in firmware)"; bad=1
   else

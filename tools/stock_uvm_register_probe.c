@@ -158,29 +158,31 @@ static int parse_gid_uuid(const uint8_t *data, size_t data_len, uint8_t out_uuid
 
 int main(int argc, char **argv)
 {
-    if (argc > 2 || (argc == 2 && argv[1][0] == '-')) {
+    if (argc > 2 || (argc == 2 && (argv[1][0] == '-' || argv[1][0] == '\0'))) {
         fprintf(stderr, "usage: %s [/dev/stock-nvidia-uvm]\n", argv[0]);
         return 2;
     }
     const char *uvm_path = (argc > 1) ? argv[1] : "/dev/stock-nvidia-uvm";
-    int ctl = open("/dev/nvidiactl", O_RDWR);
+    int ctl = -1, gpu_fd = -1, uvm = -1;
+    uint32_t hClient = 0;
+    int ret = 0;
+
+    ctl = open("/dev/nvidiactl", O_RDWR);
     if (ctl < 0) {
         perror("open /dev/nvidiactl");
         return 1;
     }
     /* Opening /dev/nvidia0 activates GV100 and registers its fuse-derived UUID. */
-    int gpu_fd = open("/dev/nvidia0", O_RDWR);
+    gpu_fd = open("/dev/nvidia0", O_RDWR);
     if (gpu_fd < 0) {
         perror("open /dev/nvidia0");
-        close(ctl);
-        return 1;
+        ret = 1;
+        goto cleanup;
     }
 
-    uint32_t hClient = 0;
     if (rm_alloc(ctl, 0, 0, 0, 0x0041, NULL, 0, &hClient) != 0) {
-        close(gpu_fd);
-        close(ctl);
-        return 2;
+        ret = 2;
+        goto cleanup;
     }
 
     nv0080_alloc_t dev_p;
@@ -188,9 +190,8 @@ int main(int argc, char **argv)
     dev_p.deviceId = 0;
     uint32_t hDevice = 0x80000001U;
     if (rm_alloc(ctl, hClient, hClient, hDevice, 0x0080, &dev_p, sizeof(dev_p), NULL) != 0) {
-        close(gpu_fd);
-        close(ctl);
-        return 3;
+        ret = 3;
+        goto cleanup;
     }
 
     nv2080_alloc_t sub_p;
@@ -198,9 +199,8 @@ int main(int argc, char **argv)
     sub_p.subDeviceId = 0;
     uint32_t hSubdev = 0x20800001U;
     if (rm_alloc(ctl, hClient, hDevice, hSubdev, 0x2080, &sub_p, sizeof(sub_p), NULL) != 0) {
-        close(gpu_fd);
-        close(ctl);
-        return 4;
+        ret = 4;
+        goto cleanup;
     }
 
     nv2080_gid_info_t gid;
@@ -219,18 +219,16 @@ int main(int argc, char **argv)
     if (gid_io_rc < 0 || ctrl.status != 0) {
         fprintf(stderr, "GET_GID_INFO failed: errno=%d status=0x%x\n",
                 (gid_io_rc < 0 ? errno : 0), ctrl.status);
-        close(gpu_fd);
-        close(ctl);
-        return 5;
+        ret = 5;
+        goto cleanup;
     }
 
     uint8_t uuid_bin[16];
     size_t gid_len = gid.length < sizeof(gid.data) ? (size_t)gid.length : sizeof(gid.data);
     if (parse_gid_uuid(gid.data, gid_len, uuid_bin) != 0) {
         fprintf(stderr, "GET_GID_INFO returned malformed/truncated UUID (length=%u)\n", gid.length);
-        close(gpu_fd);
-        close(ctl);
-        return 5;
+        ret = 5;
+        goto cleanup;
     }
 
     printf("GPU0 UUID (bin): ");
@@ -239,12 +237,11 @@ int main(int argc, char **argv)
     printf("\n");
     fflush(stdout);
 
-    int uvm = open(uvm_path, O_RDWR);
+    uvm = open(uvm_path, O_RDWR);
     if (uvm < 0) {
         fprintf(stderr, "open %s failed: %s\n", uvm_path, strerror(errno));
-        close(gpu_fd);
-        close(ctl);
-        return 6;
+        ret = 6;
+        goto cleanup;
     }
 
     uvm_init_params_t init_p;
@@ -253,10 +250,8 @@ int main(int argc, char **argv)
     printf("UVM_INITIALIZE: rc=%d errno=%d rmStatus=0x%x\n", rc, (rc < 0 ? errno : 0), init_p.rmStatus);
     fflush(stdout);
     if (rc < 0 || init_p.rmStatus != 0) {
-        close(uvm);
-        close(gpu_fd);
-        close(ctl);
-        return 7;
+        ret = 7;
+        goto cleanup;
     }
 
     uvm_register_gpu_params_t reg_p;
@@ -268,27 +263,41 @@ int main(int argc, char **argv)
            rc, (rc < 0 ? errno : 0), reg_p.rmStatus, reg_p.numaEnabled, reg_p.numaNodeId);
     fflush(stdout);
 
-    int ret = (rc == 0 && reg_p.rmStatus == 0) ? 0 : 8;
-    if (ret == 0) {
-        uvm_unregister_gpu_params_t unreg_p;
-        memset(&unreg_p, 0, sizeof(unreg_p));
-        memcpy(unreg_p.gpu_uuid, uuid_bin, 16);
-        int urc = ioctl(uvm, UVM_UNREGISTER_GPU, &unreg_p);
-        printf("UVM_UNREGISTER_GPU: rc=%d errno=%d rmStatus=0x%x\n",
-               urc, (urc < 0 ? errno : 0), unreg_p.rmStatus);
-        fflush(stdout);
-        if (urc != 0 || unreg_p.rmStatus != 0)
-            ret = 9;
+    if (rc != 0 || reg_p.rmStatus != 0) {
+        ret = 8;
+        goto cleanup;
     }
 
-    close(uvm);
-    nv_rm_free_t fr;
-    memset(&fr, 0, sizeof(fr));
-    fr.hRoot = hClient;
-    fr.hObjectParent = hClient;
-    fr.hObjectOld = hClient;
-    (void)ioctl(ctl, _IOWR(NV_IOCTL_MAGIC, NV_ESC_RM_FREE, nv_rm_free_t), &fr);
-    close(gpu_fd);
-    close(ctl);
+    uvm_unregister_gpu_params_t unreg_p;
+    memset(&unreg_p, 0, sizeof(unreg_p));
+    memcpy(unreg_p.gpu_uuid, uuid_bin, 16);
+    int urc = ioctl(uvm, UVM_UNREGISTER_GPU, &unreg_p);
+    printf("UVM_UNREGISTER_GPU: rc=%d errno=%d rmStatus=0x%x\n",
+           urc, (urc < 0 ? errno : 0), unreg_p.rmStatus);
+    fflush(stdout);
+    if (urc != 0 || unreg_p.rmStatus != 0)
+        ret = 9;
+
+cleanup:
+    if (uvm >= 0)
+        close(uvm);
+    if (hClient != 0) {
+        nv_rm_free_t fr;
+        memset(&fr, 0, sizeof(fr));
+        fr.hRoot = hClient;
+        fr.hObjectParent = hClient;
+        fr.hObjectOld = hClient;
+        int frc = ioctl(ctl, _IOWR(NV_IOCTL_MAGIC, NV_ESC_RM_FREE, nv_rm_free_t), &fr);
+        if (frc < 0 || fr.status != 0) {
+            fprintf(stderr, "RM_FREE(0x%x) failed: errno=%d status=0x%x\n",
+                    hClient, (frc < 0 ? errno : 0), fr.status);
+            if (ret == 0)
+                ret = 10;
+        }
+    }
+    if (gpu_fd >= 0)
+        close(gpu_fd);
+    if (ctl >= 0)
+        close(ctl);
     return ret;
 }

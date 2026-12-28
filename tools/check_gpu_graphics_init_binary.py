@@ -13,7 +13,6 @@ transcript (lines 138651-138667), so their order here is instruction-emulation e
 only.
 """
 import hashlib
-import json
 from pathlib import Path
 import struct
 import sys
@@ -121,7 +120,7 @@ def main(check=False):
         values = ((0x100001, 6, 6, 8, 7) if number == 0 else
                   tuple(random.word() for unused in range(5)))
         h.state["case"]["reads"] = {offset: [value] for offset, value in zip(
-            (0x120070, 0x120078, 0x22430, 0x22438, 0x22434), values)}
+            (0x120070, 0x120078, 0x22430, 0x22438, 0x22434), values, strict=True)}
         h.state["events"].clear()
         h.call("_nv018541rm", h.GPU, h.BUS)
         record = h.q(h.GRMGR + 0x2b0)
@@ -132,7 +131,7 @@ def main(check=False):
     registry_effects = {}
     for key in sorted(set(keys)):
         for value in (1, 5):
-            status, state, unused, unused = init("N", registry={key: value})
+            status, state, _, _ = init("N", registry={key: value})
             if status is None:
                 registry_effects.setdefault(key, []).append({"value": value, "fault": True})
             elif status != 0 or state != baseline:
@@ -141,7 +140,7 @@ def main(check=False):
                      "fields_changed": [name for name, new, old in zip(
                          ("records", "grinfo", "tile map", "graphics bytes", "manager bytes",
                           "SM-id table"),
-                         state, baseline) if new != old]})
+                         state, baseline, strict=True) if new != old]})
                 rows.pop()
     # Geometry: TPC counts, the second count, fuse words and the GPC fuse query.
     for tpc in ((7,) * 6, (6,) * 6, (7, 5, 7, 7, 4, 7), (1,) * 6, (8,) * 6, (0, 7, 7, 7, 7, 7),
@@ -163,7 +162,7 @@ def main(check=False):
         for tpc in ((7,) * 6, (3, 1, 4, 1, 5, 2)):
             init(bus=bus, reads=words(tpc))
     # PPC words and the three single reads.
-    for number in range(40):
+    for _number in range(40):
         reads = words(tuple(random.word() % 9 for unused in range(6)), random.pick((4, 4, 2, 0)))
         for gpc in range(6):
             for unit in range(3):
@@ -189,7 +188,7 @@ def main(check=False):
         "registry_keys_read": sorted(set(keys)),
         "registry_keys_that_change_the_produced_state": registry_effects,
         "inputs_on_which_the_original_faults": FAULTS,
-        "gpu_420_constants": {f"{index:#x}": value for index, value in zip(CONSTANTS, constants)},
+        "gpu_420_constants": {f"{index:#x}": value for index, value in zip(CONSTANTS, constants, strict=True)},
         "prime_table_rodata_0x4ce8a88": list(primes),
         "fixture_supplied": ["register values", "the fuse object functions +100 and +118",
                              "the registry", "_nv000260rm, _nv019166rm (services, recorded)",

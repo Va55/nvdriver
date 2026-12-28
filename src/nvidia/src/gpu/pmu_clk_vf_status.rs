@@ -73,7 +73,7 @@ impl<'a> ClkVfStatus<'a> {
                 return None;
             }
             if gpc {
-                if point.freq_mhz < last_freq || point.volt_uv <= last_volt {
+                if point.freq_mhz < last_freq || point.volt_uv < last_volt {
                     return None;
                 }
                 last_freq = point.freq_mhz;
@@ -261,11 +261,12 @@ mod tests {
                 idx::put_u32(&mut status, start + field, saved);
             }
         }
+        // VOLT_DEVICE rounding can produce equal voltages (0x22783).
         for (field, bad) in [(0x0c, 404), (0x10, 450_000), (0x10, 449_999)] {
             let offset = entry_start(1) + field;
             let saved = idx::u32(&status, offset);
             idx::put_u32(&mut status, offset, bad);
-            assert!(ClkVfStatus::parse(&status).is_none());
+            assert_eq!(ClkVfStatus::parse(&status).is_some(), bad == 450_000);
             idx::put_u32(&mut status, offset, saved);
         }
     }

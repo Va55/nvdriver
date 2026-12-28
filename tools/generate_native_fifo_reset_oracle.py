@@ -244,7 +244,7 @@ def main(argv: list[str] | None = None) -> int:
     def call(name: str, args: list[int]) -> int:
         for reg in zero_regs:
             u.reg_write(reg, 0)
-        for reg, v in zip(arg_regs, args):
+        for reg, v in zip(arg_regs, args, strict=False):
             u.reg_write(reg, v)
         u.mem_write(STACK + 0xFF00, bytes(128))
         w64(STACK + 0xFF00, STOP)

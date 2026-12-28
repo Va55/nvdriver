@@ -55,6 +55,7 @@ fn effective_v100_hbm_ndiv(_: u32) -> HbmNdivSnapshot {
 /// The core's register model with a record of every write.
 struct LockedGpuRegisters {
     gpu: MockGv100,
+    device_id: Option<u16>,
     retained: Option<HbmCoeff>,
     writes: Vec<(u32, u32)>,
     lose_lock_on_write: bool,
@@ -76,9 +77,13 @@ impl LockedGpuRegisters {
         0
     }
 
+    fn device_id(&self) -> Result<u16, i32> {
+        self.device_id.ok_or(-5)
+    }
+
     fn with_stock_clock() -> Self {
         Self {
-            gpu: MockGv100::new(65), retained: None, writes: Vec::new(), lose_lock_on_write: false, after_restore: None,
+            gpu: MockGv100::new(65), device_id: Some(0x1db6), retained: None, writes: Vec::new(), lose_lock_on_write: false, after_restore: None,
         }
     }
 }
@@ -187,12 +192,20 @@ fn a_successful_start_and_its_close_write_as_before() {
 mod bar1_bringup { #[derive(Debug, PartialEq, Eq)] pub enum RuntimeHoldError { Startup(i32) } }
 
 fn failed_restore() -> LockedGpuRegisters {
-    (REQUESTED.set(78), UNKNOWN.set(false), LOGS.take());
+    failed_restore_at(78)
+}
+fn failed_restore_at(ndiv: u8) -> LockedGpuRegisters {
+    REQUESTED.set(ndiv);
+    UNKNOWN.set(false);
+    LOGS.take();
     let mut r = LockedGpuRegisters::with_stock_clock();
     let (mut s, _) = runtime_hbm_startup(&mut r, true, true);
-    assert_eq!(r.writes, [(HBMPLL_COEFF_MC, RAISED)]);
+    let raised = HbmCoeff(STOCK).with_ndiv(ndiv).0;
+    assert_eq!(r.writes, [(HBMPLL_COEFF_MC, raised)]);
     r.gpu.boot0 = 0xbadf_1100; runtime_hbm_teardown(&mut r, &mut s);
-    assert!(UNKNOWN.get() && r.gpu.coeff[0] == RAISED); r.writes.clear(); r
+    assert!(UNKNOWN.get() && r.gpu.coeff[0] == raised);
+    r.writes.clear();
+    r
 }
 
 #[test]
@@ -281,6 +294,55 @@ fn a_dead_active_fan_refuses_work_even_with_a_verified_hbm_clock() {
     let mut prior = Err(bar1_bringup::RuntimeHoldError::Startup(-12));
     assert!(!hbm_work_allowed_with_fan(&session, &regs, false, &mut prior));
     assert_eq!(prior, Err(bar1_bringup::RuntimeHoldError::Startup(-12)));
+}
+
+#[test]
+fn backoff_after_failed_close_respects_retained_and_surveyed_clocks() {
+    use HbmBackoffReason::{EccDbe, EccSbe};
+    for (device_id, retained) in [(Some(0x1db6), Some(65)), (Some(0x1df6), Some(82)),
+                                  (Some(0x1db6), None), (None, None), (Some(0x1df6), None)] {
+        for requested in [0, 82] {
+            for (reason, legacy_khz) in [(EccDbe, 877_500), (EccSbe, 904_500)] {
+                if retained.is_some() && reason != EccDbe { continue; }
+                let factory = retained.map(|ndiv| HbmCoeff(STOCK).with_ndiv(ndiv));
+                let mut regs = failed_restore_at(if retained == Some(82) { 78 } else { 82 });
+                // Model a saved V100S clock or a rebind without a saved record.
+                if retained != Some(65) {
+                    regs.retained = factory;
+                }
+                regs.device_id = device_id;
+                regs.gpu.boot0 = BOOT0_GV100;
+                REQUESTED.set(requested);
+                let (mut session, _) = runtime_hbm_startup(&mut regs, true, true);
+                let mut step = HbmDeferredStep::new();
+                if let Some(factory) = factory {
+                    let writes = regs.writes.len();
+                    step.record_instability(&mut session, reason.bit());
+                    assert_eq!(step.needs_active_quiesce(&session), retained == Some(65) && requested == 82);
+                    step.poll_and_apply(&mut session, &mut regs, true, |_| {});
+                    let expected_khz = if retained == Some(82) { 1_107_000 } else { 877_500 };
+                    assert_eq!((session.current_khz, regs.gpu.coeff[0]), (expected_khz, factory.0));
+                    if retained == Some(82) { assert_eq!(regs.writes.len(), writes); }
+                    continue;
+                }
+                assert_eq!(session.current_khz, 1_107_000);
+                assert!(hbm_work_allowed(&session, &regs, &mut Ok(())));
+                for _ in 0..4 {
+                    step.record_instability(&mut session, reason.bit());
+                    for _ in 0..MAX_SBE_DEFER_TICKS { step.observe_busy_tick(); }
+                    step.poll_and_apply(&mut session, &mut regs, true, |_| {});
+                }
+                if device_id == Some(0x1df6) {
+                    assert_eq!(session.current_khz, 1_107_000);
+                } else {
+                    assert_eq!(session.current_khz, legacy_khz, "{device_id:?}, {requested}, {reason:?}");
+                    assert!(step.record_user_write(0, &mut session));
+                    step.poll_and_apply(&mut session, &mut regs, true, |_| {});
+                    assert_eq!(session.current_khz, 1_107_000);
+                }
+            }
+        }
+    }
 }
 
 #[test]

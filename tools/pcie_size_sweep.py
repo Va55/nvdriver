@@ -188,7 +188,7 @@ def sweep(sizes, repeats, capture, on_record=None):
             phases = {p["name"]: p for p in e["phases"]}
             if set(phases) != {"h2d", "d2h", "d2d"} or len(e["phases"]) != 3:
                 raise ValueError("invalid phases")
-            for name, p in phases.items():
+            for _name, p in phases.items():
                 if p["bytes_per_copy"] != size or not p["samples"]:
                     raise ValueError("invalid sample size")
                 for sample in p["samples"]:

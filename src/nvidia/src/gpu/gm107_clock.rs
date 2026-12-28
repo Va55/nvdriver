@@ -1,17 +1,21 @@
-//! Live memory clock readback for Maxwell (`GM107`–`GM206`), GP106, GP102 and GP107.
+//! Live memory clock readback for Maxwell (`GM107`–`GM206`), GP102, GP104, GP106 and GP107.
 //!
 //! In stock 580.178.04 `nv-kernel.o_binary`, `_nv005865rm+0x1387` (`0xb401f7`,
 //! chip-tag bitmask `0x1f00_0000` = `0x18..=0x1c`) wires all five Maxwell chips
 //! (`GM107`, `GM108`, `GM200`, `GM204`, `GM206`) to the same MCLK PLL register
 //! reader `_nv020507rm` (`0x132000`/`0x132004`, `0x132020..=0x132030`).
 //!
-//! GP106, GP102 and GP107 share that crystal/reference/memory PLL block: [O] on a
-//! P106-090 (`10de:1c09`, VBIOS `86.06.5B.00.0A`) under stock 580.196.07 the
-//! same registers decode to `nvidia-smi`'s idle P8 `405 MHz` and P0 `4006 MHz`
-//! memory reads, and on a Tesla P40 (`10de:1b38`, VBIOS `86.02.23.00.01`)
-//! under stock 580.178.04 to `405 MHz` in P8 and `3615 MHz` in P0 (vectors in
-//! the tests below; the P40 pair was sampled through a read-only BAR0 mapping
-//! and reported in #1186). GP107 joins on the strength of a Quadro P620
+//! GP102, GP104, GP106 and GP107 share that crystal/reference/memory PLL block:
+//! [O] on a P106-090 (`10de:1c09`, VBIOS `86.06.5B.00.0A`) under stock
+//! 580.196.07 the same registers decode to `nvidia-smi`'s idle P8 `405 MHz` and
+//! P0 `4006 MHz` memory reads, on a Tesla P40 (`10de:1b38`, VBIOS
+//! `86.02.23.00.01`) under stock 580.178.04 to `405 MHz` in P8 and `3615 MHz`
+//! in P0 (vectors in the tests below; the P40 pair was sampled through a
+//! read-only BAR0 mapping and reported in #1186), and on a Tesla P4 (`10de:1bb3`,
+//! VBIOS `86.04.55.00.01`) under stock 580.178.04 in a VFIO KVM guest to
+//! `405 000 kHz` (`405 MHz`) on the reference route in idle P8 and
+//! `2 999 700 kHz` (`2999 MHz`) on the cascaded route in P0 under CUDA load.
+//! GP107 joins on the strength of a Quadro P620
 //! (`10de:1cb6`, desktop GP107GL) read-only BAR0 capture in #332 (issuecomment
 //! 7955698936): the same nine registers decode to `405000 kHz` on the reference
 //! route and `2504988 kHz` (nvidia-smi `2504 MHz`) on the cascaded route, both
@@ -27,7 +31,7 @@
 //! route-0 refusal is pinned only as a labelled-synthetic guard test. One of the
 //! three captured rows decodes to `2 504 988 kHz` while nvidia-smi reported
 //! 3504 MHz; its words are published untouched and that mismatch stays unresolved.
-//! The remaining GP10x chips (GP104/GP108) stay on the architecture seed until
+//! The remaining GP10x chip (`GP108`) stays on the architecture seed until
 //! sampled.
 
 use super::legacy_hal::chip::ChipId;
@@ -42,8 +46,9 @@ pub const fn uses_pll_mclk_readback(chip: ChipId) -> bool {
             | ChipId::Gm200
             | ChipId::Gm204
             | ChipId::Gm206
-            | ChipId::Gp106
             | ChipId::Gp102
+            | ChipId::Gp104
+            | ChipId::Gp106
             | ChipId::Gp107
     )
 }
@@ -793,21 +798,96 @@ mod tests {
         assert_eq!(state(&regs), None);
     }
 
+    // [O] Tesla P4 (GP104, 10de:1bb3, VBIOS 86.04.55.00.01), stock 580.178.04,
+    // 5.15 VFIO KVM guest with persistence mode enabled, read-only BAR0 mapping,
+    // two identical passes per state bracketed by nvidia-smi (with closing
+    // 0x1373f4 re-read matching): idle P8 reported 405 MHz memory, P0 under CUDA
+    // load reported 2999 MHz.
+    const TESLA_P4_STOCK_P8: [(u32, u32); 9] = [
+        (CRYSTAL_STRAP, 0x0040_0080),
+        (MEMORY_SOURCE, 0x1111),
+        (REFERENCE_SOURCE, 0),
+        (REFERENCE_PLL_CONTROL, 0x2003_0001),
+        (REFERENCE_PLL_COEFF, 0x0004_3b01),
+        (REFERENCE_PLL_MODE, 0x300),
+        (REFERENCE_PLL_FRACTION, 0x1000_0006),
+        (MEMORY_PLL_CONTROL, 0x9801_0002),
+        (MEMORY_PLL_COEFF, 0x0001_0b01),
+    ];
+    const TESLA_P4_STOCK_P0: [(u32, u32); 9] = [
+        (CRYSTAL_STRAP, 0x0040_0080),
+        (MEMORY_SOURCE, 0x12),
+        (REFERENCE_SOURCE, 0),
+        (REFERENCE_PLL_CONTROL, 0x2003_0001),
+        (REFERENCE_PLL_COEFF, 0x0005_3201),
+        (REFERENCE_PLL_MODE, 0x300),
+        (REFERENCE_PLL_FRACTION, 0x0000_0004),
+        (MEMORY_PLL_CONTROL, 0x9803_0001),
+        (MEMORY_PLL_COEFF, 0x0001_0b01),
+    ];
+
     #[test]
-    fn pll_readback_covers_gm10x_gp106_gp102_and_gp107() {
+    fn tesla_p4_stock_idle_p8_reference_route_reports_405_mhz() {
+        assert_eq!(sample(&TESLA_P4_STOCK_P8), Some(405_000));
+        assert_eq!(
+            state(&TESLA_P4_STOCK_P8),
+            Some(MemoryClockState {
+                route: MemoryClockRoute::ReferencePll,
+                crystal_strap: 0x0040_0080,
+                memory_source: 0x1111,
+                reference_source: 0,
+                reference_pll_control: 0x2003_0001,
+                reference_pll_coeff: 0x0004_3b01,
+                reference_pll_mode: 0x300,
+                reference_pll_fraction: Some(0x1000_0006),
+                memory_pll_control: None,
+                memory_pll_coeff: None,
+                crystal_khz: 27_000,
+                reference_khz: 405_000,
+                mclk_khz: 405_000,
+            })
+        );
+    }
+
+    #[test]
+    fn tesla_p4_stock_p0_cascaded_route_reports_2999_mhz() {
+        assert_eq!(sample(&TESLA_P4_STOCK_P0), Some(2_999_700));
+        assert_eq!(
+            state(&TESLA_P4_STOCK_P0),
+            Some(MemoryClockState {
+                route: MemoryClockRoute::CascadedMemoryPll,
+                crystal_strap: 0x0040_0080,
+                memory_source: 0x12,
+                reference_source: 0,
+                reference_pll_control: 0x2003_0001,
+                reference_pll_coeff: 0x0005_3201,
+                reference_pll_mode: 0x300,
+                reference_pll_fraction: Some(0x0000_0004),
+                memory_pll_control: Some(0x9803_0001),
+                memory_pll_coeff: Some(0x0001_0b01),
+                crystal_khz: 27_000,
+                reference_khz: 272_700,
+                mclk_khz: 2_999_700,
+            })
+        );
+    }
+
+    #[test]
+    fn pll_readback_covers_gm10x_and_gp102_to_gp107() {
         for chip in [
             ChipId::Gm107,
             ChipId::Gm108,
             ChipId::Gm200,
             ChipId::Gm204,
             ChipId::Gm206,
-            ChipId::Gp106,
             ChipId::Gp102,
+            ChipId::Gp104,
+            ChipId::Gp106,
             ChipId::Gp107,
         ] {
             assert!(uses_pll_mclk_readback(chip), "{chip:?}");
         }
-        for chip in [ChipId::Gp100, ChipId::Gp104, ChipId::Gp108] {
+        for chip in [ChipId::Gp100, ChipId::Gp108] {
             assert!(!uses_pll_mclk_readback(chip), "{chip:?}");
         }
     }

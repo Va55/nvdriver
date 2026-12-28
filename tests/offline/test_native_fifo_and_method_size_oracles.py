@@ -62,7 +62,7 @@ class TestNativeFifoAndMethodSizeOracles(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             proc = subprocess.run(
                 [rustc, "--crate-type=lib", "--emit=metadata", "--out-dir", tmp, "-"],
-                input=source, text=True, capture_output=True, timeout=30,
+                input=source, text=True, capture_output=True, check=False, timeout=30,
             )
         self.assertEqual(proc.returncode, 0, proc.stderr)
 
@@ -84,6 +84,7 @@ class TestNativeFifoAndMethodSizeOracles(unittest.TestCase):
                 capture_output=True,
                 text=True,
                 check=False,
+                timeout=60,
             )
             self.assertEqual(proc.returncode, 0, f"--help failed for {rel}: {proc.stderr}")
             self.assertIn("--check", proc.stdout)

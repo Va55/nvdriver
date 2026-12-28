@@ -78,8 +78,9 @@ def main(argv=None) -> int:
                 str(exe),
             ],
             check=True,
+            timeout=120,
         )
-        vectors = "[\n" + subprocess.check_output([str(exe)], text=True) + "]\n"
+        vectors = "[\n" + subprocess.check_output([str(exe)], text=True, timeout=60) + "]\n"
 
     out = ROOT / "tests/oracles/gpfifo-vectors.rs"
     if args.check:

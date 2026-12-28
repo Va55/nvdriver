@@ -2,6 +2,7 @@
 import copy
 import hashlib
 from pathlib import Path
+import signal
 import subprocess
 import sys
 import tempfile
@@ -11,6 +12,74 @@ from unittest.mock import patch
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / "tools"))
 import generation_integration as g
+import verify_generation_readiness as readiness
+
+
+class GenerationProcessTests(unittest.TestCase):
+    def test_cargo_captures_failure_output(self):
+        cmd = [sys.executable, "-c", "import sys; print('out'); print('err', file=sys.stderr); sys.exit(7)"]
+        with self.assertRaises(subprocess.CalledProcessError) as raised:
+            g.run_cargo(cmd, cwd=ROOT, env=None, capture_stderr=True, timeout=5)
+        self.assertEqual((raised.exception.returncode, raised.exception.stdout, raised.exception.stderr),
+                         (7, "out\n", "err\n"))
+
+    def test_cargo_cancellation_closes_descendant_pipes(self):
+        for sig in (signal.SIGTERM, signal.SIGHUP):
+            with self.subTest(signal=sig):
+                child = (
+                    "import os, signal, time; "
+                    "signal.signal(signal.SIGTERM, signal.SIG_IGN); "
+                    f"os.kill(os.getppid(), {int(sig)}); "
+                    "time.sleep(5)"
+                )
+                wrapper = (
+                    "import sys, generation_integration as g; "
+                    "g.run_cargo([sys.executable, '-c', sys.argv[1]], cwd='.', env=None)"
+                )
+                proc = subprocess.run(
+                    [sys.executable, "-c", wrapper, child], cwd=ROOT / "tools",
+                    capture_output=True, timeout=3,
+                )
+                self.assertEqual(proc.returncode, 128 + sig, proc.stderr)
+
+    def test_cargo_timeout_kills_an_ignoring_descendant(self):
+        child = (
+            "import os, signal, sys, time; "
+            "signal.signal(signal.SIGTERM, signal.SIG_IGN); "
+            "time.sleep(4) if os.fork() == 0 else sys.exit(0)"
+        )
+        wrapper = """
+import subprocess, sys, generation_integration as g
+cmd = [sys.executable, '-c', sys.argv[1]]
+try:
+    g.run_cargo(cmd, cwd='.', env=None, timeout=0.25)
+except subprocess.TimeoutExpired as error:
+    assert (error.cmd, error.timeout) == (cmd, 0.25)
+else:
+    raise AssertionError('missing timeout')
+"""
+        proc = subprocess.run(
+            [sys.executable, "-c", wrapper, child], cwd=ROOT / "tools",
+            capture_output=True, timeout=3,
+        )
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+
+    def test_git_timeout_uses_cli_error(self):
+        for cli, args in ((g, ["verify", "plan.json"]),
+                          (readiness, [])):
+            with self.subTest(cli=cli.__name__):
+                with (
+                    patch.object(sys, "argv", [cli.__name__, *args]),
+                    patch.object(Path, "read_text", return_value="{}"),
+                    patch.object(g, "verify", side_effect=subprocess.TimeoutExpired("git", 60)),
+                    patch.object(subprocess, "check_output", side_effect=subprocess.TimeoutExpired("git", 60)),
+                    patch.object(sys, "stderr") as stderr,
+                    self.assertRaises(SystemExit) as raised,
+                ):
+                    cli.main()
+                self.assertEqual(raised.exception.code, 2)
+                self.assertIn("Command 'git' timed out after 60 seconds",
+                              "".join(call.args[0] for call in stderr.write.call_args_list))
 
 
 class GenerationPlanTests(unittest.TestCase):

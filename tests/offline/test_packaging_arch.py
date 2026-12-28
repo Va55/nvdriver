@@ -12,6 +12,7 @@ ROOT = Path(__file__).resolve().parents[2]
 ABI = "7.3.6-arch1-2"
 TAG = "v0.4.0"
 ASSET = f"nvdriver-{TAG}-arch-linux-x86_64.tar.zst"
+SUBPROCESS_TIMEOUT = 60
 
 
 @unittest.skipUnless(shutil.which("zstd") and shutil.which("tar"), "needs zstd and tar")
@@ -74,13 +75,15 @@ class ArchArchiveTests(unittest.TestCase):
         path.write_text("#!/usr/bin/env bash\nset -euo pipefail\n" + body + "\n")
         path.chmod(0o755)
 
-    def run_builder(self, **env):
+    def run_builder(self, *, output=None, cwd=None, **env):
         return subprocess.run(
-            ["bash", str(self.script), TAG, str(self.output)],
+            ["bash", str(self.script), TAG, str(self.output if output is None else output)],
+            cwd=cwd,
             env={**self.env, **env},
             text=True,
             capture_output=True,
             check=False,
+            timeout=SUBPROCESS_TIMEOUT,
         )
 
     def test_native_archive_and_checksum(self):
@@ -88,11 +91,17 @@ class ArchArchiveTests(unittest.TestCase):
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual(self.log.read_text().splitlines(), ["clean", "modules"])
         checksum = subprocess.run(
-            ["sha256sum", "-c", ASSET + ".sha256"], cwd=self.output, capture_output=True
+            ["sha256sum", "-c", ASSET + ".sha256"],
+            cwd=self.output,
+            capture_output=True,
+            check=False,
+            timeout=SUBPROCESS_TIMEOUT,
         )
         self.assertEqual(checksum.returncode, 0, checksum.stderr)
         listing = subprocess.check_output(
-            ["tar", "--zstd", "-tf", str(self.output / ASSET)], text=True
+            ["tar", "--zstd", "-tf", str(self.output / ASSET)],
+            text=True,
+            timeout=SUBPROCESS_TIMEOUT,
         ).splitlines()
         prefix = f"usr/lib/modules/{ABI}/extramodules/"
         self.assertEqual(
@@ -102,6 +111,7 @@ class ArchArchiveTests(unittest.TestCase):
         metadata = subprocess.check_output(
             ["tar", "--zstd", "-xOf", str(self.output / ASSET), "kernel-release.txt"],
             text=True,
+            timeout=SUBPROCESS_TIMEOUT,
         )
         self.assertEqual(metadata, f"linux_package_version=7.3.6.arch1-2\nkernel_release={ABI}\n")
         self.assertIn("LICENSE", listing)
@@ -132,14 +142,7 @@ class ArchArchiveTests(unittest.TestCase):
     def test_relative_output_directory_uses_caller_cwd(self):
         caller_dir = self.root / "caller"
         caller_dir.mkdir()
-        result = subprocess.run(
-            ["bash", str(self.script), TAG, "artifacts"],
-            cwd=caller_dir,
-            env=self.env,
-            text=True,
-            capture_output=True,
-            check=False,
-        )
+        result = self.run_builder(output="artifacts", cwd=caller_dir)
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual(
             sorted(p.name for p in (caller_dir / "artifacts").iterdir()),

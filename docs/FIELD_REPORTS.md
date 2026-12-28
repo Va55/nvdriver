@@ -80,6 +80,15 @@ equal to stock), 11.34 GiB of pinned host memory, CUDA graphs and 13.6–15.3 to
 one instance hang in bring-up: the CUDA index-0 card takes a PMGR `GET_STATUS` timeout (`0x65`) in both runs.
 In the two-card run, stopping the workload also produced `GP107 retirement failed` and required a reboot.
 
+## GeForce RTX 2080 Ti (TU102, `10de:1e07`, 22 GiB), VFIO guest, Ubuntu 26.04 kernel 7.0.0-48 (`580.196.07` GSP-RM) ([full report](FIELD-REPORT-rtx-2080ti-tu102-vfio-580-196.md))
+
+Stock `580.196.07` and nvdriver `master` `87f84091` ran in the same guest on the same card, with the same userspace,
+firmware and CUDA test binary. With `driver_version=580.196.07` GSP-RM comes up 904 ms after booter-load (result 0) and
+BAR1 checks pass. `nvidia-smi -L`, `-q` and `--query-gpu` pass on both arms with identical `-q` counts (0
+`Invalid Argument`, 78 `N/A`), and a short CUDA smoke passes on both: 0 vector-add mismatches, H2D/D2H 12.17/13.13 GB/s
+against stock 11.96/13.13, D2D 482.7 against 485.1 GB/s. FP32 was not clock-locked and is a sanity check only. Six
+optional `RM_CONTROL` queries return non-fatal statuses (`OBJECT_NOT_FOUND`, `NOT_SUPPORTED`, `NOT_READY`) without affecting output. At steady idle both drivers reach P8 (300/405 MHz, 23 °C, idle reason active); nvdriver's higher P0 draw right after load is transient. Teardown is clean (`fwsec-sb` result 0, `booter-unload` WPR2 hi 0) and stock 580.196.07 reloads. No Xid or Oops. Display, repeats and the CUDA Parity Suite were not run.
+
 ## GeForce RTX 2060 Mobile (TU106M, 6 GiB, 256 MiB BAR1), bare-metal hybrid Optimus laptop, Omarchy kernel 7.3.10 (`580.178.04` GSP-RM) — [full report](FIELD-REPORT-rtx2060m-tu106m-optimus.md)
 
 Bare `master` `2442263b` on an Acer Nitro AN515 in Optimus hybrid mode; the Intel UHD 630 iGPU drives the eDP desktop and `nvidia_rs.ko` drives the NVIDIA GPU for compute/render only. Cold GSP-RM `580.178.04` bring-up completes in 0x398 = 920 ms with no #1252 `mbox0 = 0xb` (first bare-metal **mobile** TU106M result); CUDA parity suite passes 37/37 (two identical runs), NVENC/NVDEC functional passes for H.264 and HEVC, 10/10 warm reloads via `tools/dev_reload.sh` (GSP-RM up 0x38e–0x396 = 910–918 ms each), `nvidia-smi`/NVML and hwmon work (5 telemetry fields answer `Invalid Argument` — the documented 620-userspace-vs-580-GSP mismatch), and **S3 suspend/resume works** (full re-init after resume, first mobile-Turing S3 result). The Vulkan probe passes through the 195 compat nodes. A real Proton/DXVK game (Cuphead) shows GPU activity at 40% load, but its window stays black and its frames were not verified: there is no NVIDIA DRM render node (Optimus Stage 1/2 not enabled; Turing display untested on silicon). Stock 620.85.02 userspace coexists with the 580 GSP-RM for all of the above.
@@ -218,6 +227,18 @@ Stage 1 (`nvidia_rs` + modeset bridge + stock 615 `nvidia-modeset`/`nvidia-drm`)
 1080p monitors at 144 Hz with vsync, sddm and an Openbox session, OpenGL 4.6 as a normal user, Vulkan (`vkcube`, a
 game under Proton for ~30 min) and `hwmon` from the RUSD buffer. Still open: `cuInit` 999 in the desktop
 configuration, VDPAU and one Vulkan client (`libplacebo`).
+
+## GeForce RTX 4090 (AD102, 24 GB), Void Linux, kernel 7.3.1, second round — [full report](FIELD-REPORT-rtx-4090-ad102-615-2.md)
+
+The same machine on 2026-12-27, on an integration tree: `master` plus open PRs and work not proposed yet (HMM range
+policies, GSP-RM sleep on the GMCAPI path; the report lists all of it), against stock 615.71.09. The CUDA parity suite
+passes with all 28 digests equal to stock. The Stage 1 desktop passes 25 of 25 checks, now with CUDA beside it, DPMS and
+a monitor switched off and on. A CUDA process with an illegal write, and the processes after it, make the same 1162
+ioctls as under stock, with the same order, return codes and RM statuses. GSP-RM saves itself, is unloaded and resumes
+(self-test). HMM (faults on `malloc()` memory, prefetch, advise) gives correct data, but fault service is slower than on
+stock. Where the pages are is as on stock only with migration off, the default: with it on, GPU-written and prefetched
+pages move to video memory, while stock kept them in system memory on this machine. A GPU removal under an open DRM
+client is clean with the native modules. Not tried: a Stage 2 desktop and system suspend.
 
 ## GeForce GTX 750 Ti (GM107), Debian kernel 6.12 — [full report](FIELD-REPORT-gm107-750ti-big-pages.md)
 

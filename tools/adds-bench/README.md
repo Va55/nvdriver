@@ -14,21 +14,29 @@ driver-internal semaphore waiters or independent hardware queues.
 
 Use a compatible CUDA toolkit on both test hosts. Local CUDA 13.5 is not
 assumed compatible with stock 580.178.04; set NVCC and CUDA_ARCH_FLAGS
-for a mutually supported compiler and architecture. The CUDA build contains sm_86,
-sm_89 and compute_86 PTX. Vulkan requires timeline support, a timestamp
+for a mutually supported compiler and architecture. The default CUDA build
+contains sm_75, sm_86, sm_89 and compute_86 PTX. Vulkan requires timeline support, a timestamp
 capable compute queue and coherent host-visible buffer memory.
 
 ## Bounded pilot on an idle dedicated machine
     python -B run.py --mode stream --waiters 1 --pattern sparse --rounds 20 --label local-stock --pci-bdf 0000:0d:00.0 --expect-pci-driver nvidia --output evidence/example-cuda
     VK_DRIVER_FILES=/usr/share/vulkan/icd.d/nvidia_icd.json python -B run.py --mode timeline --waiters 1 --pattern sparse --rounds 20 --label local-stock --pci-bdf 0000:0d:00.0 --expect-pci-driver nvidia --output evidence/example-vulkan
 
-Set the explicit ICD appropriate to the actual driver. Specify the PCI BDF of the target, not a guessed GPU index. CUDA reports the
-device BDF; Vulkan requires exactly one enumerated device and the
-VK_EXT_pci_bus_info property. The runner verifies the actual BDF and sysfs
-PCI binding before and after execution. For nvdriver use the exact
+Specify the target board's PCI address with `--pci-bdf`. For stream and
+event runs, the runner passes the normalized address to `cuda_wait` as its
+last argument. CUDA resolves the address among visible devices, checks the
+reported address and selects that device before allocating benchmark buffers.
+If `CUDA_VISIBLE_DEVICES` hides the target, the run fails without falling
+back to the default device. Rebuild `cuda_wait` when updating the runner.
+
+Set the explicit ICD appropriate to the actual driver for Vulkan runs.
+Vulkan requires exactly one enumerated device and the
+VK_EXT_pci_bus_info property.
+
+The runner checks the sysfs PCI binding before and after execution and
+verifies the address reported by the executable. For nvdriver use the exact
 nvidia_rs binding. The dedicated-no-nvml flag is only for a dedicated idle
 test host without usable NVML; it does not fabricate utilization evidence.
-CUDA_VISIBLE_DEVICES and Vulkan ICD selection must target the requested board.
 The runner refuses existing directories and a busy GPU by default. Point
 utilisation is not proof of isolation. Completed rounds are flushed to CSV
 before the next round; timeouts retain those rows as partial evidence, not

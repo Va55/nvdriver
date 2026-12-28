@@ -164,3 +164,89 @@ fn put(out: &mut [u8], text: &[u8]) -> usize {
 fn write_decimal(out: &mut [u8], value: u64) -> usize {
     format_libos_record(b"%llu", &[value], out)
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const SAMPLE_UUID: [u8; 16] = [
+        0x01, 0x23, 0x45, 0x67, 0x89, 0xab, 0xcd, 0xef, 0xfe, 0xdc, 0xba, 0x98, 0x76, 0x54, 0x32,
+        0x10,
+    ];
+    const SAMPLE_UUID_STR: &[u8] = b"01234567-89ab-cdef-fedc-ba9876543210";
+
+    fn assert_c_field(field: &[u8], expected: &[u8]) {
+        assert!(expected.len() < field.len());
+        assert_eq!(&field[..expected.len()], expected);
+        assert!(field[expected.len()..].iter().all(|&b| b == 0));
+    }
+
+    #[test]
+    fn gpu_id_value_and_entry_names_write_nul_terminate_and_zero_tail() {
+        assert_eq!(gpu_id_value(0), 1);
+        assert_eq!(gpu_id_value(1), 9);
+        assert_eq!(gpu_id_value(2), 17);
+        assert_eq!(gpu_id_value(31), 249);
+
+        // Start from dirty 0xff bytes so trailing NUL zeroing is genuinely verified.
+        let mut names = EntryNames {
+            parent_dir: [0xff; 48],
+            gpu_dir: [0xff; 16],
+            id_link: [0xff; 16],
+            instance_link: [0xff; 48],
+            link_target: [0xff; 64],
+        };
+        names.write(2, &SAMPLE_UUID);
+
+        let mut want_parent = [0u8; 40];
+        want_parent[..4].copy_from_slice(b"GPU-");
+        want_parent[4..].copy_from_slice(SAMPLE_UUID_STR);
+        let mut want_inst = [0u8; 39];
+        want_inst[..3].copy_from_slice(b"GI-");
+        want_inst[3..].copy_from_slice(SAMPLE_UUID_STR);
+        let mut want_target = [0u8; 42];
+        want_target[..40].copy_from_slice(&want_parent);
+        want_target[40..].copy_from_slice(b"/0");
+
+        assert_c_field(&names.parent_dir, &want_parent);
+        assert_c_field(&names.gpu_dir, b"0");
+        assert_c_field(&names.id_link, b"17");
+        assert_c_field(&names.instance_link, &want_inst);
+        assert_c_field(&names.link_target, &want_target);
+    }
+
+    #[test]
+    fn format_gpu_info_formats_numa_node_na_and_truncates_safely() {
+        let info_na = GpuInfo {
+            id_value: gpu_id_value(0),
+            uuid: SAMPLE_UUID,
+            retained_count: 3,
+            closest_cpu_numa_node: -1,
+        };
+        let mut full = [0u8; INFO_TEXT_MAX];
+        let n = format_gpu_info(&info_na, &mut full);
+        let expected_na = b"GPU ID 1: GPU-01234567-89ab-cdef-fedc-ba9876543210 GI-01234567-89ab-cdef-fedc-ba9876543210\nretained_count                         3\nnvlink status and recovery             disabled\nclosest_cpu_numa_node                  n/a\n";
+        assert_eq!(&full[..n], expected_na);
+        assert!(n <= INFO_TEXT_MAX);
+
+        let info_node = GpuInfo {
+            id_value: gpu_id_value(2),
+            uuid: SAMPLE_UUID,
+            retained_count: 42,
+            closest_cpu_numa_node: 1,
+        };
+        let mut buf = [0u8; INFO_TEXT_MAX];
+        let m = format_gpu_info(&info_node, &mut buf);
+        let expected_node = b"GPU ID 17: GPU-01234567-89ab-cdef-fedc-ba9876543210 GI-01234567-89ab-cdef-fedc-ba9876543210\nretained_count                         42\nnvlink status and recovery             disabled\nclosest_cpu_numa_node                  1\n";
+        assert_eq!(&buf[..m], expected_node);
+
+        // Short buffers truncate to exact prefixes without panicking.
+        for cap in [0usize, 1, 10, 50, n - 1] {
+            let mut small = [0xaau8; INFO_TEXT_MAX];
+            let written = format_gpu_info(&info_na, &mut small[..cap]);
+            assert_eq!(written, cap);
+            assert_eq!(&small[..cap], &full[..cap]);
+            assert!(small[cap..].iter().all(|&b| b == 0xaa));
+        }
+    }
+}

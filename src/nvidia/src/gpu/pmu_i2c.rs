@@ -63,7 +63,8 @@ pub fn pmu_i2c_read_reg16_be<S: pmu_fbq::Io>(
     }
     let mut req = encode_rx_reg16(port, addr_7bit, reg, speed_khz);
     let status = transport
-        .execute_with_scratch(io, Queue::Low, &mut req, SCRATCH_ALIGNED_REG16_BYTES)
+        .execute_with_scratch_outcome(io, Queue::Low, &mut req, SCRATCH_ALIGNED_REG16_BYTES, None)
+        .status
         .map_err(|_| I2cError::BusError)?;
     if status != NvStatus::OK {
         return Err(map_pmu_status(status, req[5]));

@@ -142,8 +142,9 @@ def main() -> None:
         subprocess.run(
             ['cc', '-std=c11', '-UNDEBUG', '-Wall', '-Werror', '-O2', str(p / 'oracle.c'), '-o', str(p / 'oracle')],
             check=True,
+            timeout=120,
         )
-        rows = subprocess.check_output([str(p / 'oracle')], text=True).splitlines()
+        rows = subprocess.check_output([str(p / 'oracle')], text=True, timeout=60).splitlines()
     lines = [
         '// Original exact580 GP100 base + GV100 subcontext HAL outputs.',
         'pub type Vector = (u64,u8,bool,bool,bool,bool,u32,u32,u32,u32,u32);',

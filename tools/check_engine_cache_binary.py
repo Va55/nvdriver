@@ -80,7 +80,7 @@ def run(name="_nv027760rm",args=None):
  for reg in [UC_X86_REG_RAX,UC_X86_REG_RBX,UC_X86_REG_RCX,UC_X86_REG_RDX,UC_X86_REG_RSI,UC_X86_REG_RDI,UC_X86_REG_R8,UC_X86_REG_R9,UC_X86_REG_R10,UC_X86_REG_R11,UC_X86_REG_R12,UC_X86_REG_R13,UC_X86_REG_R14,UC_X86_REG_R15]:uc.reg_write(reg,0)
  uc.reg_write(UC_X86_REG_RSP,STACK+0x1fff8);uc.mem_write(STACK+0x1fff8,struct.pack('<Q',STOP));uc.reg_write(UC_X86_REG_RBP,STACK+0x10000);uc.reg_write(UC_X86_REG_RDI,GPU);uc.reg_write(UC_X86_REG_RSI,FIFO)
  if args is not None:
-  for reg,value in zip([UC_X86_REG_RDI,UC_X86_REG_RSI,UC_X86_REG_RDX,UC_X86_REG_RCX,UC_X86_REG_R8,UC_X86_REG_R9],args):uc.reg_write(reg,value)
+  for reg,value in zip([UC_X86_REG_RDI,UC_X86_REG_RSI,UC_X86_REG_RDX,UC_X86_REG_RCX,UC_X86_REG_R8,UC_X86_REG_R9],args,strict=False):uc.reg_write(reg,value)
  try:uc.emu_start(TEXT+functions[name][0],STOP,count=50000)
  except Exception as error:raise RuntimeError((hex(uc.reg_read(UC_X86_REG_RIP)),reads,allocs,frees)) from error
  assert uc.reg_read(UC_X86_REG_RIP)==STOP

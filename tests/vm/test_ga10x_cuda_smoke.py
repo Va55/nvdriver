@@ -1,4 +1,4 @@
-"""Check the first GA10x smoke verdict with CPU-only CUDA replies."""
+"""Check GA10x smoke verdicts with CPU-only CUDA replies."""
 
 import contextlib
 import ctypes
@@ -17,7 +17,7 @@ if str(ROOT) not in sys.path:
 from tools.vm import ga10x_cuda_smoke as smoke
 
 
-class StopAfterVector(Exception):
+class StopAfterWorkload(Exception):
     pass
 
 
@@ -34,7 +34,7 @@ class VectorCuda:
 
     def cuMemAlloc_v2(self, address, size):
         if size == 4:  # The atomic test starts here.
-            raise StopAfterVector
+            raise StopAfterWorkload
         return 0
 
     def cuMemcpyHtoDAsync_v2(self, device, host, size, stream):
@@ -61,7 +61,7 @@ class VectorSmokeTests(unittest.TestCase):
         with patch.object(smoke, "load_cuda", return_value=VectorCuda(**kwargs)), contextlib.redirect_stdout(output):
             try:
                 smoke.main()
-            except StopAfterVector:
+            except StopAfterWorkload:
                 return output.getvalue()
 
     def test_correct_readback_reaches_atomic_test(self):
@@ -77,6 +77,155 @@ class VectorSmokeTests(unittest.TestCase):
         for elapsed in (-1.0, float("inf"), float("nan")):
             with self.subTest(elapsed=elapsed), self.assertRaisesRegex(RuntimeError, "elapsed"):
                 self.run_vector(elapsed=elapsed)
+
+
+class VmmCuda(VectorCuda):
+    """Run through the VMM verdict with host buffers and a synthetic VA above 4 GiB."""
+
+    base = 1 << 36
+
+    def __init__(self, gran, corrupt=None, alias=False, failures=()):
+        super().__init__()
+        self.gran = gran
+        self.corrupt_byte = corrupt
+        self.alias = alias
+        self.host = []
+        self.sums = iter((16384, 2048))
+        self.failures = failures
+        self.cleanup = []
+        self.written = self.read = 0
+
+    def cuMemAlloc_v2(self, *args):
+        return 0
+
+    def cuMemHostAlloc(self, address, size, flags):
+        self.host.append(ctypes.create_string_buffer(size))
+        address._obj.value = ctypes.addressof(self.host[-1])
+        return 0
+
+    cuMemAllocManaged = cuMemHostAlloc
+
+    def cuMemcpyDtoHAsync_v2(self, host, device, size, stream):
+        if self.host:
+            ctypes.memmove(host, self.inputs[-1], size)
+            return 0
+        return super().cuMemcpyDtoHAsync_v2(host, device, size, stream)
+
+    def cuLaunchKernel(self, *args):
+        if len(self.host) == 3:
+            ctypes.c_uint32.from_buffer(self.host[-1]).value = 1024
+        return 0
+
+    def cuMemGetAllocationGranularity(self, out, *args):
+        out._obj.value = self.gran
+        return 0
+
+    def cuMemAddressReserve(self, address, size, *args):
+        self.memory = bytearray(size.value)
+        address._obj.value = self.base
+        return 0
+
+    def cuMemcpyHtoD_v2(self, device, host, size):
+        if size == 4:  # Zeroing the atomic and graph counters.
+            return 0
+        offset = device.value - self.base
+        if "vmm_H2D" in self.failures:
+            return 701
+        self.written += size
+        memoryview(self.memory)[offset:offset + size] = ctypes.string_at(host, size)
+        if self.alias and offset + size == len(self.memory):
+            self.memory[:4096] = self.memory[-4096:]
+        return 0
+
+    def cuMemcpyDtoH_v2(self, host, device, size):
+        if size == 4:
+            host._obj.value = next(self.sums)
+            return 0
+        offset = device.value - self.base
+        if "vmm_D2H" in self.failures:
+            return 702
+        self.read += size
+        data = self.memory[offset:offset + size]
+        if len(data) != size:
+            raise AssertionError("read outside the mapping")
+        if self.corrupt_byte is not None and offset <= self.corrupt_byte < offset + size:
+            data[self.corrupt_byte - offset] ^= 1
+        ctypes.memmove(host, bytes(data), size)
+        return 0
+
+    def _release(self, name):
+        self.cleanup.append(name)
+        return 703 if name in self.failures else 0
+
+    def cuMemUnmap(self, *args):
+        return self._release("cuMemUnmap")
+
+    def cuMemRelease(self, *args):
+        return self._release("cuMemRelease")
+
+    def cuMemAddressFree(self, *args):
+        return self._release("cuMemAddressFree")
+
+
+class VmmSmokeTests(unittest.TestCase):
+    teardown = ["cuMemUnmap", "cuMemRelease", "cuMemAddressFree"]
+
+    def run_vmm(self, cuda):
+        with patch.object(smoke, "load_cuda", return_value=cuda), contextlib.redirect_stdout(io.StringIO()) as out, \
+             patch.object(smoke.mp, "get_context", side_effect=StopAfterWorkload):
+            with self.assertRaises(StopAfterWorkload):  # Do not start the multiprocess workload.
+                smoke.main()
+        return out.getvalue()
+
+    def test_roundtrip_uses_at_least_two_mib(self):
+        for gran in (65536, 2 << 20, 4 << 20):
+            with self.subTest(gran=gran):
+                cuda = VmmCuda(gran)
+                self.assertIn(f"CUDA_VMM: OK gran_kib={gran >> 10}", self.run_vmm(cuda))
+                self.assertEqual(cuda.cleanup, self.teardown)
+                self.assertEqual(len(cuda.memory), max(2 << 20, gran))
+                self.assertEqual(cuda.written, len(cuda.memory))
+                self.assertEqual(cuda.read, len(cuda.memory))
+                self.assertNotEqual(cuda.memory[:4096], cuda.memory[-4096:])
+
+    def test_damaged_vmm_pages_report_the_exact_byte(self):
+        for offset in (4096, 1 << 20, (4 << 20) - 1):
+            with self.subTest(offset=offset):
+                cuda = VmmCuda(4 << 20, corrupt=offset)
+                with self.assertRaisesRegex(RuntimeError, f"^VMM roundtrip mismatch at byte {offset}$"):
+                    self.run_vmm(cuda)
+                self.assertEqual(cuda.cleanup, self.teardown)
+
+    def test_overlapping_vmm_pages(self):
+        cuda = VmmCuda(4 << 20, alias=True)
+        with self.assertRaisesRegex(RuntimeError, "VMM roundtrip mismatch"):
+            self.run_vmm(cuda)
+        self.assertEqual(cuda.cleanup, self.teardown)
+
+    def test_setup_failure_only_releases_acquired_resources(self):
+        for name, calls in (("cuMemCreate", []), ("cuMemAddressReserve", ["cuMemRelease"]),
+                            ("cuMemMap", self.teardown[1:]), ("cuMemSetAccess", self.teardown)):
+            cuda = VmmCuda(65536)
+            with self.subTest(name=name), patch.object(cuda, name, return_value=700):
+                with self.assertRaisesRegex(RuntimeError, f"^{name} failed with CUresult=700$"):
+                    self.run_vmm(cuda)
+                self.assertEqual(cuda.cleanup, calls)
+
+    def test_transfer_error_survives_cleanup_errors(self):
+        for name, code in (("vmm_H2D", 701), ("vmm_D2H", 702)):
+            with self.subTest(name=name):
+                cuda = VmmCuda(65536, failures=[name, *self.teardown])
+                with self.assertRaisesRegex(RuntimeError, f"^{name} failed with CUresult={code}$"):
+                    self.run_vmm(cuda)
+                self.assertEqual(cuda.cleanup, self.teardown)
+
+    def test_cleanup_attempts_every_step_and_reports_the_first_error(self):
+        for i, name in enumerate(self.teardown):
+            with self.subTest(name=name):
+                cuda = VmmCuda(65536, failures=self.teardown[i:])
+                with self.assertRaisesRegex(RuntimeError, f"^{name} failed with CUresult=703$"):
+                    self.run_vmm(cuda)
+                self.assertEqual(cuda.cleanup, self.teardown)
 
 
 class ConcurrentSmokeTests(unittest.TestCase):

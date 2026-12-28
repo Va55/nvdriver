@@ -230,6 +230,7 @@ def disasm_x86_64(chunk: bytes) -> list[tuple[str, str]]:
             capture_output=True,
             text=True,
             check=True,
+            timeout=60,
         )
     out: list[tuple[str, str]] = []
     for line in proc.stdout.splitlines():

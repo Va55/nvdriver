@@ -21,6 +21,7 @@ import ctypes
 import math
 import multiprocessing as mp
 import os
+import random
 import struct
 import sys
 import time
@@ -259,6 +260,27 @@ def _worker(worker_id, q, gate=None):
         q.put((worker_id, f"ERR:{exc}"))
 
 
+def _vmm_mismatch(cuda, va, size):
+    # Write the whole mapping before reading any of it. If two pages alias,
+    # the later write must still be visible when we check the first page.
+    def chunks():
+        block = 1 << 20
+        for offset in range(0, size, block):
+            length = min(block, size - offset)
+            pattern = random.Random(offset).randbytes(length)
+            yield offset, ctypes.c_uint64(va.value + offset), pattern
+
+    for _, address, pattern in chunks():
+        ck("vmm_H2D", cuda.cuMemcpyHtoD_v2(address, pattern, len(pattern)))
+    for offset, address, pattern in chunks():
+        out = ctypes.create_string_buffer(len(pattern))
+        ck("vmm_D2H", cuda.cuMemcpyDtoH_v2(out, address, len(pattern)))
+        actual = out.raw
+        if actual != pattern:
+            return offset + next(i for i, byte in enumerate(actual) if byte != pattern[i])
+    return None
+
+
 def main():
     cuda = load_cuda()
     ck("cuInit", cuda.cuInit(0))
@@ -401,26 +423,41 @@ def main():
     )
     vmm_sz = max(gran.value, 2 << 20)
     handle = ctypes.c_uint64()
-    ck("cuMemCreate", cuda.cuMemCreate(ctypes.byref(handle), ctypes.c_size_t(vmm_sz), ctypes.byref(prop), 0))
     va = ctypes.c_uint64()
-    ck(
-        "cuMemAddressReserve",
-        cuda.cuMemAddressReserve(
-            ctypes.byref(va), ctypes.c_size_t(vmm_sz), ctypes.c_size_t(gran.value), ctypes.c_uint64(0), 0
-        ),
-    )
-    ck("cuMemMap", cuda.cuMemMap(va, ctypes.c_size_t(vmm_sz), ctypes.c_size_t(0), handle, 0))
-    access = CuMemAccessDesc(CuMemLocation(CU_MEM_LOCATION_TYPE_DEVICE, dev.value), CU_MEM_ACCESS_FLAGS_PROT_READWRITE)
-    ck("cuMemSetAccess", cuda.cuMemSetAccess(va, ctypes.c_size_t(vmm_sz), ctypes.byref(access), ctypes.c_size_t(1)))
-    v_in = (ctypes.c_ubyte * 4096)(*[(i * 7 + 3) & 0xFF for i in range(4096)])
-    v_out = (ctypes.c_ubyte * 4096)()
-    ck("vmm_H2D", cuda.cuMemcpyHtoD_v2(va, v_in, 4096))
-    ck("vmm_D2H", cuda.cuMemcpyDtoH_v2(v_out, va, 4096))
-    ck("cuMemUnmap", cuda.cuMemUnmap(va, ctypes.c_size_t(vmm_sz)))
-    ck("cuMemRelease", cuda.cuMemRelease(handle))
-    ck("cuMemAddressFree", cuda.cuMemAddressFree(va, ctypes.c_size_t(vmm_sz)))
-    if bytes(v_in) != bytes(v_out):
-        raise RuntimeError("VMM roundtrip mismatch")
+    reserved = mapped = False
+    cleanup_errors = []
+
+    def release(name, *args):
+        try:
+            ck(name, getattr(cuda, name)(*args))
+        except Exception as exc:
+            cleanup_errors.append(exc)
+
+    ck("cuMemCreate", cuda.cuMemCreate(ctypes.byref(handle), ctypes.c_size_t(vmm_sz), ctypes.byref(prop), 0))
+    try:
+        ck(
+            "cuMemAddressReserve",
+            cuda.cuMemAddressReserve(
+                ctypes.byref(va), ctypes.c_size_t(vmm_sz), ctypes.c_size_t(gran.value), ctypes.c_uint64(0), 0
+            ),
+        )
+        reserved = True
+        ck("cuMemMap", cuda.cuMemMap(va, ctypes.c_size_t(vmm_sz), ctypes.c_size_t(0), handle, 0))
+        mapped = True
+        access = CuMemAccessDesc(CuMemLocation(CU_MEM_LOCATION_TYPE_DEVICE, dev.value), CU_MEM_ACCESS_FLAGS_PROT_READWRITE)
+        ck("cuMemSetAccess", cuda.cuMemSetAccess(va, ctypes.c_size_t(vmm_sz), ctypes.byref(access), ctypes.c_size_t(1)))
+        mismatch = _vmm_mismatch(cuda, va, vmm_sz)
+    finally:
+        # Try every applicable release without masking an earlier failure.
+        if mapped:
+            release("cuMemUnmap", va, ctypes.c_size_t(vmm_sz))
+        release("cuMemRelease", handle)
+        if reserved:
+            release("cuMemAddressFree", va, ctypes.c_size_t(vmm_sz))
+    if mismatch is not None:
+        raise RuntimeError(f"VMM roundtrip mismatch at byte {mismatch}")
+    if cleanup_errors:
+        raise cleanup_errors[0]
     print(f"CUDA_VMM: OK gran_kib={gran.value >> 10}", flush=True)
 
     _trace("parent cleanup")

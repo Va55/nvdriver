@@ -32,7 +32,7 @@ class TestAdaTrialRelease(unittest.TestCase):
             + '\ntrial_release "$1" || exit 1\necho "$TRIAL_REL $TRIAL_FORM"\n'
         )
         return subprocess.run(["bash", "-c", script, "trial", gsp_rm],
-                              capture_output=True, text=True, check=False)
+                              capture_output=True, text=True, check=False, timeout=60)
 
     def assert_release(self, gsp_rm, expected, profiles=None):
         r = self.run_release(gsp_rm, profiles)

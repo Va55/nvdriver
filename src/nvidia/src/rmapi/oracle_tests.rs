@@ -38,7 +38,7 @@ impl Objects for FixtureObjects {
     fn destruct(&mut self, object: &ObjectRef) {
         self.destroyed.push(object.handle);
     }
-    fn control(&mut self, _: &ObjectRef, _: &ControlMethod, _: &mut [u8]) -> NvStatus {
+    fn control(&mut self, _: &Caller, _: &ObjectRef, _: &ControlMethod, _: &mut [u8]) -> NvStatus {
         status::NOT_SUPPORTED
     }
 }

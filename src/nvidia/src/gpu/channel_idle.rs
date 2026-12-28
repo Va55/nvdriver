@@ -3,6 +3,9 @@
 //! `GP_PUT` shows submissions, but not a kernel that still runs: the GPU has fetched its entry by then. The busy bit of
 //! the channel status shows that kernel, also while the channel waits for its turn, but not a program that computes on
 //! the CPU between two short kernels. Both measured on an RTX 2080 with CUDA.
+//!
+//! shortcut: work that ends between two samples and adds whole laps of the ring to `GP_PUT` is not seen (measured with
+//! equal rounds of copies). If a real program does that at every sample for [`IDLE_NS`], sample more often.
 
 use crate::mmu::gv100_channel::channel_status_flags;
 

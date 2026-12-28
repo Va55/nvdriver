@@ -28,9 +28,50 @@ import os
 from pathlib import Path
 import re
 import shlex
+import signal
 import subprocess
 import sys
 import tempfile
+
+COMPILE_TIMEOUT = 120
+PROBE_TIMEOUT = 30
+
+
+def _run_bounded(cmd, *, timeout, cwd=None):
+    proc = subprocess.Popen(
+        cmd,
+        cwd=cwd,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+        start_new_session=True,
+    )
+    try:
+        stdout, stderr = proc.communicate(timeout=timeout)
+    except BaseException:
+        try:
+            try:
+                os.killpg(proc.pid, signal.SIGTERM)
+            except ProcessLookupError:
+                pass
+            try:
+                proc.communicate(timeout=5)
+            except (subprocess.TimeoutExpired, ValueError):
+                pass
+        finally:
+            try:
+                os.killpg(proc.pid, signal.SIGKILL)
+            except ProcessLookupError:
+                pass
+            for stream in (proc.stdout, proc.stderr):
+                if stream is not None:
+                    stream.close()
+            try:
+                proc.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                pass
+        raise
+    return subprocess.CompletedProcess(cmd, proc.returncode, stdout, stderr)
 
 # key -> C expression (evaluated as unsigned long long in the probe)
 FACTS = {
@@ -633,12 +674,16 @@ def identity(root: Path) -> dict:
     with tempfile.TemporaryDirectory() as tmp:
         src, exe = Path(tmp) / "bld.c", Path(tmp) / "bld"
         src.write_text(probe)
-        r = subprocess.run(["gcc", "-w", "-DNV_LINUX", "-I", str(root / "src/common/inc"), str(src), "-o", str(exe)],
-                           capture_output=True, text=True)
+        r = _run_bounded(
+            ["gcc", "-w", "-DNV_LINUX", "-I", str(root / "src/common/inc"), str(src), "-o", str(exe)],
+            timeout=COMPILE_TIMEOUT,
+        )
         if r.returncode != 0:
             sys.stderr.write(r.stderr[-3000:])
             raise SystemExit("identity probe failed")
-        out = subprocess.run([str(exe)], capture_output=True, text=True, check=True).stdout.splitlines()
+        run_res = _run_bounded([str(exe)], timeout=PROBE_TIMEOUT)
+        run_res.check_returncode()
+        out = run_res.stdout.splitlines()
     return {"version": tree_version(root), "build_version": out[0], "branch": out[1], "title": out[2],
             "changelist": int(out[3]), "official_changelist": int(out[4])}
 
@@ -760,11 +805,13 @@ def collect(root: Path, keys=None, headers=EXTRA_HEADERS) -> dict:
         exe = Path(tmp) / "probe"
         src.write_text(probe_source(rm, keys, headers))
         cmd = ["gcc", "-std=gnu11", "-w", *DEFINES, *makefile_flags(rm), str(src), "-o", str(exe)]
-        r = subprocess.run(cmd, cwd=rm, capture_output=True, text=True)
+        r = _run_bounded(cmd, cwd=rm, timeout=COMPILE_TIMEOUT)
         if r.returncode != 0:
             sys.stderr.write(r.stderr[-4000:])
             raise SystemExit("probe build failed")
-        out = subprocess.run([str(exe)], capture_output=True, text=True, check=True).stdout
+        run_res = _run_bounded([str(exe)], timeout=PROBE_TIMEOUT)
+        run_res.check_returncode()
+        out = run_res.stdout
     return json.loads(out)
 
 

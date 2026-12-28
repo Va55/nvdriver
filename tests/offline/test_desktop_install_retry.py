@@ -8,17 +8,16 @@ import tempfile
 import unittest
 
 from desktop_profile_sandbox import profile_registry_binds
+from test_desktop_boot_grub import DESKTOP_MODULES
 from test_uninstall_unbind_order import sandbox_bind_usr_local_sbin_args, sandbox_works
 
 ROOT = Path(__file__).resolve().parents[2]
 RELEASE = "615.71.09"
 
-DESKTOP_MODULES = ("nvidia_rs.ko", "nvidia_rs_peermem.ko", "modeset_bridge/nvidia_rs_modeset_bridge.ko")
-
 # Every replacement the installer makes goes through install (logged, then run)/depmod; update-grub regenerates
 # /boot/grub/grub.cfg from the managed source and records whether the boot hook was still the earlier one at that
-# point, and whether the source offered Stage 1 then. With
-# FAIL_UPDATE_AT=N the Nth regeneration fails, as a failed publisher would.
+# point, and which stages the source offered then. With FAIL_UPDATE_AT=N the Nth regeneration fails, as a failed
+# publisher would.
 HOOKS = r'''
 install() { echo "install $*" >> /work/ops; command install "$@"; }
 # the modules are fixtures, not ELF files: every pair loads together (tools/check_module_pair.py has its own tests)
@@ -39,15 +38,17 @@ modinfo() {
     esac
 }
 update-grub() {
-    local n hook
+    local n hook stage
     n=$(( $(cat /work/update-count 2>/dev/null || echo 0) + 1 ))
     echo "$n" > /work/update-count
     if [ ! -f /usr/local/sbin/nvidia-rs-boot.sh ]; then hook=missing
     elif grep -q EARLIER_HOOK /usr/local/sbin/nvidia-rs-boot.sh; then hook=earlier; else hook=new; fi
     echo "update-grub $n hook=$hook" >> /work/ops
-    if [ -f /etc/grub.d/42_nvidia_rs ] && grep -q "(Stage 1)" /etc/grub.d/42_nvidia_rs; then
-        echo "menu $n stage1" >> /work/ops
-    fi
+    for stage in 1 2; do
+        if [ -f /etc/grub.d/42_nvidia_rs ] && grep -q "(Stage $stage)" /etc/grub.d/42_nvidia_rs; then
+            echo "menu $n stage$stage" >> /work/ops
+        fi
+    done
     if [ "$n" = "${FAIL_UPDATE_AT:-0}" ]; then
         return 1
     fi
@@ -150,8 +151,7 @@ class DesktopInstallRetryTests(unittest.TestCase):
             for dep in filter(None, stock_depends.split(",")):
                 if dep != deleted_dep:
                     (work / "kmod" / f"{dep}.ko").touch()
-            # A 615 install removes leftover Stage 2 modules from a private module tree, so a host
-            # that already has nvidia_rs_modeset.ko under /usr/lib/modules is left alone.
+            # the modules are installed into a module tree of their own, not the host's
             (work / "modules").mkdir()
             if installed_same:
                 installed = work / "modules" / os.uname().release / "updates/nvidia-rs"
@@ -188,7 +188,7 @@ class DesktopInstallRetryTests(unittest.TestCase):
                  "--setenv", "FAIL_UPDATE_AT", str(fail_update_at),
                  "--setenv", "BASH_ENV", "/work/hooks.sh",
                  "/bin/bash", "/work/tools/install_desktop_boot.sh"],
-                capture_output=True, text=True, timeout=15,
+                check=False, capture_output=True, text=True, timeout=15,
             )
             ops = (work / "ops").read_text().splitlines() if (work / "ops").exists() else []
             menu = (work / "boot/grub/grub.cfg").read_text()
@@ -202,23 +202,28 @@ class DesktopInstallRetryTests(unittest.TestCase):
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         self.assertIn("update-grub 1 hook=earlier", ops, ops)
         self.assertLess(ops.index("update-grub 1 hook=earlier"), self.first_module_replacement(ops), ops)
-        self.assertNotIn("nv_rs_desktop=stage2", menu)
+        self.assertNotIn("menu 1 stage2", ops)
+        # a driver profile's install publishes both stages
+        self.assertIn("nv_rs_desktop=stage1", menu)
+        self.assertIn("nv_rs_desktop=stage2", menu)
 
     def test_same_hook_withdraws_the_entries_while_their_modules_change(self):
         # An earlier install of the same release, kernel and GPU keeps its entries offered, unless a module they load
-        # changes: then Stage 1 is withdrawn before the first module is replaced and published again at the end, so a
+        # changes: then they are withdrawn before the first module is replaced and published again at the end, so a
         # run stopped between the replacements leaves no entry that loads a mixed set.
         result, ops, menu = self.retry(same_hook=True)
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         self.assertLess(ops.index("update-grub 1 hook=earlier"), self.first_module_replacement(ops), ops)
-        self.assertNotIn("menu 1 stage1", ops)
-        self.assertIn("menu 2 stage1", ops)
-        self.assertIn("nv_rs_desktop=stage1", menu)
-        # the same modules: only the stale Stage 2 entry goes, Stage 1 stays offered throughout
+        for stage in ("stage1", "stage2"):
+            self.assertNotIn(f"menu 1 {stage}", ops)
+            self.assertIn(f"menu 2 {stage}", ops)
+            self.assertIn(f"nv_rs_desktop={stage}", menu)
+        # the same modules: nothing is withdrawn, the one regeneration at the end offers both stages
         result, ops, menu = self.retry(same_hook=True, installed_same=True)
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
-        self.assertIn("menu 1 stage1", ops)
-        self.assertNotIn("nv_rs_desktop=stage2", menu)
+        self.assertEqual([op for op in ops if op.startswith(("update-grub", "menu"))],
+                         ["update-grub 1 hook=new", "menu 1 stage1", "menu 1 stage2"])
+        self.assertIn("nv_rs_desktop=stage2", menu)
 
     def test_later_publication_failure_leaves_no_stage2_entry(self):
         # The early regeneration succeeds, the final one (after the modules and the hook are replaced) fails.
@@ -231,14 +236,14 @@ class DesktopInstallRetryTests(unittest.TestCase):
 
     def test_missing_source_after_an_interrupted_uninstall(self):
         # The source and the hook are gone, the menu still offers Stage 2: regenerated before any replacement, and a
-        # failing final publisher leaves no Stage 2 entry behind either.
+        # failing final publisher leaves no Stage 2 entry behind.
         for fail_update_at in (0, 2):
             with self.subTest(fail_update_at=fail_update_at):
                 result, ops, menu = self.retry(fail_update_at, after_uninstall=True)
                 self.assertEqual(result.returncode == 0, fail_update_at == 0, result.stdout + result.stderr)
                 self.assertIn("update-grub 1 hook=missing", ops, ops)
                 self.assertLess(ops.index("update-grub 1 hook=missing"), self.first_module_replacement(ops), ops)
-                self.assertNotIn("nv_rs_desktop=stage2", menu)
+                self.assertEqual("nv_rs_desktop=stage2" in menu, fail_update_at == 0, menu)
 
     def test_entries_without_their_hook_after_an_interrupted_uninstall(self):
         # The uninstall removed the hook but neither the source nor the menu: the Stage 1 entry they offer has no known
@@ -254,10 +259,10 @@ class DesktopInstallRetryTests(unittest.TestCase):
                     self.assertNotIn("nv_rs_desktop=", menu)
                 else:
                     self.assertIn("nv_rs_desktop=stage1", menu)
-                    self.assertNotIn("nv_rs_desktop=stage2", menu)
+                    self.assertIn("nv_rs_desktop=stage2", menu)
 
     def test_missing_release_firmware_stops_before_the_entries_are_withdrawn(self):
-        # Stage 1 cannot boot the GPU without it: the install stops while the earlier entries are still offered.
+        # Neither stage can boot the GPU without it: the install stops while the earlier entries are still offered.
         result, ops, menu = self.retry(firmware=False)
         self.assertNotEqual(result.returncode, 0, result.stdout + result.stderr)
         self.assertIn("firmware not usable", result.stderr)

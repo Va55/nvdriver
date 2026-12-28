@@ -285,6 +285,16 @@ fn put_link_device_info(
     idx::put_u64(out, base + 0x18, 2); // DEVICE_TYPE_GPU
 }
 
+/// `localDeviceInfo` (+0x98 of the link record at `link`) as `_getNvlinkStatus` fills it (`common_nvlinkapi.c`
+/// 580.178.04 :526-541): DBDF from `gpu_id`, function 0, the PCI id, GPU type, the PCI flag added to the caller's
+/// `deviceIdFlags` when the PCI id is known, `fabricRecoveryStatusMask` 0. UUID and SID keep the caller's bytes.
+pub(crate) fn put_local_device_info(out: &mut [u8], link: usize, gpu_id: u32, pci_dev_id: u32) {
+    let base = link + 0x98;
+    let flags = (pci_dev_id != 0).then(|| idx::u32(out, base) | 1); // DEVICE_ID_FLAGS_PCI
+    put_link_device_info(out, base, gpu_id, pci_dev_id, flags);
+    idx::put_u32(out, base + 0x30, 0); // fabricRecoveryStatusMask
+}
+
 /// Fixed NVHS fields copied from the 580 link control for each enabled GV100 and TU102 link.
 fn put_nvhs_link_fields(out: &mut [u8], link: usize, version: NvlinkVersion) {
     out[link + 0x04] = 1; // phyType = NVHS

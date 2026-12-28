@@ -40,7 +40,7 @@ class ValidateSummaryTests(unittest.TestCase):
                 env.pop(key, None)
             return subprocess.run([shell, str(root / "tools/validate_all.sh"),
                                    "--offline"], env=env, capture_output=True,
-                                  text=True, timeout=20)
+                                  text=True, check=False, timeout=20)
 
     def test_success(self):
         result = self.run_validation(PASS + PASS, 0)

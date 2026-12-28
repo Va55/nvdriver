@@ -10,7 +10,7 @@ def fixture_env():
     query_env = {k: v for k, v in os.environ.items() if not k.startswith("GIT_")}
     query_env.update({"GIT_CONFIG_GLOBAL": os.devnull, "GIT_CONFIG_NOSYSTEM": "1"})
     names = subprocess.check_output(["git", "rev-parse", "--local-env-vars"], text=True,
-                                    env=query_env).split()
+                                    env=query_env, timeout=30).split()
     # Git calls these local too, but dropping them can undo caller overrides
     # for signing and hooks. GIT_CONFIG itself can name a repo file; drop it.
     local = set(names) - {"GIT_CONFIG_COUNT", "GIT_CONFIG_PARAMETERS"}

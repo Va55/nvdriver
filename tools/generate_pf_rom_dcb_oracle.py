@@ -127,7 +127,7 @@ def main(argv: list[str] | None = None) -> int:
     arg_regs = [x86.UC_X86_REG_RDI, x86.UC_X86_REG_RSI, x86.UC_X86_REG_RDX]
 
     def call(name: str, args: list[int]) -> int:
-        for reg, val in zip(arg_regs, args):
+        for reg, val in zip(arg_regs, args, strict=False):
             uc.reg_write(reg, val)
         uc.reg_write(x86.UC_X86_REG_RSP, STACK + 0xFFE8)
         uc.reg_write(x86.UC_X86_REG_RBP, STACK + 0x8000)

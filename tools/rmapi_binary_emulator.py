@@ -338,7 +338,7 @@ class Emulator:
         self.cpu.reg_write(UC_X86_REG_RIP, self.q(rsp))
 
     def call(self, target, *arguments, stack=()):
-        for register, argument in zip(ARGS, arguments):
+        for register, argument in zip(ARGS, arguments, strict=False):
             self.cpu.reg_write(register, argument & MASK)
         rsp = (STACK + 0xf0000 - 8 * len(stack)) & ~0xf
         rsp -= 8
@@ -368,7 +368,7 @@ class Emulator:
         rsp = self.cpu.reg_read(UC_X86_REG_RSP) - 8
         self.cpu.reg_write(UC_X86_REG_RSP, rsp)
         self.wq(rsp, CONTINUE)
-        for register, argument in zip(ARGS, arguments):
+        for register, argument in zip(ARGS, arguments, strict=False):
             self.cpu.reg_write(register, argument & MASK)
         self.cpu.reg_write(
             UC_X86_REG_RIP, target if isinstance(target, int) else self.by_name[target]

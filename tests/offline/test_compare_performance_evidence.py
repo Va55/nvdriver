@@ -31,7 +31,7 @@ def fixture():
 
 
 def structured_captures(manifest, root):
-    manifest["schema"] = 2
+    manifest["schema"] = max(2, manifest["schema"])
     for pair in manifest["pairs"]:
         for role in ("stock", "candidate"):
             c = pair[role]
@@ -71,16 +71,16 @@ class EvidenceTest(unittest.TestCase):
             path = root / "manifest.json"
             path.write_text(json.dumps(manifest))
             cmd = [sys.executable, p.__file__, str(path), "--artifact-dir", str(root)]
-            good = subprocess.run(cmd, capture_output=True, text=True)
+            good = subprocess.run(cmd, check=False, capture_output=True, text=True)
             self.assertEqual(good.returncode, 0, good.stderr)
             self.assertEqual(json.loads(good.stdout)["verified_artifact_count"], 10)
             (root / "2-stock.log").write_bytes(b"changed")
-            bad = subprocess.run(cmd, capture_output=True, text=True)
+            bad = subprocess.run(cmd, check=False, capture_output=True, text=True)
             self.assertNotEqual(bad.returncode, 0)
             self.assertIn("2-stock.log", bad.stderr)
             self.assertIn("digest", bad.stderr)
             (root / "2-stock.log").unlink()
-            missing = subprocess.run(cmd, capture_output=True, text=True)
+            missing = subprocess.run(cmd, check=False, capture_output=True, text=True)
             self.assertNotEqual(missing.returncode, 0)
             self.assertIn("2-stock.log", missing.stderr)
 
@@ -93,7 +93,7 @@ class EvidenceTest(unittest.TestCase):
             path = root / "manifest.json"
             path.write_text(json.dumps(f))
             cmd = [sys.executable, p.__file__, str(path)]
-            self.assertNotEqual(subprocess.run(cmd, capture_output=True).returncode, 0)
+            self.assertNotEqual(subprocess.run(cmd, check=False, capture_output=True).returncode, 0)
             result = subprocess.run(cmd + ["--artifact-dir", str(root)], check=True, capture_output=True)
             self.assertTrue(json.loads(result.stdout)["capture_contents_checked"])
             # Valid unchanged digest, but falsified manifest timing.
@@ -245,6 +245,161 @@ class EvidenceTest(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "invalid fps"):
             p.frame_metrics([5e-324] * 100)
         self.assertEqual(p.frame_metrics([1e308] * 100)["fps"], 1000 / 1e308)
+
+    def latency_fixture(self, comparison="stock-matched"):
+        f = fixture()
+        f.update(schema=3, comparison=comparison, required_metrics=["latency_ms", "latency_p95_ms", "latency_p99_ms"])
+        for pair in f["pairs"]:
+            for role, scale in (("stock", 2.), ("candidate", 1.)):
+                capture = pair[role]
+                del capture["frame_ms"]
+                capture["latency_samples_ms"] = [scale * x for x in range(100, 0, -1)]
+                capture["unlock_state"] = "unlocked" if (comparison, role) == ("unlocked", "candidate") else "locked"
+                capture["conditions"] = {"workload_size": "4 KiB", "cache_state": "warm",
+                                         "concurrent_clients": 4, "warmup_iterations": 10}
+        return f
+
+    def test_raw_latency_statistics(self):
+        out = p.compare(self.latency_fixture())
+        self.assertTrue(out["passes_declared_checks"], out["blockers"])
+        pair = out["pairs"][0]
+        self.assertEqual(pair["candidate"], {"latency_ms": 50.5, "latency_p95_ms": 95., "latency_p99_ms": 99.})
+        self.assertEqual(pair["stock"]["latency_p99_ms"], 198.)
+        # Sample variance of 1..n is n(n+1)/12.
+        self.assertEqual(pair["latency_spread"]["candidate"],
+                         {"samples": 100, "min_ms": 1., "max_ms": 100., "variance_ms2": 100 * 101 / 12})
+        self.assertEqual(out["metrics"]["latency_p99_ms"]["median_ratio"], 2.)
+        self.assertEqual(out["conditions"]["concurrent_clients"], 4)
+        json.dumps(out, allow_nan=False)
+
+    def test_latency_is_the_median_even_for_skewed_or_huge_samples(self):
+        self.assertEqual(p.latency_metrics([1.] * 99 + [1000.])[0]["latency_ms"], 1.)
+        self.assertEqual(p.latency_metrics([1.] * 50 + [3.] * 50)[0]["latency_ms"], 2.)
+        self.assertEqual(p.latency_metrics([1.] * 50 + [3.] * 51)[0]["latency_ms"], 3.)
+        for count in (100, 101):
+            f = self.latency_fixture()
+            for pair in f["pairs"]:
+                for role in ("stock", "candidate"):
+                    pair[role]["latency_samples_ms"] = [1e308] * count
+            out = p.compare(f)
+            self.assertTrue(out["passes_declared_checks"], out["blockers"])
+            self.assertEqual(out["pairs"][0]["stock"]["latency_ms"], 1e308)
+            self.assertEqual(out["pairs"][0]["latency_spread"]["stock"]["variance_ms2"], 0)
+
+    def test_median_regression_not_hidden_by_tail(self):
+        f = self.latency_fixture()
+        for pair in f["pairs"]:
+            pair["stock"]["latency_samples_ms"] = [1.] * 90 + [500.] * 10
+            pair["candidate"]["latency_samples_ms"] = [2.] * 100
+        out = p.compare(f)
+        self.assertGreater(out["metrics"]["latency_p99_ms"]["median_ratio"], 1)
+        self.assertEqual(out["blockers"], ["latency_ms: material regression"])
+
+    def test_tail_latency_regression_not_hidden_by_median(self):
+        f = self.latency_fixture()
+        for pair in f["pairs"]:
+            pair["candidate"]["latency_samples_ms"] = [1.] * 98 + [500.] * 2
+        out = p.compare(f)
+        self.assertGreater(out["metrics"]["latency_ms"]["median_ratio"], 1)
+        self.assertEqual(out["blockers"], ["latency_p99_ms: material regression"])
+
+    def test_malformed_latency_samples_rejected(self):
+        for samples in (None, [1.] * 99, [1.] * 99 + [0], [1.] * 99 + [True], [1.] * 99 + [float("nan")],
+                        [1.] * 50 + [1e308] * 50):
+            f = self.latency_fixture()
+            f["pairs"][0]["candidate"]["latency_samples_ms"] = samples
+            with self.subTest(samples=str(samples)[-20:]), self.assertRaises(ValueError):
+                p.compare(f)
+
+        f = self.latency_fixture()
+        f["pairs"][0]["stock"]["metrics"] = {"latency_ms": 1.}
+        with self.assertRaisesRegex(ValueError, "precomputed latency"):
+            p.compare(f)
+        f = self.latency_fixture()
+        f["required_metrics"] = ["latency_ms"]
+        with self.assertRaisesRegex(ValueError, "p95 and p99 together"):
+            p.compare(f)
+        f = self.latency_fixture()
+        for role in ("stock", "candidate"):
+            del f["pairs"][0][role]["latency_samples_ms"]
+            f["pairs"][0][role]["metrics"] = dict.fromkeys(p.LATENCY, 1.)
+        with self.assertRaisesRegex(ValueError, "require raw latency"):
+            p.compare(f)
+
+    def test_comparison_kind_must_agree_with_unlock_state(self):
+        self.assertEqual(p.compare(self.latency_fixture("unlocked"))["unlock_states"], ("locked", "unlocked"))
+        for declared, built in (("stock-matched", "unlocked"), ("unlocked", "stock-matched")):
+            f = self.latency_fixture(built)
+            f["comparison"] = declared
+            with self.assertRaisesRegex(ValueError, "contradict"):
+                p.compare(f)
+        f = self.latency_fixture("unlocked")
+        f["pairs"][3]["candidate"]["unlock_state"] = "partial"
+        with self.assertRaisesRegex(ValueError, "changed across pairs"):
+            p.compare(f)
+        for bad in (None, "other", ["unlocked"]):
+            f = self.latency_fixture()
+            f["comparison"] = bad
+            with self.assertRaisesRegex(ValueError, "comparison must be"):
+                p.compare(f)
+        f = self.latency_fixture()
+        del f["comparison"]
+        with self.assertRaisesRegex(ValueError, "comparison must be"):
+            p.compare(f)
+        for schema in (1, 2):
+            # Older checkers accept these schemas and would ignore the unlock state.
+            f = self.latency_fixture("unlocked")
+            f["schema"] = schema
+            with self.assertRaisesRegex(ValueError, "requires schema 3"):
+                p.compare(f)
+            del f["comparison"]
+            with self.assertRaisesRegex(ValueError, "require a declared comparison"):
+                p.compare(f)
+        self.assertIsNone(p.compare(fixture())["comparison"])
+
+    def test_run_conditions_are_complete_and_matched(self):
+        for key, value in (("concurrent_clients", True), ("concurrent_clients", 0), ("warmup_iterations", 0),
+                           ("warmup_iterations", -1), ("cache_state", "cold"), ("cache_state", None),
+                           ("workload_size", " "), ("workload_size", "8 KiB"), ("unknown", 1)):
+            f = self.latency_fixture()
+            f["pairs"][2]["candidate"]["conditions"][key] = value
+            with self.subTest(key=key, value=value), self.assertRaises(ValueError):
+                p.compare(f)
+        for key in ("conditions", "unlock_state"):
+            f = self.latency_fixture()
+            del f["pairs"][0]["stock"][key]
+            with self.subTest(missing=key), self.assertRaisesRegex(ValueError, "declared comparison requires"):
+                p.compare(f)
+
+    def test_failures_counted_for_each_driver(self):
+        f = self.latency_fixture()
+        f["pairs"][0]["stock"].update(completed=False, errors=3)
+        f["pairs"][1]["candidate"]["correctness_verified"] = False
+        del f["pairs"][2]["candidate"]["errors"]
+        self.assertEqual(p.compare(f)["failure_counts"], {
+            "stock": {"captures": 5, "incomplete": 1, "unverified_output": 0, "with_errors": 1},
+            "candidate": {"captures": 5, "incomplete": 0, "unverified_output": 1, "with_errors": 1}})
+
+    def test_structured_contents_cover_samples_and_unlock_state(self):
+        for key, value in (("latency_samples_ms", [1.] * 100), ("unlock_state", "other")):
+            with self.subTest(key=key), tempfile.TemporaryDirectory() as tmp:
+                f = structured_captures(self.latency_fixture(), Path(tmp))
+                self.assertEqual(p.verify_artifacts(f, Path(tmp)), 10)
+                f["pairs"][0]["candidate"][key] = value
+                with self.assertRaisesRegex(ValueError, "contents differ"):
+                    p.verify_artifacts(f, Path(tmp))
+
+    def test_cli_requires_and_checks_schema_3_artifacts(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            path = root / "manifest.json"
+            path.write_text(json.dumps(structured_captures(self.latency_fixture(), root)))
+            cmd = [sys.executable, p.__file__, str(path)]
+            refused = subprocess.run(cmd, check=False, capture_output=True, text=True)
+            self.assertNotEqual(refused.returncode, 0)
+            self.assertIn("require --artifact-dir", refused.stderr)
+            result = subprocess.run(cmd + ["--artifact-dir", tmp], check=True, capture_output=True)
+            self.assertTrue(json.loads(result.stdout)["capture_contents_checked"])
 
     def test_general_workload(self):
         f = fixture()

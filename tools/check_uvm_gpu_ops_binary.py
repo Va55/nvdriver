@@ -41,8 +41,6 @@ def _require(condition, message=None):
     if not condition:
         raise AssertionError(message if message is not None else 'check failed')
 
-from unicorn.x86_const import UC_X86_REG_RAX, UC_X86_REG_RIP, UC_X86_REG_RSP
-
 import check_rmapi_binary as R
 from rmapi_binary_emulator import BASES, DIGEST, ROOT, STOP
 
@@ -339,7 +337,7 @@ def class_table(world):
         status = E.call("_nv028356rm", 1, 2, outputs[0], outputs[1], outputs[2], outputs[3],
                         stack=(outputs[4], outputs[5])) & 0xffffffff
         _require(status == 0, (hex(status), hex(klass), API.lines))
-        hit = [name for name, pointer in zip("hcmfas", outputs) if E.d(pointer) == klass]
+        hit = [name for name, pointer in zip("hcmfas", outputs, strict=True) if E.d(pointer) == klass]
         _require(len(hit) <= 1 and all(E.d(pointer) in (0, klass) for pointer in outputs), (
             hex(klass), [hex(E.d(pointer)) for pointer in outputs]))
         if hit:
@@ -395,7 +393,7 @@ def gpu_object(view):
     if view["nvlink"] is not None:
         nvlink = E.allocate(0x16b8)
         E.wq(gpu + 0x2320, nvlink)
-        for offset, value in zip((0x1648, 0x1650, 0x1658), view["nvlink"]):
+        for offset, value in zip((0x1648, 0x1650, 0x1658), view["nvlink"], strict=True):
             E.wq(nvlink + offset, value)
     return gpu
 

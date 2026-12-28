@@ -110,7 +110,7 @@ static int connector_has_edid(int fd, uint32_t connector_id)
 
     blob_id = prop_value(fd, connector_id, DRM_MODE_OBJECT_CONNECTOR,
                          "EDID", &found);
-    if (!found)
+    if (!found || blob_id == 0)
         return 0;
     blob = drmModeGetPropertyBlob(fd, blob_id);
     if (!blob)
@@ -227,9 +227,12 @@ static uint32_t prop_value(int fd, uint32_t obj, uint32_t obj_type,
 
 static uint32_t pick_primary_plane(int fd, int crtc_index)
 {
-    drmModePlaneRes *res = drmModeGetPlaneResources(fd);
+    drmModePlaneRes *res;
     uint32_t chosen = 0;
 
+    if (crtc_index < 0 || crtc_index >= 32)
+        return 0;
+    res = drmModeGetPlaneResources(fd);
     if (!res)
         return 0;
     for (uint32_t i = 0; i < res->count_planes && !chosen; i++) {
@@ -295,11 +298,37 @@ struct dumb_fb {
     uint32_t *map;
 };
 
+static void destroy_dumb(int fd, struct dumb_fb *fb)
+{
+    int saved_errno = errno;
+
+    if (fb->map && fb->size) {
+        munmap(fb->map, fb->size);
+        fb->map = NULL;
+    }
+    if (fb->fb_id) {
+        drmModeRmFB(fd, fb->fb_id);
+        fb->fb_id = 0;
+    }
+    if (fb->handle) {
+        struct drm_mode_destroy_dumb dreq;
+
+        memset(&dreq, 0, sizeof(dreq));
+        dreq.handle = fb->handle;
+        (void)ioctl(fd, DRM_IOCTL_MODE_DESTROY_DUMB, &dreq);
+        fb->handle = 0;
+    }
+    fb->pitch = 0;
+    fb->size = 0;
+    errno = saved_errno;
+}
+
 static int create_dumb(int fd, uint32_t w, uint32_t h, struct dumb_fb *out)
 {
     struct drm_mode_create_dumb creq;
     struct drm_mode_map_dumb mreq;
 
+    memset(out, 0, sizeof(*out));
     memset(&creq, 0, sizeof(creq));
     creq.width = w;
     creq.height = h;
@@ -311,18 +340,23 @@ static int create_dumb(int fd, uint32_t w, uint32_t h, struct dumb_fb *out)
     out->pitch = creq.pitch;
     out->size = creq.size;
 
-    if (drmModeAddFB(fd, w, h, 24, 32, creq.pitch, creq.handle, &out->fb_id))
+    if (drmModeAddFB(fd, w, h, 24, 32, creq.pitch, creq.handle, &out->fb_id)) {
+        destroy_dumb(fd, out);
         return -1;
+    }
 
     memset(&mreq, 0, sizeof(mreq));
     mreq.handle = creq.handle;
-    if (ioctl(fd, DRM_IOCTL_MODE_MAP_DUMB, &mreq) < 0)
+    if (ioctl(fd, DRM_IOCTL_MODE_MAP_DUMB, &mreq) < 0) {
+        destroy_dumb(fd, out);
         return -1;
+    }
 
     out->map = mmap(NULL, creq.size, PROT_READ | PROT_WRITE, MAP_SHARED,
                     fd, mreq.offset);
     if (out->map == MAP_FAILED) {
         out->map = NULL;
+        destroy_dumb(fd, out);
         return -1;
     }
     memset(out->map, 0, creq.size);
@@ -391,7 +425,7 @@ int main(int argc, char **argv)
     drmModeConnector *conn = NULL;
     drmModeEncoder *enc = NULL;
     drmModeModeInfo mode;
-    struct dumb_fb fbs[2];
+    struct dumb_fb fbs[2] = {{0}, {0}};
     uint32_t crtc_id, plane_id, conn_id;
     uint32_t conn_crtc_prop, crtc_mode_prop, crtc_active_prop;
     uint32_t plane_crtc_prop, plane_fb_prop, plane_src_x, plane_src_y;
@@ -404,6 +438,7 @@ int main(int argc, char **argv)
     int frame;
     char name[64];
     struct timespec t0, t1;
+    struct sigaction sa;
 
     progname = argv[0];
     for (int i = 1; i < argc; i++) {
@@ -430,21 +465,37 @@ int main(int argc, char **argv)
         }
     }
 
-    /* Installed before the modeset: from the first commit on, a signal has to
-     * unwind through the teardown instead of dropping the pattern on the CRTC. */
-    signal(SIGINT, stop_handler);
-    signal(SIGTERM, stop_handler);
-    signal(SIGHUP, stop_handler);
+    /* Installed before the modeset without SA_RESTART so blocking syscalls
+     * return EINTR and unwind through the teardown instead of dropping the
+     * pattern on the CRTC. */
+    memset(&sa, 0, sizeof(sa));
+    sa.sa_handler = stop_handler;
+    sigemptyset(&sa.sa_mask);
+    sigaction(SIGINT, &sa, NULL);
+    sigaction(SIGTERM, &sa, NULL);
+    sigaction(SIGHUP, &sa, NULL);
 
     fd = open(opt.card, O_RDWR | O_CLOEXEC);
     if (fd < 0)
         return fail(5, "open-card:%s", strerror(errno));
-    drmSetClientCap(fd, DRM_CLIENT_CAP_ATOMIC, 1);
-    drmSetClientCap(fd, DRM_CLIENT_CAP_UNIVERSAL_PLANES, 1);
+    if (drmSetClientCap(fd, DRM_CLIENT_CAP_ATOMIC, 1) != 0) {
+        if (!opt.list && !opt.status) {
+            rc = fail(5, "atomic-cap:%s", strerror(errno));
+            goto out;
+        }
+    }
+    if (drmSetClientCap(fd, DRM_CLIENT_CAP_UNIVERSAL_PLANES, 1) != 0) {
+        if (!opt.list && !opt.status) {
+            rc = fail(5, "universal-planes-cap:%s", strerror(errno));
+            goto out;
+        }
+    }
 
     res = drmModeGetResources(fd);
-    if (!res)
-        return fail(5, "get-resources:%s", strerror(errno));
+    if (!res) {
+        rc = fail(5, "get-resources:%s", strerror(errno));
+        goto out;
+    }
 
     if (opt.list) {
         for (int i = 0; i < res->count_connectors; i++) {
@@ -463,9 +514,7 @@ int main(int argc, char **argv)
                        mode_name(&c->modes[m]));
             drmModeFreeConnector(c);
         }
-        drmModeFreeResources(res);
-        close(fd);
-        return 0;
+        goto out;
     }
 
     if (opt.status) {
@@ -488,9 +537,8 @@ int main(int argc, char **argv)
             drmModeFreeCrtc(crtc);
         }
         printf("RESULT status active_crtcs=%d\n", active);
-        drmModeFreeResources(res);
-        close(fd);
-        return active > 0 ? 0 : 4;
+        rc = active > 0 ? 0 : 4;
+        goto out;
     }
 
     for (int i = 0; i < res->count_connectors && !conn; i++) {
@@ -510,14 +558,16 @@ int main(int argc, char **argv)
             drmModeFreeConnector(c);
         }
     }
-    if (!conn)
-        return fail(2, "connector-not-found");
+    if (!conn) {
+        rc = fail(2, "connector-not-found");
+        goto out;
+    }
 
     conn_id = conn->connector_id;
     connector_name(name, sizeof(name), conn);
     if (conn->count_modes < 1) {
-        drmModeFreeConnector(conn);
-        return fail(2, "connector-has-no-modes");
+        rc = fail(2, "connector-has-no-modes");
+        goto out;
     }
 
     mode = conn->modes[0];
@@ -543,13 +593,13 @@ int main(int argc, char **argv)
             enc = drmModeGetEncoder(fd, conn->encoders[i]);
     }
     if (!enc) {
-        drmModeFreeConnector(conn);
-        return fail(2, "no-encoder");
+        rc = fail(2, "no-encoder");
+        goto out;
     }
 
     crtc_id = enc->crtc_id;
     if (!crtc_id) {
-        for (int i = 0; i < res->count_crtcs; i++) {
+        for (int i = 0; i < res->count_crtcs && i < 32; i++) {
             if (enc->possible_crtcs & (1u << i)) {
                 crtc_id = res->crtcs[i];
                 break;
@@ -558,16 +608,14 @@ int main(int argc, char **argv)
     }
     crtc_index = find_crtc_index(res, crtc_id);
     if (!crtc_id || crtc_index < 0) {
-        drmModeFreeEncoder(enc);
-        drmModeFreeConnector(conn);
-        return fail(2, "no-crtc");
+        rc = fail(2, "no-crtc");
+        goto out;
     }
 
     plane_id = pick_primary_plane(fd, crtc_index);
     if (!plane_id) {
-        drmModeFreeEncoder(enc);
-        drmModeFreeConnector(conn);
-        return fail(5, "no-primary-plane");
+        rc = fail(5, "no-primary-plane");
+        goto out;
     }
 
     conn_crtc_prop = prop_id(fd, conn_id, DRM_MODE_OBJECT_CONNECTOR, "CRTC_ID");
@@ -746,6 +794,10 @@ out:
     }
     if (blob_id)
         drmModeDestroyPropertyBlob(fd, blob_id);
+    if (fd >= 0) {
+        destroy_dumb(fd, &fbs[0]);
+        destroy_dumb(fd, &fbs[1]);
+    }
     if (enc)
         drmModeFreeEncoder(enc);
     if (conn)

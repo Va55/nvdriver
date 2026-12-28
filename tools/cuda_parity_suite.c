@@ -6,6 +6,7 @@
  * NV_RS_PARITY_PROGRESS=1 logs checked calls and child waits to stderr.
  */
 #include <dlfcn.h>
+#include <errno.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -359,6 +360,123 @@ static CUresult select_cuda_device(void *clib, CUdevice *out, const char *select
     return c_bdf ? c_bdf(out, selector) : 1;
 }
 
+static int read_all(int fd, void *buf, size_t len) {
+    unsigned char *p = (unsigned char *)buf;
+    size_t got = 0;
+    while (got < len) {
+        ssize_t n = read(fd, p + got, len - got);
+        if (n < 0) {
+            if (errno == EINTR) continue;
+            return -1;
+        }
+        if (n == 0) return -1;
+        got += (size_t)n;
+    }
+    return 0;
+}
+
+static int write_all(int fd, const void *buf, size_t len) {
+    const unsigned char *p = (const unsigned char *)buf;
+    size_t sent = 0;
+    while (sent < len) {
+        ssize_t n = write(fd, p + sent, len - sent);
+        if (n < 0) {
+            if (errno == EINTR) continue;
+            return -1;
+        }
+        sent += (size_t)n;
+    }
+    return 0;
+}
+
+static pid_t waitpid_eintr(pid_t pid, int *status) {
+    pid_t r;
+    do {
+        r = waitpid(pid, status, 0);
+    } while (r < 0 && errno == EINTR);
+    return r;
+}
+
+static uint8_t run_ipc_child_cuda(const char *bdf, const unsigned char hbytes[128]) {
+    typedef struct { unsigned char reserved[64]; } CUipcMemHandle_local;
+    typedef struct { unsigned char reserved[64]; } CUipcEventHandle_local;
+    uint8_t status = 1;
+    CUipcMemHandle_local ih;
+    CUipcEventHandle_local eh;
+    memcpy(ih.reserved, hbytes, 64);
+    memcpy(eh.reserved, hbytes + 64, 64);
+    void *clib = dlopen("libcuda.so.1", RTLD_NOW);
+    if (!clib) return status;
+
+    CUresult (*c_init)(unsigned int) = dlsym(clib, "cuInit");
+    CUresult (*c_cc)(CUcontext *, unsigned int, CUdevice) = dlsym(clib, "cuCtxCreate_v2");
+    CUresult (*c_cd)(CUcontext) = dlsym(clib, "cuCtxDestroy_v2");
+    CUresult (*c_open)(CUdeviceptr *, CUipcMemHandle_local, unsigned int) = dlsym(clib, "cuIpcOpenMemHandle_v2");
+    CUresult (*c_close)(CUdeviceptr) = dlsym(clib, "cuIpcCloseMemHandle");
+    CUresult (*c_eopen)(CUevent *, CUipcEventHandle_local) = dlsym(clib, "cuIpcOpenEventHandle");
+    CUresult (*c_esync)(CUevent) = dlsym(clib, "cuEventSynchronize");
+    CUresult (*c_edest)(CUevent) = dlsym(clib, "cuEventDestroy_v2");
+    CUresult (*c_dh)(void *, CUdeviceptr, size_t) = dlsym(clib, "cuMemcpyDtoH_v2");
+    CUresult (*c_ms)(CUdeviceptr, unsigned int, size_t) = dlsym(clib, "cuMemsetD32_v2");
+    CUresult (*c_sync)(void) = dlsym(clib, "cuCtxSynchronize");
+    CUdevice d = 0; CUcontext c = NULL; CUdeviceptr p = 0; CUevent ie = NULL; uint32_t v = 0;
+    CUresult r_init = c_init ? c_init(0) : -1;
+    CUresult r_dev = (r_init == 0) ? select_cuda_device(clib, &d, bdf) : -1;
+    CUresult r_cc = (r_dev == 0 && c_cc) ? c_cc(&c, 0, d) : -1;
+    CUresult r_ev = (r_cc == 0 && c_eopen) ? c_eopen(&ie, eh) : -1;
+    if (r_ev == 0) {
+        if (c_esync) {
+            parity_progress(__LINE__, "begin", "cuEventSynchronize");
+            r_ev = c_esync(ie);
+            parity_progress(__LINE__, "returned", "cuEventSynchronize");
+        } else {
+            r_ev = -1;
+        }
+    }
+    CUresult r_open = (r_cc == 0 && c_open) ? c_open(&p, ih, 1) : -1;
+    CUresult r_sy = -1;
+    if (r_open == 0) {
+        CUresult r_dh = c_dh ? c_dh(&v, p, 4) : -1;
+        CUresult r_ms = (r_dh == 0 && v == 0x42420000u && c_ms) ? c_ms(p, 0xBEEF7777u, 1024) : -1;
+        r_sy = (r_ms == 0 && c_sync) ? c_sync() : -1;
+    }
+    CUresult r_close = (r_open == 0) ? (c_close ? c_close(p) : -1) : 0;
+    CUresult r_edest = ie ? (c_edest ? c_edest(ie) : -1) : 0;
+    CUresult r_cd = c ? (c_cd ? c_cd(c) : -1) : 0;
+    if (r_sy == 0 && r_close == 0 && r_edest == 0 && r_cd == 0) {
+        status = (r_ev == 0) ? 0 : 2;
+    }
+    dlclose(clib);
+    return status;
+}
+
+static int run_independent_cuda_child(const char *bdf) {
+    void *clib = dlopen("libcuda.so.1", RTLD_NOW);
+    if (!clib) return 10;
+    CUresult (*c_init)(unsigned int) = dlsym(clib, "cuInit");
+    CUresult (*c_cc)(CUcontext *, unsigned int, CUdevice) = dlsym(clib, "cuCtxCreate_v2");
+    CUresult (*c_cd)(CUcontext) = dlsym(clib, "cuCtxDestroy_v2");
+    CUresult (*c_ma)(CUdeviceptr *, size_t) = dlsym(clib, "cuMemAlloc_v2");
+    CUresult (*c_mf)(CUdeviceptr) = dlsym(clib, "cuMemFree_v2");
+    CUresult (*c_ms)(CUdeviceptr, unsigned int, size_t) = dlsym(clib, "cuMemsetD32_v2");
+    CUresult (*c_dh)(void *, CUdeviceptr, size_t) = dlsym(clib, "cuMemcpyDtoH_v2");
+    CUdevice d = 0; CUcontext c = NULL; CUdeviceptr p = 0; uint32_t v = 0;
+    int rc = 0;
+    if (!c_init || c_init(0) != 0) rc = 11;
+    else if (select_cuda_device(clib, &d, bdf) != 0) rc = 12;
+    else if (!c_cc || c_cc(&c, 0, d) != 0) rc = 13;
+    else if (!c_ma || c_ma(&p, 4096) != 0) rc = 14;
+    else if (!c_ms || c_ms(p, 0x13579BDFu, 1024) != 0) rc = 15;
+    else if (!c_dh || c_dh(&v, p, 4) != 0) rc = 16;
+    CUresult r_mf = p ? (c_mf ? c_mf(p) : -1) : 0;
+    CUresult r_cd = c ? (c_cd ? c_cd(c) : -1) : 0;
+    dlclose(clib);
+    if (rc != 0) return rc;
+    if (r_mf != 0) return 18;
+    if (r_cd != 0) return 19;
+    return (v == 0x13579BDFu) ? 0 : 17;
+}
+
 int main(int argc, char **argv) {
     if (argc < 3) {
         fprintf(stderr, "usage: %s <cubin> <bdf>\n", argv[0]);
@@ -372,88 +490,46 @@ int main(int argc, char **argv) {
     int mp_ok = 0;
     int p2c[2] = {-1, -1}, c2p[2] = {-1, -1};
     pid_t ipc_pid = -1;
-    if (pipe(p2c) == 0 && pipe(c2p) == 0) {
-        ipc_pid = fork();
-        if (ipc_pid == 0) {
-            close(p2c[1]); close(c2p[0]);
-            unsigned char hbytes[128];
-            typedef struct { unsigned char reserved[64]; } CUipcMemHandle_local;
-            typedef struct { unsigned char reserved[64]; } CUipcEventHandle_local;
-            uint8_t status = 1;
-            parity_progress(__LINE__, "wait", "IPC handles");
-            if (read(p2c[0], hbytes, 128) == 128) {
-                parity_progress(__LINE__, "begin", "IPC child CUDA");
-                CUipcMemHandle_local ih;
-                CUipcEventHandle_local eh;
-                memcpy(ih.reserved, hbytes, 64);
-                memcpy(eh.reserved, hbytes + 64, 64);
-                void *clib = dlopen("libcuda.so.1", RTLD_NOW);
-                if (clib) {
-                    CUresult (*c_init)(unsigned int) = dlsym(clib, "cuInit");
-                    CUresult (*c_cc)(CUcontext *, unsigned int, CUdevice) = dlsym(clib, "cuCtxCreate_v2");
-                    CUresult (*c_cd)(CUcontext) = dlsym(clib, "cuCtxDestroy_v2");
-                    CUresult (*c_open)(CUdeviceptr *, CUipcMemHandle_local, unsigned int) = dlsym(clib, "cuIpcOpenMemHandle_v2");
-                    CUresult (*c_close)(CUdeviceptr) = dlsym(clib, "cuIpcCloseMemHandle");
-                    CUresult (*c_eopen)(CUevent *, CUipcEventHandle_local) = dlsym(clib, "cuIpcOpenEventHandle");
-                    CUresult (*c_esync)(CUevent) = dlsym(clib, "cuEventSynchronize");
-                    CUresult (*c_edest)(CUevent) = dlsym(clib, "cuEventDestroy_v2");
-                    CUresult (*c_dh)(void *, CUdeviceptr, size_t) = dlsym(clib, "cuMemcpyDtoH_v2");
-                    CUresult (*c_ms)(CUdeviceptr, unsigned int, size_t) = dlsym(clib, "cuMemsetD32_v2");
-                    CUresult (*c_sync)(void) = dlsym(clib, "cuCtxSynchronize");
-                    CUdevice d = 0; CUcontext c = NULL; CUdeviceptr p = 0; CUevent ie = NULL; uint32_t v = 0;
-                    CUresult r_init = c_init ? c_init(0) : -1;
-                    CUresult r_dev = (r_init == 0) ? select_cuda_device(clib, &d, bdf) : -1;
-                    CUresult r_cc = (r_dev == 0 && c_cc) ? c_cc(&c, 0, d) : -1;
-                    CUresult r_ev = (r_cc == 0 && c_eopen) ? c_eopen(&ie, eh) : -1;
-                    if (r_ev == 0 && c_esync) {
-                        parity_progress(__LINE__, "begin", "cuEventSynchronize");
-                        r_ev = c_esync(ie);
-                        parity_progress(__LINE__, "returned", "cuEventSynchronize");
-                    }
-                    CUresult r_open = (r_cc == 0 && c_open) ? c_open(&p, ih, 1) : -1;
-                    if (r_open == 0) {
-                        CUresult r_dh = c_dh(&v, p, 4);
-                        CUresult r_ms = (r_dh == 0 && v == 0x42420000u) ? c_ms(p, 0xBEEF7777u, 1024) : -1;
-                        CUresult r_sy = (r_ms == 0) ? c_sync() : -1;
-                        if (r_sy == 0) status = (r_ev == 0) ? 0 : 2;
-                        c_close(p);
-                        if (ie && c_edest) c_edest(ie);
-                        c_cd(c);
-                    }
+    if (pipe(p2c) == 0) {
+        if (pipe(c2p) == 0) {
+            ipc_pid = fork();
+            if (ipc_pid == 0) {
+                close(p2c[1]); close(c2p[0]);
+                unsigned char hbytes[128];
+                uint8_t status = 1;
+                parity_progress(__LINE__, "wait", "IPC handles");
+                if (read_all(p2c[0], hbytes, 128) == 0) {
+                    parity_progress(__LINE__, "begin", "IPC child CUDA");
+                    status = run_ipc_child_cuda(bdf, hbytes);
+                    parity_progress(__LINE__, "returned", "IPC child CUDA");
                 }
-                parity_progress(__LINE__, "returned", "IPC child CUDA");
+                parity_progress(__LINE__, "send", "IPC status");
+                (void)write_all(c2p[1], &status, 1);
+                close(p2c[0]); close(c2p[1]);
+                _exit(status);
+            } else if (ipc_pid > 0) {
+                close(p2c[0]); close(c2p[1]);
+                p2c[0] = -1; c2p[1] = -1;
+            } else {
+                close(p2c[0]); close(p2c[1]); close(c2p[0]); close(c2p[1]);
+                p2c[0] = p2c[1] = c2p[0] = c2p[1] = -1;
             }
-            parity_progress(__LINE__, "send", "IPC status");
-            if (write(c2p[1], &status, 1) != 1) {}
-            _exit(status);
+        } else {
+            close(p2c[0]); close(p2c[1]);
+            p2c[0] = p2c[1] = -1;
         }
-        close(p2c[0]); close(c2p[1]);
     }
     {
         pid_t pid = fork();
         if (pid == 0) {
-            void *clib = dlopen("libcuda.so.1", RTLD_NOW);
-            if (!clib) _exit(10);
-            CUresult (*c_init)(unsigned int) = dlsym(clib, "cuInit");
-            CUresult (*c_cc)(CUcontext *, unsigned int, CUdevice) = dlsym(clib, "cuCtxCreate_v2");
-            CUresult (*c_cd)(CUcontext) = dlsym(clib, "cuCtxDestroy_v2");
-            CUresult (*c_ma)(CUdeviceptr *, size_t) = dlsym(clib, "cuMemAlloc_v2");
-            CUresult (*c_mf)(CUdeviceptr) = dlsym(clib, "cuMemFree_v2");
-            CUresult (*c_ms)(CUdeviceptr, unsigned int, size_t) = dlsym(clib, "cuMemsetD32_v2");
-            CUresult (*c_dh)(void *, CUdeviceptr, size_t) = dlsym(clib, "cuMemcpyDtoH_v2");
-            CUdevice d = 0; CUcontext c = NULL; CUdeviceptr p = 0; uint32_t v = 0;
-            if (!c_init || c_init(0) != 0) _exit(11);
-            if (select_cuda_device(clib, &d, bdf) != 0) _exit(12);
-            if (!c_cc || c_cc(&c, 0, d) != 0) _exit(13);
-            if (!c_ma || c_ma(&p, 4096) != 0) _exit(14);
-            if (!c_ms || c_ms(p, 0x13579BDFu, 1024) != 0) _exit(15);
-            if (!c_dh || c_dh(&v, p, 4) != 0) _exit(16);
-            c_mf(p); c_cd(c);
-            _exit(v == 0x13579BDFu ? 0 : 17);
+            /* Do not hold the parent's IPC pipe ends open in the independent child. */
+            if (p2c[1] >= 0) close(p2c[1]);
+            if (c2p[0] >= 0) close(c2p[0]);
+            _exit(run_independent_cuda_child(bdf));
         } else if (pid > 0) {
             int st = 0;
             parity_progress(__LINE__, "wait", "independent CUDA child");
-            if (waitpid(pid, &st, 0) == pid && WIFEXITED(st) && WEXITSTATUS(st) == 0) {
+            if (waitpid_eintr(pid, &st) == pid && WIFEXITED(st) && WEXITSTATUS(st) == 0) {
                 mp_ok = 1;
             }
             parity_progress(__LINE__, "returned", "independent CUDA child");
@@ -1599,12 +1675,12 @@ int main(int argc, char **argv) {
         if (ar == 0 && arr != NULL) {
             float h_tex_in[256], h_tex_out[256];
             for (int i = 0; i < 256; i++) { h_tex_in[i] = (float)(i + 1) * 0.5f; h_tex_out[i] = 0.0f; }
-            CUDA_MEMCPY2D_LOCAL cp;
-            memset(&cp, 0, sizeof(cp));
-            cp.srcMemoryType = 1 /* HOST */; cp.srcHost = h_tex_in; cp.srcPitch = 16 * sizeof(float);
-            cp.dstMemoryType = 3 /* ARRAY */; cp.dstArray = arr;
-            cp.WidthInBytes = 16 * sizeof(float); cp.Height = 16;
-            CHECK(cuMemcpy2D(&cp));
+            CUDA_MEMCPY2D_LOCAL cp2d;
+            memset(&cp2d, 0, sizeof(cp2d));
+            cp2d.srcMemoryType = 1 /* HOST */; cp2d.srcHost = h_tex_in; cp2d.srcPitch = 16 * sizeof(float);
+            cp2d.dstMemoryType = 3 /* ARRAY */; cp2d.dstArray = arr;
+            cp2d.WidthInBytes = 16 * sizeof(float); cp2d.Height = 16;
+            CHECK(cuMemcpy2D(&cp2d));
 
             CUDA_RESOURCE_DESC_LOCAL rdesc;
             memset(&rdesc, 0, sizeof(rdesc));
@@ -1755,15 +1831,14 @@ int main(int argc, char **argv) {
         memset(hbytes, 0, sizeof(hbytes));
         CUresult ir = cuIpcGetMemHandle(hbytes, d_ipc);
         CUresult er = cuIpcGetEventHandle(hbytes + 64, ipc_ev);
+        int child_reaped_ok = 0;
+        uint8_t child_st = 1;
+        int got_child_status = 0;
         if (ir == 0 && er == 0) {
-            if (write(p2c[1], hbytes, 128) == 128) {
-                uint8_t child_st = 1;
+            if (write_all(p2c[1], hbytes, 128) == 0) {
                 parity_progress(__LINE__, "wait", "IPC status");
-                if (read(c2p[0], &child_st, 1) == 1 && (child_st == 0 || child_st == 2)) {
-                    uint32_t v = 0;
-                    CHECK(cuMemcpyDtoH(&v, d_ipc, sizeof(v)));
-                    mp_ipc_ok = (v == 0xBEEF7777u);
-                    ipc_event_ok = (child_st == 0);
+                if (read_all(c2p[0], &child_st, 1) == 0) {
+                    got_child_status = 1;
                 }
             }
         } else if (is_integrated && (ir == 0 || ir == 801) && (er == 0 || er == 801)) {
@@ -1775,8 +1850,17 @@ int main(int argc, char **argv) {
         close(p2c[1]); close(c2p[0]);
         int st = 0;
         parity_progress(__LINE__, "wait", "IPC child exit");
-        waitpid(ipc_pid, &st, 0);
+        if (waitpid_eintr(ipc_pid, &st) == ipc_pid && WIFEXITED(st)) {
+            child_reaped_ok = 1;
+        }
         parity_progress(__LINE__, "returned", "IPC child exit");
+        if (got_child_status && child_reaped_ok &&
+            WEXITSTATUS(st) == child_st && (child_st == 0 || child_st == 2)) {
+            uint32_t v = 0;
+            CHECK(cuMemcpyDtoH(&v, d_ipc, sizeof(v)));
+            mp_ipc_ok = (v == 0xBEEF7777u);
+            ipc_event_ok = (child_st == 0);
+        }
         CHECK(cuEventDestroy(ipc_ev));
         CHECK(cuMemFree(d_ipc));
     }

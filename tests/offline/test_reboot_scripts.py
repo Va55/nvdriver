@@ -15,12 +15,13 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[2]
 POST_REBOOT = ROOT / "tools" / "post_reboot.sh"
 EMERGENCY_REBOOT = ROOT / "tools" / "emergency_reboot.sh"
+SUBPROCESS_TIMEOUT = 30
 
 
 class RebootScriptOfflineTests(unittest.TestCase):
     def test_posix_shell_syntax(self) -> None:
-        subprocess.run(["sh", "-n", str(POST_REBOOT)], check=True)
-        subprocess.run(["sh", "-n", str(EMERGENCY_REBOOT)], check=True)
+        subprocess.run(["sh", "-n", str(POST_REBOOT)], check=True, timeout=SUBPROCESS_TIMEOUT)
+        subprocess.run(["sh", "-n", str(EMERGENCY_REBOOT)], check=True, timeout=SUBPROCESS_TIMEOUT)
 
     def test_post_reboot_rejects_unknown_or_extra_arguments(self) -> None:
         for argv in ([""], ["--first_open"], ["--first-open", "extra"], ["--bogus"]):
@@ -28,6 +29,8 @@ class RebootScriptOfflineTests(unittest.TestCase):
                 ["sh", str(POST_REBOOT), *argv],
                 capture_output=True,
                 text=True,
+                check=False,
+                timeout=SUBPROCESS_TIMEOUT,
             )
             self.assertEqual(proc.returncode, 2, (argv, proc.stdout, proc.stderr))
             self.assertIn("usage:", proc.stderr)
@@ -38,6 +41,8 @@ class RebootScriptOfflineTests(unittest.TestCase):
                 ["sh", str(EMERGENCY_REBOOT), *argv],
                 capture_output=True,
                 text=True,
+                check=False,
+                timeout=SUBPROCESS_TIMEOUT,
             )
             self.assertEqual(proc.returncode, 2, (argv, proc.stdout, proc.stderr))
 

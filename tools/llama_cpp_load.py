@@ -286,7 +286,7 @@ def plan(args, model):
 
 def run_profile(cmd, timeout, options, generate):
     started = time.monotonic()
-    result = subprocess.run(cmd, timeout=timeout, **options)
+    result = subprocess.run(cmd, check=False, timeout=timeout, **options)
     elapsed = round((time.monotonic() - started) * 1000, 2)
     cuda = {device: float(mib) for device, mib in CUDA_WEIGHTS.findall(result.stderr) if float(mib) > 0}
     load = LOAD_MS.search(result.stderr)
@@ -379,7 +379,7 @@ def profile(plan, switches, args):
     env = {name: value for name, value in os.environ.items() if not name.startswith("LLAMA_ARG_")}
     env["LD_LIBRARY_PATH"] = os.pathsep.join(filter(None, (str(Path(cmd[0]).parent), env.get("LD_LIBRARY_PATH"))))
     options = dict(env=env, stdin=subprocess.DEVNULL, capture_output=True, encoding="utf-8", errors="replace")
-    help_result = subprocess.run([cmd[0], "--help"], timeout=min(10, args.timeout), **options)
+    help_result = subprocess.run([cmd[0], "--help"], check=False, timeout=min(10, args.timeout), **options)
     if help_result.returncode != 0:
         raise ValueError(f"cannot inspect runtime options: {help_result.stderr[-1000:]}")
     help_text = help_result.stdout + help_result.stderr

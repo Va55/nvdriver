@@ -215,6 +215,7 @@ class ProcfsGpuInfoTests(unittest.TestCase):
             subprocess.run(
                 [*cc_cmd(), "-Wall", "-Wextra", "-Werror", "-Wno-trigraphs", str(c_path), "-o", str(exe_path)],
                 check=True,
+                timeout=60,
             )
             out = run_probe(exe_path, "rmapi_procfs_gpu_info", capture_output=True, text=True).stdout
 

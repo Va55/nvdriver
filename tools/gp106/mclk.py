@@ -153,7 +153,7 @@ def load_elf(path):
                 relocations[name] = sec.data() if sec is not None else b""
         section_base = {index[name]: base for name, base in BASES.items()}
         symbols, by_name, externals, functions = [], {}, {}, []
-        for name_offset, info, other, section, value, size in struct.iter_unpack("<IBBHQQ", symbol_bytes):
+        for name_offset, info, _other, section, value, size in struct.iter_unpack("<IBBHQQ", symbol_bytes):
             name = strings[name_offset:strings.index(b"\0", name_offset)].decode()
             address = None
             if section == 0 and name:
@@ -292,7 +292,7 @@ class Oracle:
             self.install(name, handler)
 
     def call(self, name, *arguments):
-        for register, argument in zip(ARGS, arguments):
+        for register, argument in zip(ARGS, arguments, strict=False):
             self.cpu.reg_write(register, argument & MASK64)
         rsp = STACK + 0xf0000
         rsp -= 8

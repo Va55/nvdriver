@@ -330,6 +330,12 @@ impl Space {
         }
     }
 
+    fn write_u64<I: Io>(io: &mut I, at: u32, value: u64) -> Result<(), NvStatus> {
+        let mut bytes = [0u8; 8];
+        crate::le::idx::put_u64(&mut bytes, 0, value);
+        io.bar2_copy_to(at, &bytes)
+    }
+
     /// Entries of a new BAR2 mapping, one write-combine flush, the flush read
     /// and the BAR-space invalidate.
     fn bar2_map<I: Io>(
@@ -344,7 +350,7 @@ impl Space {
             let at = plan
                 .entry_offset(u64::from(offset) + page * PAGE)
                 .map_err(status)?;
-            io.bar2_copy_to(at, &entry.to_le_bytes())?;
+            Self::write_u64(io, at, entry)?;
         }
         io.write_combine_flush();
         bar2_setup::flush_page_read(io, plan).map_err(status)?;
@@ -547,9 +553,10 @@ impl Space {
             };
             self.upper[index] = Some(level);
             let parent = self.upper[index - 1].ok_or(NvStatus::INVALID_ARGUMENT)?;
-            io.bar2_copy_to(
+            Self::write_u64(
+                io,
                 parent.bar2 + entry_offset(index - 1, va),
-                &bar2_setup::directory_pointer(level.address).to_le_bytes(),
+                bar2_setup::directory_pointer(level.address),
             )?;
             Self::unmap_kept(io, plan)?;
         }
@@ -565,10 +572,7 @@ impl Space {
             self.tables[table] = Some(Table { level, used: 0 });
             // A dual entry: no big-page table, then the 4 KiB page table.
             let mut entry = [0u8; 16];
-            let pointer = bar2_setup::directory_pointer(level.address).to_le_bytes();
-            for (destination, source) in entry[8..].iter_mut().zip(pointer) {
-                *destination = core::hint::black_box(source);
-            }
+            crate::le::idx::put_u64(&mut entry, 8, bar2_setup::directory_pointer(level.address));
             let first = VA_START + ((table as u64) << 21);
             io.bar2_copy_to(directory.bar2 + entry_offset(UPPER - 1, first), &entry)?;
             Self::unmap_kept(io, plan)?;
@@ -593,9 +597,10 @@ impl Space {
             let mut table = self.table(index)?;
             while page < count && Self::table_of(va + page * PAGE) == index {
                 let entry = page_entry(memory, address + page * PAGE)?;
-                io.bar2_copy_to(
+                Self::write_u64(
+                    io,
                     table.level.bar2 + entry_offset(UPPER, va + page * PAGE),
-                    &entry.to_le_bytes(),
+                    entry,
                 )?;
                 table.used += 1;
                 page += 1;

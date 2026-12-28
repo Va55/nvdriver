@@ -564,6 +564,16 @@ Some custom kernels (such as CachyOS or custom Gentoo kernels) disable `CONFIG_M
 - **GSP-RM cards (Turing / Ampere / Ada / Hopper / Blackwell):** Ensure `/lib/firmware/nvidia/<version>/gsp_tu10x.bin` or `gsp_ga10x.bin` is installed (provided by your distro's `linux-firmware` or NVIDIA driver package). Turing (TU10x/TU11x) release matching, module options and verification are covered in [TURING_GUIDE.md](TURING_GUIDE.md).
   Minimal cloud images (Debian/Fedora/Arch `cloud` images) ship none of it; on Ada the `nvidia/ad102/gsp/*-580.bin` boot files can be extracted from the NVIDIA `.run` with `tools/extract_gsp_boot_ucode.py` (see [the multi-distro field report](FIELD-REPORT-ad107-multi-distro.md)).
 
+### BAR1 check fails while a firmware framebuffer holds the console
+
+A firmware framebuffer can continue scanning the boot picture out of BAR1. One report on an RTX 3060 Ti ([#1838](https://github.com/nvdriver/nvdriver/issues/1838)) saw six BAR1-check failures with `efidrm` bound and passed the next open after unbinding it. Check `sudo cat /proc/iomem` for a framebuffer reservation; its presence alone does not establish the cause. Unbinding a framebuffer can blank the console, so have an independent means of access first. For the `efi-framebuffer.0` device in that report:
+
+```sh
+echo efi-framebuffer.0 | sudo tee /sys/bus/platform/drivers/efi-framebuffer/unbind
+```
+
+The device and driver names differ with `simpledrm` (see `/sys/bus/platform/drivers/`).
+
 ### GP104 recovery after a Devinit DMA timeout
 
 If a GTX 1080 Ti, Tesla P4, GTX 1070, Quadro P400, or a board admitted by `pascal_cold_post_unverified` logs `Devinit DMA retained`, close its clients and unbind its PCI function from `nvidia_rs`. The driver keeps the DMA buffers and pins the module, so an unload attempt reports that the module is in use. For a connected function, cleanup checks for disabled bus mastering and drained PCIe transactions while it is unbound; physical disconnect also allows the retained owner to be released.

@@ -199,8 +199,17 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--json", action="store_true", help="emit measured synthetic integration evidence")
     args = parser.parse_args()
+    try:
+        verify(args)
+    except subprocess.TimeoutExpired as exc:
+        parser.error(str(exc))
+
+
+def verify(args):
     root = ROOT
-    base = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=root, text=True).strip()
+    base = subprocess.check_output(
+        ["git", "rev-parse", "HEAD"], cwd=root, text=True, timeout=60
+    ).strip()
     plan = generation.create(root, base, "17:2", "3f:1")
     target = Path(os.environ.get("CARGO_TARGET_DIR", str(root / "target"))).resolve()
     target.mkdir(parents=True, exist_ok=True)
@@ -238,9 +247,12 @@ def main():
             '[package]\nname = "nvdriver-generation-readiness"\nversion = "0.0.0"\nedition = "2024"\n'
             '[dependencies]\nnv-rs-core = { path = ' + json.dumps(str(root / "src/nvidia")) + ' }\n'
             'nv-rs-abi = { path = ' + json.dumps(str(root / "src/common/abi")) + ' }\n[workspace]\n')
-        result = subprocess.run([os.environ.get("CARGO", "cargo"), "run", "--quiet", "--offline",
-            "--manifest-path", str(p / "Cargo.toml")], cwd=root, env=dict(os.environ, CARGO_TARGET_DIR=str(target)),
-            stdout=subprocess.PIPE, check=True, text=True)  # cargo's errors stay on stderr
+        result = generation.run_cargo(
+            [os.environ.get("CARGO", "cargo"), "run", "--quiet", "--offline",
+             "--manifest-path", str(p / "Cargo.toml")],
+            cwd=root,
+            env=dict(os.environ, CARGO_TARGET_DIR=str(target)),
+        )  # cargo's errors stay on stderr
         output = result.stdout.strip()
         observed = re.fullmatch(
             r"generated contracts=(\d+), reused subsystem selectors=(\d+), simulated lifecycle callbacks=(\d+), unchanged historical route selections=(\d+)",

@@ -156,7 +156,7 @@ class ModesetHotplugEventTests(unittest.TestCase):
 
     def run_case(self, name: str) -> None:
         try:
-            done = subprocess.run([str(self.binary), name], capture_output=True, text=True, timeout=30)
+            done = subprocess.run([str(self.binary), name], check=False, capture_output=True, text=True, timeout=30)
         except subprocess.TimeoutExpired as exc:
             raise AssertionError(f"modeset_hotplug_event ({name}) probe timed out after 30s") from exc
         self.assertEqual(done.returncode, 0, done.stderr)

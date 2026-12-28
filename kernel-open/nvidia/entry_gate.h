@@ -37,6 +37,9 @@ int nv_rs_gate_close(const void *closer, unsigned int timeout_ms);
 unsigned int nv_rs_gate_timeouts(void);
 /* `closer` is done; the last one lets the entries continue. Nothing happens when it holds nothing. */
 void nv_rs_gate_open(const void *closer);
+/* Whether a closer is closing the gate or holds it closed: for a task inside that may run long, to stop early instead
+ * of making the closer's drain time out. A hint, without a lock. */
+bool nv_rs_gate_closing(void);
 
 /* Just above the longest wait known inside: one GSP RPC (RPC_TIMEOUT_MS in ga10x_gsp.rs, 10 s). */
 #define NV_RS_GATE_DRAIN_MS 12000u

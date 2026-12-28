@@ -20,6 +20,18 @@ import check_modeset_symbol_conformance as ms_check  # noqa: E402
 import check_uvm_symbol_conformance as uvm_check  # noqa: E402
 import stock_abi  # noqa: E402
 
+SUBPROCESS_TIMEOUT = 30
+
+
+def _assemble(out: Path, source: str) -> None:
+    subprocess.run(
+        ["as", "-o", str(out)],
+        input=source,
+        text=True,
+        check=True,
+        timeout=SUBPROCESS_TIMEOUT,
+    )
+
 
 class TestSymbolConformance(unittest.TestCase):
     def _uvm_base_inputs(self, modversions: bool = True) -> dict:
@@ -98,16 +110,33 @@ class TestSymbolConformance(unittest.TestCase):
 
     def test_stock_module_fails_closed_when_no_module_is_found(self) -> None:
         for check in (uvm_check, ms_check):
-            for name, expected in (("nvidia", 2), ("unrelated", 1)):
+            for name, expected in (("nvidia", 2), ("nvidia-uvm", 2), ("unrelated", 1)):
                 with self.subTest(check=check.__name__, name=name), \
                         mock.patch.dict("os.environ", {}, clear=True), \
                         mock.patch.object(check, "find_tool", return_value="modinfo"), \
                         mock.patch.object(check, "run", side_effect=subprocess.CalledProcessError(
                             1, ("modinfo", "-n", name)
                         )) as command:
-                    with self.assertRaises(subprocess.CalledProcessError):
+                    with self.assertRaises(SystemExit) as caught:
                         check.stock_module(None, "TEST_STOCK_KO", name)
                     self.assertEqual(command.call_count, expected)
+                    msg = str(caught.exception)
+                    self.assertIn(name, msg)
+                    self.assertIn("TEST_STOCK_KO", msg)
+                    if expected == 2:
+                        self.assertIn(name.replace("nvidia", "nvidia-current", 1), msg)
+                        self.assertIn("--no-kernel-module", msg)
+
+    def test_stock_module_rejects_empty_modinfo_output(self) -> None:
+        for check in (uvm_check, ms_check):
+            with self.subTest(check=check.__name__), \
+                    mock.patch.dict("os.environ", {}, clear=True), \
+                    mock.patch.object(check, "find_tool", return_value="modinfo"), \
+                    mock.patch.object(check, "run", return_value="   \n") as command:
+                with self.assertRaises(SystemExit) as caught:
+                    check.stock_module(None, "NV_RS_STOCK_UVM_KO", "nvidia-uvm")
+                self.assertEqual(command.call_count, 2)
+                self.assertIn("NV_RS_STOCK_UVM_KO", str(caught.exception))
 
     def test_target_abi_parsing(self) -> None:
         with mock.patch.dict("os.environ", {}, clear=True):
@@ -316,7 +345,7 @@ class TestSymbolConformance(unittest.TestCase):
             src = Path(tmpdir) / "empty.s"
             obj = Path(tmpdir) / "empty.ko"
             src.write_text(".text\n.globl dummy\ndummy:\n  ret\n")
-            subprocess.check_call(["as", "-o", str(obj), str(src)])
+            subprocess.check_call(["as", "-o", str(obj), str(src)], timeout=SUBPROCESS_TIMEOUT)
             err_buf = io.StringIO()
             with redirect_stderr(err_buf):
                 self.assertIsNone(uvm_check.parse_modversions(obj))
@@ -406,13 +435,15 @@ class TestSymbolConformance(unittest.TestCase):
                 ".text\n.globl dummy\ndummy:\n  ret\n"
                 f'.section __versions,"a"\n.byte {asm_bytes}\n'
             )
-            subprocess.check_call(["as", "-o", str(obj), str(src)])
+            subprocess.check_call(["as", "-o", str(obj), str(src)], timeout=SUBPROCESS_TIMEOUT)
             for mod in (uvm_check, ms_check):
                 real_run = mod.subprocess.run
 
                 def fake_run(cmd, *args, _real=real_run, **kwargs):
                     if cmd and Path(cmd[0]).name == "modprobe":
                         return fake_einval
+                    if kwargs.get("timeout") is None:
+                        kwargs["timeout"] = SUBPROCESS_TIMEOUT
                     return _real(cmd, *args, **kwargs)
 
                 with mock.patch.object(mod.subprocess, "run", side_effect=fake_run):
@@ -434,13 +465,15 @@ class TestSymbolConformance(unittest.TestCase):
                 '.section __version_ext_crcs,"a"\n.long 0x12345678, 0xabcdef01\n'
                 f'.section __version_ext_names,"a"\n.asciz "short", "{long_name}"\n.byte 0\n'
             )
-            subprocess.run(["as", "-o", str(ko)], input=source, text=True, check=True)
+            _assemble(ko, source)
             # kmod can return success but only list symbols from the basic table.
             actual_run = subprocess.run
 
             def basic_only(cmd, *args, **kwargs):
                 if Path(cmd[0]).name == "modprobe":
                     return subprocess.CompletedProcess(cmd, 0, "0x12345678 short\n", "")
+                if kwargs.get("timeout") is None:
+                    kwargs["timeout"] = SUBPROCESS_TIMEOUT
                 return actual_run(cmd, *args, **kwargs)
 
             with mock.patch.object(subprocess, "run", side_effect=basic_only):
@@ -457,7 +490,7 @@ class TestSymbolConformance(unittest.TestCase):
             for sections in (crc, names, crc + names + '.asciz "extra"\n',
                              crc + '.byte 1\n' + names,
                              crc + '.section __version_ext_names,"a"\n.ascii "unterminated"\n'):
-                subprocess.run(["as", "-o", str(ko)], input=sections, text=True, check=True)
+                _assemble(ko, sections)
                 for mod in (uvm_check, ms_check):
                     with self.subTest(tool=mod.__name__, sections=sections):
                         self.assertTrue(mod.has_modversions_section(ko))
@@ -500,7 +533,7 @@ class TestSymbolConformance(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmpdir:
             ko = Path(tmpdir) / "sample.ko"
             # Absent modversions sections -> empty dict.
-            subprocess.run(["as", "-o", str(ko)], input=".text\n.globl f\nf:\nret\n", text=True, check=True)
+            _assemble(ko, ".text\n.globl f\nf:\nret\n")
             self.assertEqual(bridge_modversions.read_elf_modversions(ko), {})
 
             # Fixed __versions section matched to the reader's unsigned-long width.
@@ -512,7 +545,7 @@ class TestSymbolConformance(unittest.TestCase):
                 '.ascii "foo_sym"\n'
                 f".zero {57 - ulong_size}\n"
             )
-            subprocess.run(["as", "-o", str(ko)], input=fixed, text=True, check=True)
+            _assemble(ko, fixed)
             self.assertEqual(bridge_modversions.read_elf_modversions(ko), {"foo_sym": "0x12345678"})
 
             # Compact __versions section.
@@ -521,7 +554,7 @@ class TestSymbolConformance(unittest.TestCase):
                 ".long 16\n.long 0xdeadbeef\n"
                 '.asciz "bar_sym"\n'
             )
-            subprocess.run(["as", "-o", str(ko)], input=compact, text=True, check=True)
+            _assemble(ko, compact)
             self.assertEqual(bridge_modversions.read_elf_modversions(ko), {"bar_sym": "0xdeadbeef"})
 
             # Extended sections take precedence over __versions.
@@ -530,7 +563,7 @@ class TestSymbolConformance(unittest.TestCase):
                 '.section __version_ext_names,"a"\n.asciz "ext_sym"\n'
                 '.section __versions,"a"\n.long 16\n.long 0xdeadbeef\n.asciz "bar_sym"\n'
             )
-            subprocess.run(["as", "-o", str(ko)], input=ext, text=True, check=True)
+            _assemble(ko, ext)
             self.assertEqual(bridge_modversions.read_elf_modversions(ko), {"ext_sym": "0xabcdef01"})
 
 

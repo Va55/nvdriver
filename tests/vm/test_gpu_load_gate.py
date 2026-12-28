@@ -14,7 +14,9 @@ def run(*args, proc=None):
     env = {k: v for k, v in os.environ.items() if k != "GPU_LOAD_PROC"}
     if proc is not None:
         env["GPU_LOAD_PROC"] = str(proc)
-    return subprocess.run([sys.executable, str(SCRIPT), *args], env=env, capture_output=True, timeout=30)
+    return subprocess.run(
+        [sys.executable, str(SCRIPT), *args], env=env, capture_output=True, check=False, timeout=30
+    )
 
 
 def fake_proc(root, taint="0", mounts="proc /proc proc rw,nosuid 0 0\n", tasks=()):

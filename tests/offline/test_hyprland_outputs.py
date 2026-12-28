@@ -26,7 +26,9 @@ class HyprlandOutputTests(unittest.TestCase):
                 baseline = Path(tmp) / "baseline.json"
                 baseline.write_text(json.dumps(expected))
                 args.extend(["--expect", str(baseline)])
-            return subprocess.run(args, input=json.dumps(monitors), capture_output=True, text=True, timeout=10)
+            return subprocess.run(
+                args, input=json.dumps(monitors), capture_output=True, text=True, check=False, timeout=10
+            )
 
     def test_round_trip_preserves_only_the_requested_output_properties(self):
         snapshot = self.check_layout([self.standard, dict(self.deep, serial="private", activeWorkspace={"id": 5})])

@@ -94,8 +94,8 @@ class ReleaseRetainedTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as d:
             c, exe = Path(d) / "fixture.c", Path(d) / "fixture"
             c.write_text(PRELUDE + store + MAIN)
-            subprocess.run([*cc_cmd(), "-std=gnu11", "-Wall", "-Werror", "-Wno-unused-function", str(c), "-o", str(exe)],
-                           check=True)
+            subprocess.run([*cc_cmd(), "-UNDEBUG", "-std=gnu11", "-Wall", "-Werror", "-Wno-unused-function", str(c), "-o", str(exe)],
+                           check=True, timeout=60)
             run_probe(exe, "release_retained")
 
 

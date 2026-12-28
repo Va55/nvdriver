@@ -437,3 +437,397 @@ impl<R: FaultRegisters> Backing for FaultOwner<R> {
         self.live_backing()?.publish_get(index)
     }
 }
+
+#[cfg(test)]
+#[cfg(feature = "host")]
+mod tests {
+    use super::*;
+    use crate::gpu::{self, KernelGpu, ProbeInfo};
+    use core::mem::MaybeUninit;
+    use nv_rs_core::mmu::fault_setup;
+    use std::boxed::Box;
+    use std::vec::Vec;
+
+    unsafe extern "C" {
+        fn fixture_pci_create() -> *mut c_void;
+        fn fixture_pci_remove(pci: *mut c_void);
+        fn fixture_pci_close(pci: *mut c_void) -> i32;
+        fn fixture_mmio_enable();
+        fn fixture_mmio_disable();
+        fn fixture_mmio_set(offset: u64, value: u32);
+        fn fixture_event_process(value: bool);
+        fn fixture_fault_cpu_fail_alloc(value: bool);
+        fn fixture_fault_cpu_fail_free(count: u32);
+        fn fixture_fault_cpu_live() -> u32;
+        fn fixture_live_dma() -> u32;
+        fn fixture_small_vm_produce(address: u64, index: u32, value: u32) -> i32;
+    }
+
+    unsafe extern "C" fn fixture_gpu_owner_destroy(_owner: *mut c_void) {}
+    unsafe extern "C" fn fixture_gpu_owner_retry(_owner: *mut c_void) {}
+    unsafe extern "C" fn fixture_gpu_owner_lock(_owner: *mut c_void) -> i32 {
+        0
+    }
+    unsafe extern "C" fn fixture_gpu_owner_unlock(_owner: *mut c_void) {}
+
+    struct FixtureReset;
+
+    impl FixtureReset {
+        fn new() -> Self {
+            Self::reset();
+            Self
+        }
+
+        fn reset() {
+            // SAFETY: Resets process-global host mock toggles between serialized kernel-unit tests.
+            unsafe {
+                fixture_event_process(true);
+                fixture_fault_cpu_fail_alloc(false);
+                fixture_fault_cpu_fail_free(0);
+                fixture_mmio_disable();
+            }
+        }
+    }
+
+    impl Drop for FixtureReset {
+        fn drop(&mut self) {
+            Self::reset();
+        }
+    }
+
+    struct GpuFixture {
+        pci: *mut c_void,
+        raw: *mut KernelGpu,
+    }
+
+    impl GpuFixture {
+        fn new(boot_family: u32, device: u16) -> Self {
+            // SAFETY: Allocates a mock PCI handle and owned `KernelGpu` storage initialized via
+            // `nv_rs_gpu_prepare_owned` and `nv_rs_gpu_set_probe_identity`.
+            unsafe {
+                let boot0 = boot_family | 0xa1;
+                fixture_mmio_set(0, boot0);
+                let pci = fixture_pci_create();
+                assert!(!pci.is_null());
+                let storage = Box::into_raw(Box::new(MaybeUninit::<KernelGpu>::uninit()));
+                let info = ProbeInfo {
+                    vendor: 0x10de,
+                    device,
+                    subvendor: 0x10de,
+                    subdevice: 0,
+                    boot0,
+                    boot1: 0,
+                    boot42: boot_family,
+                };
+                assert_eq!(
+                    gpu::nv_rs_gpu_prepare_owned(
+                        pci,
+                        &info,
+                        storage.cast(),
+                        storage.cast(),
+                        Some(fixture_gpu_owner_destroy),
+                        Some(fixture_gpu_owner_retry),
+                        Some(fixture_gpu_owner_lock),
+                        Some(fixture_gpu_owner_unlock),
+                    ),
+                    0
+                );
+                assert_eq!(
+                    gpu::nv_rs_gpu_set_probe_identity(storage.cast(), 0, 1, 0, 0, 0),
+                    0
+                );
+                Self {
+                    pci,
+                    raw: storage.cast(),
+                }
+            }
+        }
+
+        fn lease(&self) -> GpuLease {
+            // SAFETY: `self.raw` remains prepared and pinned for the lifetime of `GpuFixture`.
+            unsafe { GpuLease::acquire_pinned(self.raw) }.expect("acquire_pinned should succeed")
+        }
+
+        fn mark_removed(&self) {
+            // SAFETY: Marks the fixture's `KernelGpu` removed via lock-free atomic flag.
+            unsafe { gpu::nv_rs_gpu_mark_removed(self.raw) };
+        }
+    }
+
+    impl Drop for GpuFixture {
+        fn drop(&mut self) {
+            // SAFETY: Releases the mock GPU and PCI storage once all leases are dropped; skips
+            // double-panic during unwinding.
+            unsafe {
+                gpu::nv_rs_gpu_mark_removed(self.raw);
+                fixture_pci_remove(self.pci);
+                gpu::nv_rs_gpu_release_driver(self.raw);
+                let rc = fixture_pci_close(self.pci);
+                if rc == 0 {
+                    drop(Box::from_raw(self.raw.cast::<MaybeUninit<KernelGpu>>()));
+                } else if !std::thread::panicking() {
+                    panic!("fixture_pci_close failed with {rc}");
+                }
+            }
+        }
+    }
+
+    #[derive(Debug, Default)]
+    struct MockRegs {
+        cleared: usize,
+        published: Vec<u32>,
+    }
+
+    impl FaultRegisters for MockRegs {
+        fn clear_nonreplayable_interrupt(&mut self) -> Result<(), NvStatus> {
+            self.cleared += 1;
+            Ok(())
+        }
+
+        fn publish_get(&mut self, index: u32) -> Result<(), NvStatus> {
+            self.published.push(index);
+            Ok(())
+        }
+    }
+
+    struct OwnerGuard<R>(FaultOwner<R>);
+
+    impl<R> core::ops::Deref for OwnerGuard<R> {
+        type Target = FaultOwner<R>;
+        fn deref(&self) -> &Self::Target {
+            &self.0
+        }
+    }
+
+    impl<R> core::ops::DerefMut for OwnerGuard<R> {
+        fn deref_mut(&mut self) -> &mut Self::Target {
+            &mut self.0
+        }
+    }
+
+    impl<R> Drop for OwnerGuard<R> {
+        fn drop(&mut self) {
+            // SAFETY: Host mock has no hardware fault producer; unwind closes any retained ring.
+            let _ = unsafe { self.0.close_after_quiescence() };
+        }
+    }
+
+    #[test]
+    fn prepare_rejects_foreign_unsupported_context_alloc_dma_and_invalid_entry_errors() {
+        let _reset = FixtureReset::new();
+        // SAFETY: Enables mock BAR0 MMIO backing.
+        unsafe { fixture_mmio_enable() };
+        let gv100 = GpuFixture::new(0x1400_0000, 0x1db5);
+        let gp106 = GpuFixture::new(0x1360_0000, 0x1c03);
+
+        // Foreign PCI -> Error::ForeignDevice.
+        // SAFETY: Deliberately pairs GV100 lease with GP106 PCI handle.
+        let (err, owner) =
+            match unsafe { FaultOwner::<MockRegs>::prepare(gv100.lease(), gp106.pci, 32, 8) } {
+                Ok(_) => panic!("foreign PCI must fail"),
+                Err(pair) => pair,
+            };
+        let mut owner = OwnerGuard(owner);
+        assert_eq!(err, Error::ForeignDevice);
+        assert_eq!(owner.close_unpublished(), Ok(()));
+        assert_eq!(owner.close_unpublished(), Err(Error::State));
+
+        // Non-GV100 GPU (GP106) -> Error::Unsupported.
+        // SAFETY: Valid mock GP106 lease and matching PCI handle.
+        let (err, owner) =
+            match unsafe { FaultOwner::<MockRegs>::prepare(gp106.lease(), gp106.pci, 32, 8) } {
+                Ok(_) => panic!("GP106 must be unsupported"),
+                Err(pair) => pair,
+            };
+        let mut owner = OwnerGuard(owner);
+        assert_eq!(err, Error::Unsupported);
+        assert_eq!(owner.close_unpublished(), Ok(()));
+
+        // Non-process context -> Error::Memory(-11).
+        // SAFETY: Simulates non-process context.
+        unsafe { fixture_event_process(false) };
+        // SAFETY: Valid mock GV100 lease and matching PCI handle.
+        let (err, owner) =
+            match unsafe { FaultOwner::<MockRegs>::prepare(gv100.lease(), gv100.pci, 32, 8) } {
+                Ok(_) => panic!("non-process context must fail"),
+                Err(pair) => pair,
+            };
+        let mut owner = OwnerGuard(owner);
+        assert_eq!(err, Error::Memory(-11));
+        // SAFETY: Restores process context before closing retained owner.
+        unsafe { fixture_event_process(true) };
+        assert_eq!(owner.close_unpublished(), Ok(()));
+
+        // CPU storage allocation OOM -> Error::Memory(-12).
+        // SAFETY: Simulates clock-store CPU alloc OOM.
+        unsafe { fixture_fault_cpu_fail_alloc(true) };
+        // SAFETY: Valid mock GV100 lease and matching PCI handle.
+        let (err, owner) =
+            match unsafe { FaultOwner::<MockRegs>::prepare(gv100.lease(), gv100.pci, 32, 8) } {
+                Ok(_) => panic!("CPU alloc OOM must fail"),
+                Err(pair) => pair,
+            };
+        let mut owner = OwnerGuard(owner);
+        assert_eq!(err, Error::Memory(-12));
+        // SAFETY: Restores CPU allocator.
+        unsafe { fixture_fault_cpu_fail_alloc(false) };
+        assert_eq!(owner.close_unpublished(), Ok(()));
+
+        // Mismatched DMA mask (40 vs 32) retains Storage allocation until close_unpublished().
+        // SAFETY: Valid mock GV100 lease and matching PCI handle with mismatched DMA bits.
+        let (err, owner) =
+            match unsafe { FaultOwner::<MockRegs>::prepare(gv100.lease(), gv100.pci, 40, 8) } {
+                Ok(_) => panic!("mismatched DMA bits must fail"),
+                Err(pair) => pair,
+            };
+        let mut owner = OwnerGuard(owner);
+        assert_eq!(
+            err,
+            Error::Backing(fault_ring::Error::Dma(nv_rs_core::dma::BackendError(-16)))
+        );
+        // SAFETY: Verifies `Storage<R>` allocation is retained before close_unpublished().
+        assert_eq!(unsafe { fixture_fault_cpu_live() }, 1);
+        assert_eq!(owner.close_unpublished(), Ok(()));
+        // SAFETY: Confirms `Storage<R>` allocation was freed.
+        assert_eq!(unsafe { fixture_fault_cpu_live() }, 0);
+
+        // Zero entries rejected by LinuxFaultRing::prepare_in_place and cleaned up cleanly.
+        // SAFETY: Valid mock GV100 lease and matching PCI handle.
+        let (err, owner) =
+            match unsafe { FaultOwner::<MockRegs>::prepare(gv100.lease(), gv100.pci, 32, 0) } {
+                Ok(_) => panic!("zero entries must fail"),
+                Err(pair) => pair,
+            };
+        let mut owner = OwnerGuard(owner);
+        assert_eq!(err, Error::Backing(fault_ring::Error::Invalid));
+        assert_eq!(owner.close_unpublished(), Ok(()));
+        // SAFETY: Confirms zero leaked DMA and CPU storage allocations.
+        unsafe {
+            assert_eq!(fixture_live_dma(), 0);
+            assert_eq!(fixture_fault_cpu_live(), 0);
+        }
+    }
+
+    #[test]
+    fn prepare_default_and_activated_lifecycle_cover_backing_removal_and_close_retry() {
+        let _reset = FixtureReset::new();
+        // SAFETY: Enables mock BAR0 MMIO backing.
+        unsafe { fixture_mmio_enable() };
+        let gv100 = GpuFixture::new(0x1400_0000, 0x1db5);
+
+        // Busy fault-size register (bit 31 set) returns Setup(Busy) and retains progress.
+        // SAFETY: Seeds mock fault-size register 0x100e34 with bit 31 set (active producer).
+        unsafe { fixture_mmio_set(0x100e34, 0x8000_0040) };
+        // SAFETY: Valid mock GV100 lease and matching PCI handle.
+        let (err, owner) = match unsafe {
+            FaultOwner::<MockRegs>::prepare_default(
+                gv100.lease(),
+                gv100.pci,
+                32,
+                SizePolicy::HardwareDefault,
+            )
+        } {
+            Ok(_) => panic!("busy fault-size register must fail"),
+            Err(pair) => pair,
+        };
+        let mut busy_owner = OwnerGuard(owner);
+        assert_eq!(err, Error::Setup(fault_setup::Error::Busy));
+        assert!(busy_owner.default_size_progress().is_some());
+        assert_eq!(busy_owner.close_unpublished(), Ok(()));
+
+        // Idle fault-size register with 64 entries succeeds via prepare_default.
+        // SAFETY: Seeds mock fault-size register 0x100e34 with idle 64-entry default count.
+        unsafe { fixture_mmio_set(0x100e34, 64) };
+        // SAFETY: Valid mock GV100 lease and matching PCI handle.
+        let mut owner = OwnerGuard(
+            match unsafe {
+                FaultOwner::<MockRegs>::prepare_default(
+                    gv100.lease(),
+                    gv100.pci,
+                    32,
+                    SizePolicy::HardwareDefault,
+                )
+            } {
+                Ok(owner) => owner,
+                Err((err, owner)) => {
+                    let _guard = OwnerGuard(owner);
+                    panic!("prepare_default failed: {err:?}");
+                }
+            },
+        );
+        assert!(owner.default_size_progress().is_some());
+        assert_eq!(owner.entries(), 64);
+        assert_eq!(owner.unpublished_logical_bytes(), Ok(64 * 32));
+        let dma = owner.dma_address().expect("dma_address");
+        let (ext_dma, ext_bytes) = owner.unpublished_extent().expect("unpublished_extent");
+        assert!(dma != 0 && dma & 4095 == 0);
+        assert_eq!(ext_dma, dma);
+        assert!(ext_bytes >= 64 * 32);
+        assert_eq!(owner.flush_bar2_cpu_writes(), Ok(()));
+        let cloned_gpu = owner.gpu_reference().expect("gpu_reference");
+        drop(cloned_gpu);
+
+        // Activate with MockRegs and verify Backing methods forward cleanly.
+        // SAFETY: Host mock has no hardware fault producer or racing IRQ.
+        assert!(unsafe { owner.activate(MockRegs::default()) }.is_ok());
+        assert_eq!(owner.clear_nonreplayable_interrupt(), Ok(()));
+        // Empty entry 0 has valid bit clear, so acquire_payload rejects it.
+        assert_eq!(owner.header(0), Ok(0));
+        assert_eq!(owner.acquire_payload(0), Err(NvStatus(0x40)));
+        // Produce a valid 32-byte fault packet at entry 0 (word 0 payload, word 7 valid bit).
+        // SAFETY: `dma` is the live coherent fault-ring DMA buffer owned by `owner`.
+        unsafe {
+            assert_eq!(fixture_small_vm_produce(dma, 0, 0x1234_5678), 0);
+            assert_eq!(fixture_small_vm_produce(dma, 7, 0x8000_0001), 0);
+        }
+        assert_eq!(owner.header(0), Ok(0x8000_0001));
+        assert_eq!(owner.acquire_payload(0), Ok(()));
+        assert_eq!(
+            owner.packet(0),
+            Ok(Packet([0x1234_5678, 0, 0, 0, 0, 0, 0, 0x8000_0001]))
+        );
+        assert_eq!(owner.clear_packet(0), Ok(()));
+        assert_eq!(owner.release_writes(), Ok(()));
+        assert_eq!(owner.header(0), Ok(0));
+        assert_eq!(owner.publish_get(5), Ok(()));
+
+        // Activated owner refuses close_unpublished.
+        assert!(matches!(owner.close_unpublished(), Err(Error::Backing(_))));
+
+        // Marking GPU removed blocks dma_address and Backing operations.
+        gv100.mark_removed();
+        assert_eq!(owner.dma_address(), Err(Error::Gpu(-19)));
+        assert_eq!(owner.header(0), Err(NvStatus(0x40)));
+        assert_eq!(owner.publish_get(6), Err(NvStatus(0x40)));
+
+        // Inject one storage free failure: close_after_quiescence closes the ring, preserves
+        // returned registers + storage, rejects close_unpublished, and succeeds on retry.
+        // SAFETY: Injects one failure in `nv_rs_clock_store_free`.
+        unsafe { fixture_fault_cpu_fail_free(1) };
+        // SAFETY: Host mock has no hardware producer; exercises storage-free retry path.
+        assert!(matches!(
+            unsafe { owner.close_after_quiescence() },
+            Err(Error::Memory(_))
+        ));
+        // SAFETY: Verifies `Storage<R>` remains allocated until retry completes.
+        assert_eq!(unsafe { fixture_fault_cpu_live() }, 1);
+        assert_eq!(owner.close_unpublished(), Err(Error::State));
+        // SAFETY: Retries close_after_quiescence after clearing injected free failure.
+        let regs = unsafe { owner.close_after_quiescence() }
+            .expect("retry close_after_quiescence should succeed")
+            .expect("activated registers returned");
+        assert_eq!(regs.cleared, 1);
+        assert_eq!(regs.published, std::vec![5]);
+        // Second close_after_quiescence after GPU release returns Error::State.
+        // SAFETY: Verifies closed owner returns Error::State.
+        assert_eq!(
+            unsafe { owner.close_after_quiescence() }.err(),
+            Some(Error::State)
+        );
+        // SAFETY: Confirms zero leaked DMA and CPU storage allocations.
+        unsafe {
+            assert_eq!(fixture_live_dma(), 0);
+            assert_eq!(fixture_fault_cpu_live(), 0);
+        }
+    }
+}

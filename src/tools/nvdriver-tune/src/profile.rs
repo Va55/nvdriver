@@ -1303,9 +1303,17 @@ impl StateLock {
             .write(true)
             .truncate(false)
             .open(PathBuf::from(lock_os))?;
-        let rc = unsafe { sys::flock(file.as_raw_fd(), sys::LOCK_EX) };
-        if rc != 0 {
-            return Err(io::Error::last_os_error());
+        loop {
+            // SAFETY: `file` is an open file descriptor owned by this function and `LOCK_EX` is a
+            // valid Linux `flock(2)` operation.
+            let rc = unsafe { sys::flock(file.as_raw_fd(), sys::LOCK_EX) };
+            if rc == 0 {
+                break;
+            }
+            let err = io::Error::last_os_error();
+            if err.kind() != io::ErrorKind::Interrupted {
+                return Err(err);
+            }
         }
         Ok(Self { file })
     }
@@ -1313,6 +1321,8 @@ impl StateLock {
 
 impl Drop for StateLock {
     fn drop(&mut self) {
+        // SAFETY: `self.file` remains an open descriptor until after `drop` returns and `LOCK_UN`
+        // is a valid Linux `flock(2)` operation.
         unsafe {
             let _ = sys::flock(self.file.as_raw_fd(), sys::LOCK_UN);
         }

@@ -10,6 +10,7 @@ import unittest
 from git_isolation import isolate_git_env
 
 SCRIPT = Path(__file__).resolve().parents[2] / "tools/ada_single_gpu_trial.sh"
+SUBPROCESS_TIMEOUT = 60
 REPORTS = (
     "gpu-arch-production-codegen.json",
     "kernel-module-codegen-validation.json",
@@ -54,7 +55,11 @@ class TestAdaTrialGate(unittest.TestCase):
         )
 
     def git(self, *args):
-        return subprocess.check_output(["git", "-C", str(self.repo), *args], text=True)
+        return subprocess.check_output(
+            ["git", "-C", str(self.repo), *args],
+            text=True,
+            timeout=SUBPROCESS_TIMEOUT,
+        )
 
     def shell(self, command, refresh="1", check=True):
         env = dict(os.environ, REPO=str(self.repo), PREP=str(self.prep),
@@ -63,6 +68,7 @@ class TestAdaTrialGate(unittest.TestCase):
             ["bash", "-c", 'set -u\nlog() { :; }\ndie() { echo "$*" >&2; exit 1; }\n'
              + self.functions + "\n" + command],
             env=env, capture_output=True, text=True, check=check,
+            timeout=SUBPROCESS_TIMEOUT,
         )
 
     def key(self):
@@ -103,7 +109,9 @@ class TestAdaTrialGate(unittest.TestCase):
 
     def test_legacy_cache_is_not_reused(self):
         old = self.git("describe", "--always", "--abbrev=12").strip()
-        kernel = subprocess.check_output(["uname", "-r"], text=True).strip()
+        kernel = subprocess.check_output(
+            ["uname", "-r"], text=True, timeout=SUBPROCESS_TIMEOUT
+        ).strip()
         (self.prep / "validate.ok").write_text(f"passed {old} {kernel}\n")
         self.shell("offline_gate", refresh="0")
         self.assertTrue((self.prep / "calls").exists())

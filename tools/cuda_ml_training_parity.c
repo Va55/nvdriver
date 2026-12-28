@@ -65,15 +65,6 @@ static void *must_malloc(size_t bytes) {
     return p;
 }
 
-static void *must_calloc(size_t nmemb, size_t size) {
-    void *p = calloc(nmemb ? nmemb : 1, size ? size : 1);
-    if (!p) {
-        fprintf(stderr, "calloc(%zu, %zu) failed\n", nmemb, size);
-        exit(2);
-    }
-    return p;
-}
-
 #define CHECK_CU(expr)                                                     \
     do {                                                                   \
         CUresult _r = (expr);                                              \
@@ -93,6 +84,21 @@ static void *must_calloc(size_t nmemb, size_t size) {
             exit(1);                                                       \
         }                                                                  \
     } while (0)
+
+static void record_first_rc(int *dst, int rc, const char *what) {
+    if (rc != 0) {
+        fprintf(stderr, "Teardown error %d in %s\n", rc, what);
+        if (*dst == 0) *dst = rc;
+    }
+}
+
+static void print_json_float(float v) {
+    if (isfinite(v)) {
+        printf("%.6f", v);
+    } else {
+        printf("null");
+    }
+}
 
 /* NVRTC CUDA C++ training kernels compiled at runtime */
 static const char TRAINING_KERNELS_CU[] =
@@ -683,13 +689,16 @@ int main(void) {
     CHECK_LIB(nvrtcCreateProgram(&prog, TRAINING_KERNELS_CU, "ml_training_kernels.cu", 0, NULL, NULL));
     int compile_rc = nvrtcCompileProgram(prog, 1, nvrtc_opts);
     if (compile_rc != 0) {
+        fprintf(stderr, "NVRTC compile failed (%d)\n", compile_rc);
         size_t log_sz = 0;
-        nvrtcGetProgramLogSize(prog, &log_sz);
-        char *log = must_calloc(log_sz + 1, 1);
-        nvrtcGetProgramLog(prog, log);
-        fprintf(stderr, "NVRTC compile failed (%d):\n%s\n", compile_rc, log);
-        free(log);
-        nvrtcDestroyProgram(&prog);
+        if (nvrtcGetProgramLogSize(prog, &log_sz) == 0 && log_sz > 0 && log_sz < SIZE_MAX) {
+            char *log = calloc(log_sz + 1, 1);
+            if (log && nvrtcGetProgramLog(prog, log) == 0)
+                fprintf(stderr, "%s\n", log);
+            free(log);
+        }
+        (void)nvrtcDestroyProgram(&prog);
+        (void)cuCtxDestroy(ctx);
         return 1;
     }
     size_t ptx_sz = 0;
@@ -853,8 +862,9 @@ int main(void) {
         CHECK_CU(cuMemcpyDtoH(&losses[step], st.d_loss, sizeof(float)));
     }
 
-    CHECK_CU(cuGraphExecDestroy(graph_exec));
-    CHECK_CU(cuGraphDestroy(graph));
+    int rc_teardown = 0;
+    record_first_rc(&rc_teardown, cuGraphExecDestroy(graph_exec), "cuGraphExecDestroy");
+    record_first_rc(&rc_teardown, cuGraphDestroy(graph), "cuGraphDestroy");
 
     /* Compute FNV-1a digest over all final FP32 master parameters */
     CUdeviceptr params[10] = {
@@ -881,29 +891,13 @@ int main(void) {
         if (step > 0 && !(losses[step] < losses[step - 1])) strictly_decreasing = 0;
     }
     int loss_decreased = (losses_finite && losses[NUM_STEPS - 1] < losses[0]);
-    int passed = (finite_ok && losses_finite && loss_decreased && strictly_decreasing);
 
-    /* Emit clean JSON */
-    printf("{\"workload\":\"fp16_fp32_transformer_ffn_training\","
-           "\"batch\":%d,\"d_model\":%d,\"d_ff\":%d,\"num_classes\":%d,\"steps\":%d,"
-           "\"graph_replays\":%d,\"losses\":[",
-           BATCH_SIZE, D_MODEL, D_FF, NUM_CLASSES, NUM_STEPS, NUM_STEPS - 1);
-    for (int step = 0; step < NUM_STEPS; step++) {
-        printf("%s%.6f", step == 0 ? "" : ",", losses[step]);
-    }
-    printf("],\"loss_step_0\":%.6f,\"loss_step_9\":%.6f,"
-           "\"strictly_decreasing\":%s,\"weights_finite\":%s,"
-           "\"weight_digest\":\"0x%08x\",\"passed\":%s}\n",
-           losses[0], losses[NUM_STEPS - 1],
-           strictly_decreasing ? "true" : "false",
-           finite_ok ? "true" : "false",
-           weight_digest,
-           passed ? "true" : "false");
-
-    /* Cleanup */
-    CHECK_LIB(cublasDestroy(st.bh));
-    CHECK_CU(cuStreamDestroy(st.stream));
-    CHECK_CU(cuModuleUnload(mod));
+    /* Cleanup before emitting JSON so teardown failures gate passed and never
+     * exit non-zero after printing {"passed":true}. Continue through every
+     * release even if an earlier call fails. */
+    record_first_rc(&rc_teardown, cublasDestroy(st.bh), "cublasDestroy");
+    record_first_rc(&rc_teardown, cuStreamDestroy(st.stream), "cuStreamDestroy");
+    record_first_rc(&rc_teardown, cuModuleUnload(mod), "cuModuleUnload");
 
     CUdeviceptr all_ptrs[] = {
         st.d_x, st.d_targets, st.d_step, st.d_sample_loss, st.d_loss,
@@ -922,12 +916,37 @@ int main(void) {
         st.d_dx_ln1, st.d_dx
     };
     for (size_t i = 0; i < sizeof(all_ptrs) / sizeof(all_ptrs[0]); i++) {
-        CHECK_CU(cuMemFree(all_ptrs[i]));
+        record_first_rc(&rc_teardown, cuMemFree(all_ptrs[i]), "cuMemFree");
     }
     for (int i = 0; i < 10; i++) {
-        CHECK_CU(cuMemFree(st.d_m[i]));
-        CHECK_CU(cuMemFree(st.d_v[i]));
+        record_first_rc(&rc_teardown, cuMemFree(st.d_m[i]), "cuMemFree(d_m)");
+        record_first_rc(&rc_teardown, cuMemFree(st.d_v[i]), "cuMemFree(d_v)");
     }
-    CHECK_CU(cuCtxDestroy(ctx));
+    record_first_rc(&rc_teardown, cuCtxDestroy(ctx), "cuCtxDestroy");
+
+    int passed = (finite_ok && losses_finite && loss_decreased &&
+                  strictly_decreasing && rc_teardown == 0);
+
+    /* Emit clean JSON */
+    printf("{\"workload\":\"fp16_fp32_transformer_ffn_training\","
+           "\"batch\":%d,\"d_model\":%d,\"d_ff\":%d,\"num_classes\":%d,\"steps\":%d,"
+           "\"graph_replays\":%d,\"losses\":[",
+           BATCH_SIZE, D_MODEL, D_FF, NUM_CLASSES, NUM_STEPS, NUM_STEPS - 1);
+    for (int step = 0; step < NUM_STEPS; step++) {
+        if (step > 0) printf(",");
+        print_json_float(losses[step]);
+    }
+    printf("],\"loss_step_0\":");
+    print_json_float(losses[0]);
+    printf(",\"loss_step_9\":");
+    print_json_float(losses[NUM_STEPS - 1]);
+    printf(",\"strictly_decreasing\":%s,\"weights_finite\":%s,"
+           "\"weight_digest\":\"0x%08x\",\"rc_teardown\":%d,\"passed\":%s}\n",
+           strictly_decreasing ? "true" : "false",
+           finite_ok ? "true" : "false",
+           weight_digest,
+           rc_teardown,
+           passed ? "true" : "false");
+
     return passed ? 0 : 1;
 }

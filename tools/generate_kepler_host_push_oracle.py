@@ -856,11 +856,14 @@ def sanitized_gcc_env() -> dict[str, str]:
     return env
 
 
+GCC_TIMEOUT = 120
+
+
 def gcc_default_system_include_dirs(gcc: str, env: dict[str, str]) -> list[Path]:
     """Return GCC's default system include roots (without any -idirafter flags)."""
     probe = subprocess.run(
         [gcc, "-E", "-x", "c", "-", "-v"], input="", capture_output=True, text=True,
-        env=env, check=True,
+        env=env, check=True, timeout=GCC_TIMEOUT,
     ).stderr
     roots: list[Path] = []
     in_list = False
@@ -912,7 +915,7 @@ def run_c_oracle(uvm_dir: Path, cases: list[dict]) -> tuple[dict[str, int], list
     ])
 
     gcc_ver = subprocess.run(
-        [gcc, "--version"], capture_output=True, text=True, env=gcc_env, check=True
+        [gcc, "--version"], capture_output=True, text=True, env=gcc_env, check=True, timeout=GCC_TIMEOUT,
     ).stdout.splitlines()[0]
 
     with tempfile.TemporaryDirectory(prefix="kepler_host_oracle_") as tmp:
@@ -931,7 +934,7 @@ def run_c_oracle(uvm_dir: Path, cases: list[dict]) -> tuple[dict[str, int], list
         # files or inside a default GCC system include directory.
         mm = subprocess.run(
             [gcc, "-M", "-std=gnu11", *dir_flags, str(c_path)],
-            capture_output=True, text=True, env=gcc_env, check=True,
+            capture_output=True, text=True, env=gcc_env, check=True, timeout=GCC_TIMEOUT,
         ).stdout
         sys_inc_roots = gcc_default_system_include_dirs(gcc, gcc_env)
         pinned_paths = {(uvm_resolved / rel).resolve() for _, rel, _ in PINNED_FILES}
@@ -947,7 +950,9 @@ def run_c_oracle(uvm_dir: Path, cases: list[dict]) -> tuple[dict[str, int], list
             gcc, "-std=gnu11", "-O2", *dir_flags,
             str(c_path), "-o", str(exe_path),
         ]
-        proc = subprocess.run(cmd, capture_output=True, text=True, env=gcc_env)
+        proc = subprocess.run(
+            cmd, capture_output=True, text=True, env=gcc_env, check=False, timeout=GCC_TIMEOUT,
+        )
         if proc.returncode != 0:
             sys.stderr.write(proc.stderr)
             raise RuntimeError(f"gcc failed with status {proc.returncode}")

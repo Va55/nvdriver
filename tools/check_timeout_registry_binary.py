@@ -65,7 +65,7 @@ def on_code(emu,pc,size,user):
 u.hook_add(UC_HOOK_CODE,on_code)
 def call(name,params):
  for reg in [UC_X86_REG_RAX,UC_X86_REG_RBX,UC_X86_REG_RCX,UC_X86_REG_RDX,UC_X86_REG_RSI,UC_X86_REG_RDI,UC_X86_REG_R8,UC_X86_REG_R9,UC_X86_REG_R12,UC_X86_REG_R13,UC_X86_REG_R14,UC_X86_REG_R15]:u.reg_write(reg,0)
- for reg,val in zip([UC_X86_REG_RDI,UC_X86_REG_RSI],params):u.reg_write(reg,val)
+ for reg,val in zip([UC_X86_REG_RDI,UC_X86_REG_RSI],params,strict=False):u.reg_write(reg,val)
  w64(STACK+0xff00,STOP);u.reg_write(UC_X86_REG_RSP,STACK+0xff00);u.reg_write(UC_X86_REG_RBP,STACK+0x8000);u.emu_start(TEXT+d[name]['st_value'],STOP,count=2000);assert u.reg_read(UC_X86_REG_RIP)==STOP
 first=list(itertools.product([0,0x57,0xffff],[0,1,0x80000000,0x80000001,0x80418937,0x80418938,0x80ffffff,0x7fffffff,0xffffffff]))
 second=[(0,0),(0,1),(0,4294967),(0,4294968),(0,0xffffffff),(0x57,55)]

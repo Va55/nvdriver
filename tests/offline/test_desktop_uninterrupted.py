@@ -17,9 +17,9 @@ ROOT = Path(__file__).resolve().parents[2]
 DESKTOP_RELEASE = ROOT / "tools/desktop_release.sh"
 
 
-def bash(body, **kwargs):
+def bash(body, check=False, **kwargs):
     script = f"set -euo pipefail\nsource {shlex.quote(str(DESKTOP_RELEASE))}\n{body}\n"
-    return subprocess.run(["bash", "-c", script], text=True, timeout=30, **kwargs)
+    return subprocess.run(["bash", "-c", script], text=True, check=check, timeout=30, **kwargs)
 
 
 def stalled_reader():

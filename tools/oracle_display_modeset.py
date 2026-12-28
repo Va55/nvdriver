@@ -402,7 +402,7 @@ def check_disp_system_caps_unicorn(emu: Emulator) -> dict:
         [0, 0, 1, 1, 1, 0, 0, 1, 0, 1, 1],
     ]
     for vec in vectors:
-        for off, val in zip(offsets, vec):
+        for off, val in zip(offsets, vec):  # noqa: B905 (Python 3.9)
             emu.wb(objdisp + off, val)
         emu.write(out_caps, b"\x00\x00")
         emu.call("_nv023264rm", 0, objdisp, out_caps, 0)
@@ -722,9 +722,10 @@ int main(void) {
         src.write_text(c_src)
         subprocess.check_call(
             ["gcc", "-O2", "-I", str(ROOT), "-I", str(stock_drm_include_root()),
-             "-I", "/usr/include/libdrm", str(src), "-o", str(exe)]
+             "-I", "/usr/include/libdrm", str(src), "-o", str(exe)],
+            timeout=120,
         )
-        out = subprocess.check_output([str(exe)], text=True)
+        out = subprocess.check_output([str(exe)], text=True, timeout=30)
     got = dict(line.split("=", 1) for line in out.strip().splitlines())
     for k, v in expected.items():
         if got.get(k) != v:

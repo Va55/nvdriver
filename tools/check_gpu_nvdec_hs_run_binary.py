@@ -45,7 +45,6 @@ GPU+1e78 object, the GPU function at +3b8 (_nv030210rm) and the address
 function _nv043721rm of the MemorySystem+4070 allocation. No hardware is
 involved.
 """
-import bisect
 from _binary_path import resolve_580_binary
 import hashlib
 import itertools
@@ -151,7 +150,7 @@ for base, data, name in sections.values():
             struct.pack_into("<Q", data, offset, value & 0xffffffffffffffff)
 
 cpu = Uc(UC_ARCH_X86, UC_MODE_64)
-for base, data, name in sections.values():
+for base, data, _name in sections.values():
     cpu.mem_map(base, (len(data) + 4095) & ~4095)
     cpu.mem_write(base, bytes(data))
 cpu.mem_map(BSS, (bss_size + 4095) & ~4095)
@@ -394,7 +393,7 @@ cpu.hook_add(UC_HOOK_CODE, lambda emu, address, size, unused: emu.reg_write(
 
 
 def call(name, *arguments):
-    for register, argument in zip(ARGUMENTS, arguments):
+    for register, argument in zip(ARGUMENTS, arguments, strict=False):
         cpu.reg_write(register, argument)
     rsp = STACK + 0xfffc8
     cpu.reg_write(UC_X86_REG_RSP, rsp)
@@ -510,7 +509,7 @@ def variant(name):
 
 
 def prepare(inputs, reads, checks):
-    for base, saved in zip(OBJECTS, SNAPSHOT):
+    for base, saved in zip(OBJECTS, SNAPSHOT, strict=True):
         cpu.mem_write(base, saved)
     heap[0] = HEAP
     diagnostics[0] = 0

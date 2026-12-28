@@ -14,7 +14,12 @@ static int fake_ioctl(int fd, unsigned long request, void *arg);
 #define close(fd) ((void)(fd))
 #include "../../tools/cuda_nvdec_nvenc_nvlink_parity.c"
 
-/* Keep the unrelated telemetry and decoder stages successful. */
+static int scenario(const char *value) {
+    const char *selected = getenv("CAPS_TEST");
+    return selected && !strcmp(selected, value);
+}
+
+/* Keep the unrelated telemetry and decoder stages successful unless injected. */
 static int fake_ioctl(int fd, unsigned long request, void *arg) {
     if (fd != 42) abort();
     if (_IOC_NR(request) == NV_ESC_RM_ALLOC) {
@@ -23,18 +28,30 @@ static int fake_ioctl(int fd, unsigned long request, void *arg) {
     } else if (_IOC_NR(request) == NV_ESC_RM_CONTROL) {
         NVOS54_PARAMS *p = arg;
         memset((void *)(uintptr_t)p->params, 0, p->paramsSize);
+    } else if (_IOC_NR(request) == NV_ESC_RM_FREE) {
+        NVOS00_PARAMS *p = arg;
+        fputs("rm_free\n", stderr);
+        if (scenario("rm-free-error") && p->hObjectOld == 0x20001u) {
+            p->status = 0x57u;
+        }
     }
     return 0;
 }
 
 static CUresult init(unsigned int flags) { return (int)flags; }
 static CUresult device(CUdevice *dev, int ordinal) { *dev = ordinal; return 0; }
-static CUresult name(char *buf, int n, CUdevice dev) { snprintf(buf, n, "mock %d", dev); return 0; }
+static CUresult name(char *buf, int n, CUdevice dev) {
+    if (scenario("name-error")) return 101;
+    snprintf(buf, n, "mock %d", dev);
+    return 0;
+}
 static CUresult context(CUcontext *ctx, unsigned int flags, CUdevice dev) {
     *ctx = (void *)1;
     return flags || dev;
 }
 static CUresult release(void *obj) { return !obj; }
+static CUresult release_ctx(void *obj) { return scenario("ctx-destroy-error") ? 700 : !obj; }
+static CUresult release_lock(void *obj) { return scenario("lock-destroy-error") ? 700 : !obj; }
 static CUresult lock(CUvideoctxlock *result, CUcontext ctx) { *result = ctx; return 0; }
 static CUresult decoder(CUvideodecoder *result, CUVIDDECODECREATEINFO_LOCAL *info) {
     *result = info->vidLock;
@@ -42,10 +59,6 @@ static CUresult decoder(CUvideodecoder *result, CUVIDDECODECREATEINFO_LOCAL *inf
 }
 static CUresult decoder_caps(CUVIDDECODECAPS_LOCAL *caps) { caps->bIsSupported = 1; return 0; }
 
-static int scenario(const char *value) {
-    const char *selected = getenv("CAPS_TEST");
-    return selected && !strcmp(selected, value);
-}
 static NVENCSTATUS version(uint32_t *ver) { *ver = (12u << 4) | 2u; return 0; }
 static NVENCSTATUS session(NV_ENC_OPEN_ENCODE_SESSION_EX_PARAMS_LOCAL *op, void **enc) {
     *enc = op->device;
@@ -92,11 +105,12 @@ static void *lookup(const char *symbol) {
     if (!strcmp(symbol, "cuDeviceGet")) return device;
     if (!strcmp(symbol, "cuDeviceGetName")) return name;
     if (!strcmp(symbol, "cuCtxCreate_v2")) return context;
-    if (!strcmp(symbol, "cuCtxDestroy_v2")) return release;
+    if (!strcmp(symbol, "cuCtxDestroy_v2")) return release_ctx;
     if (!strcmp(symbol, "cuvidGetDecoderCaps")) return decoder_caps;
     if (!strcmp(symbol, "cuvidCtxLockCreate")) return lock;
     if (!strcmp(symbol, "cuvidCreateDecoder")) return decoder;
-    if (!strcmp(symbol, "cuvidDestroyDecoder") || !strcmp(symbol, "cuvidCtxLockDestroy")) return release;
+    if (!strcmp(symbol, "cuvidDestroyDecoder")) return release;
+    if (!strcmp(symbol, "cuvidCtxLockDestroy")) return release_lock;
     if (!strcmp(symbol, "NvEncodeAPIGetMaxSupportedVersion")) return version;
     if (!strcmp(symbol, "NvEncodeAPICreateInstance")) return instance;
     abort();

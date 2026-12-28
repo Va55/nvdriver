@@ -344,12 +344,18 @@ def run_oracle(raw_bytes, files, units, defines):
               "-I" + str(snapshot / UVM)] + defines
         # every stock assertion evaluated: the cases' inputs must pass all of them (the output is discarded)
         debug = tmp / "oracle-debug"
-        subprocess.run(cc + ["-DUVM_ORACLE_DEBUG_ASSERTS"] + sources + ["-o", str(debug)], check=True)
-        subprocess.run([str(debug)], check=True, stdout=subprocess.DEVNULL)
+        subprocess.run(
+            cc + ["-DUVM_ORACLE_DEBUG_ASSERTS"] + sources + ["-o", str(debug)],
+            check=True,
+            timeout=120,
+        )
+        subprocess.run([str(debug)], check=True, stdout=subprocess.DEVNULL, timeout=60)
         # the release build's assertions, as nvidia-uvm.ko ships: the vectors
         exe = tmp / "oracle"
-        subprocess.run(cc + sources + ["-o", str(exe)], check=True)
-        return subprocess.run([str(exe)], check=True, stdout=subprocess.PIPE, text=True).stdout
+        subprocess.run(cc + sources + ["-o", str(exe)], check=True, timeout=120)
+        return subprocess.run(
+            [str(exe)], check=True, stdout=subprocess.PIPE, text=True, timeout=60
+        ).stdout
 
 
 def generate(tree):

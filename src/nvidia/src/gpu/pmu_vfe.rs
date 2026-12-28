@@ -11,6 +11,11 @@ pub const fn build_gv100_vfe_load_rpc(load: bool) -> [u8; 0x14] {
     rpc
 }
 
+/// Match the startup LOAD before the transport fills in its header.
+pub fn is_gv100_vfe_load(request: &[u8]) -> bool {
+    crate::le::idx::eq(request, &build_gv100_vfe_load_rpc(true))
+}
+
 #[cfg(test)]
 mod tests {
     use super::build_gv100_vfe_load_rpc;

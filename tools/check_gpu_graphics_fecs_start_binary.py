@@ -36,7 +36,6 @@ A FECS+90 read of 0x16, 0x17 or 0x18 at 0x409818 ends in `jmp .` in the original
 `loop`.
 """
 import hashlib
-import json
 from pathlib import Path
 import sys
 
@@ -109,7 +108,7 @@ def prepare(case):
 def bounded(name, *arguments):
     """call() with an instruction limit; None when the limit ends the run."""
     from unicorn.x86_const import UC_X86_REG_RAX, UC_X86_REG_RBP, UC_X86_REG_RIP, UC_X86_REG_RSP
-    for register, argument in zip(h.ARGS, arguments):
+    for register, argument in zip(h.ARGS, arguments, strict=False):
         h.cpu.reg_write(register, argument & (1 << 64) - 1)
     rsp = ((h.STACK + 0xf0000) & ~0xf) - 8
     h.cpu.reg_write(UC_X86_REG_RSP, rsp)
@@ -185,7 +184,7 @@ def discovery_cases(random):
     require(status == "0", status)
     registers = [event for event in events if event[0] in "rw" and event[1] == ":"]
     traced = transcript_tokens()
-    for position, (mine, theirs) in enumerate(zip(registers, traced)):
+    for position, (mine, theirs) in enumerate(zip(registers, traced, strict=False)):
         require(mine == theirs, (position, mine, theirs))
     require(len(registers) == len(traced), (len(registers), len(traced)))
     quick = {0x409800: [1, 0x111800, 0xf0c00, 0xb300, 0x140e00]}

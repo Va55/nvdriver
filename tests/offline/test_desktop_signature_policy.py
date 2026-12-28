@@ -42,7 +42,7 @@ def run_policy(function, lockdown=None, allow_unsigned=None, securityfs_mounted=
         if allow_unsigned is not None:
             args += ["--setenv", "NV_RS_ALLOW_UNSIGNED", allow_unsigned]
         args += ["/bin/bash", "-c", f". /work/desktop_release.sh; {function}"]
-        return subprocess.run(args, capture_output=True, timeout=10).returncode == 0
+        return subprocess.run(args, capture_output=True, check=False, timeout=10).returncode == 0
 
 
 def evaluate(arguments):
@@ -52,7 +52,7 @@ def evaluate(arguments):
     line = b"/vmlinuz-6.8 " + arguments if isinstance(arguments, bytes) else "/vmlinuz-6.8 " + arguments
     result = subprocess.run(["bash", "-c", '. "$1"; nv_rs_cmdline_enforces_signatures "$2"', "policy",
                              str(ROOT / "tools/desktop_release.sh"), line],
-                            capture_output=True, text=True, timeout=10)
+                            capture_output=True, text=True, check=False, timeout=10)
     return result.returncode, result.stdout.strip()
 
 

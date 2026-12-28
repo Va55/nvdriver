@@ -28,7 +28,7 @@ class BuildReceiptTests(unittest.TestCase):
         self.repo = self.root / "repo"
         self.repo.mkdir()
         def git(*args):
-            return subprocess.check_output(["git","-C",str(self.repo),*args],text=True).strip()
+            return subprocess.check_output(["git","-C",str(self.repo),*args],text=True,timeout=30).strip()
         self.git = git
         git("init","-q")
         (self.repo/"source").write_text("fixture")

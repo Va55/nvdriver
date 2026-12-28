@@ -96,6 +96,21 @@ static void *must_calloc(size_t nmemb, size_t size) {
         }                                                                  \
     } while (0)
 
+static void record_first_rc(int *dst, int rc, const char *what) {
+    if (rc != 0) {
+        fprintf(stderr, "Teardown error %d in %s\n", rc, what);
+        if (*dst == 0) *dst = rc;
+    }
+}
+
+static void print_json_float(float v) {
+    if (isfinite(v)) {
+        printf("%.6f", v);
+    } else {
+        printf("null");
+    }
+}
+
 /* NVRTC CUDA C++ training + direct BAR1 P2P Ring AllReduce kernels for compute_70 */
 static const char DDP_TRAINING_KERNELS_CU[] =
     "__device__ __forceinline__ unsigned short f32_to_f16_bits(float x) {\n"
@@ -821,12 +836,18 @@ int main(void) {
     int compile_rc = nvrtcCompileProgram(prog, 1, nvrtc_opts);
     if (compile_rc != 0) {
         size_t log_sz = 0;
-        nvrtcGetProgramLogSize(prog, &log_sz);
-        char *log = must_calloc(log_sz + 1, 1);
-        nvrtcGetProgramLog(prog, log);
-        fprintf(stderr, "NVRTC compile failed (%d):\n%s\n", compile_rc, log);
-        free(log);
-        nvrtcDestroyProgram(&prog);
+        if (nvrtcGetProgramLogSize(prog, &log_sz) == 0 && log_sz > 0) {
+            char *log = must_calloc(log_sz + 1, 1);
+            if (nvrtcGetProgramLog(prog, log) == 0) {
+                fprintf(stderr, "NVRTC compile failed (%d):\n%s\n", compile_rc, log);
+            } else {
+                fprintf(stderr, "NVRTC compile failed (%d)\n", compile_rc);
+            }
+            free(log);
+        } else {
+            fprintf(stderr, "NVRTC compile failed (%d)\n", compile_rc);
+        }
+        (void)nvrtcDestroyProgram(&prog);
         return 1;
     }
     size_t ptx_sz = 0;
@@ -1081,8 +1102,65 @@ int main(void) {
         if (digests[g] != digests[0]) all_digests_equal = 0;
     }
     int all_weights_synced = (all_digests_equal && weight_mismatches == 0);
+
+    /* Clean teardown before emitting JSON so teardown failures gate passed
+     * and never exit non-zero after printing {"passed":true}. Continue
+     * through every GPU/resource even if an earlier call fails. */
+    int rc_teardown = 0;
+    for (int g = 0; g < num_gpus; g++) {
+        int next = (g + 1) % num_gpus;
+        int prev = (g + num_gpus - 1) % num_gpus;
+        CUresult ctx_rc = cuCtxSetCurrent(workers[g].ctx);
+        record_first_rc(&rc_teardown, ctx_rc, "cuCtxSetCurrent(peer)");
+        if (ctx_rc == 0) {
+            record_first_rc(&rc_teardown, cuCtxDisablePeerAccess(workers[next].ctx),
+                            "cuCtxDisablePeerAccess(next)");
+            if (prev != next) {
+                record_first_rc(&rc_teardown, cuCtxDisablePeerAccess(workers[prev].ctx),
+                                "cuCtxDisablePeerAccess(prev)");
+            }
+        }
+    }
+
+    for (int g = 0; g < num_gpus; g++) {
+        GpuWorker *w = &workers[g];
+        CUresult ctx_rc = cuCtxSetCurrent(w->ctx);
+        record_first_rc(&rc_teardown, ctx_rc, "cuCtxSetCurrent(teardown)");
+        if (ctx_rc == 0) {
+            record_first_rc(&rc_teardown, cublasDestroy(w->bh), "cublasDestroy");
+            record_first_rc(&rc_teardown, cuStreamDestroy(w->stream), "cuStreamDestroy");
+            record_first_rc(&rc_teardown, cuModuleUnload(w->mod), "cuModuleUnload");
+
+            for (int p = 0; p < NUM_PARAMS; p++) {
+                record_first_rc(&rc_teardown, cuMemFree(w->d_params[p]), "cuMemFree(d_params)");
+                record_first_rc(&rc_teardown, cuMemFree(w->d_grads[p]), "cuMemFree(d_grads)");
+                record_first_rc(&rc_teardown, cuMemFree(w->d_grads_acc[p]), "cuMemFree(d_grads_acc)");
+                record_first_rc(&rc_teardown, cuMemFree(w->d_grads_avg[p]), "cuMemFree(d_grads_avg)");
+                record_first_rc(&rc_teardown, cuMemFree(w->d_m[p]), "cuMemFree(d_m)");
+                record_first_rc(&rc_teardown, cuMemFree(w->d_v[p]), "cuMemFree(d_v)");
+            }
+
+            CUdeviceptr bufs[] = {
+                w->d_x, w->d_targets, w->d_step, w->d_sample_loss, w->d_loss_history,
+                w->d_w1_h, w->d_w2_h, w->d_w3_h,
+                w->d_x_ln1, w->d_x_ln1_h, w->d_mean1, w->d_rstd1,
+                w->d_h1_raw, w->d_h1_pre, w->d_h1, w->d_h1_h,
+                w->d_h2_raw, w->d_res,
+                w->d_x_ln2, w->d_x_ln2_h, w->d_mean2, w->d_rstd2,
+                w->d_logits, w->d_dlogits, w->d_dlogits_h,
+                w->d_dx_ln2, w->d_dres, w->d_dres_h,
+                w->d_dh1, w->d_dh1_pre, w->d_dh1_pre_h,
+                w->d_dx_ln1, w->d_dx
+            };
+            for (size_t i = 0; i < sizeof(bufs) / sizeof(bufs[0]); i++) {
+                record_first_rc(&rc_teardown, cuMemFree(bufs[i]), "cuMemFree");
+            }
+        }
+        record_first_rc(&rc_teardown, cuCtxDestroy(w->ctx), "cuCtxDestroy");
+    }
+
     int passed = (p2p_ring_enabled && finite_ok && losses_finite &&
-                  strictly_decreasing && all_weights_synced);
+                  strictly_decreasing && all_weights_synced && rc_teardown == 0);
 
     /* Emit clean JSON */
     printf("{\"workload\":\"ddp_ngpu_fp16_fp32_transformer_ffn_training\","
@@ -1092,74 +1170,35 @@ int main(void) {
            num_gpus, MICRO_BATCH, global_batch, D_MODEL, D_FF, NUM_CLASSES, NUM_STEPS,
            p2p_ring_enabled ? "true" : "false");
     for (int step = 0; step < NUM_STEPS; step++) {
-        printf("%s%.6f", step == 0 ? "" : ",", losses[step]);
+        if (step > 0) printf(",");
+        print_json_float(losses[step]);
     }
     printf("],\"per_gpu_losses\":[");
     for (int g = 0; g < num_gpus; g++) {
         printf("%s[", g == 0 ? "" : ",");
         for (int step = 0; step < NUM_STEPS; step++) {
-            printf("%s%.6f", step == 0 ? "" : ",", gpu_losses[g][step]);
+            if (step > 0) printf(",");
+            print_json_float(gpu_losses[g][step]);
         }
         printf("]");
     }
-    printf("],\"loss_step_0\":%.6f,\"loss_step_7\":%.6f,"
-           "\"strictly_decreasing\":%s,\"weights_finite\":%s,"
+    printf("],\"loss_step_0\":");
+    print_json_float(losses[0]);
+    printf(",\"loss_step_7\":");
+    print_json_float(losses[NUM_STEPS - 1]);
+    printf(",\"strictly_decreasing\":%s,\"weights_finite\":%s,"
            "\"per_gpu_weight_digests\":[",
-           losses[0], losses[NUM_STEPS - 1],
            strictly_decreasing ? "true" : "false",
            finite_ok ? "true" : "false");
     for (int g = 0; g < num_gpus; g++) {
         printf("%s\"0x%08x\"", g == 0 ? "" : ",", digests[g]);
     }
-    printf("],\"weight_mismatches\":%d,\"all_weights_synced\":%s,\"passed\":%s}\n",
+    printf("],\"weight_mismatches\":%d,\"all_weights_synced\":%s,"
+           "\"rc_teardown\":%d,\"passed\":%s}\n",
            weight_mismatches,
            all_weights_synced ? "true" : "false",
+           rc_teardown,
            passed ? "true" : "false");
-
-    /* Clean teardown: disable peer access around the ring, free all resources, destroy contexts */
-    for (int g = 0; g < num_gpus; g++) {
-        int next = (g + 1) % num_gpus;
-        int prev = (g + num_gpus - 1) % num_gpus;
-        CHECK_CU(cuCtxSetCurrent(workers[g].ctx));
-        CHECK_CU(cuCtxDisablePeerAccess(workers[next].ctx));
-        if (prev != next) {
-            CHECK_CU(cuCtxDisablePeerAccess(workers[prev].ctx));
-        }
-    }
-
-    for (int g = 0; g < num_gpus; g++) {
-        GpuWorker *w = &workers[g];
-        CHECK_CU(cuCtxSetCurrent(w->ctx));
-        CHECK_LIB(cublasDestroy(w->bh));
-        CHECK_CU(cuStreamDestroy(w->stream));
-        CHECK_CU(cuModuleUnload(w->mod));
-
-        for (int p = 0; p < NUM_PARAMS; p++) {
-            CHECK_CU(cuMemFree(w->d_params[p]));
-            CHECK_CU(cuMemFree(w->d_grads[p]));
-            CHECK_CU(cuMemFree(w->d_grads_acc[p]));
-            CHECK_CU(cuMemFree(w->d_grads_avg[p]));
-            CHECK_CU(cuMemFree(w->d_m[p]));
-            CHECK_CU(cuMemFree(w->d_v[p]));
-        }
-
-        CUdeviceptr bufs[] = {
-            w->d_x, w->d_targets, w->d_step, w->d_sample_loss, w->d_loss_history,
-            w->d_w1_h, w->d_w2_h, w->d_w3_h,
-            w->d_x_ln1, w->d_x_ln1_h, w->d_mean1, w->d_rstd1,
-            w->d_h1_raw, w->d_h1_pre, w->d_h1, w->d_h1_h,
-            w->d_h2_raw, w->d_res,
-            w->d_x_ln2, w->d_x_ln2_h, w->d_mean2, w->d_rstd2,
-            w->d_logits, w->d_dlogits, w->d_dlogits_h,
-            w->d_dx_ln2, w->d_dres, w->d_dres_h,
-            w->d_dh1, w->d_dh1_pre, w->d_dh1_pre_h,
-            w->d_dx_ln1, w->d_dx
-        };
-        for (size_t i = 0; i < sizeof(bufs) / sizeof(bufs[0]); i++) {
-            CHECK_CU(cuMemFree(bufs[i]));
-        }
-        CHECK_CU(cuCtxDestroy(w->ctx));
-    }
 
     return passed ? 0 : 1;
 }

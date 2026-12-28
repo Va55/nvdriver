@@ -33,7 +33,7 @@ def found(path):
 
 
 def run(*args):
-    return subprocess.run([sys.executable, str(TOOL), *args], capture_output=True, text=True)
+    return subprocess.run([sys.executable, str(TOOL), *args], capture_output=True, text=True, check=False, timeout=60)
 
 
 class FixtureTests(unittest.TestCase):

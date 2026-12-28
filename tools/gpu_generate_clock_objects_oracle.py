@@ -26,8 +26,9 @@ def main(argv=None) -> int:
         subprocess.run(
             ["cc", "-std=gnu11", "-O0", "-fno-strict-aliasing", str(source), "-o", str(binary)],
             check=True,
+            timeout=120,
         )
-        tokens = subprocess.check_output([str(binary)], text=True).strip().split()
+        tokens = subprocess.check_output([str(binary)], text=True, timeout=60).strip().split()
     if len(tokens) != 2:
         raise SystemExit(f"Unexpected oracle output format: {tokens!r}")
     count_str, digest = tokens

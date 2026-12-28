@@ -8,11 +8,17 @@ physical decoding. The actual mapping getter is covered by pci-fixtures.c.
 import argparse
 import hashlib
 import json
-import os
 from pathlib import Path
 import re
 import subprocess
 import sys
+
+_VM_TESTS = str(Path(__file__).resolve().parents[1] / "tests/vm")
+if _VM_TESTS not in sys.path:
+    sys.path.insert(0, _VM_TESTS)
+from cc_helper import cc_cmd  # noqa: E402
+
+TOOL_TIMEOUT = 60
 
 
 def function(text, name):
@@ -47,7 +53,8 @@ def main():
     generated = "".join(structs) + function(pci.read_text(), "nv_rs_pci_bar_index")
     generated += "".join(function(text, name) for name in names)
     (out / "bar_resources_production.inc").write_text(generated)
-    cmd = [os.environ.get("CC", "cc"), "-std=c11", "-Wall", "-Wextra", "-Werror",
+    cc = cc_cmd()
+    cmd = [*cc, "-UNDEBUG", "-std=c11", "-Wall", "-Wextra", "-Werror",
            "-MMD", "-MF", str(out / "fixture.d"), "-I" + str(out), str(fixture),
            "-o", str(out / "fixture")]
     inputs = [source, pci, fixture, Path(__file__).resolve()]
@@ -56,15 +63,33 @@ def main():
         "actual_methods": names + ["nv_rs_pci_bar_index"],
         "extracted_sha256": hashlib.sha256(generated.encode()).hexdigest(),
         "scope": __doc__}
-    version = subprocess.run([cmd[0], "--version"], capture_output=True, text=True, check=True)
+    version = subprocess.run(
+        [*cc, "--version"],
+        capture_output=True,
+        text=True,
+        check=True,
+        timeout=TOOL_TIMEOUT,
+    )
     receipt["compiler_version"] = version.stdout
-    build = subprocess.run(cmd, capture_output=True, text=True)
+    build = subprocess.run(
+        cmd,
+        capture_output=True,
+        text=True,
+        check=False,
+        timeout=TOOL_TIMEOUT,
+    )
     receipt["build"] = {"exit_code": build.returncode, "stdout": build.stdout, "stderr": build.stderr}
     result = build
     if build.returncode == 0:
         run_cmd = [str(out / "fixture")]
         receipt["commands"].append(run_cmd)
-        result = subprocess.run(run_cmd, capture_output=True, text=True)
+        result = subprocess.run(
+            run_cmd,
+            capture_output=True,
+            text=True,
+            check=False,
+            timeout=TOOL_TIMEOUT,
+        )
         receipt["run"] = {"exit_code": result.returncode, "stdout": result.stdout, "stderr": result.stderr}
     receipt["passed"] = result.returncode == 0
     (out / "result.json").write_text(json.dumps(receipt, indent=2) + "\n")

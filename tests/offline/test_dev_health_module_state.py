@@ -50,7 +50,7 @@ class HealthModuleState(unittest.TestCase):
                 ["sh", str(script), mode],
                 env=dict(os.environ, PATH=f"{root / 'bin'}:{os.defpath}", TEST_LOG=str(log),
                          SMI_RC=str(smi_rc)),
-                capture_output=True, text=True, timeout=5,
+                capture_output=True, text=True, check=False, timeout=5,
             )
             return proc, log.read_text().split() if log.exists() else []
 

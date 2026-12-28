@@ -887,6 +887,104 @@ fn cta_vic_table(vic: u8, w_mm: u32, h_mm: u32) -> Option<NvkmsModeTiming> {
     })
 }
 
+/// Whether the bytes of an EDID block add up to 0.
+fn edid_block_intact(block: &[u8; 128]) -> bool {
+    block.iter().fold(0u8, |sum, &b| sum.wrapping_add(b)) == 0
+}
+
+/// One data block of a CTA-861 extension: `len` is what its header says, `data` what the collection holds of it.
+struct CtaDataBlock<'a> {
+    tag: u8,
+    len: usize,
+    data: &'a [u8],
+}
+
+/// The data blocks of a CTA-861 extension (bytes 4 up to its first timing). 580.178.04 `_nv002493kms` enters the
+/// data-block decoder only for CTA revision >= 3; older revisions keep only their detailed timings.
+fn cta_data_blocks(block: &[u8; 128]) -> impl Iterator<Item = CtaDataBlock<'_>> {
+    let end = if block[1] >= 3 {
+        usize::from(block[2]).min(127)
+    } else {
+        0
+    };
+    let mut rest = block.get(4..end).unwrap_or_default();
+    core::iter::from_fn(move || {
+        let (&header, tail) = rest.split_first()?;
+        let len = usize::from(header & 0x1f);
+        let (data, next) = tail.split_at(len.min(tail.len()));
+        rest = next;
+        Some(CtaDataBlock {
+            tag: header >> 5,
+            len,
+            data,
+        })
+    })
+}
+
+/// Whether the display's first HDMI vendor block says that it takes 30 bits per pixel (`DC_30bit`; 615.71.09
+/// `GetHDMISupportCap`, `nvkms-hdmi.c`). Stock's parser drops a block that says it is longer than the collection by
+/// more than one byte (`parseCta861DataBlockInfo`, `nvt_edidext_861.c`).
+fn hdmi_deep_color_30(edid: &[u8]) -> bool {
+    let (blocks, _) = edid.as_chunks::<128>();
+    let Some((base, extensions)) = blocks.split_first() else {
+        return false;
+    };
+    extensions
+        .iter()
+        .take(usize::from(base[126]))
+        .filter(|blk| blk[0] == 0x02 && edid_block_intact(blk))
+        .flat_map(cta_data_blocks)
+        .filter(|block| block.len <= block.data.len() + 1)
+        .find(|block| block.tag == 3 && matches!(block.data, [0x03, 0x0c, 0x00, ..]))
+        .is_some_and(|block| block.data.get(5).is_some_and(|caps| caps & 0x10 != 0))
+}
+
+/// The most bits per component of an RGB output that the display takes, of the depths 6, 8 and 10 (`rgb444.maxBpc` of
+/// 615.71.09 `nvDpyGetOutputColorFormatInfo`, `nvkms-dpy.c`). `dp`: its signal is DisplayPort.
+fn max_rgb_bpc(edid: &[u8], dp: bool) -> u32 {
+    if !edid_base_block_valid(edid) {
+        return 8;
+    }
+    let deep = if hdmi_deep_color_30(edid) { 10 } else { 8 };
+    if !dp {
+        return deep;
+    }
+    let input = edid[20];
+    if input & 0x80 == 0 || (edid[18], edid[19]) < (1, 4) {
+        return 8;
+    }
+    // an adapter from DisplayPort to HDMI (interface HDMI-a or HDMI-b)
+    if matches!(input & 0xf, 2 | 3) && deep == 8 {
+        return 8;
+    }
+    match input >> 4 & 7 {
+        3..=6 => 10,
+        2 => 8,
+        // 6 bits, or a depth the EDID does not tell, which stock takes for less than 8 too
+        _ => 6,
+    }
+}
+
+/// The output depth that `struct NvKmsDpyOutputColorParams` of a 615 or later client asks for: `format` at 0,
+/// `formatSpecified` at 4, `bpc` at 8, `bpcSpecified` at 12. `Ok(None)`: it names no depth. An error: the output cannot
+/// have that color (615.71.09 `GetDpyOutputColor` and `ValidateDpyOutputColor`, `nvkms-modepool.c`): the display does
+/// not take the depth, or it is not one of nvdriver's outputs, which are RGB with 8 or 10 bits (stock divergence
+/// SD-3536). So RGB without a depth is an error too on a display that takes 6 bits only.
+pub fn requested_output_bpc(edid: &[u8], dp: bool, color: &[u8; 16]) -> Result<Option<u32>, i32> {
+    const FORMAT_RGB: u32 = 0;
+    let max = max_rgb_bpc(edid, dp);
+    if color[4] != 0 && (crate::le::idx::u32(color, 0) != FORMAT_RGB || max < 8) {
+        return Err(EINVAL);
+    }
+    if color[12] == 0 {
+        return Ok(None);
+    }
+    match crate::le::idx::u32(color, 8) {
+        bpc @ (8 | 10) if bpc <= max => Ok(Some(bpc)),
+        _ => Err(EINVAL),
+    }
+}
+
 // HDMI 1.4b VSDB extended video codes 1..=4 share these CTA rasters.
 // HDMI VIC 4 uses the integer 24 Hz clock for the same raster as CTA VIC 98.
 const HDMI_TO_CTA: [u8; 4] = [95, 94, 93, 98];
@@ -1276,16 +1374,11 @@ impl EdidTimings<'_> {
         let mut hdmi = [[0; HDMI_TO_CTA.len()]; 2];
         let mut hdmi_slot = 0;
         for blk in self.extensions {
-            let mut sum: u8 = 0;
-            let mut b = 0;
-            while b < 128 {
-                sum = sum.wrapping_add(blk[b]);
-                b += 1;
-            }
-            if sum == 0 && blk[0] == 0x70 && offer_displayid_modes(blk, w_mm, h_mm, &mut offer) {
+            let intact = edid_block_intact(blk);
+            if intact && blk[0] == 0x70 && offer_displayid_modes(blk, w_mm, h_mm, &mut offer) {
                 return true;
             }
-            if sum == 0 && blk[0] == 0x02 {
+            if intact && blk[0] == 0x02 {
                 let order = &mut hdmi[hdmi_slot];
                 *order = [0; HDMI_TO_CTA.len()];
                 hdmi_slot = 1;
@@ -1293,19 +1386,9 @@ impl EdidTimings<'_> {
                 let dtd_start = (blk[2] as usize).min(127);
                 // 2a. CTA-861 Data Block Collection (bytes 4..dtd_start): decode Video Data
                 // Blocks (tag 2) Short Video Descriptors (VICs) for VIC-only modes (e.g. 4K60).
-                let mut pos = 4usize;
-                // 580.178.04 _nv002493kms enters the data-block decoder
-                // only for CTA revision >= 3. Older revisions retain DTDs.
-                while blk[1] >= 3 && pos < dtd_start {
-                    let hdr = blk[pos];
-                    let tag = (hdr >> 5) & 0x7;
-                    let len = (hdr & 0x1f) as usize;
-                    pos += 1;
-                    let end = pos.saturating_add(len).min(dtd_start);
-                    if tag == 2 {
-                        let mut j = pos;
-                        while j < end {
-                            let svd = blk[j];
+                for block in cta_data_blocks(blk) {
+                    if block.tag == 2 {
+                        for &svd in block.data {
                             // CTA-861-G: 1..=64 mask bit 7 (native flag); 129..=192 also mask bit 7.
                             let vic = if (svd & 0x7f) <= 64 { svd & 0x7f } else { svd };
                             let word = &mut seen_vics[usize::from(vic / 64)];
@@ -1318,19 +1401,17 @@ impl EdidTimings<'_> {
                                     return true;
                                 }
                             }
-                            j += 1;
                         }
-                    } else if tag == 3 && vendors < 4 {
-                        if len < 3 {
+                    } else if block.tag == 3 && vendors < 4 {
+                        if block.len < 3 {
                             // A vendor block without an OUI invalidates the collection.
                             *order = [0; HDMI_TO_CTA.len()];
                             vendors = 4;
-                        } else if end - pos == len {
+                        } else if block.data.len() == block.len {
                             vendors += 1;
-                            record_hdmi_vics(&blk[pos..end], order);
+                            record_hdmi_vics(block.data, order);
                         }
                     }
-                    pos = end;
                 }
                 // 2b. CTA-861 extension DTDs (bytes dtd_start..127).
                 let mut dtd_off = dtd_start;
@@ -2534,6 +2615,153 @@ mod tests {
                     Ok(())
                 );
             }
+        }
+    }
+
+    /// `struct NvKmsDpyOutputColorParams` as a client fills it.
+    fn color(format: Option<u32>, bpc: Option<u32>) -> [u8; 16] {
+        let mut color = [0u8; 16];
+        for (at, field) in [(0, format), (8, bpc)] {
+            color[at..at + 4].copy_from_slice(&field.unwrap_or(0x55).to_le_bytes());
+            color[at + 4] = field.is_some().into();
+        }
+        color
+    }
+
+    /// An EDID 1.4 whose display input byte is `input`, with `data` in a CTA extension.
+    fn edid_with_input(input: u8, data: &[u8]) -> std::vec::Vec<u8> {
+        let mut base = virtual_edid();
+        (base[18], base[19], base[20], base[126]) = (1, 4, input, 0);
+        update_block_checksum(&mut base);
+        with_cta_data(base.to_vec(), data)
+    }
+
+    /// The HDMI vendor block: OUI, physical address and the byte with the deep color bits.
+    const fn hdmi_block(caps: u8) -> [u8; 7] {
+        [3 << 5 | 6, 0x03, 0x0c, 0x00, 0x10, 0x00, caps]
+    }
+
+    /// #3536 review (JoshyDo): a request that names an output color is answered for that color.
+    #[test]
+    fn a_requested_output_color_has_to_be_one_the_output_can_have() {
+        let edid = edid_with_input(0xb5, &[]); // DisplayPort, 10 bits
+        for (format, bpc, answer) in [
+            (None, None, Ok(None)),
+            (Some(0), None, Ok(None)),
+            (None, Some(8), Ok(Some(8))),
+            (Some(0), Some(10), Ok(Some(10))),
+            // no output of nvdriver: YCbCr 4:2:2, 4:4:4, an unknown format, and the depths 6, 12 and 0
+            (Some(1), None, Err(EINVAL)),
+            (Some(2), Some(8), Err(EINVAL)),
+            (Some(3), None, Err(EINVAL)),
+            (Some(0), Some(6), Err(EINVAL)),
+            (None, Some(12), Err(EINVAL)),
+            (None, Some(0), Err(EINVAL)),
+        ] {
+            assert_eq!(
+                requested_output_bpc(&edid, true, &color(format, bpc)),
+                answer,
+                "{format:?} {bpc:?}"
+            );
+        }
+    }
+
+    /// #3536 review: a DisplayPort display that takes 6 bits only has no RGB output of nvdriver, whether or not the
+    /// request names a depth. Without a color there is nothing to refuse.
+    #[test]
+    fn a_6_bit_display_refuses_rgb_without_a_depth_too() {
+        let edid = edid_with_input(0x95, &[]);
+        assert_eq!(max_rgb_bpc(&edid, true), 6);
+        for (format, bpc, answer) in [
+            (Some(0), None, Err(EINVAL)),
+            (Some(0), Some(6), Err(EINVAL)),
+            (Some(0), Some(8), Err(EINVAL)),
+            (None, Some(8), Err(EINVAL)),
+            (None, None, Ok(None)),
+        ] {
+            assert_eq!(
+                requested_output_bpc(&edid, true, &color(format, bpc)),
+                answer,
+                "{format:?} {bpc:?}"
+            );
+        }
+        // 8 bits are enough for RGB without a depth
+        let edid = edid_with_input(0xa5, &[]);
+        assert_eq!(
+            requested_output_bpc(&edid, true, &color(Some(0), None)),
+            Ok(None)
+        );
+    }
+
+    /// The limits of 615.71.09 `nvDpyGetOutputColorFormatInfo` for RGB.
+    #[test]
+    fn the_display_limits_the_depth_as_in_stock() {
+        let (plain, deep) = (hdmi_block(0), hdmi_block(0x10));
+        // the same block, said to be one byte and two bytes longer than the collection holds
+        let longer = |by: u8| {
+            let mut block = deep;
+            block[0] += by;
+            block
+        };
+        for (dp, input, data, max) in [
+            // DisplayPort: the depth in the EDID's input byte
+            (true, 0x95, &[][..], 6),
+            (true, 0x85, &[], 6),
+            (true, 0xa5, &[], 8),
+            (true, 0xb5, &[], 10),
+            (true, 0xc5, &[], 10),
+            (true, 0x05, &[], 8), // an analog input
+            // behind an adapter to HDMI the vendor block has to allow more than 8
+            (true, 0xb2, &plain, 8),
+            (true, 0xb2, &deep, 10),
+            (true, 0xa2, &deep, 8),
+            // HDMI and DVI: the vendor block alone
+            (false, 0xb2, &[], 8),
+            (false, 0xb2, &plain, 8),
+            (false, 0xa2, &deep, 10),
+            (false, 0xa2, &longer(1), 10),
+            (false, 0xa2, &longer(2), 8),
+        ] {
+            let edid = edid_with_input(input, data);
+            assert_eq!(
+                max_rgb_bpc(&edid, dp),
+                max,
+                "dp {dp}, input {input:#x}, {data:x?}"
+            );
+        }
+        // a dropped block does not hide the one of a later extension
+        let two = with_cta_data(edid_with_input(0xa2, &longer(2)), &deep);
+        assert_eq!(max_rgb_bpc(&two, false), 10);
+        // EDID 1.3 does not tell a depth, and a damaged one nothing
+        let mut old = edid_with_input(0xb5, &[]);
+        let base = &mut old.as_chunks_mut::<128>().0[0];
+        base[19] = 3;
+        update_block_checksum(base);
+        assert_eq!(max_rgb_bpc(&old, true), 8);
+        assert_eq!(max_rgb_bpc(&[], true), 8);
+        let mut damaged = edid_with_input(0xa2, &deep);
+        damaged[200] ^= 1;
+        assert_eq!(max_rgb_bpc(&damaged, false), 8);
+    }
+
+    #[test]
+    fn cta_data_blocks_stop_at_the_first_timing() {
+        let mut ext = [0u8; 128];
+        ext[..9].copy_from_slice(&[2, 3, 9, 0, 0x41, 16, 0x64, 1, 2]);
+        let blocks = |ext: &[u8; 128]| -> std::vec::Vec<(u8, usize, std::vec::Vec<u8>)> {
+            cta_data_blocks(ext)
+                .map(|b| (b.tag, b.len, b.data.to_vec()))
+                .collect()
+        };
+        // the last block says more than the collection holds
+        assert_eq!(
+            blocks(&ext),
+            [(2, 1, [16].to_vec()), (3, 4, [1, 2].to_vec())]
+        );
+        for (at, value) in [(1, 2), (2, 4), (2, 0)] {
+            let mut none = ext;
+            none[at] = value;
+            assert!(blocks(&none).is_empty(), "{at} {value}");
         }
     }
 

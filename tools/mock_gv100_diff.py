@@ -25,6 +25,32 @@ REPORT_OUT = ROOT / "reports/mock-gv100-diff.json"
 sys.path.insert(0, str(ROOT / "tools"))
 from rmapi_binary_emulator import Emulator  # noqa: E402
 
+COMPILE_TIMEOUT = 60
+PROBE_TIMEOUT = 30
+ORACLE_SUBPROCESS_TIMEOUT = 300
+_INC_COMMON = ("-I/usr/src/nvidia-srv-580.178.04/common/inc",)
+_INC_COMMON_UVM = (
+    "-I/usr/src/nvidia-srv-580.178.04/common/inc",
+    "-I/usr/src/nvidia-srv-580.178.04/nvidia-uvm",
+)
+
+
+def _compile_and_run_c(
+    c_src: str, extra_flags: tuple[str, ...] = (), *, name: str = "ref"
+) -> str:
+    with tempfile.TemporaryDirectory() as td:
+        c_file = Path(td) / f"{name}.c"
+        bin_file = Path(td) / name
+        c_file.write_text(c_src)
+        subprocess.run(
+            ["cc", *extra_flags, str(c_file), "-o", str(bin_file)],
+            check=True,
+            timeout=COMPILE_TIMEOUT,
+        )
+        return subprocess.check_output(
+            [str(bin_file)], text=True, timeout=PROBE_TIMEOUT
+        )
+
 
 class MockGv100Card:
     """Mock Tesla V100 (GV100) BAR0 + VRAM + Sysmem card seeded from real b3-bar0.txt."""
@@ -196,12 +222,7 @@ int main(void) {
     return 0;
 }
 """
-    with tempfile.TemporaryDirectory() as td:
-        c_file = Path(td) / "ref.c"
-        bin_file = Path(td) / "ref"
-        c_file.write_text(c_src)
-        subprocess.run(["cc", "-O2", str(c_file), "-o", str(bin_file)], check=True)
-        out = subprocess.check_output([str(bin_file)], text=True)
+    out = _compile_and_run_c(c_src, ("-O2",), name="ref")
 
     c_vals = {}
     for line in out.strip().splitlines():
@@ -295,12 +316,7 @@ int main(void) {
     return 0;
 }
 """
-    with tempfile.TemporaryDirectory() as td:
-        c_file = Path(td) / "ref_v1.c"
-        bin_file = Path(td) / "ref_v1"
-        c_file.write_text(c_src)
-        subprocess.run(["cc", "-O2", str(c_file), "-o", str(bin_file)], check=True)
-        out = subprocess.check_output([str(bin_file)], text=True)
+    out = _compile_and_run_c(c_src, ("-O2",), name="ref_v1")
 
     c_vals = {k: int(v, 16) for k, v in (line.split() for line in out.strip().splitlines())}
     rust_vals = {
@@ -383,12 +399,7 @@ int main(void) {
     return 0;
 }
 """
-    with tempfile.TemporaryDirectory() as td:
-        c_file = Path(td) / "ref_v3.c"
-        bin_file = Path(td) / "ref_v3"
-        c_file.write_text(c_src)
-        subprocess.run(["cc", "-O2", str(c_file), "-o", str(bin_file)], check=True)
-        out = subprocess.check_output([str(bin_file)], text=True)
+    out = _compile_and_run_c(c_src, ("-O2",), name="ref_v3")
 
     c_vals = {k: int(v, 16) for k, v in (line.split() for line in out.strip().splitlines())}
     rust_vals = {
@@ -472,17 +483,7 @@ def check_uvm_interface_abi_c_parity() -> dict:
     for name in expected:
         lines.append(f'  printf("{name}=%zu\\n", sizeof({name}));')
     lines.append("  return 0;\n}")
-    with tempfile.NamedTemporaryFile("w", suffix=".c", delete=False) as f:
-        f.write("\n".join(lines))
-        src = f.name
-    exe = src + ".bin"
-    subprocess.run(
-        ["cc", "-I/usr/src/nvidia-srv-580.178.04/common/inc", "-I/usr/src/nvidia-srv-580.178.04/nvidia-uvm", src, "-o", exe],
-        check=True,
-    )
-    out = subprocess.check_output([exe], text=True)
-    Path(src).unlink(missing_ok=True)
-    Path(exe).unlink(missing_ok=True)
+    out = _compile_and_run_c("\n".join(lines), _INC_COMMON_UVM)
     actual = {}
     diffs = []
     for line in out.strip().splitlines():
@@ -571,12 +572,7 @@ int main(void) {
     return 0;
 }
 """
-    with tempfile.TemporaryDirectory() as td:
-        c_file = Path(td) / "pkt.c"
-        bin_file = Path(td) / "pkt"
-        c_file.write_text(c_src)
-        subprocess.run(["cc", "-O2", str(c_file), "-o", str(bin_file)], check=True)
-        out = subprocess.check_output([str(bin_file)], text=True)
+    out = _compile_and_run_c(c_src, ("-O2",), name="pkt")
 
     c_vals = dict(line.split("=", 1) for line in out.strip().splitlines())
     rust_vals = {
@@ -664,17 +660,7 @@ int main(void) {
   return 0;
 }
 """
-    with tempfile.NamedTemporaryFile("w", suffix=".c", delete=False) as f:
-        f.write(code)
-        src = f.name
-    exe = src + ".bin"
-    subprocess.run(
-        ["cc", "-I/usr/src/nvidia-srv-580.178.04/common/inc", "-I/usr/src/nvidia-srv-580.178.04/nvidia-uvm", src, "-o", exe],
-        check=True,
-    )
-    out = subprocess.check_output([exe], text=True)
-    Path(src).unlink(missing_ok=True)
-    Path(exe).unlink(missing_ok=True)
+    out = _compile_and_run_c(code, _INC_COMMON_UVM)
     c_vals = dict(line.split("=", 1) for line in out.strip().splitlines())
     rust_vals = {
         "subch_ce": "4",
@@ -721,17 +707,7 @@ def check_uvm_ioctl_abi_c_parity() -> dict:
             f'  printf("{name}=0x%x,%zu,%zu\\n", (unsigned){name}, sizeof({params}), offsetof({params}, rmStatus));'
         )
     lines.append("  return 0;\n}")
-    with tempfile.NamedTemporaryFile("w", suffix=".c", delete=False) as f:
-        f.write("\n".join(lines))
-        src = f.name
-    exe = src + ".bin"
-    subprocess.run(
-        ["cc", "-I/usr/src/nvidia-srv-580.178.04/common/inc", "-I/usr/src/nvidia-srv-580.178.04/nvidia-uvm", src, "-o", exe],
-        check=True,
-    )
-    out = subprocess.check_output([exe], text=True)
-    Path(src).unlink(missing_ok=True)
-    Path(exe).unlink(missing_ok=True)
+    out = _compile_and_run_c("\n".join(lines), _INC_COMMON_UVM)
     c_vals = dict(line.split("=", 1) for line in out.strip().splitlines())
     diffs = []
     for cmd_s, name, sz_s, off_s in routes:
@@ -778,14 +754,7 @@ def check_nv_rm_status_and_ioctl_c_parity() -> dict:
     for esc, _val in escapes:
         lines.append(f'  printf("ESC:{esc}=0x%x\\n", (unsigned){esc});')
     lines.append("  return 0;\n}")
-    with tempfile.NamedTemporaryFile("w", suffix=".c", delete=False) as f:
-        f.write("\n".join(lines))
-        src = f.name
-    exe = src + ".bin"
-    subprocess.run(["cc", "-I/usr/src/nvidia-srv-580.178.04/common/inc", src, "-o", exe], check=True)
-    out = subprocess.check_output([exe], text=True)
-    Path(src).unlink(missing_ok=True)
-    Path(exe).unlink(missing_ok=True)
+    out = _compile_and_run_c("\n".join(lines), _INC_COMMON)
     c_vals = dict(line.split("=", 1) for line in out.strip().splitlines())
     diffs = []
     for name, val in rust_statuses:
@@ -825,14 +794,7 @@ def check_nv_rm_ioctl_struct_abi_c_parity() -> dict:
     for name, _sz in expected:
         lines.append(f'  printf("{name}=%zu\\n", sizeof({name}));')
     lines.append("  return 0;\n}")
-    with tempfile.NamedTemporaryFile("w", suffix=".c", delete=False) as f:
-        f.write("\n".join(lines))
-        src = f.name
-    exe = src + ".bin"
-    subprocess.run(["cc", "-I/usr/src/nvidia-srv-580.178.04/common/inc", src, "-o", exe], check=True)
-    out = subprocess.check_output([exe], text=True)
-    Path(src).unlink(missing_ok=True)
-    Path(exe).unlink(missing_ok=True)
+    out = _compile_and_run_c("\n".join(lines), _INC_COMMON)
     c_vals = dict(line.split("=", 1) for line in out.strip().splitlines())
     diffs = []
     for name, sz in expected:
@@ -873,17 +835,7 @@ def check_multi_arch_class_and_gpfifo_c_parity() -> dict:
     for _h, sym, _val in checks:
         lines.append(f'  printf("{sym}=0x%x\\n", (unsigned){sym});')
     lines.append("  return 0;\n}")
-    with tempfile.NamedTemporaryFile("w", suffix=".c", delete=False) as f:
-        f.write("\n".join(lines))
-        src = f.name
-    exe = src + ".bin"
-    subprocess.run(
-        ["cc", "-I/usr/src/nvidia-srv-580.178.04/common/inc", "-I/usr/src/nvidia-srv-580.178.04/nvidia-uvm", src, "-o", exe],
-        check=True,
-    )
-    out = subprocess.check_output([exe], text=True)
-    Path(src).unlink(missing_ok=True)
-    Path(exe).unlink(missing_ok=True)
+    out = _compile_and_run_c("\n".join(lines), _INC_COMMON_UVM)
     c_vals = dict(line.split("=", 1) for line in out.strip().splitlines())
     diffs = []
     for _h, sym, val in checks:
@@ -1019,14 +971,7 @@ int main(void) {
     return 0;
 }
 """
-    with tempfile.NamedTemporaryFile("w", suffix=".c", delete=False) as f:
-        f.write(c_src)
-        src = f.name
-    exe = src + ".bin"
-    subprocess.run(["cc", "-I/usr/src/nvidia-srv-580.178.04/common/inc", src, "-o", exe], check=True)
-    out = subprocess.check_output([exe], text=True)
-    Path(src).unlink(missing_ok=True)
-    Path(exe).unlink(missing_ok=True)
+    out = _compile_and_run_c(c_src, _INC_COMMON)
     got = dict(line.split("=", 1) for line in out.strip().splitlines())
     expected = {
         "NV_MAX_GPUS": "32",
@@ -2830,14 +2775,7 @@ int main(void) {
     return 0;
 }
 """
-    with tempfile.NamedTemporaryFile("w", suffix=".c", delete=False) as f:
-        f.write(c_src)
-        src = f.name
-    exe = src + ".bin"
-    subprocess.run(["cc", "-I/usr/src/nvidia-srv-580.178.04/common/inc", src, "-o", exe], check=True)
-    out = subprocess.check_output([exe], text=True)
-    Path(src).unlink(missing_ok=True)
-    Path(exe).unlink(missing_ok=True)
+    out = _compile_and_run_c(c_src, _INC_COMMON)
     got = dict(line.split("=", 1) for line in out.strip().splitlines())
     expected = {
         "0": ":",
@@ -2888,14 +2826,7 @@ int main(void) {
     return 0;
 }
 """
-    with tempfile.NamedTemporaryFile("w", suffix=".c", delete=False) as f:
-        f.write(c_src)
-        src = f.name
-    exe = src + ".bin"
-    subprocess.run(["cc", "-I/usr/src/nvidia-srv-580.178.04/common/inc", src, "-o", exe], check=True)
-    out = subprocess.check_output([exe], text=True)
-    Path(src).unlink(missing_ok=True)
-    Path(exe).unlink(missing_ok=True)
+    out = _compile_and_run_c(c_src, _INC_COMMON)
     got = dict(line.split("=", 1) for line in out.strip().splitlines())
     expected = {
         "XEN": "0",
@@ -2941,14 +2872,7 @@ int main(void) {
     return 0;
 }
 """
-    with tempfile.NamedTemporaryFile("w", suffix=".c", delete=False) as f:
-        f.write(c_src)
-        src = f.name
-    exe = src + ".bin"
-    subprocess.run(["cc", "-I/usr/src/nvidia-srv-580.178.04/common/inc", src, "-o", exe], check=True)
-    out = subprocess.check_output([exe], text=True)
-    Path(src).unlink(missing_ok=True)
-    Path(exe).unlink(missing_ok=True)
+    out = _compile_and_run_c(c_src, _INC_COMMON)
     got = dict(line.split("=", 1) for line in out.strip().splitlines())
     gpu_rs = (ROOT / "src/nvidia/src/rmapi/gpu.rs").read_text()
     disp_rs = (ROOT / "src/nvidia/src/gpu/display.rs").read_text()
@@ -3389,14 +3313,7 @@ int main(void) {
     return 0;
 }
 """
-    with tempfile.NamedTemporaryFile("w", suffix=".c", delete=False) as f:
-        f.write(c_src)
-        src = f.name
-    exe = src + ".bin"
-    subprocess.run(["cc", "-I/usr/src/nvidia-srv-580.178.04/common/inc", src, "-o", exe], check=True)
-    out = subprocess.check_output([exe], text=True)
-    Path(src).unlink(missing_ok=True)
-    Path(exe).unlink(missing_ok=True)
+    out = _compile_and_run_c(c_src, _INC_COMMON)
     got = dict(line.split("=", 1) for line in out.strip().splitlines())
     expected = {
         "NV_ESC_NUMA_INFO": "0xd7",
@@ -5586,6 +5503,24 @@ def check_mc_engine_reset_and_fifo_preempt_unicorn_oracle() -> dict:
     }
 
 
+def check_rm_multistate_subprocess() -> list[dict]:
+    try:
+        proc = subprocess.run(
+            [sys.executable, str(Path(__file__).resolve().parent / "oracle_rm_multistate.py")],
+            capture_output=True,
+            text=True,
+            check=False,
+            timeout=ORACLE_SUBPROCESS_TIMEOUT,
+        )
+    except subprocess.TimeoutExpired as error:
+        return [{"name": "oracle_rm_multistate_subprocess", "passed": False,
+                 "rc": None, "stderr": str(error)}]
+    if proc.returncode == 0 and proc.stdout.strip():
+        return json.loads(proc.stdout)
+    return [{"name": "oracle_rm_multistate_subprocess", "passed": False,
+             "rc": proc.returncode, "stderr": proc.stderr[-1000:]}]
+
+
 def main() -> int:
     card = MockGv100Card.from_trace(TRACE_BAR0)
     results = {
@@ -5660,23 +5595,7 @@ def main() -> int:
         results["checks"].extend(mod.run_checks())
     # Run oracle_rm_multistate.py in an isolated subprocess so its rmapi_binary_emulator
     # Unicorn singleton does not collide with check_rm_controls_unicorn_oracle above.
-    ms_proc = subprocess.run(
-        [sys.executable, str(Path(__file__).resolve().parent / "oracle_rm_multistate.py")],
-        capture_output=True,
-        text=True,
-        check=False,
-    )
-    if ms_proc.returncode == 0 and ms_proc.stdout.strip():
-        results["checks"].extend(json.loads(ms_proc.stdout))
-    else:
-        results["checks"].append(
-            {
-                "name": "oracle_rm_multistate_subprocess",
-                "passed": False,
-                "rc": ms_proc.returncode,
-                "stderr": ms_proc.stderr[-1000:],
-            }
-        )
+    results["checks"].extend(check_rm_multistate_subprocess())
     results["passed"] = all(c.get("passed", True) for c in results["checks"])
     REPORT_OUT.write_text(json.dumps(results, indent=2) + "\n")
     print(json.dumps(results, indent=2))

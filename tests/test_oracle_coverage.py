@@ -93,9 +93,9 @@ class OracleCoverageTests(unittest.TestCase):
         argv = sys.argv
         for fail_script in (False, True):
             with self.subTest(fail_script=fail_script):
-                def run(*args, **kwargs):
+                def run(*args, _fail_script=fail_script, **kwargs):
                     self.assertTrue(Emulator().call())
-                    if fail_script:
+                    if _fail_script:
                         raise RuntimeError("oracle failed")
 
                 rbe = types.SimpleNamespace(Emulator=Emulator)

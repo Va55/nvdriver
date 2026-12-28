@@ -5,13 +5,18 @@ marks optional (temperature and the branding registers) may fail and still publi
 that does not apply to this GPU is skipped. Any other failed read publishes nothing.
 """
 
-import os
 from pathlib import Path
 import re
 import subprocess
+import sys
 import tempfile
 
 from test_rmapi_workqueues import ROOT, function
+
+_VM_TESTS = str(ROOT / "tests/vm")
+if _VM_TESTS not in sys.path:
+    sys.path.insert(0, _VM_TESTS)
+from cc_helper import cc_cmd  # noqa: E402
 
 
 FIXTURE = r"""
@@ -134,8 +139,9 @@ if __name__ == "__main__":
             CHECKS,
         )))
         subprocess.run(
-            [os.environ.get("CC", "cc"), "-std=c11", "-Wall", "-Wextra", "-Werror", src, "-o", binary],
+            [*cc_cmd(), "-UNDEBUG", "-std=c11", "-Wall", "-Wextra", "-Werror", src, "-o", binary],
             check=True,
+            timeout=60,
         )
         subprocess.run([binary], check=True, timeout=5)
         print("attach snapshot: optional failures publish all ones; an inapplicable read skips; other failures publish nothing")

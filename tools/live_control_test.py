@@ -52,7 +52,8 @@ def _firmware_suffixes():
     config = ''
     try:
         import gzip
-        config = gzip.open('/proc/config.gz', 'rt').read()
+        with gzip.open('/proc/config.gz', 'rt') as handle:
+            config = handle.read()
     except OSError:
         config = _read_optional_text(pathlib.Path(f'/boot/config-{release}'), '')
     if not config:

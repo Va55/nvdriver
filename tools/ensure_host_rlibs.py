@@ -17,7 +17,12 @@ import sys
 import tempfile
 import time
 
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "tests/offline"))
+from _process_group import run_process_group, termination_as_exit  # noqa: E402
+
 ROOT = Path(__file__).resolve().parent.parent
+RUSTC_VERSION_TIMEOUT = 30
+RUSTC_BUILD_TIMEOUT = 300
 RECEIPT_VERSION = 4
 COMMON_FLAGS = (
     "--edition=2024",
@@ -428,6 +433,11 @@ def publish_latest_pointer(cache_root: Path, dir_name: str) -> None:
         raise
 
 
+def _run_rustc(cmd: list[str], *, cwd: Path, timeout: int = RUSTC_BUILD_TIMEOUT) -> None:
+    with termination_as_exit():
+        run_process_group(cmd, cwd=cwd, stdout=sys.stderr, timeout=timeout, check=True)
+
+
 def build_rlibs(cache_root: Path, rustc: Path, rustc_version: str) -> Path:
     flags = list(COMMON_FLAGS)
     for attempt in range(2):
@@ -447,7 +457,7 @@ def build_rlibs(cache_root: Path, rustc: Path, rustc_version: str) -> Path:
             abi_dep = tmp_dir / "libnv_rs_abi.d"
             core_dep = tmp_dir / "libnv_rs_core.d"
 
-            subprocess.run(
+            _run_rustc(
                 [
                     str(rustc),
                     *flags,
@@ -460,10 +470,8 @@ def build_rlibs(cache_root: Path, rustc: Path, rustc_version: str) -> Path:
                     str(abi_rlib),
                 ],
                 cwd=ROOT,
-                stdout=sys.stderr,
-                check=True,
             )
-            subprocess.run(
+            _run_rustc(
                 [
                     str(rustc),
                     *flags,
@@ -478,8 +486,6 @@ def build_rlibs(cache_root: Path, rustc: Path, rustc_version: str) -> Path:
                     str(core_rlib),
                 ],
                 cwd=ROOT,
-                stdout=sys.stderr,
-                check=True,
             )
 
             abi_deps, abi_env = parse_dep_info(abi_dep)
@@ -640,7 +646,7 @@ def main(argv: list[str] | None = None) -> int:
 
     rustc = resolve_rustc(args.rustc)
     rustc_version = subprocess.check_output(
-        [str(rustc), "-vV"], cwd=ROOT, text=True
+        [str(rustc), "-vV"], cwd=ROOT, text=True, timeout=RUSTC_VERSION_TIMEOUT
     ).strip()
     flags = list(COMMON_FLAGS)
     out_dir = args.out_dir.resolve()

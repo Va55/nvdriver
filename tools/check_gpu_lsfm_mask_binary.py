@@ -62,8 +62,8 @@ import warnings
 
 warnings.simplefilter("ignore")
 from elftools.elf.elffile import ELFFile  # noqa: E402
-from unicorn import (UC_ARCH_X86, UC_HOOK_BLOCK, UC_HOOK_CODE, UC_HOOK_MEM_WRITE,  # noqa: E402
-                     UC_MODE_64, Uc, UcError)
+from unicorn import (UC_ARCH_X86, UC_HOOK_BLOCK, UC_HOOK_CODE,  # noqa: E402
+                     UC_MODE_64, Uc)
 from unicorn.x86_const import (UC_X86_REG_R8, UC_X86_REG_R9, UC_X86_REG_RAX,  # noqa: E402
                                UC_X86_REG_RBP, UC_X86_REG_RCX, UC_X86_REG_RDI, UC_X86_REG_RDX,
                                UC_X86_REG_RIP, UC_X86_REG_RSI, UC_X86_REG_RSP)
@@ -150,7 +150,7 @@ for base, data, name in sections.values():
             struct.pack_into("<Q", data, offset, value & 0xffffffffffffffff)
 
 cpu = Uc(UC_ARCH_X86, UC_MODE_64)
-for base, data, name in sections.values():
+for base, data, _name in sections.values():
     cpu.mem_map(base, (len(data) + 4095) & ~4095)
     cpu.mem_write(base, bytes(data))
 cpu.mem_map(BSS, (bss_size + 4095) & ~4095)
@@ -410,7 +410,7 @@ cpu.hook_add(UC_HOOK_CODE, lambda emu, address, size, unused: emu.reg_write(
 
 
 def call(name, *arguments):
-    for register, argument in zip(ARGUMENTS, arguments):
+    for register, argument in zip(ARGUMENTS, arguments, strict=False):
         cpu.reg_write(register, argument)
     rsp = STACK + 0xfff00
     cpu.reg_write(UC_X86_REG_RSP, rsp)
@@ -532,13 +532,13 @@ assert JTAG_STATE == {"Jtag+0x100": "_nv039060rm", "Jtag+0x108": 1}, JTAG_STATE
 # The interface constructor _nv003365rm creates the Falcon through
 # _nv028792rm; here that step is the binder and the attach function.
 hooks[text("_nv028792rm")] = ("_nv028792rm", lambda a, low: 0)
-for label, target, vtables, binder, properties in GRAPHICS_FALCONS:
+for _label, target, vtables, binder, properties in GRAPHICS_FALCONS:
     q(target + 0x68, target)
     q(target + 0x58, target + 8)
     q(target + 0x60, target + 0x28)
     call("_nv005720rm", target + 8, CHIP, RM)
     call("_nv005738rm", target + 0x28, CHIP, RM)
-    for offset, table in zip((0, 8, 0x28), vtables):
+    for offset, table in zip((0, 8, 0x28), vtables, strict=True):
         q(target + offset, RODATA + table)
     call(binder, target, CHIP, RM)
     call("_nv003365rm", target + 8, CHIP)
@@ -1116,9 +1116,9 @@ report = {
         "registers": {f"{offset:#x}": f"{value:#x}" for offset, value in PHYSICAL.items()},
         "statuses": dict(zip(("OBJLSFM ConstructEngine", "OBJACR ConstructEngine",
                               "OBJLSFM PreInitLocked", "OBJACR PreInitLocked",
-                              "OBJLSFM InitLocked"), chain)),
+                              "OBJLSFM InitLocked"), chain, strict=True)),
         "OBJLSFM+0x198": dict(zip(("after ConstructEngine", "after PreInitLocked",
-                                   "after InitLocked"), (f"{mask:#x}" for mask in masks))),
+                                   "after InitLocked"), (f"{mask:#x}" for mask in masks), strict=True)),
         "OBJACR +37b +37c +381 +391": {"after ConstructEngine": flags_constructed,
                                        "after PreInitLocked": flags_pre_init},
         "OBJACR ConstructEngine reads": [f"{offset:#x}" for offset in construct_reads],

@@ -66,7 +66,6 @@ timeout start, V:<va> a result address. No hardware is involved.
 """
 import copy as copying
 import hashlib
-import json
 import random
 import sys
 from pathlib import Path
@@ -400,7 +399,7 @@ class Bar1:
         self.statuses = []
 
     def environment(self, record):
-        status, unused, unused = run("bar2", **V100)  # noqa: F821
+        status, _, _ = run("bar2", **V100)  # noqa: F821
         rows.pop()
         require(status == 0)
         if record:
@@ -608,7 +607,7 @@ def script(name, text, record=False):
             descriptor, flags, start, length, unused = mappings[numbers[0]]
             case.unmap_single(descriptor, start, length)
         elif key == "U":
-            descriptor, flags, unused, unused, area = mappings[numbers[0]]
+            descriptor, flags, _, _, area = mappings[numbers[0]]
             case.unmap_managed(descriptor, area)
         elif key == "b":
             case.userd_base(numbers[0], numbers[1])
@@ -726,7 +725,7 @@ if TRANSCRIPT.exists() and TRANSCRIPT_BAR12.exists():  # noqa: F821
             matched, lines = len(physical), (138651, 138655)
         seen = [entry for time, entry in extract if times[0] <= time <= times[1]]
         wanted = expected_extents(window)
-        require(seen == wanted, (label, [pair for pair in zip(seen, wanted) if pair[0] != pair[1]][:4],
+        require(seen == wanted, (label, [pair for pair in zip(seen, wanted, strict=False) if pair[0] != pair[1]][:4],
                                 len(seen), len(wanted)))
         transcript.append({"window": label, "bar0_lines": f"{lines[0]}-{lines[1]}",
                            "bar0_accesses_equal": matched,
@@ -809,15 +808,15 @@ MAPS = (
     " U:2 U:3",
     "M:7e0000000:10000:2:120:0:0 m:7e0100000:10000:2:20:0:0 U:0 u:1",
 )
-for number, body in enumerate(MAPS):
+for _number, body in enumerate(MAPS):
     script("map", START + " " + body + " x:0")
 # The same without the mailbox reservation (the first mapping starts at 0).
 script("map", "F:1:1:0 " + START + " " + MAPS[0] + " " + MAPS[4].replace("u:0 u:1", "u:2 u:3") + " x:0")
 # ---- seeded random sequences of mappings and removals
 generator = random.Random(580178)
-for number in range(96):
+for _number in range(96):
     steps, live, made = [], [], 0
-    for unused in range(generator.randint(4, 9)):
+    for _unused in range(generator.randint(4, 9)):
         if live and generator.random() < 0.4:
             steps.append(f"u:{live.pop(generator.randrange(len(live)))}")
             continue

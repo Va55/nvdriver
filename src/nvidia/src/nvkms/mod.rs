@@ -37,34 +37,123 @@ pub const fn param_size_580(cmd: u32) -> u32 {
     }
 }
 
-/// The 580.178.04 command number for each 620.73.04 command that keeps the 580 params
-/// layout and enum values, so the 580 handler serves it unchanged. Taken by name from the
-/// `enum NvKmsIoctlCommand` of both `nvkms-api.h` releases. `NONE` marks a command with no
-/// 580 equivalent, or one whose layout or enums changed and that is not ported yet:
-/// VALIDATE_MODE, SET_MODE, FLIP, QUERY_DPY_STATIC_DATA, the three
-/// DPY_ATTRIBUTE commands (dpy attribute enum renumbered), GET_NEXT_EVENT, the three
-/// PERMISSIONS commands, ALLOC_SWAP_GROUP, SET_FLIPLOCK_GROUP and the two new
-/// VBLANK_INTR_CALLBACK commands. Also refused: DECLARE_DYNAMIC_DPY_INTEREST and
-/// DECLARE_EVENT_INTEREST, the only commands that make a hotplug queue an event (it could not be
-/// drained while GET_NEXT_EVENT is refused, so poll() would stay readable; stock divergence SD-33),
-/// and, until checked, the two 3DVISION commands (620 sizes not derived). 620 drops 580's
-/// EXPORT_VRR_SEMAPHORE_SURFACE (56) and VRR_SIGNAL_SEMAPHORE (64), so 620 numbers 55..57 are
-/// 580's 57..59. ALLOC_DEVICE, QUERY_DPY_DYNAMIC_DATA and VALIDATE_MODE_INDEX changed layout too;
-/// their handlers take the 620 layout from the fd's ABI.
+/// The 580.178.04 command number for each command of 615.71.09 whose 580 handler serves it. 620.73.04,
+/// 620.85.02 and 621.73.03 have the same numbers. Taken by name from the `enum NvKmsIoctlCommand` of
+/// the `nvkms-api.h` releases. The params keep the 580 layout and enum values, except where the handler
+/// takes the layout from the fd's ABI: ALLOC_DEVICE, the two QUERY_DPY commands, the two VALIDATE_MODE
+/// commands, SET_MODE, FLIP, the three DPY_ATTRIBUTE commands ([`dpy_attr_from_615`]), GET_NEXT_EVENT,
+/// the three PERMISSIONS commands, ALLOC_SWAP_GROUP and SET_FLIPLOCK_GROUP. `NONE` marks a command with
+/// no 580 equivalent (the two new VBLANK_INTR_CALLBACK commands) and the two 3DVISION commands, whose
+/// structures the open headers do not have. 615 drops 580's CHECK_LUT_NOTIFIER (13),
+/// EXPORT_VRR_SEMAPHORE_SURFACE (56) and VRR_SIGNAL_SEMAPHORE (64).
 const NONE: u8 = u8::MAX;
-const CMD_620_TO_580: [u8; 65] = [
-    0, 1, 2, 3, 4, NONE, 6, 7, NONE, NONE, 10, 11, 12, 14, NONE, NONE, 17, 18, 19, 20, 21, NONE,
-    NONE, NONE, 25, 26, 27, 28, 29, 30, 31, NONE, NONE, 34, NONE, NONE, 37, 38, 39, NONE, NONE,
-    NONE, 43, 44, 45, NONE, 47, 48, 49, 50, 51, 52, 53, 54, 55, 57, 58, 59, NONE, 61, 62, 63, 65,
-    NONE, NONE,
+const CMD_615_TO_580: [u8; 65] = [
+    0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26,
+    27, 28, 29, 30, 31, 32, 33, 34, NONE, NONE, 37, 38, 39, 40, 41, 42, 43, 44, 45, 46, 47, 48, 49,
+    50, 51, 52, 53, 54, 55, 57, 58, 59, 60, 61, 62, 63, 65, NONE, NONE,
 ];
 
-/// Maps a 620.73.04 NVKMS command to the 580.178.04 command that serves it, or `EINVAL`.
-pub const fn cmd_from_620(cmd: u32) -> Result<u32, i32> {
-    if (cmd as usize) < CMD_620_TO_580.len() && CMD_620_TO_580[cmd as usize] != NONE {
-        Ok(CMD_620_TO_580[cmd as usize] as u32)
+/// The release whose `nvkms-api.h` layouts a client uses. Only the commands that differ between 615 and
+/// 620 take it; the others take `since_615`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ClientRelease {
+    R580,
+    R615,
+    R620,
+}
+
+impl ClientRelease {
+    /// From `NV_RS_KMS_CLIENT_*` of `nvidia_rs_modeset.c`.
+    pub const fn from_abi(abi: u32) -> Self {
+        match abi {
+            1 => Self::R615,
+            2 => Self::R620,
+            _ => Self::R580,
+        }
+    }
+
+    /// `sizeof(struct NvKmsValidateModeParams)`: 615 inserts the 16 bytes of `dpyOutputColor` into the
+    /// request, 620 adds `yuv420Mode` to the reply.
+    pub const fn validate_mode_size(self) -> u32 {
+        match self {
+            Self::R580 => 640,
+            Self::R615 => 656,
+            Self::R620 => 664,
+        }
+    }
+
+    /// `sizeof(struct NvKmsSetModeParams)`.
+    pub const fn set_mode_size(self) -> u32 {
+        match self {
+            Self::R580 => 171_936,
+            Self::R615 => 187_808,
+            Self::R620 => 190_880,
+        }
+    }
+
+    /// `sizeof(struct NvKmsFlipParams)`.
+    pub const fn flip_size(self) -> u32 {
+        match self {
+            Self::R580 => 3_112,
+            Self::R615 | Self::R620 => 3_104,
+        }
+    }
+
+    /// The `paramsSize` of the commands (580's numbers) that a handler compares before it reads the request, as stock
+    /// does (`nvKmsIoctl`, `nvkms.c`): SET_MODE and FLIP. 0 for another command, which no request has.
+    pub const fn param_size(self, cmd: u32) -> u32 {
+        match cmd {
+            9 => self.set_mode_size(),
+            15 => self.flip_size(),
+            _ => 0,
+        }
+    }
+
+    /// `sizeof(struct NvKmsFlipRequestOneHead)`: `sd`, `head` and the 8-byte aligned `flip`. 620 dropped `sd`, which
+    /// leaves 4 bytes of padding behind `head`.
+    pub const fn flip_head_size(self) -> u32 {
+        match self {
+            Self::R580 => 4_488,
+            Self::R615 => 4_984,
+            Self::R620 => 5_064,
+        }
+    }
+}
+
+/// `enum NvKmsDpyAttribute` of 615.71.09 (and 620, 621) without 580's three IMAGE_SHARPENING values
+/// (11..=13), as the 580.178.04 number. COLOR_SPACE became COLOR_FORMAT with the same values. A number
+/// past the end stays past the end of 580's.
+pub const fn dpy_attr_from_615(attr: u32) -> u32 {
+    if attr < 11 {
+        attr
+    } else {
+        attr.saturating_add(3)
+    }
+}
+
+/// Maps an NVKMS command of a 615.71.09, 620 or 621 client to the 580.178.04 command that serves it,
+/// or `EINVAL`.
+pub const fn cmd_from_615(cmd: u32) -> Result<u32, i32> {
+    if (cmd as usize) < CMD_615_TO_580.len() && CMD_615_TO_580[cmd as usize] != NONE {
+        Ok(CMD_615_TO_580[cmd as usize] as u32)
     } else {
         Err(EINVAL)
+    }
+}
+
+/// Whether `cmd` with `size` bytes of params is a number of 615 or later, for a client that has not told its release
+/// yet: only ALLOC_DEVICE carries the version string, but stock's DECLARE_EVENT_INTEREST and GET_NEXT_EVENT need no
+/// device (`nvkms.c`: `DeclareEventInterest`, `GetNextEvent`), and 615 moved both one down. The size tells the releases
+/// apart: `cmd` is 580's number when it has the params of 580's `cmd`, and 615's when it has those of the command that
+/// 615 gave this number. 33 with 8 bytes stays 580's DECLARE_EVENT_INTEREST; it is also 615's CLEAR_UNICAST_EVENT,
+/// which names an event file that only a device's requests set up.
+pub const fn cmd_size_since_615(cmd: u32, size: u32) -> bool {
+    if size == param_size_580(cmd) {
+        return false;
+    }
+    match cmd_from_615(cmd) {
+        Ok(cmd580) => size == param_size_580(cmd580),
+        Err(_) => false,
     }
 }
 
@@ -164,14 +253,16 @@ pub const fn validate_event_interest(address: u64, size: u32, mask: u32) -> Resu
     Ok(())
 }
 
-/// Validates `NVKMS_IOCTL_ALLOC_SWAP_GROUP` (`cmd = 46`, 40 bytes in 580.178.04)
+/// Validates `NVKMS_IOCTL_ALLOC_SWAP_GROUP` (`cmd = 46`, 40 bytes on 580, 12 since 615)
 /// request parameters on a headless (`numDisps == 0`) device.
 pub const fn validate_alloc_swap_group(
     address: u64,
     size: u32,
+    since_615: bool,
     head_masks: &[u32; 8],
 ) -> Result<(), i32> {
-    if address == 0 || size != 40 {
+    let expected = if since_615 { 12 } else { 40 };
+    if address == 0 || size != expected {
         return Err(EINVAL);
     }
     let mut i = 0;
@@ -1088,34 +1179,24 @@ pub const fn validate_idle_base_channel(
     Ok(())
 }
 
-/// Validates `NVKMS_IOCTL_DECLARE_DYNAMIC_DPY_INTEREST` (`cmd = 16`, 20 bytes).
-pub const fn validate_declare_dynamic_dpy_interest(
-    address: u64,
-    size: u32,
-    device_handle: u32,
-    disp_handle: u32,
-    dpy_id: u32,
-) -> Result<(), i32> {
-    if check_addr_and_size(address, size, 20).is_err()
-        || device_handle == 0
-        || disp_handle == 0
-        || dpy_id == 0
-    {
-        return Err(EINVAL);
-    }
-    Ok(())
+/// Validates `NVKMS_IOCTL_DECLARE_DYNAMIC_DPY_INTEREST` (`cmd = 16`, 20 bytes). Stock's handler looks at none of the
+/// parameters.
+pub const fn validate_declare_dynamic_dpy_interest(address: u64, size: u32) -> Result<(), i32> {
+    check_addr_and_size(address, size, 20)
 }
 
-/// Validates `NVKMS_IOCTL_GRANT_PERMISSIONS` (`cmd = 40`, 144 bytes).
+/// Validates `NVKMS_IOCTL_GRANT_PERMISSIONS` (`cmd = 40`, 144 bytes on 580, 32 since 615).
 /// Stock 580.178.04 `NvKmsPermissionsType`: `1 = FLIPPING`, `2 = MODESET`, `3 = SUB_OWNER`.
 pub const fn validate_grant_permissions(
     address: u64,
     size: u32,
+    since_615: bool,
     device_handle: u32,
     fd: i32,
     perm_type: u32,
 ) -> Result<(), i32> {
-    if check_addr_and_size(address, size, 144).is_err()
+    let expected = if since_615 { 32 } else { 144 };
+    if check_addr_and_size(address, size, expected).is_err()
         || device_handle == 0
         || fd < 0
         || perm_type == 0
@@ -1126,29 +1207,33 @@ pub const fn validate_grant_permissions(
     Ok(())
 }
 
-/// Validates `NVKMS_IOCTL_ACQUIRE_PERMISSIONS` (`cmd = 41`, 140 bytes).
+/// Validates `NVKMS_IOCTL_ACQUIRE_PERMISSIONS` (`cmd = 41`, 140 bytes on 580, 28 since 615).
 pub const fn validate_acquire_permissions(
     address: u64,
     size: u32,
+    since_615: bool,
     device_handle: u32,
     fd: i32,
 ) -> Result<(), i32> {
-    if check_addr_and_size(address, size, 140).is_err() || device_handle == 0 || fd < 0 {
+    let expected = if since_615 { 28 } else { 140 };
+    if check_addr_and_size(address, size, expected).is_err() || device_handle == 0 || fd < 0 {
         return Err(EINVAL);
     }
     Ok(())
 }
 
-/// Validates `NVKMS_IOCTL_REVOKE_PERMISSIONS` (`cmd = 42`, 144 bytes).
+/// Validates `NVKMS_IOCTL_REVOKE_PERMISSIONS` (`cmd = 42`, 144 bytes on 580, 32 since 615).
 /// Stock 580.178.04 `nvkms-api.h`: `typeMask == 0` selects explicit `NvKmsPermissions` record
 /// revocation; non-zero `typeMask` valid bits are `(1<<1)|(1<<2)|(1<<3) = 0x0e`.
 pub const fn validate_revoke_permissions(
     address: u64,
     size: u32,
+    since_615: bool,
     device_handle: u32,
     type_mask: u32,
 ) -> Result<(), i32> {
-    if check_addr_and_size(address, size, 144).is_err()
+    let expected = if since_615 { 32 } else { 144 };
+    if check_addr_and_size(address, size, expected).is_err()
         || device_handle == 0
         || (type_mask & !0x0e) != 0
     {
@@ -1320,11 +1405,13 @@ pub const fn validate_query_connector_dynamic_data(
 pub const fn validate_query_dpy_static_data(
     address: u64,
     size: u32,
+    since_615: bool,
     device_handle: u32,
     disp_handle: u32,
     dpy_id: u32,
 ) -> Result<(), i32> {
-    if check_addr_and_size(address, size, 92).is_err()
+    let expected = if since_615 { 96 } else { 92 };
+    if check_addr_and_size(address, size, expected).is_err()
         || device_handle == 0
         || disp_handle == 0
         || dpy_id == 0
@@ -1334,55 +1421,17 @@ pub const fn validate_query_dpy_static_data(
     Ok(())
 }
 
-/// Validates `NVKMS_IOCTL_QUERY_DPY_DYNAMIC_DATA` (`cmd = 6`, 37,160 bytes on 580, 37,168 on 620).
+/// Validates `NVKMS_IOCTL_QUERY_DPY_DYNAMIC_DATA` (`cmd = 6`, 37,160 bytes on 580, 37,168 since 615).
 pub const fn validate_query_dpy_dynamic_data(
     address: u64,
     size: u32,
-    abi_620: bool,
+    since_615: bool,
     device_handle: u32,
     disp_handle: u32,
     dpy_id: u32,
 ) -> Result<(), i32> {
-    let expected = if abi_620 { 37_168 } else { 37_160 };
+    let expected = if since_615 { 37_168 } else { 37_160 };
     if check_addr_and_size(address, size, expected).is_err()
-        || device_handle == 0
-        || (!abi_620 && disp_handle == 0)
-        || dpy_id == 0
-    {
-        return Err(EINVAL);
-    }
-    Ok(())
-}
-
-/// Validates `NVKMS_IOCTL_VALIDATE_MODE_INDEX` (`cmd = 7`, 720 bytes on 580, 736 on 620).
-pub const fn validate_mode_index(
-    address: u64,
-    size: u32,
-    abi_620: bool,
-    device_handle: u32,
-    disp_handle: u32,
-    dpy_id: u32,
-) -> Result<(), i32> {
-    let expected = if abi_620 { 736 } else { 720 };
-    if check_addr_and_size(address, size, expected).is_err()
-        || device_handle == 0
-        || (!abi_620 && disp_handle == 0)
-        || dpy_id == 0
-    {
-        return Err(EINVAL);
-    }
-    Ok(())
-}
-
-/// Validates `NVKMS_IOCTL_VALIDATE_MODE` (`cmd = 8`, 640 bytes).
-pub const fn validate_mode(
-    address: u64,
-    size: u32,
-    device_handle: u32,
-    disp_handle: u32,
-    dpy_id: u32,
-) -> Result<(), i32> {
-    if check_addr_and_size(address, size, 640).is_err()
         || device_handle == 0
         || disp_handle == 0
         || dpy_id == 0
@@ -1392,14 +1441,54 @@ pub const fn validate_mode(
     Ok(())
 }
 
-/// Validates `NVKMS_IOCTL_SET_MODE` (`cmd = 9`, 171,936 bytes).
+/// Validates `NVKMS_IOCTL_VALIDATE_MODE_INDEX` (`cmd = 7`, 720 bytes on 580, 736 since 615).
+pub const fn validate_mode_index(
+    address: u64,
+    size: u32,
+    since_615: bool,
+    device_handle: u32,
+    disp_handle: u32,
+    dpy_id: u32,
+) -> Result<(), i32> {
+    let expected = if since_615 { 736 } else { 720 };
+    if check_addr_and_size(address, size, expected).is_err()
+        || device_handle == 0
+        || disp_handle == 0
+        || dpy_id == 0
+    {
+        return Err(EINVAL);
+    }
+    Ok(())
+}
+
+/// Validates `NVKMS_IOCTL_VALIDATE_MODE` (`cmd = 8`, [`ClientRelease::validate_mode_size`]).
+pub const fn validate_mode(
+    address: u64,
+    size: u32,
+    release: ClientRelease,
+    device_handle: u32,
+    disp_handle: u32,
+    dpy_id: u32,
+) -> Result<(), i32> {
+    if check_addr_and_size(address, size, release.validate_mode_size()).is_err()
+        || device_handle == 0
+        || disp_handle == 0
+        || dpy_id == 0
+    {
+        return Err(EINVAL);
+    }
+    Ok(())
+}
+
+/// Validates `NVKMS_IOCTL_SET_MODE` (`cmd = 9`, [`ClientRelease::set_mode_size`]).
 pub const fn validate_set_mode(
     address: u64,
     size: u32,
+    release: ClientRelease,
     device_handle: u32,
     requested_disps_bitmask: u32,
 ) -> Result<(), i32> {
-    if check_addr_and_size(address, size, 171_936).is_err()
+    if check_addr_and_size(address, size, release.set_mode_size()).is_err()
         || device_handle == 0
         || requested_disps_bitmask == 0
     {
@@ -1408,38 +1497,28 @@ pub const fn validate_set_mode(
     Ok(())
 }
 
-/// Validates `NVKMS_IOCTL_FLIP` (`cmd = 15`, 3,112 bytes).
+/// Validates `NVKMS_IOCTL_FLIP` (`cmd = 15`, 3,112 bytes on 580, REA `_nv000399kms`; 3,104 since 615):
+/// `+0x00 deviceHandle`, `+0x08 pFlipHead`, `+0x10 numFlipHeads`, `+0x14 commit`. Returns the size of one entry of
+/// `pFlipHead`.
 pub const fn validate_flip(
     address: u64,
     size: u32,
-    device_handle: u32,
-    disp_handle: u32,
-) -> Result<(), i32> {
-    if check_addr_and_size(address, size, 3_112).is_err() || device_handle == 0 || disp_handle == 0
-    {
-        return Err(EINVAL);
-    }
-    Ok(())
-}
-
-/// Validates exact 580.178.04 `NVKMS_IOCTL_FLIP` (`cmd = 15`, 3,112 bytes, REA `_nv000399kms`):
-/// `+0x00 deviceHandle`, `+0x08 pFlipHead`, `+0x10 numFlipHeads`, `+0x14 commit`.
-pub const fn validate_flip_580(
-    address: u64,
-    size: u32,
+    release: ClientRelease,
     device_handle: u32,
     p_flip_head: u64,
     num_flip_heads: u32,
-) -> Result<(), i32> {
-    if check_addr_and_size(address, size, 3_112).is_err()
+) -> Result<u32, i32> {
+    if check_addr_and_size(address, size, release.flip_size()).is_err()
         || device_handle == 0
         || p_flip_head == 0
         || num_flip_heads == 0
-        || num_flip_heads > (MAX_HEADS_PER_DISP * 8)
+        // FlipPrepUser (_nv000402kms) bounds the count by NV_MAX_SUBDEVICES
+        // times NV_MAX_HEADS. NVKMS_MAX_HEADS_PER_DISP is a different limit.
+        || num_flip_heads > 8 * 4
     {
         return Err(EINVAL);
     }
-    Ok(())
+    Ok(release.flip_head_size())
 }
 
 /// Validates `NVKMS_IOCTL_SET_DPY_ATTRIBUTE` (`cmd = 22`, 32 bytes).
@@ -1844,12 +1923,18 @@ mod tests {
         let zero_masks = [0u32; 8];
         let mut nonzero = [0u32; 8];
         nonzero[0] = 1;
-        assert_eq!(validate_alloc_swap_group(0x1000, 40, &zero_masks), Ok(()));
         assert_eq!(
-            validate_alloc_swap_group(0x1000, 12, &zero_masks),
+            validate_alloc_swap_group(0x1000, 40, false, &zero_masks),
+            Ok(())
+        );
+        assert_eq!(
+            validate_alloc_swap_group(0x1000, 12, false, &zero_masks),
             Err(EINVAL)
         );
-        assert_eq!(validate_alloc_swap_group(0x1000, 40, &nonzero), Err(EINVAL));
+        assert_eq!(
+            validate_alloc_swap_group(0x1000, 40, false, &nonzero),
+            Err(EINVAL)
+        );
     }
 
     #[test]
@@ -2129,66 +2214,86 @@ mod tests {
 
     #[test]
     fn test_declare_dynamic_dpy_interest() {
+        assert_eq!(validate_declare_dynamic_dpy_interest(0x1000, 20), Ok(()));
         assert_eq!(
-            validate_declare_dynamic_dpy_interest(0x1000, 20, 1, 1, 1),
-            Ok(())
-        );
-        assert_eq!(
-            validate_declare_dynamic_dpy_interest(0x1000, 20, 1, 1, 0),
-            Err(EINVAL)
-        );
-        assert_eq!(
-            validate_declare_dynamic_dpy_interest(0x1000, 16, 1, 1, 1),
+            validate_declare_dynamic_dpy_interest(0x1000, 16),
             Err(EINVAL)
         );
     }
 
     #[test]
     fn test_grant_permissions() {
-        assert_eq!(validate_grant_permissions(0x1000, 144, 1, 3, 1), Ok(()));
-        assert_eq!(validate_grant_permissions(0x1000, 144, 1, 3, 3), Ok(()));
         assert_eq!(
-            validate_grant_permissions(0x1000, 144, 1, -1, 1),
+            validate_grant_permissions(0x1000, 144, false, 1, 3, 1),
+            Ok(())
+        );
+        assert_eq!(
+            validate_grant_permissions(0x1000, 144, false, 1, 3, 3),
+            Ok(())
+        );
+        assert_eq!(
+            validate_grant_permissions(0x1000, 144, false, 1, -1, 1),
             Err(EINVAL)
         );
         assert_eq!(
-            validate_grant_permissions(0x1000, 144, 1, 3, 0),
+            validate_grant_permissions(0x1000, 144, false, 1, 3, 0),
             Err(EINVAL)
         );
         assert_eq!(
-            validate_grant_permissions(0x1000, 144, 1, 3, 4),
+            validate_grant_permissions(0x1000, 144, false, 1, 3, 4),
             Err(EINVAL)
         );
         assert_eq!(
-            validate_grant_permissions(0x1000, 140, 1, 3, 1),
+            validate_grant_permissions(0x1000, 140, false, 1, 3, 1),
             Err(EINVAL)
         );
     }
 
     #[test]
     fn test_acquire_permissions() {
-        assert_eq!(validate_acquire_permissions(0x1000, 140, 1, 3), Ok(()));
         assert_eq!(
-            validate_acquire_permissions(0x1000, 140, 1, -1),
+            validate_acquire_permissions(0x1000, 140, false, 1, 3),
+            Ok(())
+        );
+        assert_eq!(
+            validate_acquire_permissions(0x1000, 140, false, 1, -1),
             Err(EINVAL)
         );
-        assert_eq!(validate_acquire_permissions(0x1000, 144, 1, 3), Err(EINVAL));
-        assert_eq!(validate_acquire_permissions(0x1000, 140, 0, 3), Err(EINVAL));
+        assert_eq!(
+            validate_acquire_permissions(0x1000, 144, false, 1, 3),
+            Err(EINVAL)
+        );
+        assert_eq!(
+            validate_acquire_permissions(0x1000, 140, false, 0, 3),
+            Err(EINVAL)
+        );
     }
 
     #[test]
     fn test_revoke_permissions() {
-        assert_eq!(validate_revoke_permissions(0x1000, 144, 1, 0x02), Ok(()));
-        assert_eq!(validate_revoke_permissions(0x1000, 144, 1, 0x0e), Ok(()));
-        // typeMask == 0 selects explicit NvKmsPermissions record revocation.
-        assert_eq!(validate_revoke_permissions(0x1000, 144, 1, 0), Ok(()));
-        assert_eq!(validate_revoke_permissions(0x1000, 144, 1, 1), Err(EINVAL));
         assert_eq!(
-            validate_revoke_permissions(0x1000, 144, 1, 0x10),
+            validate_revoke_permissions(0x1000, 144, false, 1, 0x02),
+            Ok(())
+        );
+        assert_eq!(
+            validate_revoke_permissions(0x1000, 144, false, 1, 0x0e),
+            Ok(())
+        );
+        // typeMask == 0 selects explicit NvKmsPermissions record revocation.
+        assert_eq!(
+            validate_revoke_permissions(0x1000, 144, false, 1, 0),
+            Ok(())
+        );
+        assert_eq!(
+            validate_revoke_permissions(0x1000, 144, false, 1, 1),
             Err(EINVAL)
         );
         assert_eq!(
-            validate_revoke_permissions(0x1000, 140, 1, 0x02),
+            validate_revoke_permissions(0x1000, 144, false, 1, 0x10),
+            Err(EINVAL)
+        );
+        assert_eq!(
+            validate_revoke_permissions(0x1000, 140, false, 1, 0x02),
             Err(EINVAL)
         );
     }
@@ -2289,6 +2394,7 @@ mod tests {
 
     /// `sizeof` of every 620.73.04 `NvKms*Params`, compiled from that release's
     /// `nvkms-api.h` (the same method reproduces `NVKMS_PARAM_SIZES_580` exactly).
+    /// 620.85.02 and 621.73.03 have the same sizes.
     const NVKMS_PARAM_SIZES_620: [u32; 65] = [
         1440, 8, 172, 44, 20, 96, 37168, 736, 664, 190880, 52, 20, 72, 36, 3104, 20, 152, 16, 16,
         12, 12, 32, 24, 40, 32, 24, 40, 20, 24, 16, 32, 48, 8, 8, 32, 24, 1196, 8, 8, 32, 28, 32,
@@ -2296,36 +2402,99 @@ mod tests {
         20,
     ];
 
-    #[test]
-    fn cmd_from_620_serves_only_unchanged_sizes() {
-        for (cmd, &size) in NVKMS_PARAM_SIZES_620.iter().enumerate() {
-            let Ok(cmd580) = cmd_from_620(cmd as u32) else {
-                continue;
-            };
-            // These handlers read the 620 layout themselves.
-            if matches!(cmd580, 0 | 6 | 7) {
-                continue;
-            }
-            assert_eq!(
-                param_size_580(cmd580),
-                size,
-                "620 cmd {cmd} -> 580 cmd {cmd580}"
-            );
-        }
-        assert_eq!(cmd_from_620(13), Ok(14)); // IDLE_BASE_CHANNEL
-        assert_eq!(cmd_from_620(16), Ok(17)); // REGISTER_SURFACE
-        assert_eq!(cmd_from_620(62), Ok(65)); // FRAMEBUFFER_CONSOLE_DISABLED
-        assert_eq!(cmd_from_620(55), Ok(57)); // ENABLE_VBLANK_SYNC_OBJECT
-        assert_eq!(cmd_from_620(57), Ok(59)); // NOTIFY_VBLANK
-        assert_eq!(cmd_from_620(58), Err(EINVAL)); // SET_FLIPLOCK_GROUP: 328 -> 72 bytes
-        assert_eq!(cmd_from_620(9), Err(EINVAL)); // SET_MODE: layout changed
+    /// 615.71.09 differs from 620 in these three commands: ALLOC_DEVICE, VALIDATE_MODE, SET_MODE.
+    const NVKMS_PARAM_SIZES_615: [u32; 65] = {
+        let mut sizes = NVKMS_PARAM_SIZES_620;
+        sizes[0] = 1448;
+        sizes[8] = 656;
+        sizes[9] = 187808;
+        sizes
+    };
 
-        // Without GET_NEXT_EVENT no command may make the file queue events.
-        assert_eq!(cmd_from_620(31), Err(EINVAL)); // GET_NEXT_EVENT
-        assert_eq!(cmd_from_620(15), Err(EINVAL)); // DECLARE_DYNAMIC_DPY_INTEREST
-        assert_eq!(cmd_from_620(32), Err(EINVAL)); // DECLARE_EVENT_INTEREST
-        assert_eq!(cmd_from_620(63), Err(EINVAL)); // REGISTER_VBLANK_INTR_CALLBACK: new
-        assert_eq!(cmd_from_620(65), Err(EINVAL));
+    #[test]
+    fn commands_with_a_new_layout_take_the_size_of_the_release() {
+        let zero = [0u32; 8];
+        for (release, sizes) in [
+            (ClientRelease::R580, &NVKMS_PARAM_SIZES_580[..]),
+            (ClientRelease::R615, &NVKMS_PARAM_SIZES_615[..]),
+            (ClientRelease::R620, &NVKMS_PARAM_SIZES_620[..]),
+        ] {
+            let since_615 = release != ClientRelease::R580;
+            // The size of the 580 command `cmd580` in the release's own table.
+            let size_of = |cmd580: u32| {
+                if since_615 {
+                    let cmd = (0..65).find(|&cmd| cmd_from_615(cmd) == Ok(cmd580));
+                    sizes[cmd.unwrap() as usize]
+                } else {
+                    sizes[cmd580 as usize]
+                }
+            };
+            for off in [0, 4] {
+                let want = if off == 0 { Ok(()) } else { Err(EINVAL) };
+                let size = |cmd580| size_of(cmd580) + off;
+                assert_eq!(validate_mode(0x1000, size(8), release, 1, 1, 1), want);
+                assert_eq!(validate_set_mode(0x1000, size(9), release, 1, 1), want);
+                assert_eq!(
+                    validate_flip(0x1000, size(15), release, 1, 0x2000, 1).map(|_| ()),
+                    want
+                );
+                assert_eq!(
+                    validate_grant_permissions(0x1000, size(40), since_615, 1, 3, 1),
+                    want
+                );
+                assert_eq!(
+                    validate_acquire_permissions(0x1000, size(41), since_615, 1, 3),
+                    want
+                );
+                assert_eq!(
+                    validate_revoke_permissions(0x1000, size(42), since_615, 1, 2),
+                    want
+                );
+                assert_eq!(
+                    validate_alloc_swap_group(0x1000, size(46), since_615, &zero),
+                    want
+                );
+            }
+        }
+        assert_eq!(ClientRelease::from_abi(0), ClientRelease::R580);
+        assert_eq!(ClientRelease::from_abi(1), ClientRelease::R615);
+        assert_eq!(ClientRelease::from_abi(2), ClientRelease::R620);
+    }
+
+    #[test]
+    fn cmd_from_615_serves_only_known_sizes() {
+        for sizes in [NVKMS_PARAM_SIZES_615, NVKMS_PARAM_SIZES_620] {
+            for (cmd, &size) in sizes.iter().enumerate() {
+                let Ok(cmd580) = cmd_from_615(cmd as u32) else {
+                    continue;
+                };
+                // These handlers take the size from the client's release.
+                if matches!(cmd580, 0 | 5..=9 | 15 | 40..=42 | 46 | 60) {
+                    continue;
+                }
+                assert_eq!(
+                    param_size_580(cmd580),
+                    size,
+                    "615+ cmd {cmd} -> 580 cmd {cmd580}"
+                );
+            }
+        }
+        assert_eq!(cmd_from_615(13), Ok(14)); // IDLE_BASE_CHANNEL
+        assert_eq!(cmd_from_615(16), Ok(17)); // REGISTER_SURFACE
+        assert_eq!(cmd_from_615(62), Ok(65)); // FRAMEBUFFER_CONSOLE_DISABLED
+        assert_eq!(cmd_from_615(55), Ok(57)); // ENABLE_VBLANK_SYNC_OBJECT
+        assert_eq!(cmd_from_615(57), Ok(59)); // NOTIFY_VBLANK
+        assert_eq!(cmd_from_615(58), Ok(60)); // SET_FLIPLOCK_GROUP
+        assert_eq!(cmd_from_615(9), Ok(9)); // SET_MODE
+        assert_eq!(cmd_from_615(14), Ok(15)); // FLIP
+        assert_eq!(cmd_from_615(39), Ok(40)); // GRANT_PERMISSIONS
+        assert_eq!(cmd_from_615(45), Ok(46)); // ALLOC_SWAP_GROUP
+        assert_eq!(cmd_from_615(34), Err(EINVAL)); // GET_3DVISION_DONGLE_PARAM_BYTES
+        assert_eq!(cmd_from_615(31), Ok(32)); // GET_NEXT_EVENT
+        assert_eq!(cmd_from_615(15), Ok(16)); // DECLARE_DYNAMIC_DPY_INTEREST
+        assert_eq!(cmd_from_615(32), Ok(33)); // DECLARE_EVENT_INTEREST
+        assert_eq!(cmd_from_615(63), Err(EINVAL)); // REGISTER_VBLANK_INTR_CALLBACK: new
+        assert_eq!(cmd_from_615(65), Err(EINVAL));
         assert_eq!(
             validate_query_dpy_dynamic_data(0x1000, 37_168, true, 1, 1, 1),
             Ok(())
@@ -2334,6 +2503,18 @@ mod tests {
             validate_query_dpy_dynamic_data(0x1000, 37_160, true, 1, 1, 1),
             Err(EINVAL)
         );
+    }
+
+    #[test]
+    fn the_size_tells_the_release_before_alloc_device() {
+        // GET_NEXT_EVENT has 48 bytes, DECLARE_EVENT_INTEREST 8.
+        assert!(cmd_size_since_615(31, 48) && cmd_size_since_615(32, 8));
+        assert!(!cmd_size_since_615(32, 48) && !cmd_size_since_615(33, 8));
+        assert!(!cmd_size_since_615(32, 12) && !cmd_size_since_615(65, 8));
+        // No command of a 580 client is taken for one of 615.
+        for (cmd, &size) in NVKMS_PARAM_SIZES_580.iter().enumerate() {
+            assert!(!cmd_size_since_615(cmd as u32, size), "580 cmd {cmd}");
+        }
     }
 
     #[test]
@@ -2350,11 +2531,44 @@ mod tests {
 
     #[test]
     fn test_query_dpy_static_data() {
-        assert_eq!(validate_query_dpy_static_data(0x1000, 92, 1, 1, 1), Ok(()));
         assert_eq!(
-            validate_query_dpy_static_data(0x1000, 88, 1, 1, 1),
+            validate_query_dpy_static_data(0x1000, 92, false, 1, 1, 1),
+            Ok(())
+        );
+        assert_eq!(
+            validate_query_dpy_static_data(0x1000, 96, true, 1, 1, 1),
+            Ok(())
+        );
+        assert_eq!(
+            validate_query_dpy_static_data(0x1000, 92, true, 1, 1, 1),
             Err(EINVAL)
         );
+        assert_eq!(
+            validate_query_dpy_static_data(0x1000, 88, false, 1, 1, 1),
+            Err(EINVAL)
+        );
+    }
+
+    #[test]
+    fn dpy_attributes_of_615_skip_image_sharpening() {
+        assert_eq!(dpy_attr_from_615(0), 0); // BACKLIGHT_BRIGHTNESS
+        assert_eq!(dpy_attr_from_615(10), 10); // DIGITAL_VIBRANCE
+        assert_eq!(dpy_attr_from_615(11), 14); // REQUESTED_COLOR_FORMAT: 580's REQUESTED_COLOR_SPACE
+        assert_eq!(dpy_attr_from_615(16), 19); // DIGITAL_SIGNAL
+        assert_eq!(dpy_attr_from_615(26), 29); // DPMS
+        assert_eq!(dpy_attr_from_615(31), 34); // NUMBER_OF_HARDWARE_HEADS_USED: the last of both
+        assert!(state::dpy_attr_spec(dpy_attr_from_615(31)).is_some());
+        assert!(state::dpy_attr_spec(dpy_attr_from_615(32)).is_none());
+        assert!(state::dpy_attr_spec(dpy_attr_from_615(u32::MAX)).is_none());
+    }
+
+    #[test]
+    fn event_interest_takes_the_events_of_the_release() {
+        use state::validate_event_interest_mask as ok;
+        assert_eq!(ok(0x1000, 8, false, 0x3f), Ok(()));
+        assert_eq!(ok(0x1000, 8, false, 0x40), Err(EINVAL));
+        assert_eq!(ok(0x1000, 8, true, 0x7f), Ok(()));
+        assert_eq!(ok(0x1000, 8, true, 0x80), Err(EINVAL)); // DPY_CP_TOPOLOGY_CHANGED
     }
 
     #[test]
@@ -2370,7 +2584,7 @@ mod tests {
     }
 
     #[test]
-    fn dpy_queries_only_require_a_disp_handle_on_580() {
+    fn dpy_queries_require_a_disp_handle() {
         for (size, validate) in [
             (
                 37_168,
@@ -2378,9 +2592,10 @@ mod tests {
             ),
             (736, validate_mode_index),
         ] {
-            assert_eq!(validate(0x1000, size, true, 1, 0, 1), Ok(()));
-            assert_eq!(validate(0x1000, size, true, 1, 0, 0), Err(EINVAL));
-            assert_eq!(validate(0x1000, size, true, 0, 0, 1), Err(EINVAL));
+            assert_eq!(validate(0x1000, size, true, 1, 1, 1), Ok(()));
+            assert_eq!(validate(0x1000, size, true, 1, 0, 1), Err(EINVAL));
+            assert_eq!(validate(0x1000, size, true, 1, 1, 0), Err(EINVAL));
+            assert_eq!(validate(0x1000, size, true, 0, 1, 1), Err(EINVAL));
         }
         assert_eq!(
             validate_query_dpy_dynamic_data(0x1000, 37_160, false, 1, 0, 1),
@@ -2405,22 +2620,75 @@ mod tests {
 
     #[test]
     fn test_validate_mode() {
-        assert_eq!(validate_mode(0x1000, 640, 1, 1, 1), Ok(()));
-        assert_eq!(validate_mode(0x1000, 636, 1, 1, 1), Err(EINVAL));
+        assert_eq!(
+            validate_mode(0x1000, 640, ClientRelease::R580, 1, 1, 1),
+            Ok(())
+        );
+        assert_eq!(
+            validate_mode(0x1000, 636, ClientRelease::R580, 1, 1, 1),
+            Err(EINVAL)
+        );
     }
 
     #[test]
     fn test_set_mode() {
-        assert_eq!(validate_set_mode(0x1000, 171_936, 1, 1), Ok(()));
-        assert_eq!(validate_set_mode(0x1000, 171_936, 1, 0), Err(EINVAL));
-        assert_eq!(validate_set_mode(0x1000, 171_932, 1, 1), Err(EINVAL));
+        assert_eq!(
+            validate_set_mode(0x1000, 171_936, ClientRelease::R580, 1, 1),
+            Ok(())
+        );
+        assert_eq!(
+            validate_set_mode(0x1000, 171_936, ClientRelease::R580, 1, 0),
+            Err(EINVAL)
+        );
+        assert_eq!(
+            validate_set_mode(0x1000, 171_932, ClientRelease::R580, 1, 1),
+            Err(EINVAL)
+        );
+    }
+
+    #[test]
+    fn set_mode_and_flip_have_the_params_size_of_the_release() {
+        use ClientRelease::{R580, R615, R620};
+        for (release, set_mode, flip) in [
+            (R580, 171_936, 3_112),
+            (R615, 187_808, 3_104),
+            (R620, 190_880, 3_104),
+        ] {
+            assert_eq!(
+                (release.param_size(9), release.param_size(15)),
+                (set_mode, flip)
+            );
+            assert_eq!(release.param_size(8), 0);
+        }
+        assert_eq!((param_size_580(9), param_size_580(15)), (171_936, 3_112));
     }
 
     #[test]
     fn test_flip() {
-        assert_eq!(validate_flip(0x1000, 3_112, 1, 1), Ok(()));
-        assert_eq!(validate_flip(0x1000, 3_112, 1, 0), Err(EINVAL));
-        assert_eq!(validate_flip(0x1000, 3_108, 1, 1), Err(EINVAL));
+        use ClientRelease::{R580, R615, R620};
+        for (release, size, entry_size) in [
+            (R580, 3_112, 4_488),
+            (R615, 3_104, 4_984),
+            (R620, 3_104, 5_064),
+        ] {
+            for count in [1, 32] {
+                assert_eq!(
+                    validate_flip(0x1000, size, release, 1, 0x2000, count),
+                    Ok(entry_size)
+                );
+            }
+            assert_eq!(validate_flip(0x1000, size, release, 1, 0, 1), Err(EINVAL));
+            for count in [0, 33, 64] {
+                assert_eq!(
+                    validate_flip(0x1000, size, release, 1, 0x2000, count),
+                    Err(EINVAL)
+                );
+            }
+            assert_eq!(
+                validate_flip(0x1000, 3_108, release, 1, 0x2000, 1),
+                Err(EINVAL)
+            );
+        }
     }
 
     #[test]

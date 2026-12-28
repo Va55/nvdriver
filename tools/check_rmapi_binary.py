@@ -1423,7 +1423,7 @@ def slice3c_sequences(client, good, pattern):
         case.initialized(1)
         _, device = case.alloc(client, client, 0, 0x80, params=good)
         _, subdevice = case.alloc(client, device, 0, 0x2080, params=bytes(4))
-        engines = lambda obj=subdevice, size=340, block=None, **keywords: case.control(
+        engines = lambda obj=subdevice, size=340, block=None, _case=case, **keywords: _case.control(
             client, obj, 0x20800170, params=(pattern[:size] if block is None else block),
             **keywords)
         if registers is None:
@@ -1832,7 +1832,7 @@ def slice3_sequences(client, good, pattern):
         for poke in pokes:
             case.poke(*poke)
         run(device, 0x801402, 3)
-        for poke, value in zip(pokes, saved):
+        for poke, value in zip(pokes, saved, strict=True):
             case.poke(*poke[:3], value)
     run(subdevice, 0x801402, 3)
     run(device, 0x801402, 4)

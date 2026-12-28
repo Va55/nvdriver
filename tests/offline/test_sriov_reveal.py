@@ -1,10 +1,15 @@
 """Exercise kernel-open/nvidia/sriov_reveal.c under ftrace-enabled and fallback builds."""
 
-import os
 import subprocess
+import sys
 import tempfile
 import unittest
 from pathlib import Path
+
+_VM_TESTS = str(Path(__file__).resolve().parents[2] / "tests/vm")
+if _VM_TESTS not in sys.path:
+    sys.path.insert(0, _VM_TESTS)
+from cc_helper import cc_cmd  # noqa: E402
 
 ROOT = Path(__file__).resolve().parents[2]
 
@@ -548,7 +553,7 @@ class SriovRevealAdapterTests(unittest.TestCase):
         source_path = ROOT / "kernel-open/nvidia/sriov_reveal.c"
         source = source_path.read_text(encoding="utf-8")
         source = source[source.index("#if defined(NV_RS_KBUILD_PROBED)"):]
-        cc = os.environ.get("CC", "cc")
+        cc = cc_cmd()
         configs = (
             (
                 "ftrace_x86_64_ibt",
@@ -576,7 +581,8 @@ class SriovRevealAdapterTests(unittest.TestCase):
                     exe = p / f"fixture_{label}"
                     subprocess.run(
                         [
-                            cc,
+                            *cc,
+"-UNDEBUG",
                             "-std=c11",
                             "-O2",
                             "-UNDEBUG",

@@ -1,0 +1,6 @@
+# Recorded evidence trees (never hand-edited; AGENTS.md §3) and prose handoff log (updated per AGENTS.md §2, excluded from code index).
+reports/
+analysis/
+captures/
+licenses/
+HANDOFF.md

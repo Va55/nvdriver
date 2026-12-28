@@ -32,7 +32,7 @@ class SignBridgeTests(unittest.TestCase):
             signed = root / "signed"
             env = dict(os.environ, PATH=f"{mocks}:/usr/bin:/bin", SIGN_FILE=str(mocks / "sign-file"),
                        SIGNED=str(signed), MOK_CERT=str(cert), MOK_KEY=str(key))
-            result = subprocess.run(["sh", str(sign)], env=env, capture_output=True, text=True)
+            result = subprocess.run(["sh", str(sign)], check=False, env=env, capture_output=True, text=True)
             self.assertEqual(result.returncode, 0, result.stderr)
             self.assertEqual(signed.read_text().splitlines(), [str(module)])
 

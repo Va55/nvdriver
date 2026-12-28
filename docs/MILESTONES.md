@@ -78,7 +78,7 @@ corresponding rows of `docs/PARITY_AND_UNLOCKS.md` are updated from the report.
 
 ## M6 - Validation and release hygiene
 
-**Target.** The 36-step gate, the kernel-object gate and the VM tests are the only release gate; no merge lands
+**Target.** The full `tools/validate_all.sh` gate, the kernel-object gate and the VM tests are the only release gate; no merge lands
 without an automated review on the head.
 
 **Exit criteria.** `tools/validate_all.sh` runs green on CI-equivalent hardware for every release candidate, not

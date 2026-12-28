@@ -430,7 +430,7 @@ def worker(case, ordinal, pci_bdf, repetitions, output, options=None):
                 failure = cuda.error_record(exc)
             if not warmup:
                 items = {}
-                for name, key in zip(names, metric_names(case)):
+                for name, key in zip(names, metric_names(case), strict=True):
                     items[key] = results.get(name) or {
                         "error": failure or error("no_result", name)}
                 write({"trial": items})

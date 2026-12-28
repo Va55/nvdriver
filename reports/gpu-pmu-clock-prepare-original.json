@@ -1,0 +1,33 @@
+{
+  "original_sha256": "5269a23ffba19a17fe16f076463e7ad4151254659441d1711bee6c6221ff6f4b",
+  "chip_hal": "0x23",
+  "rm_hal": 2,
+  "falcon_ready_offset": "0x583",
+  "transport": "_nv052461rm",
+  "transport_words": [
+    32,
+    0,
+    0,
+    1
+  ],
+  "functions": {
+    "_nv020697rm": {
+      "text_offset": "0x18af50",
+      "request_hex": "000d0a0000000000000000000000000002000000180000000000000000000000",
+      "return_status": {
+        "not_ready": 0,
+        "success": 0,
+        "transport_error": 101
+      }
+    },
+    "_nv020702rm": {
+      "text_offset": "0x18ae60",
+      "request_hex": "000d0a0000000000000000000000000001000000010000000000000000000000",
+      "return_status": {
+        "not_ready": 0,
+        "success": 0,
+        "transport_error": 101
+      }
+    }
+  }
+}

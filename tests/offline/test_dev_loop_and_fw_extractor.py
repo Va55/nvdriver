@@ -154,7 +154,7 @@ def build_minimal_ko(
 class TestDevLoopScripts(unittest.TestCase):
     def test_shell_syntax_valid(self):
         for rel in ("tools/dev_mode.sh", "tools/dev_health.sh", "tools/dev_reload.sh"):
-            proc = subprocess.run(["sh", "-n", str(REPO / rel)], capture_output=True, text=True)
+            proc = subprocess.run(["sh", "-n", str(REPO / rel)], check=False, capture_output=True, text=True)
             self.assertEqual(proc.returncode, 0, f"{rel} syntax error: {proc.stderr}")
 
     def test_dev_mode_and_health_reject_bad_args(self):
@@ -164,7 +164,7 @@ class TestDevLoopScripts(unittest.TestCase):
             ["sh", str(REPO / "tools/dev_health.sh"), "bogus"],
             ["sh", str(REPO / "tools/dev_health.sh"), "pre", "extra"],
         ):
-            proc = subprocess.run(cmd, capture_output=True, text=True)
+            proc = subprocess.run(cmd, check=False, capture_output=True, text=True)
             self.assertEqual(proc.returncode, 2, f"expected exit 2 for {cmd}, got {proc.returncode}")
 
     def test_dev_reload_rejects_malformed_and_missing_bdf(self):
@@ -173,7 +173,7 @@ class TestDevLoopScripts(unittest.TestCase):
             env["NV_RS_DEV_RELOAD_BDF"] = bad_bdf
             proc = subprocess.run(
                 ["sh", str(REPO / "tools/dev_reload.sh")],
-                env=env,
+                check=False, env=env,
                 capture_output=True,
                 text=True,
             )
@@ -461,7 +461,7 @@ class TestDevLoopScripts(unittest.TestCase):
             try:
                 proc = subprocess.run(
                     ["sh", str(script), "driver.ko", *extra_args],
-                    env=env, capture_output=True, text=True, timeout=HANG_TIMEOUT,
+                    check=False, env=env, capture_output=True, text=True, timeout=HANG_TIMEOUT,
                 )
             finally:
                 if lock_readonly_dir:
@@ -1115,7 +1115,7 @@ class TestDevLoopScripts(unittest.TestCase):
                         ["sh", str(tools / "capture_stock.sh"), "run", "library-path", "--",
                          "sh", "-c", 'printf "%s\\n%s\\n" "${LD_LIBRARY_PATH:-}" "$1"; exit "$2"',
                          "_", "argument with spaces", str(status)],
-                        env=run_env, capture_output=True, text=True, timeout=20,
+                        check=False, env=run_env, capture_output=True, text=True, timeout=20,
                     )
                     self.assertEqual(proc.returncode, status, proc.stdout + proc.stderr)
                     self.assertEqual((root / "captures/library-path.stdout").read_text(),
@@ -1142,7 +1142,7 @@ class TestDevLoopScripts(unittest.TestCase):
                 with self.subTest(args=args):
                     proc = subprocess.run(
                         ["sh", str(tools / "capture_stock.sh"), "run", "equals", "--",
-                         str(workload), *args], env=env, capture_output=True, text=True,
+                         str(workload), *args], check=False, env=env, capture_output=True, text=True,
                         timeout=20,
                     )
                     self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
@@ -1190,7 +1190,7 @@ class TestDevLoopScripts(unittest.TestCase):
                     env = dict(os.environ, PATH=f"{root / 'bin'}:{os.defpath}",
                                NV_RS_CAPTURE_BDF="0000:01:00.0",
                                TRIGGER_STATUS=str(trigger_rc))
-                    proc = subprocess.run(["sh", str(script), "restore"], env=env,
+                    proc = subprocess.run(["sh", str(script), "restore"], check=False, env=env,
                                           capture_output=True, text=True, timeout=HANG_TIMEOUT)
                     self.assertEqual(proc.returncode, reload_rc or trigger_rc, proc.stderr)
                     self.assertIn("prepare-memory", proc.stdout)
@@ -1333,7 +1333,7 @@ class TestBindDevNodesArguments(unittest.TestCase):
             env.update(extra_env or {})
             proc = subprocess.run(
                 [bash, str(script), *args],
-                env=env, capture_output=True, text=True, timeout=HANG_TIMEOUT,
+                check=False, env=env, capture_output=True, text=True, timeout=HANG_TIMEOUT,
             )
             return proc, log.read_text() if log.exists() else ""
 
@@ -1441,7 +1441,7 @@ class TestBindDevNodesArguments(unittest.TestCase):
             env.update(PATH=str(root / "bin"), NODE_COMMAND_LOG=str(log))
             proc = subprocess.run(
                 [bash, str(script), "--bind"],
-                env=env, capture_output=True, text=True, timeout=HANG_TIMEOUT,
+                check=False, env=env, capture_output=True, text=True, timeout=HANG_TIMEOUT,
             )
             self.assertEqual(proc.returncode, 0, proc.stderr)
             lines = log.read_text().splitlines()
@@ -1529,7 +1529,7 @@ class TestSelectedDeviceAliases(unittest.TestCase):
             env = dict(os.environ, PATH=f"{root}/bin:{os.defpath}", TEST_ROOT=td,
                        TEST_MOUNTS=" ".join(mounted), TEST_MOUNT_ERROR=str(mount_error),
                        TEST_UNMOUNT_ERROR=str(int(unmount_error)), TEST_VANISH=str(int(vanish_after_ctl)))
-            proc = subprocess.run(["bash", str(script), *args], env=env,
+            proc = subprocess.run(["bash", str(script), *args], check=False, env=env,
                                   capture_output=True, text=True, timeout=HANG_TIMEOUT)
             log = root / "calls"
             return proc, log.read_text().splitlines() if log.exists() else []
@@ -1732,7 +1732,7 @@ class TestSelectedDeviceAliases(unittest.TestCase):
                 (root / "bin/umount").chmod(0o755)
                 env = dict(os.environ, PATH=f"{root}/bin:{os.defpath}",
                            TEST_MOUNT_STATE=str(mount_state), TEST_MP_ERR=str(mp_err))
-                proc = subprocess.run(["bash", str(script), *args], env=env,
+                proc = subprocess.run(["bash", str(script), *args], check=False, env=env,
                                       capture_output=True, text=True, timeout=HANG_TIMEOUT)
                 self.assertEqual(proc.returncode, 0, proc.stderr)
                 expected_remaining = (
@@ -1789,7 +1789,7 @@ class TestExtractGv100Firmware(unittest.TestCase):
                         [sys.executable, str(REPO / "tools/extract_gv100_firmware.py"),
                          "--family", "all", "--out", str(pack), "--manifest", str(root / manifest),
                          "--rm-object", str(root / "missing-object")],
-                        capture_output=True, text=True,
+                        check=False, capture_output=True, text=True,
                     )
                     self.assertNotEqual(proc.returncode, 0)
                     self.assertIn("output path conflict", proc.stderr)
@@ -1819,7 +1819,7 @@ class TestExtractGv100Firmware(unittest.TestCase):
                     [sys.executable, str(REPO / "tools/extract_gv100_firmware.py"),
                      "--family", "all", "--out", str(root / "gv100.fw"),
                      "--manifest", str(root / "manifest.json"), "--rm-object", str(source)],
-                    capture_output=True, text=True,
+                    check=False, capture_output=True, text=True,
                 )
                 self.assertNotEqual(proc.returncode, 0)
                 self.assertIn("output path conflict", proc.stderr)
@@ -1852,7 +1852,7 @@ class TestExtractGv100Firmware(unittest.TestCase):
         proc = subprocess.run(
             [sys.executable, str(REPO / "tools/extract_gv100_firmware.py"),
              "--rm-object", "/nonexistent/nv-kernel.o_binary"],
-            capture_output=True,
+            check=False, capture_output=True,
             text=True,
         )
         self.assertNotEqual(proc.returncode, 0)
@@ -1958,7 +1958,7 @@ class TestExtractGv100Firmware(unittest.TestCase):
                 [sys.executable, str(REPO / "tools/extract_gv100_firmware.py"),
                  "--rm-object", str(STOCK_OBJ), "--family", "gm20x",
                  "--out", str(out_gv), "--manifest", str(manifest), "--check"],
-                capture_output=True,
+                check=False, capture_output=True,
                 text=True,
             )
             self.assertNotEqual(proc.returncode, 0)
@@ -1969,7 +1969,7 @@ class TestExtractGv100Firmware(unittest.TestCase):
                 [sys.executable, str(REPO / "tools/extract_gv100_firmware.py"),
                  "--rm-object", str(STOCK_OBJ), "--family", "gm20x",
                  "--out", str(out_gv), "--manifest", str(manifest)],
-                capture_output=True,
+                check=False, capture_output=True,
                 text=True,
             )
             self.assertEqual(proc.returncode, 0, proc.stderr)
@@ -1979,7 +1979,7 @@ class TestExtractGv100Firmware(unittest.TestCase):
                 [sys.executable, str(REPO / "tools/extract_gv100_firmware.py"),
                  "--rm-object", str(STOCK_OBJ), "--family", "gm20x",
                  "--out", str(out_gv), "--manifest", str(manifest), "--check"],
-                capture_output=True,
+                check=False, capture_output=True,
                 text=True,
             )
             self.assertEqual(proc.returncode, 0, proc.stderr)
@@ -1992,7 +1992,7 @@ class TestExtractGv100Firmware(unittest.TestCase):
                 [sys.executable, str(REPO / "tools/extract_gv100_firmware.py"),
                  "--rm-object", str(STOCK_OBJ), "--family", "gm20x",
                  "--out", str(out_gv), "--manifest", str(manifest), "--check"],
-                capture_output=True,
+                check=False, capture_output=True,
                 text=True,
             )
             self.assertNotEqual(proc.returncode, 0)
@@ -2039,7 +2039,7 @@ class TestExtractGv100Firmware(unittest.TestCase):
         def run_verify(target_pack, family, *extra):
             return subprocess.run(
                 [sys.executable, script, "--verify-pack", str(target_pack), "--family", family, *extra],
-                capture_output=True,
+                check=False, capture_output=True,
                 text=True,
             )
 

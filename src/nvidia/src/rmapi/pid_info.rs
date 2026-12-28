@@ -6,6 +6,7 @@
 //!
 //! This module is the parameter side. Which clients hold which objects, and what memory they hold, comes from the
 //! caller, which walks its own tables.
+use crate::rmapi::gpu::CLASS_MPS_COMPUTE;
 use crate::rmapi::memory::VideoShare;
 use crate::rmapi::status;
 use nv_rs_abi::NvStatus;
@@ -22,7 +23,6 @@ pub const GET_PIDS_MAX: usize = 950;
 pub const GET_PID_INFO_MAX: usize = 200;
 
 const CLASS_SUBDEVICE: u32 = 0x2080;
-const CLASS_MPS_COMPUTE: u32 = 0x900e;
 /// `sizeof(NV2080_CTRL_GPU_PID_INFO)`: pid +0, index +4, result +8, data +16 (48 bytes), smcSubscription +64.
 const PID_INFO: usize = 72;
 const PID_INFO_DATA: usize = 16;
@@ -56,7 +56,7 @@ pub enum PidQuery {
     Subdevice,
     /// A channel descendant (compute, 3D, copy, ... object) of this external class, on a channel of the GPU.
     ChannelObject(u32),
-    /// Clients holding an `MPS_COMPUTE` (`0x900e`) root-child object and a subdevice on the GPU.
+    /// Clients holding an `MPS_COMPUTE` (`0x900e`) root-child object and a device on the GPU.
     MpsCompute,
     /// vGPU guests (`idType` 1): this driver has none, so no client matches.
     Nothing,

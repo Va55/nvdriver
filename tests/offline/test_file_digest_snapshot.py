@@ -276,7 +276,7 @@ class FileDigestSnapshotTests(unittest.TestCase):
         environment = dict(os.environ, PYTHONPATH=str(ROOT / "tools"),
                            NV_KERNEL_O_BINARY="~nosuchuser/x", NV_RS_RM_OBJECT="")
         result = subprocess.run([sys.executable, "-c", script], env=environment,
-                                capture_output=True, text=True, timeout=10)
+                                capture_output=True, text=True, check=False, timeout=10)
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
 
     def test_original_lookup_caches_missing_path_sentinel(self):
@@ -298,7 +298,7 @@ class FileDigestSnapshotTests(unittest.TestCase):
         environment = dict(os.environ, PYTHONPATH=str(ROOT / "tools"),
                            NV_KERNEL_O_BINARY="", NV_RS_RM_OBJECT="")
         result = subprocess.run([sys.executable, "-c", script], env=environment,
-                                capture_output=True, text=True, timeout=10)
+                                capture_output=True, text=True, check=False, timeout=10)
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
 
     def test_child_scripts_do_not_rely_on_optimization_elidable_asserts(self):
@@ -446,7 +446,7 @@ print(int(selected==good),len(view),(hwm()-before)*1024/bad.stat().st_size)
         expected = hashlib.sha256(block * (size // len(block))).hexdigest()
         result = subprocess.run([sys.executable, "-c", script, str(ROOT / "tools"),
                                  str(bad), str(good), expected], capture_output=True,
-                                text=True, timeout=30)
+                                text=True, check=False, timeout=30)
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         selected_ok, actual_size, multiple = result.stdout.split()
         self.assertEqual(selected_ok, "1")
@@ -483,7 +483,7 @@ if opened: raise AssertionError(opened)
             env = dict(os.environ, PYTHONPATH=str(ROOT / "tools"),
                        NV_KERNEL_O_BINARY="", NV_RS_RM_OBJECT="")
             result = subprocess.run([sys.executable, "-c", script, str(candidate), module],
-                                    env=env, capture_output=True, text=True, timeout=10)
+                                    env=env, capture_output=True, text=True, check=False, timeout=10)
             self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
 
 

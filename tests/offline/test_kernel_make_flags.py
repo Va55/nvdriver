@@ -9,6 +9,7 @@ import unittest
 
 
 ROOT = Path(__file__).resolve().parents[2]
+SUBPROCESS_TIMEOUT = 60
 
 
 class KernelMakeFlagsTests(unittest.TestCase):
@@ -42,8 +43,11 @@ class KernelMakeFlagsTests(unittest.TestCase):
             self.env.pop(name, None)
 
     def make(self, *args, check=True):
-        return subprocess.run(["make", "-C", str(self.root / "src/nvidia"), *map(str, args)],
-                              env=self.env, capture_output=True, text=True, check=check)
+        return subprocess.run(
+            ["make", "-C", str(self.root / "src/nvidia"), *map(str, args)],
+            env=self.env, capture_output=True, text=True, check=check,
+            timeout=SUBPROCESS_TIMEOUT,
+        )
 
     def compile_count(self):
         return self.log.read_text().count("compile\n")
@@ -65,8 +69,11 @@ class KernelMakeFlagsTests(unittest.TestCase):
                          "word:;@echo $(NV_RS_UVM_ABI_620)\n")
 
         def word(target, name="TARGET_STOCK_ABI"):
-            return subprocess.run(["make", "-s", "-f", str(probe), "word"], cwd=self.root,
-                                  env=dict(self.env, **{name: target}), capture_output=True, text=True)
+            return subprocess.run(
+                ["make", "-s", "-f", str(probe), "word"], cwd=self.root,
+                env=dict(self.env, **{name: target}), capture_output=True, text=True,
+                check=False, timeout=SUBPROCESS_TIMEOUT,
+            )
 
         # 615 and 621 are driver profiles only the modeset bridge serves: no UVM layouts, no parse error.
         for target, expected in (("", "0"), ("580", "0"), ("620", "1"), ("620.73.04", "1"),
@@ -193,6 +200,7 @@ class KernelMakeFlagsTests(unittest.TestCase):
                     [*command, str(script)], cwd=self.root,
                     env=dict(self.env, RUST_KERNEL_EXTRA_FLAGS=extra),
                     capture_output=True, text=True,
+                    check=False, timeout=SUBPROCESS_TIMEOUT,
                 )
                 self.assertNotEqual(result.returncode, 0)
                 self.assertIn("sysroot ready", result.stderr)

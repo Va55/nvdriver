@@ -40,7 +40,7 @@ def _load():
 
 
 def _run(*arguments):
-    return subprocess.run([sys.executable, str(TOOL), *arguments], capture_output=True, text=True)
+    return subprocess.run([sys.executable, str(TOOL), *arguments], capture_output=True, text=True, check=False, timeout=60)
 
 
 class ContainerFormatTest(unittest.TestCase):

@@ -198,7 +198,7 @@ class GuestReportTests(unittest.TestCase):
         with (self.root / "target/vm/.build.lock").open("w") as writer:
             fcntl.flock(writer, fcntl.LOCK_EX)
             result = subprocess.run(
-                [sys.executable, self.runner], capture_output=True, timeout=3,
+                [sys.executable, self.runner], check=False, capture_output=True, timeout=3,
                 env={**os.environ, "PYTHONPATH": str(MODULE.parent), "PATH": str(self.root),
                      "NV_RS_VM_ACCEL": "tcg"},
             )
@@ -222,7 +222,7 @@ class GuestReportTests(unittest.TestCase):
             shutil.copyfile(ROOT / "reports" / report_name, self.report.parent / report_name)
 
         result = subprocess.run(
-            [sys.executable, gate, "-q"], capture_output=True,
+            [sys.executable, gate, "-q"], check=False, capture_output=True,
             env={**os.environ, "LC_ALL": "C", "PYTHONUTF8": "0", "PYTHONCOERCECLOCALE": "0"},
         )
         self.assertEqual(result.returncode, 0, result.stderr)

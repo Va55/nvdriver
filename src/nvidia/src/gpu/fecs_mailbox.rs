@@ -200,3 +200,630 @@ pub fn wait<I: WaitIo>(io: &mut I, request: Request) -> Result<Completion, Error
         return Ok(Completion { status, value });
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn evaluate_covers_all_operators_precedence_and_invalid_sides() {
+        let never = Condition {
+            operation: 5,
+            value: 0,
+        };
+        assert_eq!(
+            evaluate(
+                42,
+                Condition {
+                    operation: 0,
+                    value: 42
+                },
+                never
+            ),
+            Evaluation {
+                status: NvStatus::OK,
+                invalid: None,
+            }
+        );
+        assert_eq!(
+            evaluate(
+                41,
+                Condition {
+                    operation: 0,
+                    value: 42
+                },
+                never
+            ),
+            Evaluation {
+                status: PENDING,
+                invalid: None,
+            }
+        );
+        assert_eq!(
+            evaluate(
+                1,
+                Condition {
+                    operation: 1,
+                    value: 0
+                },
+                never
+            )
+            .status,
+            NvStatus::OK
+        );
+        assert_eq!(
+            evaluate(
+                0x10,
+                Condition {
+                    operation: 2,
+                    value: 0x30
+                },
+                never
+            )
+            .status,
+            NvStatus::OK
+        );
+        assert_eq!(
+            evaluate(
+                0x04,
+                Condition {
+                    operation: 2,
+                    value: 0x30
+                },
+                never
+            )
+            .status,
+            PENDING
+        );
+        assert_eq!(
+            evaluate(
+                5,
+                Condition {
+                    operation: 3,
+                    value: 6
+                },
+                never
+            )
+            .status,
+            NvStatus::OK
+        );
+        assert_eq!(
+            evaluate(
+                6,
+                Condition {
+                    operation: 3,
+                    value: 6
+                },
+                never
+            )
+            .status,
+            PENDING
+        );
+        assert_eq!(
+            evaluate(
+                6,
+                Condition {
+                    operation: 4,
+                    value: 6
+                },
+                never
+            )
+            .status,
+            NvStatus::OK
+        );
+        assert_eq!(
+            evaluate(
+                7,
+                Condition {
+                    operation: 4,
+                    value: 6
+                },
+                never
+            )
+            .status,
+            PENDING
+        );
+
+        // Success is checked first: an invalid failure operator is ignored when success matches.
+        assert_eq!(
+            evaluate(
+                1,
+                Condition {
+                    operation: 0,
+                    value: 1
+                },
+                Condition {
+                    operation: 99,
+                    value: 0,
+                },
+            ),
+            Evaluation {
+                status: NvStatus::OK,
+                invalid: None,
+            }
+        );
+
+        // Invalid success operator fails immediately with Side::Success.
+        assert_eq!(
+            evaluate(
+                1,
+                Condition {
+                    operation: 6,
+                    value: 1,
+                },
+                Condition {
+                    operation: 7,
+                    value: 1,
+                },
+            ),
+            Evaluation {
+                status: FAILED,
+                invalid: Some((Side::Success, 6)),
+            }
+        );
+
+        // Non-matching success + matching failure returns FAILED with invalid: None.
+        assert_eq!(
+            evaluate(
+                0xbad,
+                Condition {
+                    operation: 0,
+                    value: 1
+                },
+                Condition {
+                    operation: 0,
+                    value: 0xbad,
+                },
+            ),
+            Evaluation {
+                status: FAILED,
+                invalid: None,
+            }
+        );
+
+        // Non-matching success + invalid failure operator reports Side::Failure.
+        assert_eq!(
+            evaluate(
+                0,
+                never,
+                Condition {
+                    operation: 7,
+                    value: 0,
+                },
+            ),
+            Evaluation {
+                status: FAILED,
+                invalid: Some((Side::Failure, 7)),
+            }
+        );
+    }
+
+    #[test]
+    fn timing_window_scales_interval_and_sets_flags() {
+        assert_eq!(
+            Timing {
+                field_1e18: 3,
+                field_90e: false,
+                field_4de2: false,
+            }
+            .window(),
+            Window {
+                interval: 1_500_000,
+                flags: 0,
+            }
+        );
+        assert_eq!(
+            Timing {
+                field_1e18: 3,
+                field_90e: true,
+                field_4de2: false,
+            }
+            .window(),
+            Window {
+                interval: 15_000_000,
+                flags: 0,
+            }
+        );
+        assert_eq!(
+            Timing {
+                field_1e18: 3,
+                field_90e: false,
+                field_4de2: true,
+            }
+            .window(),
+            Window {
+                interval: 15_000_000,
+                flags: 4,
+            }
+        );
+        assert_eq!(
+            Timing {
+                field_1e18: u32::MAX,
+                field_90e: false,
+                field_4de2: false,
+            }
+            .window()
+            .interval,
+            u32::MAX.wrapping_mul(500_000)
+        );
+    }
+
+    struct MockSubmit {
+        fail_prepare: Option<u8>,
+        fail_write_at: Option<u32>,
+        prepared: Option<u32>,
+        writes: [(u32, u32); 4],
+        write_len: usize,
+    }
+
+    impl MockSubmit {
+        fn new() -> Self {
+            Self {
+                fail_prepare: None,
+                fail_write_at: None,
+                prepared: None,
+                writes: [(0, 0); 4],
+                write_len: 0,
+            }
+        }
+    }
+
+    impl RegisterIo for MockSubmit {
+        fn read32(&mut self, _offset: u32) -> Result<u32, NvStatus> {
+            unreachable!("submit must not read registers")
+        }
+
+        fn write32(&mut self, offset: u32, value: u32) -> Result<(), NvStatus> {
+            if self.fail_write_at == Some(offset) {
+                return Err(NvStatus(0x40));
+            }
+            self.writes[self.write_len] = (offset, value);
+            self.write_len += 1;
+            Ok(())
+        }
+    }
+
+    impl SubmitIo for MockSubmit {
+        type Unavailable = u8;
+
+        fn prepare_submit(&mut self, raw_method: u32) -> Result<(), u8> {
+            if let Some(e) = self.fail_prepare {
+                return Err(e);
+            }
+            self.prepared = Some(raw_method);
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn submit_validates_mailbox_index_skips_zero_clear_and_masks_method() {
+        let mut io = MockSubmit::new();
+        assert_eq!(
+            submit(
+                &mut io,
+                Submission {
+                    method: 0x1234,
+                    data: 0x55,
+                    clear_index: MAILBOX_COUNT,
+                    clear_value: 0,
+                },
+            ),
+            Err(Error::Mailbox)
+        );
+        assert_eq!(io.prepared, None);
+        assert_eq!(io.write_len, 0);
+
+        io.fail_prepare = Some(9);
+        assert_eq!(
+            submit(
+                &mut io,
+                Submission {
+                    method: 0x1234,
+                    data: 0x55,
+                    clear_index: 1,
+                    clear_value: 0xaa,
+                },
+            ),
+            Err(Error::Unavailable(9))
+        );
+        assert_eq!(io.write_len, 0);
+
+        // clear_index == 0 skips mailbox clear and masks method to 12 bits.
+        let mut io = MockSubmit::new();
+        assert_eq!(
+            submit(
+                &mut io,
+                Submission {
+                    method: 0xdead_0abc,
+                    data: 0x1122_3344,
+                    clear_index: 0,
+                    clear_value: 0xffff,
+                },
+            ),
+            Ok(())
+        );
+        assert_eq!(io.prepared, Some(0xdead_0abc));
+        assert_eq!(
+            &io.writes[..io.write_len],
+            &[(0x409500, 0x1122_3344), (0x409504, 0x0abc)]
+        );
+
+        // Nonzero clear_index clears MAILBOX_BASE + clear_index * 4 before data/method.
+        let mut io = MockSubmit::new();
+        assert_eq!(
+            submit(
+                &mut io,
+                Submission {
+                    method: 0x2008,
+                    data: 7,
+                    clear_index: 3,
+                    clear_value: 0xcafe,
+                },
+            ),
+            Ok(())
+        );
+        assert_eq!(
+            &io.writes[..io.write_len],
+            &[(0x40980c, 0xcafe), (0x409500, 7), (0x409504, 0x0008)]
+        );
+
+        // Register write failure propagates as Error::Register.
+        let mut io = MockSubmit::new();
+        io.fail_write_at = Some(0x409500);
+        assert_eq!(
+            submit(
+                &mut io,
+                Submission {
+                    method: 1,
+                    data: 2,
+                    clear_index: 0,
+                    clear_value: 0,
+                },
+            ),
+            Err(Error::Register(NvStatus(0x40)))
+        );
+    }
+
+    struct MockWait {
+        reads: [u32; 4],
+        read_pos: usize,
+        last_offset: Option<u32>,
+        timeouts: [NvStatus; 4],
+        timeout_pos: usize,
+        reset_calls: usize,
+        timer_window: Option<Window>,
+        extra_calls: usize,
+        yield_calls: usize,
+        invalid_seen: Option<(Side, u32)>,
+        failure_seen: Option<(FailureKind, u32, u32, u32)>,
+    }
+
+    impl MockWait {
+        fn new(reads: [u32; 4], timeouts: [NvStatus; 4]) -> Self {
+            Self {
+                reads,
+                read_pos: 0,
+                last_offset: None,
+                timeouts,
+                timeout_pos: 0,
+                reset_calls: 0,
+                timer_window: None,
+                extra_calls: 0,
+                yield_calls: 0,
+                invalid_seen: None,
+                failure_seen: None,
+            }
+        }
+    }
+
+    impl RegisterIo for MockWait {
+        fn read32(&mut self, offset: u32) -> Result<u32, NvStatus> {
+            self.last_offset = Some(offset);
+            let value = self.reads[self.read_pos];
+            self.read_pos += 1;
+            Ok(value)
+        }
+
+        fn write32(&mut self, _offset: u32, _value: u32) -> Result<(), NvStatus> {
+            unreachable!("wait must not write registers")
+        }
+    }
+
+    impl WaitIo for MockWait {
+        type Unavailable = u8;
+
+        fn reset_timeout(&mut self) -> Result<NvStatus, u8> {
+            self.reset_calls += 1;
+            // Non-OK executed reset status is deliberately ignored by wait().
+            Ok(NvStatus(0x33))
+        }
+
+        fn start_timer(&mut self, window: Window) -> Result<(), u8> {
+            self.timer_window = Some(window);
+            Ok(())
+        }
+
+        fn check_timeout(&mut self) -> Result<NvStatus, u8> {
+            let status = self.timeouts[self.timeout_pos];
+            self.timeout_pos += 1;
+            Ok(status)
+        }
+
+        fn invalid_condition(&mut self, side: Side, operation: u32) -> Result<(), u8> {
+            self.invalid_seen = Some((side, operation));
+            Ok(())
+        }
+
+        fn extra_work_033180(&mut self) -> Result<(), u8> {
+            self.extra_calls += 1;
+            Ok(())
+        }
+
+        fn yield_049819(&mut self) -> Result<(), u8> {
+            self.yield_calls += 1;
+            Ok(())
+        }
+
+        fn report_failure(
+            &mut self,
+            kind: FailureKind,
+            tag: u32,
+            index: u32,
+            value: u32,
+        ) -> Result<(), u8> {
+            self.failure_seen = Some((kind, tag, index, value));
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn wait_handles_bounds_final_read_over_timeout_timeout_failure_and_invalid_operator() {
+        let timing = Timing {
+            field_1e18: 2,
+            field_90e: false,
+            field_4de2: true,
+        };
+
+        // Out-of-range mailbox index rejected before reset_timeout.
+        let mut io = MockWait::new([0; 4], [NvStatus::OK; 4]);
+        assert_eq!(
+            wait(
+                &mut io,
+                Request {
+                    index: MAILBOX_COUNT,
+                    success: Condition {
+                        operation: 0,
+                        value: 1
+                    },
+                    failure: Condition {
+                        operation: 5,
+                        value: 0
+                    },
+                    extra_work: false,
+                    timing: Timing {
+                        field_1e18: 1,
+                        field_90e: false,
+                        field_4de2: false,
+                    },
+                },
+            ),
+            Err(Error::Mailbox)
+        );
+        assert_eq!(io.reset_calls, 0);
+
+        // Expired timeout on poll 1 still allows a matching final read on poll 2 to succeed.
+        let mut io = MockWait::new(
+            [0, 0xaa, 0, 0],
+            [TIMEOUT, NvStatus::OK, NvStatus::OK, NvStatus::OK],
+        );
+        let done = wait(
+            &mut io,
+            Request {
+                index: 2,
+                success: Condition {
+                    operation: 0,
+                    value: 0xaa,
+                },
+                failure: Condition {
+                    operation: 5,
+                    value: 0x77,
+                },
+                extra_work: true,
+                timing,
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            done,
+            Completion {
+                status: NvStatus::OK,
+                value: 0xaa,
+            }
+        );
+        assert_eq!(io.last_offset, Some(MAILBOX_BASE + 8));
+        assert_eq!(
+            io.timer_window,
+            Some(Window {
+                interval: 10_000_000,
+                flags: 4,
+            })
+        );
+        assert_eq!((io.extra_calls, io.yield_calls), (1, 1));
+        assert_eq!(io.failure_seen, None);
+
+        // Still PENDING after timeout reports FailureKind::Timeout with failure.value as tag.
+        let mut io = MockWait::new(
+            [0x10, 0x20, 0, 0],
+            [TIMEOUT, NvStatus::OK, NvStatus::OK, NvStatus::OK],
+        );
+        let timed_out = wait(
+            &mut io,
+            Request {
+                index: 5,
+                success: Condition {
+                    operation: 0,
+                    value: 0xff,
+                },
+                failure: Condition {
+                    operation: 5,
+                    value: 0x999,
+                },
+                extra_work: false,
+                timing: Timing {
+                    field_1e18: 1,
+                    field_90e: false,
+                    field_4de2: false,
+                },
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            timed_out,
+            Completion {
+                status: TIMEOUT,
+                value: 0x20,
+            }
+        );
+        assert_eq!((io.extra_calls, io.yield_calls), (0, 1));
+        assert_eq!(
+            io.failure_seen,
+            Some((FailureKind::Timeout, 0x999, 5, 0x20))
+        );
+
+        // Invalid operator notifies invalid_condition and reports FailureKind::Rejected.
+        let mut io = MockWait::new([0x55, 0, 0, 0], [NvStatus::OK; 4]);
+        let rejected = wait(
+            &mut io,
+            Request {
+                index: 1,
+                success: Condition {
+                    operation: 5,
+                    value: 0,
+                },
+                failure: Condition {
+                    operation: 8,
+                    value: 0x444,
+                },
+                extra_work: false,
+                timing: Timing {
+                    field_1e18: 1,
+                    field_90e: false,
+                    field_4de2: false,
+                },
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            rejected,
+            Completion {
+                status: FAILED,
+                value: 0x55,
+            }
+        );
+        assert_eq!(io.invalid_seen, Some((Side::Failure, 8)));
+        assert_eq!(
+            io.failure_seen,
+            Some((FailureKind::Rejected, 0x444, 1, 0x55))
+        );
+    }
+}

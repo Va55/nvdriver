@@ -44,14 +44,15 @@ def main():
             o.wd(request + offset, value)
         o.wq(request + 0x28, pdesc)
         addresses = {pdesc: primary, sdesc: shadow}
-        o.install(o.by_name['_nv043721rm'], lambda a: addresses[a[0]] + a[2], replace=True)
+        o.install(o.by_name['_nv043721rm'], lambda a, _addresses=addresses: _addresses[a[0]] + a[2], replace=True)
         maps = []
-        def mapping(args):
-            maps.append(['map', addresses[args[1]]])
-            return cpu_primary if args[1] == pdesc else cpu_shadow
-        def unmap(args):
+        def mapping(args, _maps=maps, _addresses=addresses, _pdesc=pdesc,
+                    _cpu_primary=cpu_primary, _cpu_shadow=cpu_shadow):
+            _maps.append(['map', _addresses[args[1]]])
+            return _cpu_primary if args[1] == _pdesc else _cpu_shadow
+        def unmap(args, _maps=maps, _addresses=addresses):
             assert args[2] == 0x10
-            maps.append(['unmap', addresses[args[1]]])
+            _maps.append(['unmap', _addresses[args[1]]])
             return 0
         o.install(o.by_name['_nv043739rm'], mapping, replace=True)
         o.install(o.by_name['_nv043773rm'], unmap, replace=True)
@@ -83,25 +84,29 @@ def main():
         o.wq(acr + 0x1c0, stub(0xe00, lambda a: 0))
         o.wq(acr + 0x158, stub(0xe10, lambda a: 0))
         launched = []
-        def launch_arguments(args):
+        def launch_arguments(args, _launched=launched):
             stack = o.cpu.reg_read(o.UC_X86_REG_RSP)
-            launched.append(dict(registers=[args[3], args[4], args[5]], stack=[o.q(stack + i * 8) for i in range(1, 5)]))
+            _launched.append(dict(registers=[args[3], args[4], args[5]], stack=[o.q(stack + i * 8) for i in range(1, 5)]))
             return 0
         o.wq(falcon + 0x248, stub(0xe20, launch_arguments))
-        def prepared(args):
-            o.wd(args[3], len(source))
-            o.wq(args[3] + 8, image)
-            o.wq(args[3] + 0x30, layout)
+        def prepared(args, _source=source, _image=image, _layout=layout):
+            o.wd(args[3], len(_source))
+            o.wq(args[3] + 8, _image)
+            o.wq(args[3] + 0x30, _layout)
             return 0
-        def create(args):
-            o.wq(args[0], hs_desc)
+        def create(args, _hs_desc=hs_desc):
+            o.wq(args[0], _hs_desc)
             return 0
         o.install(o.by_name['_nv016905rm'], prepared, replace=True)
         for name in ('_nv016965rm', '_nv016748rm', '_nv043691rm', '_nv043704rm', '_nv043699rm'):
             o.install(o.by_name[name], lambda a: 0, replace=True)
         o.install(o.by_name['_nv043694rm'], create, replace=True)
-        o.install(o.by_name['_nv043739rm'], lambda a: uploaded if a[1] == hs_desc else mapping(a), replace=True)
-        o.install(o.by_name['_nv043773rm'], lambda a: 0 if a[1] == hs_desc else unmap(a), replace=True)
+        o.install(o.by_name['_nv043739rm'],
+                  lambda a, _uploaded=uploaded, _hs_desc=hs_desc, _mapping=mapping:
+                  _uploaded if a[1] == _hs_desc else _mapping(a), replace=True)
+        o.install(o.by_name['_nv043773rm'],
+                  lambda a, _hs_desc=hs_desc, _unmap=unmap:
+                  0 if a[1] == _hs_desc else _unmap(a), replace=True)
         assert o.call('_nv016741rm', o.GPU, acr, 1, 0) == 0
         assert len(launched) == 1
         assert not [e for e in o.state['events'] if e.startswith('A:')], o.state['events']

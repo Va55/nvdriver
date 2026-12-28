@@ -1960,11 +1960,11 @@ class TestRmapiDmaO1SyncAndSingleSeg(unittest.TestCase):
             cc = os.environ.get("CC", "cc")
             compile_proc = subprocess.run(
                 [cc, "-std=c11", "-Wall", "-Wextra", "-Werror", *extra_cflags, str(src_path), "-o", str(bin_path)],
-                capture_output=True,
+                check=False, capture_output=True,
                 text=True,
             )
             self.assertEqual(compile_proc.returncode, 0, compile_proc.stderr)
-            run_proc = subprocess.run([str(bin_path)], capture_output=True, text=True, timeout=10)
+            run_proc = subprocess.run([str(bin_path)], check=False, capture_output=True, text=True, timeout=10)
             self.assertEqual(run_proc.returncode, 0, run_proc.stderr)
 
     def test_with_dma_dev_need_sync(self) -> None:

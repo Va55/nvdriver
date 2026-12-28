@@ -882,8 +882,8 @@ impl RetainedGa102Dma {
 }
 
 static GA102_DMA_RETIREMENTS: [super::DmaRetirementSlot<RetainedGa102Dma>;
-    super::MAX_QUARANTINED_GPUS] =
-    [const { super::DmaRetirementSlot::new() }; super::MAX_QUARANTINED_GPUS];
+    crate::gsp_quarantine::MAX_QUARANTINED_GPUS] =
+    [const { super::DmaRetirementSlot::new() }; crate::gsp_quarantine::MAX_QUARANTINED_GPUS];
 
 /// Retries PCI lease abandonment for any retained GA102 diagnostic DMA bundles on `gpu_id`.
 pub(crate) fn retry_retained_dma(gpu_id: u32) -> bool {
@@ -901,7 +901,7 @@ fn retire_ga102_dma(
     dma: LinuxDma,
     session: &mut Ga102BootSession,
 ) {
-    super::NATIVE_DMA_QUARANTINE.record(gpu_id);
+    crate::gsp_quarantine::record_native_dma_quarantine(gpu_id);
     let bundle = RetainedGa102Dma {
         dma,
         shared: mem::replace(&mut session.shared, SharedQueueOwned::empty()),

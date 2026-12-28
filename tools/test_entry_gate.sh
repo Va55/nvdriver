@@ -1,7 +1,7 @@
 #!/bin/sh
 # Host test of the entry gate (kernel-open/nvidia/entry_gate.c), plain and under ThreadSanitizer where it works.
 set -eu
-TASK_ROOT=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)
+TASK_ROOT=$(CDPATH='' cd -- "$(dirname -- "$0")/.." && pwd)
 cd "$TASK_ROOT"
 TASK_OUT="$TASK_ROOT/target/entry-gate"
 mkdir -p "$TASK_OUT"

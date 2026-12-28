@@ -69,7 +69,7 @@ for base in [0,0x20,0xffff,0xffffff]:
    for off,name in [(0x3e0,'_nv039556rm'),(0x3e8,'_nv039394rm'),(0x4a8,'_nv039387rm')]:put(BUS+off,TEXT+defined[name]['st_value'])
    u.mem_write(SOURCE,bytes((i*13+7)&255 for i in range(length)))
    for reg in [UC_X86_REG_RAX,UC_X86_REG_RBX,UC_X86_REG_RCX,UC_X86_REG_RDX,UC_X86_REG_RSI,UC_X86_REG_RDI,UC_X86_REG_R8,UC_X86_REG_R9,UC_X86_REG_R12,UC_X86_REG_R13,UC_X86_REG_R14,UC_X86_REG_R15]:u.reg_write(reg,0)
-   for reg,value in zip([UC_X86_REG_RDI,UC_X86_REG_RSI,UC_X86_REG_RDX,UC_X86_REG_RCX,UC_X86_REG_R8,UC_X86_REG_R9],[GPU,BUS,DESC,0,SOURCE,length]):u.reg_write(reg,value)
+   for reg,value in zip([UC_X86_REG_RDI,UC_X86_REG_RSI,UC_X86_REG_RDX,UC_X86_REG_RCX,UC_X86_REG_R8,UC_X86_REG_R9],[GPU,BUS,DESC,0,SOURCE,length],strict=True):u.reg_write(reg,value)
    u.reg_write(UC_X86_REG_RSP,STACK+0xfff8);put(STACK+0xfff8,STOP);u.reg_write(UC_X86_REG_RBP,STACK+0x8000)
    u.emu_start(TEXT+defined['_nv039507rm']['st_value'],STOP,count=100000)
    assert u.reg_read(UC_X86_REG_RIP)==STOP and u.reg_read(UC_X86_REG_RAX)==0

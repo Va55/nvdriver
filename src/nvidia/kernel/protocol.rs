@@ -250,3 +250,264 @@ pub fn nested_copy_error(command: u32, bytes: &mut [u8], output: bool) -> i32 {
     }
     0
 }
+
+#[cfg(test)]
+#[cfg(feature = "host")]
+mod tests {
+    use super::*;
+    use nv_rs_abi::{RmAlloc, RmFree};
+    use std::vec;
+
+    fn make_file(handle: Option<FileHandle>) -> File {
+        File {
+            handle,
+            rm: nv_rs_core::rm::PerFileRm::new(),
+            negotiated_version: [0; 64],
+            negotiated_version_len: 0,
+        }
+    }
+
+    #[test]
+    fn nested_plan_covers_control_alloc_free_overflow_and_unknown() {
+        // 0x2a: short buffer -> EINVAL.
+        assert_eq!(nested_plan(0x2a, &[0u8; 8]), Err(EINVAL));
+
+        // 0x2a: null control cmd -> (0, 0) even with non-zero params.
+        let mut ctrl = RmControl {
+            h_client: 1,
+            h_object: 1,
+            cmd: 0,
+            flags: 0,
+            params: 0x1000,
+            params_size: 16,
+            status: 0,
+        };
+        let mut buf32 = [0u8; 32];
+        ctrl.encode(&mut buf32).unwrap();
+        assert_eq!(nested_plan(0x2a, &buf32), Ok((0, 0)));
+
+        // 0x2a: non-null control with params == 0 and params_size != 0 -> (0, 0).
+        ctrl.cmd = 0x0000_0101;
+        ctrl.params = 0;
+        ctrl.params_size = 16;
+        ctrl.encode(&mut buf32).unwrap();
+        assert_eq!(nested_plan(0x2a, &buf32), Ok((0, 0)));
+
+        // 0x2a: valid non-null control returns (params, params_size).
+        ctrl.params = 0x7000_0000;
+        ctrl.params_size = 24;
+        ctrl.encode(&mut buf32).unwrap();
+        assert_eq!(nested_plan(0x2a, &buf32), Ok((0x7000_0000, 24)));
+
+        // 0x2a: pointer + length overflow -> -75 (EOVERFLOW).
+        ctrl.params = u64::MAX - 3;
+        ctrl.params_size = 16;
+        ctrl.encode(&mut buf32).unwrap();
+        assert_eq!(nested_plan(0x2a, &buf32), Err(-75));
+
+        // 0x2b: RmAlloc 48-byte wrapper.
+        assert_eq!(nested_plan(0x2b, &[0u8; 8]), Err(EINVAL));
+        let mut alloc = RmAlloc {
+            h_root: 0,
+            h_parent: 0,
+            h_new: 0,
+            class: 0, // remapped to 0x41 (root client)
+            flags: 0,
+            params: 0x4000,
+            params_size: 0,
+            rights: 0,
+            status: 0,
+        };
+        let mut buf48 = [0u8; 48];
+        alloc.encode(&mut buf48).unwrap();
+        let expected_size =
+            nv_rs_core::rmapi::abi::parameter_size(0x41, true).unwrap() as usize;
+        assert_eq!(nested_plan(0x2b, &buf48), Ok((0x4000, expected_size)));
+
+        // Non-zero flags or rights suppress nested copy -> (0, 0).
+        alloc.flags = 1;
+        alloc.encode(&mut buf48).unwrap();
+        assert_eq!(nested_plan(0x2b, &buf48), Ok((0, 0)));
+        alloc.flags = 0;
+        alloc.rights = 1;
+        alloc.encode(&mut buf48).unwrap();
+        assert_eq!(nested_plan(0x2b, &buf48), Ok((0, 0)));
+
+        // Unknown class -> (0, 0).
+        alloc.rights = 0;
+        alloc.class = 0xdead_beef;
+        alloc.encode(&mut buf48).unwrap();
+        assert_eq!(nested_plan(0x2b, &buf48), Ok((0, 0)));
+
+        // Overflow on 0x2b -> -75 (expected_size for class 0x41 must be non-zero).
+        assert!(expected_size > 0);
+        alloc.class = 0x41;
+        alloc.params = u64::MAX;
+        alloc.encode(&mut buf48).unwrap();
+        assert_eq!(nested_plan(0x2b, &buf48), Err(-75));
+
+        // 0x29: RmFree requires exact 16-byte buffer.
+        assert_eq!(nested_plan(0x29, &[0u8; 12]), Err(EINVAL));
+        assert_eq!(nested_plan(0x29, &[0u8; 16]), Ok((0, 0)));
+
+        // Unknown ioctl command -> ENOTTY.
+        assert_eq!(nested_plan(0x99, &[0u8; 16]), Err(ENOTTY));
+    }
+
+    #[test]
+    fn nested_copy_error_sets_or_preserves_status_by_direction() {
+        // Invalid (command, len) pairs return EINVAL.
+        let mut short = [0u8; 16];
+        assert_eq!(nested_copy_error(0x2a, &mut short, false), EINVAL);
+        assert_eq!(nested_copy_error(0x29, &mut short, false), EINVAL);
+
+        // (0x2a, 32): output=true with status==0 writes 0x1e at offset 28.
+        let mut ctrl32 = [0u8; 32];
+        assert_eq!(nested_copy_error(0x2a, &mut ctrl32, true), 0);
+        assert_eq!(nv_rs_core::le::idx::u32(&ctrl32, 28), 0x1e);
+
+        // (0x2a, 32): output=true with pre-existing non-zero status preserves it.
+        nv_rs_core::le::idx::put_u32(&mut ctrl32, 28, 0x28);
+        assert_eq!(nested_copy_error(0x2a, &mut ctrl32, true), 0);
+        assert_eq!(nv_rs_core::le::idx::u32(&ctrl32, 28), 0x28);
+
+        // (0x2a, 32): output=false (input copy fault) always writes 0x1e.
+        assert_eq!(nested_copy_error(0x2a, &mut ctrl32, false), 0);
+        assert_eq!(nv_rs_core::le::idx::u32(&ctrl32, 28), 0x1e);
+
+        // (0x2b, 32) legacy wrapper uses offset 28; (0x2b, 48) uses offset 40.
+        let mut alloc32 = [0u8; 32];
+        assert_eq!(nested_copy_error(0x2b, &mut alloc32, false), 0);
+        assert_eq!(nv_rs_core::le::idx::u32(&alloc32, 28), 0x1e);
+
+        let mut alloc48 = [0u8; 48];
+        nv_rs_core::le::idx::put_u32(&mut alloc48, 40, 0x33);
+        assert_eq!(nested_copy_error(0x2b, &mut alloc48, true), 0);
+        assert_eq!(nv_rs_core::le::idx::u32(&alloc48, 40), 0x33);
+        assert_eq!(nested_copy_error(0x2b, &mut alloc48, false), 0);
+        assert_eq!(nv_rs_core::le::idx::u32(&alloc48, 40), 0x1e);
+    }
+
+    #[test]
+    fn device_file_events_rm_root_purge_and_slot_capacity() {
+        let mut dev = Device::new();
+        let mut closed = make_file(None);
+        let mut dummy = [0u8; 16];
+        assert_eq!(dev.close(&mut closed), EINVAL);
+        assert_eq!(dev.rm_preflight(&mut closed, 0x2a, &mut dummy), EINVAL);
+        assert_eq!(dev.rm_ioctl(&mut closed, 0x29, &mut dummy, None), EINVAL);
+        assert_eq!(dev.ioctl(&mut closed, 206, &mut dummy), EINVAL);
+
+        let h = dev.open_handle().expect("open first handle");
+        let mut file = make_file(Some(h));
+
+        // Oversized buffer and unknown command rejection.
+        let mut too_big = vec![0u8; OUTER_MAX + 1];
+        assert_eq!(dev.ioctl(&mut file, 200, &mut too_big), EINVAL);
+        assert_eq!(dev.ioctl(&mut file, 999, &mut dummy), ENOTTY);
+
+        // Non-0x2a rm_preflight is a no-op returning 0; bad 0x2a buffer returns EINVAL.
+        assert_eq!(dev.rm_preflight(&mut file, 0x29, &mut dummy), 0);
+        assert_eq!(dev.rm_preflight(&mut file, 0x2a, &mut dummy), EINVAL);
+
+        // Allocate a real RM root client via 0x2b.
+        let mut alloc_buf = [0u8; 48];
+        RmAlloc {
+            h_root: 0,
+            h_parent: 0,
+            h_new: 0,
+            class: 0x41,
+            flags: 0,
+            params: 0,
+            params_size: 0,
+            rights: 0,
+            status: 0,
+        }
+        .encode(&mut alloc_buf)
+        .unwrap();
+        assert_eq!(dev.rm_ioctl(&mut file, 0x2b, &mut alloc_buf, None), 0);
+        let alloc_reply = RmAlloc::decode(&alloc_buf).unwrap();
+        assert_eq!(alloc_reply.status, 0);
+        let root_client = alloc_reply.h_new;
+        assert_ne!(root_client, 0);
+
+        // Allocate an OS event on that root client (206), verify duplicate -> 0x1a.
+        let mut ev_buf = [0u8; 16];
+        AllocOsEvent {
+            h_client: root_client,
+            h_device: 0,
+            fd: 7,
+            status: 0,
+        }
+        .encode(&mut ev_buf)
+        .unwrap();
+        assert_eq!(dev.ioctl(&mut file, 206, &mut ev_buf), 0);
+        assert_eq!(AllocOsEvent::decode(&ev_buf).unwrap().status, 0);
+
+        assert_eq!(dev.ioctl(&mut file, 206, &mut ev_buf), 0);
+        assert_eq!(AllocOsEvent::decode(&ev_buf).unwrap().status, 0x1a);
+
+        // Freeing the root client via rm_ioctl(0x29) purges its OS events automatically.
+        let mut free_rm_buf = [0u8; 16];
+        RmFree {
+            h_root: root_client,
+            h_parent: root_client,
+            h_object: root_client,
+            status: 0,
+        }
+        .encode(&mut free_rm_buf)
+        .unwrap();
+        assert_eq!(dev.rm_ioctl(&mut file, 0x29, &mut free_rm_buf, None), 0);
+        assert_eq!(RmFree::decode(&free_rm_buf).unwrap().status, 0);
+
+        // Attempting to free the already-purged OS event via 207 returns status 0x28.
+        let mut free_ev_buf = [0u8; 16];
+        FreeOsEvent {
+            h_client: root_client,
+            h_device: 0,
+            fd: 7,
+            status: 0,
+        }
+        .encode(&mut free_ev_buf)
+        .unwrap();
+        assert_eq!(dev.ioctl(&mut file, 207, &mut free_ev_buf), 0);
+        assert_eq!(FreeOsEvent::decode(&free_ev_buf).unwrap().status, 0x28);
+
+        // Direct 0x2a on Device::ioctl returns unsupported control status in-band.
+        let mut ctrl_buf = [0u8; 32];
+        RmControl {
+            h_client: 1,
+            h_object: 1,
+            cmd: 0x0080_0201,
+            flags: 0,
+            params: 0,
+            params_size: 0,
+            status: 0,
+        }
+        .encode(&mut ctrl_buf)
+        .unwrap();
+        assert_eq!(dev.ioctl(&mut file, 0x2a, &mut ctrl_buf), 0);
+        assert_eq!(RmControl::decode(&ctrl_buf).unwrap().status, NvStatus::NOT_SUPPORTED.0);
+
+        // Exhaust remaining MAX_FILES - 1 handles -> ENOSPC; closing `file` frees a slot.
+        let mut others = vec::Vec::new();
+        for _ in 1..MAX_FILES {
+            others.push(make_file(Some(dev.open_handle().expect("open slot"))));
+        }
+        assert_eq!(dev.open_handle(), Err(ENOSPC));
+
+        file.negotiated_version[0] = b'5';
+        file.negotiated_version_len = 1;
+        assert_eq!(dev.close(&mut file), 0);
+        assert!(file.handle.is_none());
+        assert_eq!(file.negotiated_version[0], 0);
+        assert_eq!(file.negotiated_version_len, 0);
+
+        let mut reopened = make_file(Some(dev.open_handle().expect("reopen freed slot")));
+        assert_eq!(dev.close(&mut reopened), 0);
+        for mut other in others {
+            assert_eq!(dev.close(&mut other), 0);
+        }
+    }
+}
+

@@ -79,7 +79,7 @@ class TestRmapiEmulatorAndDisplayGspOracles(unittest.TestCase):
                 result = subprocess.run(
                     [sys.executable, *flags, str(ROOT / "tools/check_rmapi_binary.py"),
                      "--check"], cwd=ROOT, env=child_environment,
-                    capture_output=True, text=True, timeout=30)
+                    capture_output=True, text=True, check=False, timeout=30)
                 self.assertEqual(result.returncode, 2, result.stdout + result.stderr)
                 self.assertIn("SKIP (RMAPI oracle not checked)", result.stdout)
                 self.assertTrue(any(reason in result.stdout for reason in
@@ -102,7 +102,7 @@ class TestRmapiEmulatorAndDisplayGspOracles(unittest.TestCase):
                            "NV_RS_ANALYSIS_ROOT": str(Path(home) / "missing-analysis")}
             result = subprocess.run(
                 [sys.executable, str(ROOT / "tools/check_rmapi_binary.py"), "--check"],
-                cwd=ROOT, env=environment, capture_output=True, text=True, timeout=30)
+                cwd=ROOT, env=environment, capture_output=True, text=True, check=False, timeout=30)
         self.assertEqual(result.returncode, 2, result.stdout + result.stderr)
         self.assertIn("explicit NV_KERNEL_O_BINARY object is missing", result.stdout)
         self.assertNotIn("Unicorn (`unicorn`) is required", result.stdout)
@@ -184,7 +184,7 @@ class TestRmapiEmulatorAndDisplayGspOracles(unittest.TestCase):
                 [sys.executable, "-O", "-c", code], cwd=ROOT,
                 env=dict(os.environ, PYTHONPATH=str(ROOT / "tools") + os.pathsep +
                          os.environ.get("PYTHONPATH", ""), NV_KERNEL_O_BINARY="",
-                         NV_RS_RM_OBJECT=""), capture_output=True, text=True, timeout=5)
+                         NV_RS_RM_OBJECT=""), capture_output=True, text=True, check=False, timeout=5)
             self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
             self.assertEqual(result.stdout.strip(),
                              f"verified snapshot bytes: {valid.stat().st_size}")
@@ -201,7 +201,7 @@ class TestRmapiEmulatorAndDisplayGspOracles(unittest.TestCase):
             result = subprocess.run(
                 [sys.executable, "-c", f"import {module}"], cwd=ROOT,
                 env=dict(os.environ, PYTHONPATH=str(ROOT / "tools") + os.pathsep +
-                         os.environ.get("PYTHONPATH", "")), capture_output=True, text=True, timeout=60)
+                         os.environ.get("PYTHONPATH", "")), capture_output=True, text=True, check=False, timeout=60)
             self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
 
     def test_explicit_wrong_object_reaches_sibling_importer(self):
@@ -218,7 +218,7 @@ class TestRmapiEmulatorAndDisplayGspOracles(unittest.TestCase):
             environment.pop("NV_RS_RM_OBJECT", None)
             result = subprocess.run(
                 [sys.executable, "-c", "import check_rmapi_memory_binary"], cwd=ROOT,
-                env=environment, capture_output=True, text=True, timeout=30)
+                env=environment, capture_output=True, text=True, check=False, timeout=30)
             self.assertNotEqual(result.returncode, 0)
             self.assertIn("SHA-256 mismatch for explicit NV_KERNEL_O_BINARY",
                           result.stderr)

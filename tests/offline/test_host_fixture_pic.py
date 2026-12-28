@@ -37,6 +37,7 @@ class TestHostFixturePic(unittest.TestCase):
                 env=env,
                 capture_output=True,
                 text=True,
+                check=False,
                 timeout=180,
             )
             self.assertEqual(result.returncode, 0, result.stdout + result.stderr)

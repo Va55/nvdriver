@@ -45,6 +45,7 @@ static u32 edid_dpy;
 #define nv_rs_nvkms_validate_mode_index(...) 0
 #define nv_rs_nvkms_mode_from_edid(buf,len,...) ((void)(len), -EINVAL)
 #define nv_rs_modeset_check_mode_validation(...) false
+#define nv_rs_modeset_output_color_valid(...) true
 #define nv_rs_modeset_encode_nv_mode_timings(...) ((void)0)
 #define scnprintf snprintf
 #define strscpy(d,s,n) snprintf(d,n,"%s",s)
@@ -60,19 +61,20 @@ FIXTURE = r'''
 struct nv_rs_kms_device { int unused; };
 static struct nv_rs_kms_device mock_kms;
 struct nv_rs_kms_device_slot { u32 num_disps, num_conns; struct nv_rs_kms_device *kms_dev; struct nv_rs_kms_connector_info conns[8]; };
-struct nv_rs_modeset_file { struct nv_rs_kms_device_slot dev; bool abi_620; };
+struct nv_rs_modeset_file { struct nv_rs_kms_device_slot dev; u32 abi; };
 struct nv_rs_kms_ioctl_params { uintptr_t address; u32 size; };
 #define nv_rs_modeset_find_device_locked(f, h) ((h) == 1 ? &(f)->dev : NULL)
 '''
 CASES = r'''
-/* offsetof() in struct NvKmsQueryDpyDynamicDataReply, compiled from nvkms-api.h of 580.178.04 and of 620.73.04
- * (620.85.02 is identical). The two layouts agree up to physicalDimensions. */
+/* offsetof() in struct NvKmsQueryDpyDynamicDataReply, compiled from nvkms-api.h of 580.178.04, 615.71.09 and 620.73.04
+ * (620.85.02 and 621.73.03 are identical to the last). 615 and 620 have the same offsets here. The two layouts
+ * agree up to physicalDimensions. */
 struct reply_layout { u32 size, edid_size, edid_valid, edid_native_did, edid_buffer; };
 static const struct reply_layout layout_580 = {0x8910, 0xce, 0xd0, 0, 0xd1};
-static const struct reply_layout layout_620 = {0x8918, 0xd6, 0xd8, 0xd9, 0xda};
+static const struct reply_layout layout_615 = {0x8918, 0xd6, 0xd8, 0xd9, 0xda};
 
-static void check_reply_layout(struct nv_rs_modeset_file *file, bool abi_620) {
-    const struct reply_layout *l = abi_620 ? &layout_620 : &layout_580;
+static void check_reply_layout(struct nv_rs_modeset_file *file, u32 abi) {
+    const struct reply_layout *l = abi != NV_RS_KMS_CLIENT_580 ? &layout_615 : &layout_580;
     static u8 buf[0x818 + 0x8918];
     u8 *reply = buf + 0x818, *edid = buf + 22;
     struct nv_rs_kms_ioctl_params p = {(uintptr_t)buf, 0x818 + l->size};
@@ -80,7 +82,7 @@ static void check_reply_layout(struct nv_rs_modeset_file *file, bool abi_620) {
     u32 pclk;
 
     memset(buf, 0, sizeof(buf));
-    file->abi_620 = abi_620;
+    file->abi = abi;
     buf[0] = 1; buf[4] = 1; buf[8] = 1; buf[14] = 1; buf[20] = 128;
     memset(edid + 1, 0xff, 6); edid[21] = 60; edid[22] = 34;
     for (u32 j = 0; j < 127; j++) edid[127] -= edid[j];
@@ -90,24 +92,24 @@ static void check_reply_layout(struct nv_rs_modeset_file *file, bool abi_620) {
     assert(pclk != 0 && reply[0x84] == 1 && reply[0x85] == 0 && reply[0x86] == 34 && reply[0x87] == 60);
     memcpy(&size, reply + l->edid_size, sizeof(size));
     assert(size == 128 && reply[l->edid_valid] == 1);
-    assert(!abi_620 || reply[l->edid_native_did] == 0);
+    assert(abi == NV_RS_KMS_CLIENT_580 || reply[l->edid_native_did] == 0);
     assert(memcmp(reply + l->edid_buffer, edid, 128) == 0);
     /* every other field after physicalDimensions is reported as 0 */
     for (u32 j = 0x88; j < l->size; j++)
         assert((j >= l->edid_size && j < l->edid_buffer + 128) || reply[j] == 0);
-    p.size = 0x818 + (abi_620 ? layout_580.size : layout_620.size);
+    p.size = 0x818 + (abi != NV_RS_KMS_CLIENT_580 ? layout_580.size : layout_615.size);
     assert(nv_rs_modeset_query_dpy_dynamic_data(file, &p) == -EINVAL);
-    file->abi_620 = false;
+    file->abi = NV_RS_KMS_CLIENT_580;
 }
 
-/* Both ABIs have a dispHandle word at +4. Stock 620 goes straight from
- * deviceHandle to dpyId in these two handlers. */
-static void check_dpy_lookup(struct nv_rs_modeset_file *file, bool abi_620,
+/* Every release has a dispHandle word at +4. Stock 620 goes straight from
+ * deviceHandle to dpyId in these handlers. */
+static void check_dpy_lookup(struct nv_rs_modeset_file *file, u32 abi,
                              u32 device, u32 disp, u32 dpy, int expected) {
     static u8 buf[37168];
     const u32 handles[] = {device, disp, dpy};
-    struct nv_rs_kms_ioctl_params p = {(uintptr_t)buf, abi_620 ? 37168 : 37160};
-    file->abi_620 = abi_620;
+    struct nv_rs_kms_ioctl_params p = {(uintptr_t)buf, abi != NV_RS_KMS_CLIENT_580 ? 37168 : 37160};
+    file->abi = abi;
     memset(buf, 0, sizeof(buf));
     memcpy(buf, handles, sizeof(handles));
     edid_dpy = 0;
@@ -115,7 +117,7 @@ static void check_dpy_lookup(struct nv_rs_modeset_file *file, bool abi_620,
     assert(edid_dpy == (expected == 0 ? (dpy & -dpy) : 0));
     assert(kms_refs == 0);
 
-    p.size = abi_620 ? 736 : 720;
+    p.size = abi != NV_RS_KMS_CLIENT_580 ? 736 : 720;
     edid_dpy = 0;
     assert(nv_rs_modeset_validate_mode_index(file, &p) == expected);
     assert(edid_dpy == (expected == 0 ? (dpy & -dpy) : 0));
@@ -166,12 +168,12 @@ int main(void) {
         assert(strcmp(name, expected) == 0);
         assert(kms_refs == 0);
     }
-    check_reply_layout(&file, false);
-    check_reply_layout(&file, true);
-    for (int abi = 0; abi <= 1; abi++) {
+    for (u32 abi = NV_RS_KMS_CLIENT_580; abi <= NV_RS_KMS_CLIENT_620; abi++) {
+        const int without_disp = abi == NV_RS_KMS_CLIENT_620 ? 0 : -EINVAL;
+        check_reply_layout(&file, abi);
         check_dpy_lookup(&file, abi, 1, 1, 128, 0);
-        check_dpy_lookup(&file, abi, 1, 0, 128, abi ? 0 : -EINVAL);
-        check_dpy_lookup(&file, abi, 1, U32_MAX, 1, abi ? 0 : -EINVAL);
+        check_dpy_lookup(&file, abi, 1, 0, 128, without_disp);
+        check_dpy_lookup(&file, abi, 1, U32_MAX, 1, without_disp);
         check_dpy_lookup(&file, abi, 1, 1, 256, -EINVAL);
         /* nvGetDpyEvoFromDispEvo selects the first matching display. */
         check_dpy_lookup(&file, abi, 1, 1, 3, 0);
@@ -195,18 +197,25 @@ class ConnectorNamesTests(unittest.TestCase):
         helper = code.find("struct nv_rs_connector_class {")
         dynamic_query = code.index("static long nv_rs_modeset_query_dpy_dynamic_data(")
         lookup = code.index("static int nv_rs_modeset_dpy_index_locked(")
+        releases = "\n".join(line for line in code.splitlines() if line.startswith("#define NV_RS_KMS_CLIENT_"))
+        since_615 = code.index("static bool nv_rs_kms_client_since_615(")
+        client_disp = code.index("static u32 nv_rs_kms_client_disp(")
         modes = code.index("struct nv_rs_nvkms_mode_timing {")
+        get_dpy = code.index("static struct nv_rs_kms_device *nv_rs_modeset_get_dpy(")
         index_query = code.index("static long nv_rs_modeset_validate_mode_index(")
-        parts = [MOCK, abi[start:end], FIXTURE, code[helper:static_query],
+        parts = [MOCK, abi[start:end], releases, FIXTURE, code[helper:static_query],
+                 code[since_615:code.index("\n}", since_615) + 2],
+                 code[client_disp:code.index("\n}", client_disp) + 2],
                  code[lookup:code.index("\n}", lookup) + 2],
                  code[modes:code.index("\n};", modes) + 3],
+                 code[get_dpy:code.index("\n}", get_dpy) + 2],
                  code[index_query:code.index("\n}", index_query) + 2],
                  code[static_query:code.index("\n}", static_query) + 2],
                  code[dynamic_query:code.index("\n}", dynamic_query) + 2], CASES]
         with tempfile.TemporaryDirectory() as tmp:
             probe = Path(tmp) / "probe"
             subprocess.run([*cc_cmd(), "-std=gnu11", "-Wall", "-Werror", "-x", "c", "-", "-o", str(probe)],
-                           input="\n".join(parts), text=True, check=True)
+                           input="\n".join(parts), text=True, check=True, timeout=60)
             run_probe(probe, "connector_ordinal_and_display_name", cwd=tmp)
 
 

@@ -9,11 +9,15 @@ import subprocess
 import sys
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
 ROOT = Path(__file__).resolve().parents[2]
 FIXTURES = ROOT / "tests/kernel-module-gate"
 OUT = ROOT / "target/kernel-module-gate"
 CHECKER = ROOT / "tools/check_kernel_module.py"
+
+sys.path.insert(0, str(ROOT / "tests/offline"))
+from _process_group import run_process_group  # noqa: E402
 SHN_XINDEX = 0xffff
 SHN_ABS = 0xfff1
 SHT_SYMTAB_SHNDX = 18  # spec Table 3.2
@@ -79,6 +83,23 @@ def rule(report):
                 duplicate=report["unattributable_duplicate_names"])
 
 
+SUBPROCESS_TIMEOUT = 60
+
+
+def _run(args, *, check=False, **kwargs):
+    return run_process_group(args, check=check, timeout=SUBPROCESS_TIMEOUT, **kwargs)
+
+
+class ProcessGroupRunnerTests(unittest.TestCase):
+    def test_runner_uses_group_cleanup(self):
+        argv = ["unused"]
+        with patch.object(sys.modules[__name__], "run_process_group") as runner:
+            result = _run(argv, check=True, capture_output=True)
+        runner.assert_called_once_with(argv, check=True, timeout=SUBPROCESS_TIMEOUT,
+                                       capture_output=True)
+        self.assertIs(result, runner.return_value)
+
+
 # The checker is not executable in the tree, so call it through the running interpreter. Object-only
 # mode keeps the committed report from being overwritten by fixture runs. IBT is set explicitly for every
 # case instead of being taken from the host's kernel config, so the expectations hold on a host without
@@ -87,19 +108,22 @@ def check(object_path, module_path=None, ibt="1"):
     args = [sys.executable, str(CHECKER), str(object_path)]
     args += [str(module_path)] if module_path else ["--object-only"]
     env = dict(os.environ, NV_RS_KERNEL_IBT=ibt)
-    return json.loads(subprocess.run(args, capture_output=True, text=True, env=env).stdout)
+    return json.loads(_run(args, capture_output=True, text=True, env=env).stdout)
 
 
 def case_object(name):
     OUT.mkdir(parents=True, exist_ok=True)
     assembled = OUT / f"{name}.input.o"
-    subprocess.check_call(["as", str(FIXTURES / f"{name}.s"), "-o", str(assembled)])
+    subprocess.check_call(["as", str(FIXTURES / f"{name}.s"), "-o", str(assembled)], timeout=SUBPROCESS_TIMEOUT)
     script = FIXTURES / f"{name}.ld"
     if not script.exists():
         return assembled
     # as merges sections that share a name, so the duplicate-name case only exists after the linker.
     object_path = OUT / f"{name}.o"
-    subprocess.check_call(["ld", "-r", "-T", str(script), "-o", str(object_path), str(assembled)])
+    subprocess.check_call(
+        ["ld", "-r", "-T", str(script), "-o", str(object_path), str(assembled)],
+        timeout=SUBPROCESS_TIMEOUT,
+    )
     return object_path
 
 
@@ -196,14 +220,17 @@ def craft_reserved_index_object():
 def observed_printing(fixture, object_path):
     names = [l.split('"')[1] for l in fixture.read_text().splitlines() if l.startswith('.section "')]
     prefix = "Disassembly of section "
-    printed = [l[len(prefix):-1] for l in subprocess.check_output(["objdump", "-dr", str(object_path)],
-              text=True).splitlines() if l.startswith(prefix)]
+    printed = [l[len(prefix):-1] for l in subprocess.check_output(
+        ["objdump", "-dr", str(object_path)], text=True, timeout=SUBPROCESS_TIMEOUT
+    ).splitlines() if l.startswith(prefix)]
     return names, "shared" if any(p not in names for p in printed) else "full"
 
 
 class KernelModuleGate(unittest.TestCase):
-    @unittest.skipUnless("aarch64" in subprocess.check_output(["as", "--version"], text=True),
-                         "ARM64 assembler required")
+    @unittest.skipUnless(
+        "aarch64" in subprocess.check_output(["as", "--version"], text=True, timeout=SUBPROCESS_TIMEOUT),
+        "ARM64 assembler required",
+    )
     def test_scs_reserves_x18_except_for_link_register_push_pop(self):
         with tempfile.TemporaryDirectory() as tmp:
             obj = Path(tmp) / "scs.o"
@@ -214,10 +241,10 @@ class KernelModuleGate(unittest.TestCase):
                 ("mov x1, #0x18", True),
             ]:
                 with self.subTest(ins=ins):
-                    subprocess.run(["as", "-o", obj, "-"], input=".text\n" + ins + "\n",
+                    _run(["as", "-o", obj, "-"], input=".text\n" + ins + "\n",
                                    text=True, check=True)
                     # Tiny objects intentionally lack the driver exports.
-                    run = subprocess.run([sys.executable, CHECKER, "--object-only", obj],
+                    run = _run([sys.executable, CHECKER, "--object-only", obj],
                                          env=dict(os.environ, NV_RS_KERNEL_SCS="1"),
                                          capture_output=True, text=True)
                     self.assertEqual(json.loads(run.stdout)["checks"]["no_ARM64_x18_clobber_under_scs"],
@@ -233,14 +260,14 @@ class KernelModuleGate(unittest.TestCase):
         with tempfile.TemporaryDirectory() as directory:
             directory = Path(directory)
             module = directory / "fixture.ko"
-            subprocess.run(["as", "-o", str(module)], input=
+            _run(["as", "-o", str(module)], input=
                            '.section .modinfo,"a"\n.asciz "name=nvidia_rs"\n',
                            text=True, check=True)
             for tool in ("readelf", "objdump", "nm"):
                 (directory / tool).symlink_to(shutil.which(tool))
             env = dict(os.environ, PATH=str(directory), NV_RS_KERNEL_IBT="0")
             args = [sys.executable, str(CHECKER), str(obj), str(module)]
-            result = subprocess.run(args, capture_output=True, text=True, env=env)
+            result = _run(args, capture_output=True, text=True, env=env)
             self.assertNotIn("Traceback", result.stderr)
             report = json.loads(result.stdout)
             self.assertTrue(report["checks"]["distinct_diagnostic_module_name"])
@@ -250,7 +277,7 @@ class KernelModuleGate(unittest.TestCase):
             wrapper.write_text(f"#!{sys.executable}\nimport sys\n"
                                "print('different_name' if sys.argv[2] == 'name' else '')\n")
             wrapper.chmod(0o755)
-            result = subprocess.run(args, capture_output=True, text=True, env=env)
+            result = _run(args, capture_output=True, text=True, env=env)
             self.assertEqual(result.returncode, 1, result.stderr)
             self.assertFalse(json.loads(result.stdout)["checks"]["distinct_diagnostic_module_name"])
 
@@ -280,14 +307,14 @@ class KernelModuleGate(unittest.TestCase):
             for name in ("entry", "no-endbr-entry"):
                 obj = case_object(name)
                 args = [sys.executable, str(CHECKER), str(obj), "--object-only"]
-                reference = subprocess.run(args, capture_output=True, text=True,
+                reference = _run(args, capture_output=True, text=True,
                                            env=dict(os.environ, LC_ALL="C", NV_RS_KERNEL_IBT="1"))
                 expected = json.loads(reference.stdout)
                 for lc_all in ("ru_RU.UTF-8", ""):
                     with self.subTest(name=name, lc_all=lc_all):
                         env = dict(os.environ, LC_ALL=lc_all, LANG="ru_RU.UTF-8", LANGUAGE="ru",
                                    NV_RS_KERNEL_IBT="1", PATH=directory + os.pathsep + os.environ["PATH"])
-                        result = subprocess.run(args, capture_output=True, text=True, env=env)
+                        result = _run(args, capture_output=True, text=True, env=env)
                         self.assertNotIn("Traceback", result.stderr)
                         self.assertEqual(result.returncode, reference.returncode, result.stderr)
                         self.assertEqual(json.loads(result.stdout), expected)
@@ -350,7 +377,7 @@ class KernelModuleGate(unittest.TestCase):
             # resolver marks the symbol unresolvable, and objdump itself refuses the object, which is what
             # happens first here (measured: "symbol number 2 references nonexistent SHT_SYMTAB_SHNDX
             # section"), so the run exits nonzero instead of passing over an empty set.
-            result = subprocess.run([sys.executable, str(CHECKER), str(craft_extended_object(with_shndx_table=False)),
+            result = _run([sys.executable, str(CHECKER), str(craft_extended_object(with_shndx_table=False)),
                                     "--object-only"], capture_output=True, text=True,
                                     env=dict(os.environ, NV_RS_KERNEL_IBT="1"))
             self.assertNotEqual(result.returncode, 0)
@@ -409,7 +436,7 @@ class KernelModuleGate(unittest.TestCase):
             )
             for options, config in cases:
                 with self.subTest(options=options):
-                    result = subprocess.run(
+                    result = _run(
                         ["make", "-f", str(repo / "Makefile"), "modules", *options],
                         cwd=work,
                         env=env,
@@ -464,7 +491,7 @@ class KernelModuleGate(unittest.TestCase):
         for name, asm_body, expected_pass in cases:
             with self.subTest(case=name):
                 mod_path = OUT / f"got-case-{name}.ko"
-                subprocess.run(
+                _run(
                     ["as", "-o", str(mod_path)],
                     input=modinfo + asm_body,
                     text=True,
@@ -488,11 +515,11 @@ class KernelModuleGate(unittest.TestCase):
                     source = "".join(f'.section .text.f{i},"ax"\n.type f{i}, @function\nf{i}:\n endbr64\n'
                                      + (" movaps %xmm0, %xmm1\n" if i == bad else " nop\n") + " ret\n" for i in range(200))
                     path = OUT / "split-disassembly.o"
-                    subprocess.run(["as", "-o", str(path)], input=source, text=True, check=True)
+                    _run(["as", "-o", str(path)], input=source, text=True, check=True)
                     reports, counts = [], []
                     for cpus in (sorted(os.sched_getaffinity(0)), sorted(os.sched_getaffinity(0))[:1]):
                         calls.unlink(missing_ok=True)
-                        run = subprocess.run([sys.executable, str(CHECKER), "--object-only", str(path)], env=env,
+                        run = _run([sys.executable, str(CHECKER), "--object-only", str(path)], env=env,
                                              capture_output=True, text=True, preexec_fn=lambda: os.sched_setaffinity(0, cpus))
                         reports.append(json.loads(run.stdout[run.stdout.index("{"):run.stdout.rindex("}") + 1]))
                         counts.append(len(calls.read_text().split()))
@@ -510,8 +537,8 @@ class KernelModuleGate(unittest.TestCase):
                     path = OUT / f"{name}-{hardened}.o"
                     instruction = "jmp __x86_return_thunk" if hardened else "ret"
                     source = f".text\n.globl {name}\n.type {name}, @function\n{name}:\n {instruction}\n"
-                    subprocess.run(["as", "-o", str(path)], input=source, text=True, check=True)
-                    result = subprocess.run(
+                    _run(["as", "-o", str(path)], input=source, text=True, check=True)
+                    result = _run(
                         [sys.executable, str(CHECKER), str(path), "--object-only"],
                         capture_output=True, text=True,
                         env=dict(os.environ, NV_RS_KERNEL_IBT="0", NV_RS_KERNEL_RETHUNK="1"),
@@ -534,8 +561,8 @@ class KernelModuleGate(unittest.TestCase):
                     source = ".text\n.globl caller\n.type caller, @function\ncaller:\n endbr64\n call " + name + "\n int3\n"
                     if defined:
                         source += f".globl {name}\n.type {name}, @function\n{name}:\n endbr64\n int3\n"
-                    subprocess.run(["as", "-o", str(path)], input=source, text=True, check=True)
-                    result = subprocess.run(
+                    _run(["as", "-o", str(path)], input=source, text=True, check=True)
+                    result = _run(
                         [sys.executable, str(CHECKER), str(path), "--object-only"],
                         capture_output=True, text=True, env=dict(os.environ, NV_RS_KERNEL_IBT="1"),
                     )
@@ -555,7 +582,7 @@ class KernelModuleGate(unittest.TestCase):
         # and under NV_RS_KERNEL_SLS=1 it must fail `no_unhardened_sls_return`.
         object_path = case_object("entry")
         with self.subTest(case="rethunk-rejects-naked-ret"):
-            res = subprocess.run(
+            res = _run(
                 [sys.executable, str(CHECKER), str(object_path), "--object-only"],
                 capture_output=True, text=True,
                 env=dict(os.environ, NV_RS_KERNEL_IBT="1", NV_RS_KERNEL_RETHUNK="1"),
@@ -565,7 +592,7 @@ class KernelModuleGate(unittest.TestCase):
             self.assertEqual(res.returncode, 1)
             CASES_RUN.append("rethunk-rejects-naked-ret")
         with self.subTest(case="sls-rejects-unhardened-ret"):
-            res = subprocess.run(
+            res = _run(
                 [sys.executable, str(CHECKER), str(object_path), "--object-only"],
                 capture_output=True, text=True,
                 env=dict(os.environ, NV_RS_KERNEL_IBT="1", NV_RS_KERNEL_SLS="1"),
@@ -626,7 +653,7 @@ class KernelModuleGate(unittest.TestCase):
         for name, source, want_rule, want_no_endbr, want_nonzero in cases:
             with self.subTest(case=name):
                 path = OUT / f"{name}.o"
-                subprocess.run(["as", "-o", str(path)], input=source, text=True, check=True)
+                _run(["as", "-o", str(path)], input=source, text=True, check=True)
                 report = check(path)
                 self.assertEqual(report["data_relocations_to_code"], 1)
                 self.assertEqual(report["data_relocation_targets_without_endbr"], want_no_endbr)

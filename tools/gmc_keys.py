@@ -14,6 +14,7 @@ expands it: per command its ID, whether the kernel side handles it (`GMCAPI_KERN
     python3 tools/gmc_keys.py --root DIR     # JSON; tools/driver_profile.py renders it into the profile
 """
 import argparse
+from collections.abc import Sequence
 import json
 import os
 from pathlib import Path
@@ -73,6 +74,34 @@ def collect(root: Path, group: str):
 
 
 ENGINE_CAPS_WORDS = 3  # [u32; 3] of StaticInfo::engine_caps (src/nvidia/src/gpu/gsp_gmc.rs)
+COMPILE_TIMEOUT = 120
+PROBE_TIMEOUT = 30
+
+
+def _compile_and_run_probe(
+    rm: Path, name: str, probe: str, label: str, extra_flags: Sequence[str] = ()
+) -> str:
+    with tempfile.TemporaryDirectory() as tmp:
+        src, exe = Path(tmp) / f"{name}.c", Path(tmp) / name
+        src.write_text(probe)
+        r = subprocess.run(
+            ["gcc", "-std=gnu11", "-w", *DEFINES, *makefile_flags(rm), *extra_flags, str(src), "-o", str(exe)],
+            cwd=rm,
+            capture_output=True,
+            text=True,
+            check=False,
+            timeout=COMPILE_TIMEOUT,
+        )
+        if r.returncode != 0:
+            sys.stderr.write(r.stderr[-4000:])
+            raise SystemExit(f"{label} probe failed")
+        return subprocess.run(
+            [str(exe)],
+            capture_output=True,
+            text=True,
+            check=True,
+            timeout=PROBE_TIMEOUT,
+        ).stdout
 
 
 def engine_map(root: Path):
@@ -86,15 +115,7 @@ def engine_map(root: Path):
         '#define PRINT(_nv2080, _rm, _gmc) printf("%u %u\\n", (unsigned)(_gmc), (unsigned)(_rm));',
         'int main(void) { printf("LAST %u\\n", (unsigned)RM_ENGINE_TYPE_LAST); _NV_ENGINE_MAPPINGS(PRINT, PRINT) '
         "return 0; }", ""])
-    with tempfile.TemporaryDirectory() as tmp:
-        src, exe = Path(tmp) / "eng.c", Path(tmp) / "eng"
-        src.write_text(probe)
-        r = subprocess.run(["gcc", "-std=gnu11", "-w", *DEFINES, *makefile_flags(rm), str(src), "-o", str(exe)],
-                           cwd=rm, capture_output=True, text=True)
-        if r.returncode != 0:
-            sys.stderr.write(r.stderr[-4000:])
-            raise SystemExit("engine map probe failed")
-        out = subprocess.run([str(exe)], capture_output=True, text=True, check=True).stdout
+    out = _compile_and_run_probe(rm, "eng", probe, "engine map")
     lines = out.splitlines()
     if not lines or not lines[0].startswith("LAST "):
         raise SystemExit("engine map probe printed no RM_ENGINE_TYPE_LAST")
@@ -127,16 +148,8 @@ def gmcapi_table(root: Path):
         "#define GMCAPI_KERNEL(...) ROW(1, __VA_ARGS__)",
         "#define GMCAPI_PHYSICAL(...) ROW(0, __VA_ARGS__)",
         "int main(void) {", '#include "gmcapi/gmcapi_table.h"', "return 0; }", ""])
-    with tempfile.TemporaryDirectory() as tmp:
-        src, exe = Path(tmp) / "tab.c", Path(tmp) / "tab"
-        src.write_text(probe)
-        inc = ["-I", str(rm / "arch/nvalloc/common/inc")]
-        r = subprocess.run(["gcc", "-std=gnu11", "-w", *DEFINES, *makefile_flags(rm), *inc, str(src), "-o", str(exe)],
-                           cwd=rm, capture_output=True, text=True)
-        if r.returncode != 0:
-            sys.stderr.write(r.stderr[-4000:])
-            raise SystemExit("gmcapi table probe failed")
-        out = subprocess.run([str(exe)], capture_output=True, text=True, check=True).stdout
+    inc = ["-I", str(rm / "arch/nvalloc/common/inc")]
+    out = _compile_and_run_probe(rm, "tab", probe, "gmcapi table", inc)
     rows = []
     for line in out.splitlines():
         cid, local, sym, req, resp, flags = line.split()
@@ -188,7 +201,8 @@ def check_seq_groups(root: Path, si_keys) -> list:
     bad = []
     for macro, keys in seq_groups(root):
         got = [(k, ids.get(k)) for k in keys]
-        if any(v is None for _, v in got) or any(b[1] - a[1] != 1 for a, b in zip(got, got[1:])):
+        pairs = zip(got, got[1:])  # noqa: B905 (Python 3.9)
+        if any(v is None for _, v in got) or any(b[1] - a[1] != 1 for a, b in pairs):
             bad.append((macro, got))
     return bad
 

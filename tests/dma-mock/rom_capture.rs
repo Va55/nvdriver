@@ -200,6 +200,27 @@ fn real_lease_capture_failure_cleanup_and_removal() {
         let mut snapshot =
             rom::PromSnapshot::capture_selected_prom(&lease, RuntimeVariant::PfMonolithic, 16)
                 .unwrap();
+        {
+            <rom::PromSnapshot as rom::OwnedCandidate>::with_tail_candidate(
+                &mut snapshot,
+                |_, len| {
+                    *len = usize::MAX;
+                },
+            )
+            .unwrap();
+            assert_eq!(snapshot.bytes().unwrap().len(), 16);
+            let panicked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                let _ = <rom::PromSnapshot as rom::OwnedCandidate>::with_tail_candidate(
+                    &mut snapshot,
+                    |_, len| {
+                        *len = usize::MAX;
+                        panic!("simulated callback unwind");
+                    },
+                );
+            }));
+            assert!(panicked.is_err());
+            assert_eq!(snapshot.bytes().unwrap().len(), 16);
+        }
         assert_eq!(snapshot.source().max_bytes(), 0x80000);
         assert_eq!(
             &snapshot.bytes().unwrap()[..4],

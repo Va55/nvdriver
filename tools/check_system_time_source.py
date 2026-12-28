@@ -89,8 +89,12 @@ def main():
         + body(REPLACEMENT.read_text(), "void nv_rs_clock_system_time(")
         + EPILOGUE
     )
-    subprocess.run(["cc", "-std=c11", "-Wall", "-Wextra", "-Werror", str(c), "-o", str(exe)], check=True)
-    cases = int(subprocess.check_output([str(exe)], text=True))
+    subprocess.run(
+        ["cc", "-std=c11", "-Wall", "-Wextra", "-Werror", str(c), "-o", str(exe)],
+        check=True,
+        timeout=120,
+    )
+    cases = int(subprocess.check_output([str(exe)], text=True, timeout=60))
     if cases != 35:
         raise SystemExit(f"expected 35 system-time comparison cases, got {cases}")
     report = {

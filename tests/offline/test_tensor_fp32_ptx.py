@@ -11,6 +11,9 @@ BENCHMARK = Path(__file__).resolve().parents[2] / "tools/vm/tensor_fp32_bench.py
 build_mma_ptx = runpy.run_path(str(BENCHMARK))["build_mma_ptx"]
 
 
+PTXAS_TIMEOUT = 60
+
+
 class TensorPtxTests(unittest.TestCase):
     def test_both_kernels_use_the_ampere_virtual_target(self):
         for sm in (80, 86, 88, 90, 103, 107, 110, 121):
@@ -27,7 +30,7 @@ class TensorPtxTests(unittest.TestCase):
 
     @unittest.skipUnless(shutil.which("ptxas"), "CUDA assembler unavailable")
     def test_assemble_for_supported_devices(self):
-        arch_help = subprocess.check_output(["ptxas", "--help"], text=True)
+        arch_help = subprocess.check_output(["ptxas", "--help"], text=True, timeout=PTXAS_TIMEOUT)
         targets = sorted({int(sm) for sm in re.findall(r"'sm_(\d+)'", arch_help)})
         if not any(sm >= 80 for sm in targets):
             self.skipTest("CUDA assembler has no Ampere or newer targets")
@@ -41,6 +44,6 @@ class TensorPtxTests(unittest.TestCase):
                         src.write_bytes(build_mma_ptx(sm, fp32_acc).rstrip(b"\x00"))
                         result = subprocess.run(
                             ["ptxas", f"-arch=sm_{sm}", src, "-o", Path(tmp) / "bench.cubin"],
-                            capture_output=True, text=True,
+                            capture_output=True, text=True, check=False, timeout=PTXAS_TIMEOUT,
                         )
                         self.assertEqual(result.returncode, 0, result.stderr)

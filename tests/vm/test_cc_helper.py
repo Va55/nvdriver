@@ -16,6 +16,9 @@ else:
     from cc_helper import available_cc_cmds, cc_cmd, run_probe
 
 
+SUBPROCESS_TIMEOUT = 30
+
+
 class CcHelperTests(unittest.TestCase):
     def test_unset_empty_and_whitespace_default_to_cc(self) -> None:
         self.assertEqual(cc_cmd({}), ["cc"])
@@ -58,7 +61,7 @@ class CcHelperTests(unittest.TestCase):
                 os.chdir(prev_cwd)
             self.assertEqual(bare, [expected])
             self.assertEqual(quoted, [expected, "-std=c11"])
-            subprocess.run(bare, cwd=other_cwd, check=True)
+            subprocess.run(bare, cwd=other_cwd, check=True, timeout=SUBPROCESS_TIMEOUT)
 
     def test_preserves_symlink_parent_traversal_for_relative_compiler_paths(self) -> None:
         with tempfile.TemporaryDirectory() as td, tempfile.TemporaryDirectory() as other_cwd:
@@ -78,7 +81,7 @@ class CcHelperTests(unittest.TestCase):
             finally:
                 os.chdir(prev_cwd)
             self.assertEqual(resolved, [expected])
-            subprocess.run(resolved, cwd=other_cwd, check=True)
+            subprocess.run(resolved, cwd=other_cwd, check=True, timeout=SUBPROCESS_TIMEOUT)
 
     def test_reads_process_environ_when_env_is_none(self) -> None:
         with mock.patch.dict(os.environ, {"CC": "env cc -O1"}, clear=False):

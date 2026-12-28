@@ -17,7 +17,6 @@ Varied: the request word 0x10a0a4, the bind status words 0x10ac0c and
 Falcon byte +3af and the Falcon mode word +650.  No hardware.
 """
 import hashlib
-import json
 from pathlib import Path
 import sys
 

@@ -44,6 +44,8 @@ unsafe fn gv100_nonstall_service(
     routes: Option<&StallRoutes<'_>>,
     dispatch: IrqDispatch,
 ) -> Result<nonstall::ServiceResult, nv_rs_abi::NvStatus> {
+    // SAFETY: compile-only `codegen_audit` root; caller upholds `LinuxPci::irq_registers`
+    // and `nonstall::service` IRQ-context safety contracts.
     unsafe { nonstall::service(&mut pci.irq_registers(), state, routes, dispatch) }
 }
 #[unsafe(no_mangle)]
@@ -100,6 +102,8 @@ unsafe fn fifo_context(
     policy: &preempt::Policy,
     restricted: ContextRestriction,
 ) -> Result<nv_rs_core::gpu::bringup::ExecutedStatus, nv_rs_abi::NvStatus> {
+    // SAFETY: compile-only `codegen_audit` root; caller upholds
+    // `LinuxPci::submit_fifo_context`'s safety contract.
     unsafe { pci.submit_fifo_context(command, policy, restricted) }
 }
 #[unsafe(no_mangle)]
@@ -251,6 +255,8 @@ unsafe fn pmu_startup(
     io: &mut dyn nv_rs_core::gpu::timeout::Io,
     mode: nv_rs_core::gpu::pmu_wait::Mode,
 ) -> Result<nv_rs_core::gpu::bringup::ExecutedStatus, crate::adapter_start::PmuWaitError> {
+    // SAFETY: compile-only `codegen_audit` root; caller upholds
+    // `adapter_start::wait_pmu_startup`'s safety contract.
     unsafe { crate::adapter_start::wait_pmu_startup(lease, guard, startup, io, mode) }
 }
 #[unsafe(no_mangle)]
@@ -268,6 +274,8 @@ unsafe fn pmu_stall_scope(
     owner: &mut dyn crate::pci::PmuPollOwner<Context = usize>,
     poll: &mut crate::pci::PmuPoll<'_, '_>,
 ) -> Result<(), nv_rs_abi::NvStatus> {
+    // SAFETY: compile-only `codegen_audit` root; caller upholds
+    // `LinuxPci::poll_pmu_irqs`'s safety contract.
     unsafe { pci.poll_pmu_irqs(routes, registered, owner, poll) }
 }
 #[unsafe(no_mangle)]
@@ -290,6 +298,8 @@ unsafe fn pmu_deferred(
     pci: &crate::pci::LinuxPci,
     services: &mut dyn nv_rs_core::gpu::pmu_deferred::Services,
 ) -> Result<nv_rs_core::gpu::bringup::ExecutedStatus, nv_rs_abi::NvStatus> {
+    // SAFETY: compile-only `codegen_audit` root; caller upholds `LinuxPci::irq_registers`'s
+    // IRQ-context safety contract.
     unsafe { state.deliver(policy, cursors, reason, &mut pci.irq_registers(), services) }
 }
 #[unsafe(no_mangle)]
@@ -344,6 +354,8 @@ unsafe fn fifo_ptimer(
     mode: deadline::Mode,
     expire: DeadlineExpiry,
 ) -> DeadlineInterruptResult {
+    // SAFETY: compile-only `codegen_audit` root; caller upholds
+    // `FifoNamespace::service_deadline_irq`'s safety contract.
     unsafe { fifo.service_deadline_irq(pci, kind, timer, mode, expire) }
 }
 #[unsafe(no_mangle)]

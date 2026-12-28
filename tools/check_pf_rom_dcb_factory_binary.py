@@ -2,7 +2,7 @@
 """Original PCI-ROM getter/comparison and formatted reader in isolated RAM."""
 from pathlib import Path
 from _binary_path import resolve_580_binary
-import hashlib,itertools,json,struct,warnings
+import hashlib,json,struct,warnings
 warnings.filterwarnings('ignore',category=UserWarning,module='unicorn')
 from elftools.elf.elffile import ELFFile
 from unicorn import Uc,UC_ARCH_X86,UC_MODE_64,UC_HOOK_CODE

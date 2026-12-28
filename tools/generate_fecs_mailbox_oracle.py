@@ -293,7 +293,7 @@ def main(argv: list[str] | None = None) -> int:
         uc.reg_write(x86.UC_X86_REG_RSP, STACK + 0x1FFF8)
 
     def run(name: str, args: list[int], stack_args: list[int]) -> tuple[int, int]:
-        for reg_id, v in zip(arg_regs, args):
+        for reg_id, v in zip(arg_regs, args, strict=False):
             uc.reg_write(reg_id, v)
         for i, v in enumerate(stack_args):
             put(STACK + 0x20000 + i * 8, v)

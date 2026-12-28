@@ -68,7 +68,7 @@ class DesktopInstallModules(unittest.TestCase):
                  "--setenv", "MOK_KEY", "/work/fixture.key", "--setenv", "MOK_CERT", "/work/fixture.der",
                  "--setenv", "BASH_ENV", "/work/hooks.sh",
                  "/bin/bash", "/work/tools/install_desktop_boot.sh"],
-                capture_output=True, text=True, timeout=15,
+                check=False, capture_output=True, text=True, timeout=15,
             )
             contents = {r: (installed / Path(r).name).read_text() for r in DESKTOP_MODULES}
             signed_paths = signed.read_text().splitlines() if signed.exists() else None

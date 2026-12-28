@@ -255,7 +255,7 @@ def d_state_tasks() -> dict:
         # -L lists one row per thread: a blocked non-leader NVIDIA worker thread
         # would be missed by `ps -eo` (leader-only).
         result = subprocess.run(["ps", "-eLo", "stat,comm"], capture_output=True, text=True,
-                                timeout=15)
+                                check=False, timeout=15)
     except (OSError, subprocess.SubprocessError) as exc:
         return {"ok": False, "error": f"{type(exc).__name__}: {exc}", "tasks": []}
     if result.returncode != 0:
@@ -281,7 +281,7 @@ def holders_check(dev_root: Path = Path("/dev"), euid: int | None = None) -> dic
         return {"verified": False, "has_holders": None, "paths": paths, "rc": None,
                 "detail": "root required: sudo fuser -v /dev/nvidia* /dev/dri/card* /dev/dri/renderD*"}
     try:
-        result = subprocess.run(["fuser", *paths], capture_output=True, text=True, timeout=15)
+        result = subprocess.run(["fuser", *paths], capture_output=True, text=True, check=False, timeout=15)
     except (OSError, subprocess.SubprocessError) as exc:
         return {"verified": False, "has_holders": None, "paths": paths, "rc": None,
                 "detail": f"{type(exc).__name__}: {exc}"}

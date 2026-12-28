@@ -173,6 +173,8 @@ def main():
     module_version = version_file.read_text().strip() if version_file.is_file() else None
     # No driver changes. Match the device reported by the actual executable.
     cmd = [str(exe), a.mode, str(a.waiters), a.pattern, str(a.rounds)]
+    if a.mode != "timeline":
+        cmd.append(bdf)
     meta = {"label": a.label, "utc_epoch": time.time(), "kernel": platform.release(),
             "gpu_bdf_uuid_name_driver_util_clocks_temp": gpu, "binding_before": before,
             "module_version": module_version, "pair_id": a.pair_id, "arm": a.arm, "matched_config": config,

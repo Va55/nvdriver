@@ -102,7 +102,7 @@ cpu.mem_write(TEXT, bytes(text))
 def call(name, *arguments):
     registers = (UC_X86_REG_RDI, UC_X86_REG_RSI, UC_X86_REG_RDX, UC_X86_REG_RCX,
                  UC_X86_REG_R8, UC_X86_REG_R9)
-    for register, argument in zip(registers, arguments):
+    for register, argument in zip(registers, arguments, strict=False):
         cpu.reg_write(register, argument)
     rsp = STACK + 0xffc8
     cpu.reg_write(UC_X86_REG_RSP, rsp)
@@ -305,7 +305,7 @@ for name, hook in (("_nv053907rm", mmio_read), ("_nv053912rm", mmio_write)):
 rows = []
 for offset in (0x80, 0xf8, 0xfc, 0x100, 0x140):
     for length in (1, 3, 4, 5, 19, 20):
-        for boundary, fault_word, fault in ((1, 0, 0), (1, 0, 1 << 29),
+        for boundary, fault_word, fault in ((1, 0, 0), (1, 0, 1 << 29),  # noqa: B007  # read by Unicorn hooks
                                             (1, 1, 1 << 30), (1, 1, 1 << 31)):
             read_index = port_ops = 0
             events.clear()
@@ -319,7 +319,7 @@ print(f"{len(rows)} original GV100 PMU DMEM read cases")
 rows = []
 for offset in (0x80, 0xf8, 0xfc, 0x100, 0x140):
     for length in (1, 3, 4, 5, 19, 20):
-        for boundary, fault_word, fault in ((1, 0, 0), (1, 0, 1 << 29),
+        for boundary, fault_word, fault in ((1, 0, 0), (1, 0, 1 << 29),  # noqa: B007  # read by Unicorn hooks
                                             (1, 1, 1 << 30), (1, 1, 1 << 31)):
             read_index = port_ops = 0
             events.clear()
@@ -342,7 +342,7 @@ assert (read32(TRANSPORT + 0x10), read32(TRANSPORT + 0x14),
 cpu.hook_del(descriptor_hook)
 rows = []
 for index in (0, 1):
-    for base, capacity, boundary in ((0x80, 32, 1), (0x100, 48, 1)):
+    for base, capacity, boundary in ((0x80, 32, 1), (0x100, 48, 1)):  # noqa: B007  # read by Unicorn hooks
         for head in range(base, base + capacity, 4):
             for tail in range(base, base + capacity, 4):
                 for length in (5, 8, 16, 19, 28, 40):

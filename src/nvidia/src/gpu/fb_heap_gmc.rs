@@ -59,22 +59,46 @@ const fn round_up(x: u64, a: u64) -> u64 {
     x.div_ceil(a) * a
 }
 
+/// The parts of the CPU-RM's reserved heap, as `memmgrCalcReservedFbSpaceHal_GM107` adds them up for an AD10x GSP
+/// client on Linux. Its fault buffers and fault method buffers are 0 there.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct HeapParts {
+    /// circular buffer & fudge, the only fast part
+    circular: u64,
+    /// small and big page PTEs for the whole usable FB
+    page_pte: u64,
+    userd: u64,
+    runlist: u64,
+    context: u64,
+    /// `memmgrCalcReservedFbSpaceForUVM_GM107`; stock logs no owner for it
+    uvm: u64,
+    /// added last, before the capping (`kgraphicsDoesUcodeSupportPrivAccessMap`: true on every GSP chip,
+    /// g_kernel_graphics_nvoc.c)
+    access_map: u64,
+}
+
+impl HeapParts {
+    const fn of(usable: u64, access_map: u64, extra_context: u64) -> Self {
+        Self {
+            circular: MIB,
+            page_pte: round_up(usable / 0x1000 * 8, 0x1000)
+                + round_up(usable / BIG_PAGE * 8, 0x1000),
+            userd: 2 * MIB,
+            runlist: 4096 * 8 * 7 * 2,
+            context: 32 * MIB + 7 * MIB + extra_context,
+            uvm: MIB,
+            access_map,
+        }
+    }
+}
+
 /// `memmgrCalcReservedFbSpaceHal_GM107` for an AD10x GSP client on Linux: the CPU-RM reserved heap (fast + slow)
 /// for `usable` bytes of non-reserved video memory and a user register access map of `access_map` bytes
 /// (`pGpu->userRegisterAccessMapSize`, 0 when GSP-RM reports none), capped at half of `usable`.
 pub const fn reserved_heap(usable: u64, access_map: u64, extra_context: u64) -> u64 {
-    let fast = MIB; // circular buffer & fudge
-    let small_pte = round_up(usable / 0x1000 * 8, 0x1000);
-    let big_pte = round_up(usable / BIG_PAGE * 8, 0x1000);
-    let userd = 2 * MIB;
-    let runlist = 4096 * 8 * 7 * 2;
-    let max_context = 32 * MIB + 7 * MIB + extra_context;
-    let uvm = MIB;
-    let fault_buffers = 0;
-    // the access map is added last, before the capping (`kgraphicsDoesUcodeSupportPrivAccessMap`: true on every GSP
-    // chip, g_kernel_graphics_nvoc.c)
-    let slow =
-        userd + runlist + small_pte + big_pte + max_context + uvm + fault_buffers + access_map;
+    let p = HeapParts::of(usable, access_map, extra_context);
+    let fast = p.circular;
+    let slow = p.page_pte + p.userd + p.runlist + p.context + p.uvm + p.access_map;
     let (fast, slow) = if fast + slow > usable / 2 {
         // `*rsvdFastSize * fbUsableMemSize / 2 / (*rsvdFastSize + *rsvdSlowSize)`, left to right
         let f = fast.saturating_mul(usable) / 2 / (fast + slow);
@@ -84,6 +108,27 @@ pub const fn reserved_heap(usable: u64, access_map: u64, extra_context: u64) -> 
     };
     // !bPreferSlowRegion: everything in the fast region, rounded to 64 KiB
     round_up(fast + slow, PAGE_64K)
+}
+
+/// The `extra_context` of [`reserved_heap`] for the stock 620.85.02 Linux CPU-RM of a GPU of `family` with
+/// implementation `boot42_impl` and `usable` bytes of video memory, where it is modeled: `memmgrGetMaxContextSize_GA100`
+/// on Ampere (its 100 MiB is GSP-RM's alone, `RMCFG_FEATURE_PLATFORM_GSP`) and `_AD102` on Ada add nothing to
+/// `_TU102`'s 32 MiB + 7 MiB on Linux; `_AD104` adds 10 MiB below 12 GiB (`fbUsableMemSize` rounded up to a GiB).
+/// `None` elsewhere.
+pub const fn stock_extra_context(
+    family: crate::gpu::chip_arch::ArchFamily,
+    boot42_impl: u8,
+    usable: u64,
+) -> Option<u64> {
+    use crate::gpu::chip_arch::ArchFamily;
+    match family {
+        ArchFamily::Ampere => Some(0),
+        ArchFamily::Ada if boot42_impl == 4 && round_up(usable, 1 << 30) >> 30 < 12 => {
+            Some(10 * MIB)
+        }
+        ArchFamily::Ada => Some(0),
+        _ => None,
+    }
 }
 
 /// `userRegisterAccessMapSize` on Turing (`kgraphicsDoesUcodeSupportPrivAccessMap` is true for TU102..TU117 in
@@ -220,6 +265,17 @@ pub struct PmaRegions {
     pub largest_other: u64,
 }
 
+/// The CPU-RM's own part of the usable video memory ([`PmaRegions::cpu_rm_cut`]).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct CpuRmCut {
+    /// `fbUsableMemSize` without the reserved memory, which the reserved heap is sized for
+    pub usable: u64,
+    /// the region `CPU_RM_RESERVED` (`memmgrInitReservedMemory_GM107`), 0 if it did not fit
+    pub reserved: u64,
+    /// the region `CPU_RM_RESERVED_HEAP` (`memmgrRegionSetupCommon`), 0 if no region holds it
+    pub heap: u64,
+}
+
 impl PmaRegions {
     /// `None` without a usable region.
     pub fn of(regions: &[FbRegion]) -> Option<Self> {
@@ -292,8 +348,24 @@ impl PmaRegions {
     /// books on the fastest non-reserved, non-protected region that holds it (so it is carved whenever the largest
     /// such region does); nothing is carved when none does. 0 without a region table.
     pub const fn total(&self, access_map: u64, cpu_rm_reserved: u64, extra_context: u64) -> u64 {
+        let cut = self.cpu_rm_cut(access_map, cpu_rm_reserved, extra_context);
+        // the heap's region can be up to a page larger than `usable` (the reserved memory comes off that page rounded)
+        cut.usable.saturating_sub(cut.heap)
+    }
+
+    /// What the CPU-RM takes for itself off the usable regions; all zero without a region table.
+    pub const fn cpu_rm_cut(
+        &self,
+        access_map: u64,
+        cpu_rm_reserved: u64,
+        extra_context: u64,
+    ) -> CpuRmCut {
         if self.usable == 0 {
-            return 0;
+            return CpuRmCut {
+                usable: 0,
+                reserved: 0,
+                heap: 0,
+            };
         }
         let carve = self.cpu_rm_carve(cpu_rm_reserved);
         // `carve` is at most `last`, but rounded up to a page it can pass `usable` when region ends are not page
@@ -308,16 +380,16 @@ impl PmaRegions {
             self.largest_other
         };
         let reserve = reserved_heap(usable, access_map, extra_context);
-        if largest >= reserve {
-            // `largest` (`last - carve`) can be up to a page above `usable` (the carve comes off it page rounded)
-            usable.saturating_sub(reserve)
-        } else {
-            usable
+        CpuRmCut {
+            usable,
+            reserved: carve,
+            heap: if largest >= reserve { reserve } else { 0 },
         }
     }
 
     /// Remove the CPU-RM's top carves from a matching single-region GSP reply (the decoded
-    /// 615/R580 region table, or [`Self::single_region`] for the 580 Turing static-info heap).
+    /// region table of 615+ and of the R580 GB20x path, or [`Self::single_region`] for the 580 Turing static-info
+    /// heap).
     /// If the client heap reaches into the carve (e.g. a bottom-placed internal
     /// pool), keep the raw GSP bounds for UVM. In that case the region span and
     /// `HEAP_SIZE` can differ: the latter reports capacity, not an address bound.
@@ -346,6 +418,149 @@ impl PmaRegions {
                 le::set::u64(reply, 0x10, carved_limit);
             }
         }
+    }
+}
+
+/// `NV2080_FB_REGION_TAG_NONE` and `_GSP_CARVEOUT` (ctrl2080internal.h; the same in 615.71.09, 620 and 621).
+const REGION_TAG_NONE: u32 = 0;
+const REGION_TAG_GSP_CARVEOUT: u32 = 1;
+
+/// The reserved regions of GSP-RM's region table (`reserved != 0`, `bRsvdRegion` on the CPU side), summed up as
+/// `subdeviceCtrlCmdFbStatsGet_IMPL` does.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct ReservedRegions {
+    /// the sizes of all of them
+    pub total: u64,
+    /// the reserved size of the first region tagged `GSP_CARVEOUT`, 0 without one
+    pub gsp_carveout: u64,
+    /// the sizes of those without a tag
+    pub untagged: u64,
+}
+
+impl ReservedRegions {
+    pub fn of(regions: &[FbRegion]) -> Self {
+        let mut sum = Self::default();
+        for r in regions {
+            if r.reserved == 0 || r.limit < r.base {
+                continue;
+            }
+            let size = (r.limit - r.base).saturating_add(1);
+            sum.total = sum.total.saturating_add(size);
+            if r.tag == REGION_TAG_NONE {
+                sum.untagged = sum.untagged.saturating_add(size);
+            } else if r.tag == REGION_TAG_GSP_CARVEOUT && sum.gsp_carveout == 0 {
+                sum.gsp_carveout = r.reserved;
+            }
+        }
+        sum
+    }
+}
+
+/// `NV2080_CTRL_CMD_FB_STATS_GET` (615+): `total`, `os`, `gspCarveout`, `miscReserved`, then the CPU-RM's and
+/// GSP-RM's `NV2080_CTRL_CMD_RM_FB_STATS_ENTRY`.
+pub const CMD_FB_STATS_GET: u32 = 0x2080_132f;
+/// `NV2080_CTRL_CMD_GSP_FB_STATS_GET`: GSP-RM's entry, asked for by the CPU-RM (INTERNAL, ROUTE_TO_PHYSICAL).
+pub const CMD_GSP_FB_STATS_GET: u32 = 0x2080_132a;
+/// `NV2080_CTRL_CMD_FB_STATS_MAX_OWNER`, the same in 615.71.09, 620 and 621, as are the owner numbers below.
+const FB_STATS_OWNERS: usize = 201;
+const FB_STATS_OWNER_BYTES: usize = 24;
+/// An entry: `reservedHeap`, `reservedHeapFree`, `reserved`, then `fbBlockInfo` (`allocSize`, `numBlocks`,
+/// `rsvdSize` for each owner).
+pub const FB_STATS_ENTRY_BYTES: usize = 24 + FB_STATS_OWNERS * FB_STATS_OWNER_BYTES;
+const FB_STATS_CPU_ENTRY: usize = 32;
+pub const FB_STATS_GSP_ENTRY: usize = FB_STATS_CPU_ENTRY + FB_STATS_ENTRY_BYTES;
+pub const FB_STATS_BYTES: usize = FB_STATS_GSP_ENTRY + FB_STATS_ENTRY_BYTES;
+
+/// `NV_FB_ALLOC_RM_INTERNAL_OWNER_*` less `__MIN` (g_mem_desc_nvoc.h); `fbBlockInfo` starts at 1.
+mod owner {
+    pub const CONTEXT_BUFFER: usize = 2;
+    pub const CIRCULAR_BUFFER: usize = 5;
+    pub const ACCESS_MAP: usize = 7;
+    pub const USERD_BUFFER: usize = 17;
+    pub const RUNLIST_ENTRIES: usize = 18;
+    pub const PAGE_PTE: usize = 19;
+    /// where stock counts a block whose descriptor has no valid owner
+    pub const UNKNOWN: usize = super::FB_STATS_OWNERS;
+}
+
+/// The CPU side of an `FB_STATS_GET` answer.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct FbStats {
+    /// `fb_length` of the static info
+    pub fb_length: u64,
+    /// `vram_limit_mb` in bytes, 0 without one: caps the totals as it caps `RAM_SIZE` and `HEAP_SIZE`
+    pub limit: u64,
+    pub regions: ReservedRegions,
+    pub cut: CpuRmCut,
+    pub access_map: u64,
+    pub extra_context: u64,
+    /// bytes in use in the kernel-side area
+    pub used: u64,
+}
+
+impl FbStats {
+    /// Everything of `subdeviceCtrlCmdFbStatsGet_IMPL` (615.71.09 `mem_mgr_ctrl.c`) but `gspFbInfo`, which GSP-RM
+    /// answers. `false`: a region stock looks up by its tag is missing (it returns `NV_ERR_GENERIC`), or `reply` is
+    /// not an answer's size; nothing is written then.
+    ///
+    /// The reservations are stock's; the use is the kernel-side area's, which keeps no owner per buffer: it is one
+    /// block of the unknown owner (stock divergence SD-177).
+    #[inline(never)]
+    pub fn write(&self, reply: &mut [u8]) -> bool {
+        use crate::le::set;
+
+        let cut = self.cut;
+        if reply.len() != FB_STATS_BYTES
+            || cut.reserved == 0
+            || cut.heap == 0
+            || self.regions.gsp_carveout == 0
+        {
+            return false;
+        }
+        let cap = |size: u64| {
+            if self.limit == 0 {
+                size
+            } else {
+                size.min(self.limit)
+            }
+        };
+        // `fbTotalMemSizeMb` is `fb_length` rounded up to a MiB
+        let total = round_up(self.fb_length, MIB);
+        let os = total
+            .saturating_sub(self.regions.total)
+            .saturating_sub(cut.reserved)
+            .saturating_sub(cut.heap);
+        set::u64(reply, 0, cap(total));
+        set::u64(reply, 8, cap(os));
+        set::u64(reply, 16, self.regions.gsp_carveout);
+        set::u64(reply, 24, self.regions.untagged);
+
+        let entry = &mut reply[FB_STATS_CPU_ENTRY..FB_STATS_GSP_ENTRY];
+        set::u64(entry, 0, cut.heap);
+        set::u64(entry, 8, cut.heap.saturating_sub(self.used));
+        set::u64(entry, 16, cut.reserved);
+        let parts = HeapParts::of(cut.usable, self.access_map, self.extra_context);
+        for index in 1..=FB_STATS_OWNERS {
+            let reserved = match index {
+                owner::CONTEXT_BUFFER => parts.context,
+                owner::CIRCULAR_BUFFER => parts.circular,
+                owner::ACCESS_MAP => parts.access_map,
+                owner::USERD_BUFFER => parts.userd,
+                owner::RUNLIST_ENTRIES => parts.runlist,
+                owner::PAGE_PTE => parts.page_pte,
+                _ => 0,
+            };
+            let used = if index == owner::UNKNOWN {
+                self.used
+            } else {
+                0
+            };
+            let at = 24 + (index - 1) * FB_STATS_OWNER_BYTES;
+            set::u64(entry, at, used);
+            set::u32(entry, at + 8, u32::from(used != 0));
+            set::u64(entry, at + 16, reserved);
+        }
+        true
     }
 }
 

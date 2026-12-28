@@ -509,7 +509,7 @@ def build_cases() -> list[dict]:
         cases.append(c)
 
     # fn 0: init
-    for i, cc in enumerate([0xA0B5, 0xB0B5, 0xC0B5, 0xC3B5, 0x12345678, 0xFFFFFFFF]):
+    for _i, cc in enumerate([0xA0B5, 0xB0B5, 0xC0B5, 0xC3B5, 0x12345678, 0xFFFFFFFF]):
         add(0, f"init-{cc:#x}", ce_class=cc)
 
     # fn 1: offset_out
@@ -951,6 +951,7 @@ def run_c_oracle(uvm_dir: Path, cases: list[dict]) -> tuple[list[dict], dict[str
 
     env = gcc_env_clean()
     dir_flags = ["-idirafter", str(uvm_dir.resolve()), "-idirafter", str((uvm_dir.parent / "common/inc").resolve())]
+    gcc_timeout = 120
 
     with tempfile.TemporaryDirectory(prefix="kepler_ce_oracle_") as tmp:
         c_path = Path(tmp) / "oracle.c"
@@ -960,11 +961,11 @@ def run_c_oracle(uvm_dir: Path, cases: list[dict]) -> tuple[list[dict], dict[str
         # Verify every non-system header gcc reads is SHA-256 pinned above.
         mm = subprocess.run(
             [gcc, "-M", "-std=gnu11", *dir_flags, str(c_path)],
-            capture_output=True, text=True, env=env, check=True,
+            capture_output=True, text=True, env=env, check=True, timeout=gcc_timeout,
         ).stdout
         sys_inc = subprocess.run(
             [gcc, "-E", "-x", "c", "-", "-v"],
-            input="", capture_output=True, text=True, env=env, check=True,
+            input="", capture_output=True, text=True, env=env, check=True, timeout=gcc_timeout,
         ).stderr
         sys_roots = []
         in_list = False
@@ -991,7 +992,7 @@ def run_c_oracle(uvm_dir: Path, cases: list[dict]) -> tuple[list[dict], dict[str
 
         build = subprocess.run(
             [gcc, "-std=gnu11", "-O2", "-Wall", "-Wextra", *dir_flags, str(c_path), "-o", str(exe_path)],
-            capture_output=True, text=True, env=env,
+            capture_output=True, text=True, env=env, check=False, timeout=gcc_timeout,
         )
         if build.returncode != 0:
             sys.stderr.write(build.stderr)
@@ -1047,6 +1048,8 @@ def _fmt_hex_words(words: list[int]) -> list[str]:
 
 
 def render_rust(cases: list[dict], results: list[dict], ranges: dict[str, tuple[int, int]], uvm_dir: Path) -> str:
+    if len(cases) != len(results):
+        raise ValueError(f"cases/results length mismatch: {len(cases)} != {len(results)}")
     out: list[str] = [
         HEADER_LINE,
         "//",
@@ -1122,7 +1125,7 @@ def render_rust(cases: list[dict], results: list[dict], ranges: dict[str, tuple[
         "pub static VECTORS: &[CeVector] = &[",
     ])
 
-    for c, r in zip(cases, results):
+    for c, r in zip(cases, results):  # noqa: B905 (Python 3.9; length checked above)
         out.append("    CeVector {")
         out.append(
             f"        fn_id: {c['fn_id']}, label: {c['label']!r}, err_kind: {r['err_kind']}, asserted: {str(r['asserted']).lower()},"

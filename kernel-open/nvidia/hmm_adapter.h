@@ -64,6 +64,11 @@ int nv_rs_hmm_range_fault(struct nv_rs_hmm_notifier *notifier, u64 start, u64 np
 /* mmu_interval_read_retry under nv_rs_hmm_mutex: true when an invalidation ran since nv_rs_hmm_range_fault. */
 bool nv_rs_hmm_read_retry(struct nv_rs_hmm_notifier *notifier, unsigned long seq);
 
+/* Waits for the invalidations under way over the notifier's range to end (mmu_interval_read_begin): the page tables
+ * they were called for are changed then. For a migration, whose own invalidation advances the sequence, so that
+ * nv_rs_hmm_read_retry cannot tell another one. Without nv_rs_hmm_mutex. */
+void nv_rs_hmm_notifier_settle(struct nv_rs_hmm_notifier *notifier);
+
 /* The mutex the invalidate callback holds; hold it from nv_rs_hmm_read_retry until the GPU mapping is written. */
 void nv_rs_hmm_lock(void);
 void nv_rs_hmm_unlock(void);

@@ -99,7 +99,7 @@ with ORIGINAL.open("rb") as stream:
                    for name in (".text", ".data", ".rodata")}
 section_base = {index[name]: base for name, base in BASES.items()}
 symbols, by_name, externals, functions = [], {}, {}, []
-for name_offset, info, other, section, value, size in struct.iter_unpack("<IBBHQQ", symbol_bytes):
+for name_offset, info, _other, section, value, size in struct.iter_unpack("<IBBHQQ", symbol_bytes):
     name = strings[name_offset:strings.index(b"\0", name_offset)].decode()
     address = None
     if section == 0 and name:
@@ -226,7 +226,7 @@ def disassemble(name):
 
 
 def call(target, *arguments, stack=()):
-    for register, argument in zip(ARGS, arguments):
+    for register, argument in zip(ARGS, arguments, strict=False):
         cpu.reg_write(register, argument & (1 << 64) - 1)
     rsp = (STACK + 0xf0000 - 8 * len(stack)) & ~0xf
     rsp -= 8
@@ -252,7 +252,7 @@ def nested(target, arguments, after):
     rsp = cpu.reg_read(UC_X86_REG_RSP) - 8
     cpu.reg_write(UC_X86_REG_RSP, rsp)
     wq(rsp, CONTINUE)
-    for register, argument in zip(ARGS, arguments):
+    for register, argument in zip(ARGS, arguments, strict=False):
         cpu.reg_write(register, argument)
     cpu.reg_write(UC_X86_REG_RIP, target if isinstance(target, int) else by_name[target])
     state["continuations"].append(after)

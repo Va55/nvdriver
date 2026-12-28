@@ -147,7 +147,7 @@ class PciBar1WcRead64Tests(unittest.TestCase):
                         [cc, "-std=c11", "-Wall", "-Wextra", "-Werror", *extra_flags, source, "-o", binary],
                         check=True,
                     )
-                    result = subprocess.run([binary], capture_output=True, text=True)
+                    result = subprocess.run([binary], check=False, capture_output=True, text=True)
                     self.assertEqual(result.returncode, 0, result.stderr or result.stdout)
 
 

@@ -110,6 +110,7 @@ def main(argv=None) -> None:
         [find_rustfmt(), '--edition', '2024', '--emit', 'stdout'],
         input=generated,
         text=True,
+        timeout=60,
     )
     report = {
         'original_rm_sha256': sha,

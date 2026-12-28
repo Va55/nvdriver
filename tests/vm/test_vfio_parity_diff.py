@@ -102,6 +102,26 @@ def _compare(stock_report, stock_log, rust_report, rust_log):
 
 
 class VfioParityDiffTests(unittest.TestCase):
+    def test_gsp_init_time_requires_success_on_the_first_result(self) -> None:
+        prefix = "ga10x: GSP-RM up: ms after booter-load, result "
+        failed = prefix + "1e5 40 0 0"
+        explicit = "ga10x: GSP-RM init failed: elapsed ms, result "
+        passed = prefix + "334 0 0 0"
+        for log, elapsed, status in (
+            (failed, None, 0x40),
+            (explicit + "1e5 40 0 0\n" + passed, None, 0x40),
+            (explicit + "1e5 0 0 0", None, 0),
+            (failed + "\n" + passed, None, 0x40),
+            (passed + "\n" + failed, 820, 0),
+            (prefix + "1e5\n0 0 0", None, None),
+            (prefix + "1e5 0?\n" + passed, None, None),
+            ("", None, None),
+        ):
+            with self.subTest(log=log):
+                metrics = vdiff.extract_telemetry_metrics({}, {}, {}, log)
+                self.assertEqual(metrics["gsp_init_ms"], elapsed)
+                self.assertEqual(metrics["gsp_init_status"], status)
+
     def test_compare_artifacts_ignores_volatile_fields_and_passes(self) -> None:
         stock_log = "\n".join([
             "PASS nvml_identity RTX 4060",
@@ -381,6 +401,26 @@ class VfioParityDiffTests(unittest.TestCase):
                 with self.assertRaises(SystemExit):  # a second run can never reuse or overwrite the first one's files
                     vdiff.main(["--bdf", "0000:fe:00.0", "--cmd", "true", "--out-dir", str(out)])
                 self.assertEqual(len(seen), 1)
+    def test_live_mode_stops_after_failed_stock_verdict(self) -> None:
+        rvg = vdiff._rvg()
+        with tempfile.TemporaryDirectory() as td:
+            repo = self._fake_repo_with_rust_ko(td)
+            out = Path(td) / "o"
+
+            def arm(driver, *args, phase, **kwargs):
+                self.assertEqual(driver, "stock")
+                phase["guest"] = True
+                return {"state": "failed", "passed": False}, ""
+
+            with mock.patch.object(vdiff, "ROOT", repo), mock.patch.object(rvg, "root_refusal", return_value=None), \
+                    mock.patch.object(vdiff, "run_vfio_arm", arm):
+                with self.assertRaisesRegex(RuntimeError, r"stock workload failed; see stock/report\.json"):
+                    vdiff.main(["--bdf", "0000:fe:00.0", "--cmd", "true", "--out-dir", str(out)])
+            report = json.loads((out / "parity.json").read_text())
+            self.assertEqual((report["state"], report["passed"]), ("errored", False))
+            self.assertIn("stock/report.json", report["error"])
+            self.assertFalse((out / "rust").exists())
+
     def test_parity_publishes_started_before_the_first_arm(self) -> None:
         rvg = vdiff._rvg()
         with tempfile.TemporaryDirectory() as td:
@@ -2116,6 +2156,39 @@ class LastRoundTests(unittest.TestCase):
         self.assertFalse(res["passed"])  # @hwmon0 is an enumeration index, not a PCI BDF identity
         self.assertTrue({"hwmon.identity.stock", "hwmon.identity.rust"} <= {d["field"] for d in res["strict_diffs"]})
         res = vdiff.compare_artifacts(dict(rep), log + tagged, dict(rep), log + tagged)
+        self.assertTrue(res["passed"], res["strict_diffs"])
+
+    def test_a_repeated_gpu_hwmon_channel_is_refused_and_keeps_the_first_reading(self) -> None:
+        base = "PASS a ok\n" + _smi_block("1 MHz")
+
+        def log(*lines: str) -> str:
+            return base + "\n".join((vdiff.HWMON_START, *lines, vdiff.HWMON_END, "NV_PARITY_HWMON_TIMEOUTS=0")) + "\n"
+
+        dev = "nvdriver@0000:01:00.0"
+        good = log(f"{dev}:temp1_input=41000", f"{dev}:temp2_input=42000")
+        self.assertTrue(self._cmp(good, good)["passed"])
+        # The first reading (N/A) differs in class from the other arm's; a later line must not repair it.
+        for later in ("41000", "N/A"):  # an identical repeat is a malformed record too
+            bad = log(f"{dev}:temp1_input=N/A", f"{dev}:temp2_input=42000", f"{dev}:temp1_input={later}")
+            for arm, res in (("stock", self._cmp(bad, good)), ("rust", self._cmp(good, bad))):
+                with self.subTest(arm=arm, later=later):
+                    self.assertFalse(res["passed"])
+                    dup = [d for d in res["strict_diffs"] if d["field"].startswith("hwmon.duplicate.")]
+                    self.assertEqual([(d["field"], d["channels"]) for d in dup], [(f"hwmon.duplicate.{arm}", [f"{dev}:temp1_input"])])
+                    self.assertIn("hwmon.value_class", [d["field"] for d in res["strict_diffs"]])
+                    self.assertEqual(res[arm]["metrics"]["hwmon_values"]["0000:01:00.0/temp1_input"], "N/A")
+        both = log(f"{dev}:temp1_input=1", f"{dev}:temp1_input=2")
+        self.assertFalse(self._cmp(both, both)["passed"])  # the same repeat in both arms is not agreement
+
+    def test_same_channel_of_another_gpu_or_a_repeat_outside_the_gpu_is_no_duplicate(self) -> None:
+        lines = ("nvdriver@0000:01:00.0:temp1_input=1", "nvdriver@0000:02:00.0:temp1_input=2")
+        duplicates: list[str] = []
+        parsed = vdiff.parse_hwmon_block("\n".join(lines), duplicates)
+        self.assertEqual((len(parsed), duplicates), (2, []))
+        # CPU or NVMe readings are not compared, so a repeat there does not decide the verdict.
+        log = ("PASS a ok\n" + _smi_block("1 MHz") + f"{vdiff.HWMON_START}\nnvme@nvme0:temp1_input=1\nnvme@nvme0:temp1_input=2\n"
+               f"{lines[0]}\n{vdiff.HWMON_END}\nNV_PARITY_HWMON_TIMEOUTS=0\n")
+        res = self._cmp(log, log)
         self.assertTrue(res["passed"], res["strict_diffs"])
 
     def test_a_missing_or_garbled_probe_record_is_a_problem_not_zero(self) -> None:

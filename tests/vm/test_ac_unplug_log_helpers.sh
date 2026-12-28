@@ -130,8 +130,8 @@ sc active loaded 0 "" && fail "active unit confirmed"
 sc "" loaded 0 "" && fail "unknown is-active output confirmed"
 # a failed unit that still has processes stays in UNITS (retry and manual-stop message), a clean one leaves
 SC_STATE=failed SC_LOAD=loaded SC_TASKS=1 SC_CG=/busy; export SC_STATE SC_LOAD SC_TASKS SC_CG
-UNITS=($MOCK-x.service); SC_SHOWFAIL=; stop_units 2>/dev/null && fail "failed unit with processes dropped"
-[ "${UNITS[*]}" = $MOCK-x.service ] || fail "unit with processes forgotten"
+UNITS=("$MOCK-x.service"); SC_SHOWFAIL=; stop_units 2>/dev/null && fail "failed unit with processes dropped"
+[ "${UNITS[*]}" = "$MOCK-x.service" ] || fail "unit with processes forgotten"
 SC_TASKS="[not set]"; SC_CG=""; stop_units || fail "failed and empty not stopped"
 UNITS=(); unset SC_STATE SC_LOAD SC_TASKS SC_CG SC_SHOWFAIL; CGROOT=/sys/fs/cgroup; eval "$(sed -n '/^SC() /p' "$SRC")"
 
@@ -206,9 +206,9 @@ eval "$(sed -n '/^SC() /p' "$SRC")"
 [ "${#UNITS[@]}" -eq 1 ] || fail "unconfirmed unit forgotten (${#UNITS[@]} left)"
 stop_units || fail "retry of the retained unit"
 # retained units keep registration order over several failing passes: the load is still stopped before its helpers
-UNITS=($MOCK-a.service $MOCK-b.service $MOCK-c.service); ORDER=$T/order; : > "$ORDER"
+UNITS=("$MOCK-a.service" "$MOCK-b.service" "$MOCK-c.service"); ORDER=$T/order; : > "$ORDER"
 SC() { case $1 in stop) echo "$2" >> "$ORDER"; return 1;; esac; return 1; }
-for pass in 1 2 3; do stop_units 2>/dev/null && fail "unconfirmed units accepted"; done
+for _ in 1 2 3; do stop_units 2>/dev/null && fail "unconfirmed units accepted"; done
 [ "${UNITS[*]}" = "$MOCK-a.service $MOCK-b.service $MOCK-c.service" ] || fail "order changed: ${UNITS[*]}"
 [ "$(tr '\n' ' ' < "$ORDER")" = "$MOCK-c.service $MOCK-b.service $MOCK-a.service $MOCK-c.service $MOCK-b.service $MOCK-a.service $MOCK-c.service $MOCK-b.service $MOCK-a.service " ] || fail "stop order: $(tr '\n' ' ' < "$ORDER")"
 UNITS=(); eval "$(sed -n '/^SC() /p' "$SRC")"

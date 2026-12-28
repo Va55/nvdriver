@@ -1366,8 +1366,7 @@ impl Session {
                     }
                     return None;
                 }
-                (100..=450_000)
-                    .contains(&reading.total_mw)
+                nv_rs_core::gpu::thermal_power::is_valid_power_mw(reading.total_mw)
                     .then_some(reading.total_mw)
             }
             Err(err) => {

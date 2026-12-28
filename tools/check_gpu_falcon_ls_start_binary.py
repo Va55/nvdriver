@@ -446,7 +446,7 @@ for name in ("SEC2", "FECS", "GPCCS"):
                   "a.37b=1", "g.4de5=1", "f.582=1", "f.584=1", "f.3a5=1"):
         for word_48 in (5, 4, 0xffffffff):
             start_case(name, {base + 0x48: [word_48, word_48 & ~3]}, patch)
-    for number in range(40):
+    for _number in range(40):
         start_case(name, {base + 0x48: [rng.choice(WORDS), rng.choice(WORDS)],
                           base + 0x100: [rng.choice(CPUCTL)], base + 0x294: [rng.choice(READY_294)]},
                    rng.choice(("", "f.3a6=0", "f.3b4=1", "f.3aa=0", "f.3a3=1")),

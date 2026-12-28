@@ -79,6 +79,8 @@ pub enum Wrong {
     BadStatus,
     /// No answer to request `.0`.
     NoReply(usize),
+    /// A refused unit-0 message follows the answer to request `.0`.
+    TrailingRefused(usize),
     /// An error in the answer to request `.0`.
     Refuses(usize),
     /// The answer to request `.0` is a short one, which has no status.
@@ -419,6 +421,10 @@ impl Card {
             _ => {}
         }
         self.post(&answer);
+        if self.wrong == Wrong::TrailingRefused(index) {
+            let trailing = message_element(0, 0x18, 0x14, 0, 4, sequence, 0, number + 1, 0);
+            self.post(&trailing);
+        }
     }
 
     pub fn protected(&self) -> bool {

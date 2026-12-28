@@ -101,7 +101,7 @@ def main(argv: list[str] | None = None) -> int:
     def run(flags: int, level: int) -> tuple[int, int]:
         before = state["logs"]
         u.mem_write(sec_info, struct.pack("<I", level) + bytes(60))
-        for reg, value in zip(args, (0xC1D00001, 0x5C000001, 0x2080E61E, flags, sec_info)):
+        for reg, value in zip(args, (0xC1D00001, 0x5C000001, 0x2080E61E, flags, sec_info), strict=False):
             u.reg_write(reg, value)
         u.reg_write(x86.UC_X86_REG_RAX, 0xDEADBEEF)
         u.mem_write(STACK + 0xFF00, struct.pack("<Q", STOP))

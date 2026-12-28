@@ -142,30 +142,30 @@ class TestRunNativeHello(unittest.TestCase):
 class TestCaptureAndReplayScripts(unittest.TestCase):
     def test_shell_syntax_clean(self) -> None:
         for script in ("tools/ioctl_capture/capture_stock.sh", "tools/ioctl_capture/replay_live.sh"):
-            res = subprocess.run(["sh", "-n", str(ROOT / script)], capture_output=True, text=True)
+            res = subprocess.run(["sh", "-n", str(ROOT / script)], check=False, capture_output=True, text=True)
             self.assertEqual(res.returncode, 0, f"{script}: {res.stderr}")
 
     def test_capture_stock_rejects_bad_bdf_and_path_traversal(self) -> None:
         script = str(ROOT / "tools/ioctl_capture/capture_stock.sh")
         for bad_bdf in ("", "0000:01:00.0;id", "0000:01:00.8", "0000:01:00.A", "ffff:ff:ff.0"):
             env = capture_env(NV_RS_CAPTURE_BDF=bad_bdf)
-            res = subprocess.run(["sh", script, "swap"], env=env, capture_output=True, text=True)
+            res = subprocess.run(["sh", script, "swap"], check=False, env=env, capture_output=True, text=True)
             self.assertEqual(res.returncode, 2, f"bdf={bad_bdf!r}: {res.stdout}{res.stderr}")
 
         for bad_name in ("../escape", "/abs", "a/../b", "bad name", "trailing/"):
             res = subprocess.run(
                 ["sh", script, "run", bad_name, "--", "true"],
-                env=capture_env(), capture_output=True, text=True)
+                check=False, env=capture_env(), capture_output=True, text=True)
             self.assertEqual(res.returncode, 2, f"name={bad_name!r}: {res.stdout}{res.stderr}")
 
         res_nocmd = subprocess.run(
             ["sh", script, "run", "okname", "--"],
-            env=capture_env(), capture_output=True, text=True)
+            check=False, env=capture_env(), capture_output=True, text=True)
         self.assertEqual(res_nocmd.returncode, 2, res_nocmd.stdout + res_nocmd.stderr)
 
         res_extra = subprocess.run(
             ["sh", script, "restore", "extra"],
-            env=capture_env(), capture_output=True, text=True)
+            check=False, env=capture_env(), capture_output=True, text=True)
         self.assertEqual(res_extra.returncode, 2, res_extra.stdout + res_extra.stderr)
 
     def test_capture_invalid_uvm_abi_preserves_existing_trace(self) -> None:
@@ -178,7 +178,7 @@ class TestCaptureAndReplayScripts(unittest.TestCase):
                 with self.subTest(value=value):
                     res = subprocess.run(
                         ["sh", str(script), "run", "sample", "--", "touch", str(marker)],
-                        env=capture_env(NV_CAPTURE_ROOT=td, NV_CAPTURE_UVM_ABI=value),
+                        check=False, env=capture_env(NV_CAPTURE_ROOT=td, NV_CAPTURE_UVM_ABI=value),
                         capture_output=True, text=True,
                     )
                     self.assertEqual(res.returncode, 2, res.stdout + res.stderr)
@@ -206,7 +206,7 @@ class TestCaptureAndReplayScripts(unittest.TestCase):
             with (tmp_root / "captures/sub/ok_case.jsonl").open("r+b") as previous:
                 ok = subprocess.run(
                     ["sh", tmp_script, "run", "sub/ok_case", "--", "sh", "-c", "echo hi"],
-                    env=capture_env(),
+                    check=False, env=capture_env(),
                     capture_output=True,
                     text=True,
                 )
@@ -226,7 +226,7 @@ class TestCaptureAndReplayScripts(unittest.TestCase):
             private_root = tmp_root / "private-run"
             isolated = subprocess.run(
                 ["sh", tmp_script, "run", "isolated", "--", "sh", "-c", "echo isolated"],
-                env=capture_env(NV_CAPTURE_ROOT=str(private_root)),
+                check=False, env=capture_env(NV_CAPTURE_ROOT=str(private_root)),
                 capture_output=True,
                 text=True,
             )
@@ -253,7 +253,7 @@ class TestCaptureAndReplayScripts(unittest.TestCase):
                 name = f"special-{index}"
                 special = subprocess.run(
                     ["sh", tmp_script, "run", name, "--", "true"],
-                    env=capture_env(NV_CAPTURE_ROOT=str(special_root)),
+                    check=False, env=capture_env(NV_CAPTURE_ROOT=str(special_root)),
                     capture_output=True,
                     text=True,
                 )
@@ -274,7 +274,7 @@ class TestCaptureAndReplayScripts(unittest.TestCase):
                 )
             unsafe_build = subprocess.run(
                 ["sh", str(space_tools / "capture_stock.sh"), "run", "unsafe", "--", "true"],
-                env=capture_env(),
+                check=False, env=capture_env(),
                 capture_output=True,
                 text=True,
             )
@@ -288,7 +288,7 @@ class TestCaptureAndReplayScripts(unittest.TestCase):
                 artifact.chmod(0o644)
             refused = subprocess.run(
                 ["sh", tmp_script, "run", "sub/preflight_case", "--", "true"],
-                env=capture_env(CAPTURE_TIMEOUT="0"),
+                check=False, env=capture_env(CAPTURE_TIMEOUT="0"),
                 capture_output=True,
                 text=True,
             )
@@ -300,7 +300,7 @@ class TestCaptureAndReplayScripts(unittest.TestCase):
 
             fail = subprocess.run(
                 ["sh", tmp_script, "run", "sub/fail_case", "--", "sh", "-c", "exit 7"],
-                env=capture_env(),
+                check=False, env=capture_env(),
                 capture_output=True,
                 text=True,
             )
@@ -325,7 +325,7 @@ class TestCaptureAndReplayScripts(unittest.TestCase):
                     "-c",
                     'printf "{}\\n" >> "$NV_CAPTURE_OUT"; exit 7',
                 ],
-                env=allow_env,
+                check=False, env=allow_env,
                 capture_output=True,
                 text=True,
             )
@@ -336,7 +336,7 @@ class TestCaptureAndReplayScripts(unittest.TestCase):
 
             empty_fail = subprocess.run(
                 ["sh", tmp_script, "run", "sub/empty_fail", "--", "sh", "-c", "exit 7"],
-                env=allow_env,
+                check=False, env=allow_env,
                 capture_output=True,
                 text=True,
             )
@@ -344,7 +344,7 @@ class TestCaptureAndReplayScripts(unittest.TestCase):
 
             sudo_fail = subprocess.run(
                 ["sh", tmp_script, "run", "sub/sudo_fail", "--", "true"],
-                env=capture_env(
+                check=False, env=capture_env(
                     NV_CAPTURE_ALLOW_WORKLOAD_FAIL="1", CAPTURE_SUDO="false"),
                 capture_output=True,
                 text=True,
@@ -353,7 +353,7 @@ class TestCaptureAndReplayScripts(unittest.TestCase):
 
             missing = subprocess.run(
                 ["sh", tmp_script, "run", "sub/missing_bin", "--", "/nonexistent/capture_bin"],
-                env=allow_env,
+                check=False, env=allow_env,
                 capture_output=True,
                 text=True,
             )
@@ -361,7 +361,7 @@ class TestCaptureAndReplayScripts(unittest.TestCase):
 
             timed = subprocess.run(
                 ["sh", tmp_script, "run", "sub/timeout_case", "--", "sleep", "5"],
-                env={**allow_env, "CAPTURE_TIMEOUT": "1"},
+                check=False, env={**allow_env, "CAPTURE_TIMEOUT": "1"},
                 capture_output=True,
                 text=True,
             )
@@ -402,7 +402,7 @@ class TestCaptureAndReplayScripts(unittest.TestCase):
                     "-c",
                     'touch "$FAKE_CHMOD_FAIL_MARKER"; exec sleep 5',
                 ],
-                env=capture_env(
+                check=False, env=capture_env(
                     PATH=f"{fake_bin}:{os.environ['PATH']}",
                     CAPTURE_TIMEOUT="1",
                     FAKE_CHMOD_FAIL_MARKER=str(chmod_marker),
@@ -425,7 +425,7 @@ class TestCaptureAndReplayScripts(unittest.TestCase):
             fake_mv.chmod(0o755)
             interrupted = subprocess.run(
                 ["sh", tmp_script, "run", "sub/interrupted", "--", "true"],
-                env=capture_env(PATH=f"{interrupt_bin}:{os.environ['PATH']}"),
+                check=False, env=capture_env(PATH=f"{interrupt_bin}:{os.environ['PATH']}"),
                 capture_output=True,
                 text=True,
             )
@@ -435,7 +435,7 @@ class TestCaptureAndReplayScripts(unittest.TestCase):
             for bad_timeout in ("--help", "0", "00", "000", "-5", "abc"):
                 bad_to = subprocess.run(
                     ["sh", tmp_script, "run", "sub/bad_timeout", "--", "true"],
-                    env={**allow_env, "CAPTURE_TIMEOUT": bad_timeout},
+                    check=False, env={**allow_env, "CAPTURE_TIMEOUT": bad_timeout},
                     capture_output=True,
                     text=True,
                 )
@@ -537,7 +537,7 @@ class TestCaptureAndReplayScripts(unittest.TestCase):
             diff_log = root / "diff.jsonl"
             normal = subprocess.run(
                 ["sh", str(script), "--update"],
-                cwd=root,
+                check=False, cwd=root,
                 env=capture_env(FAKE_DIFF_LOG=str(diff_log)),
                 capture_output=True,
                 text=True,
@@ -581,7 +581,7 @@ class TestCaptureAndReplayScripts(unittest.TestCase):
                     self.assertTrue(marker.exists(), "fake capture did not start")
 
                     overlap = subprocess.run(
-                        ["sh", str(script)], cwd=root, env=block_env,
+                        ["sh", str(script)], check=False, cwd=root, env=block_env,
                         capture_output=True, text=True, timeout=5)
                     self.assertEqual(overlap.returncode, 2, overlap.stdout + overlap.stderr)
                     self.assertIn("another live replay", overlap.stderr)
@@ -589,7 +589,7 @@ class TestCaptureAndReplayScripts(unittest.TestCase):
                     first.terminate()
                     first.wait(timeout=5)
                     after_parent = subprocess.run(
-                        ["sh", str(script)], cwd=root, env=block_env,
+                        ["sh", str(script)], check=False, cwd=root, env=block_env,
                         capture_output=True, text=True, timeout=5)
                     self.assertEqual(
                         after_parent.returncode, 2,
@@ -611,7 +611,7 @@ class TestCaptureAndReplayScripts(unittest.TestCase):
             deadline = time.monotonic() + 6
             while True:
                 released = subprocess.run(
-                    ["sh", str(script)], cwd=root,
+                    ["sh", str(script)], check=False, cwd=root,
                     env=capture_env(FAKE_DIFF_LOG=str(root / "released-diff.jsonl")),
                     capture_output=True, text=True, timeout=10)
                 if released.returncode == 0:
@@ -634,7 +634,7 @@ class TestCaptureAndReplayScripts(unittest.TestCase):
 
             def run(*args):
                 return subprocess.run(
-                    ["sh", script, *args], env=capture_env(),
+                    ["sh", script, *args], check=False, env=capture_env(),
                     capture_output=True, text=True, timeout=5)
 
             for flag in ("-h", "--help"):
@@ -654,7 +654,7 @@ class TestCaptureAndReplayScripts(unittest.TestCase):
             for args in ((), ("--update",)):
                 result = subprocess.run(
                     ["sh", script, *args],
-                    env=pinned_env,
+                    check=False, env=pinned_env,
                     capture_output=True,
                     text=True,
                     timeout=5,

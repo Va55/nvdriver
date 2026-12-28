@@ -51,7 +51,13 @@ def main():
         'pci_before': before,
     }
     try:
-        r = subprocess.run(['insmod', str(module), 'pci_target='], capture_output=True, text=True, timeout=30)
+        r = subprocess.run(
+            ['insmod', str(module), 'pci_target='],
+            check=False,
+            capture_output=True,
+            text=True,
+            timeout=30,
+        )
         runs.append({'command': 'insmod', 'exit_code': r.returncode, 'stderr': r.stderr})
         r.check_returncode()
         loaded = True
@@ -85,6 +91,7 @@ def main():
         ]:
             r = subprocess.run(
                 command,
+                check=False,
                 capture_output=True,
                 text=True,
                 timeout=30,
@@ -120,7 +127,13 @@ def main():
                 failure = f'{failure}; {cleanup_failure}' if failure else cleanup_failure
         if loaded:
             try:
-                r = subprocess.run(['rmmod', 'nvidia_rs'], capture_output=True, text=True, timeout=30)
+                r = subprocess.run(
+                    ['rmmod', 'nvidia_rs'],
+                    check=False,
+                    capture_output=True,
+                    text=True,
+                    timeout=30,
+                )
                 runs.append({'command': 'rmmod', 'exit_code': r.returncode, 'stderr': r.stderr})
             except (OSError, subprocess.TimeoutExpired) as e:
                 runs.append({'command': 'rmmod', 'exit_code': -1, 'stderr': str(e)})

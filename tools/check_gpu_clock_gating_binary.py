@@ -35,7 +35,6 @@ import json
 from pathlib import Path
 import re
 import struct
-import sys
 
 from elftools.elf.elffile import ELFFile
 from unicorn import UC_ARCH_X86, UC_HOOK_CODE, UC_MODE_64, Uc
@@ -340,7 +339,7 @@ for label, entry in (("GR_WRITE", GR_WRITE), ("CHILD_118", CHILD_118), ("CHILD_1
 
 def call(name, *arguments):
     for register, argument in zip((UC_X86_REG_RDI, UC_X86_REG_RSI, UC_X86_REG_RDX,
-                                   UC_X86_REG_RCX), arguments):
+                                   UC_X86_REG_RCX), arguments, strict=False):
         cpu.reg_write(register, argument)
     rsp = STACK + 0xffc8
     cpu.reg_write(UC_X86_REG_RSP, rsp)
@@ -426,7 +425,7 @@ def run(entry, ident=0, flag=0, owner=0, context=0, byte_269=0, byte_280=0, chil
         status = f"{call('_nv033505rm', GPU, GR):x}"
     require(not case["reads"], (entry, case["reads"]))
     # The routines store nothing outside their stack frames.
-    for (base, size), old in zip(WATCHED, before):
+    for (base, size), old in zip(WATCHED, before, strict=True):
         require(bytes(cpu.mem_read(base, size)) == old, hex(base))
     values = locals()
     inputs = [ENTRY[entry]] + [values[field] for field in FIELDS[1:]]

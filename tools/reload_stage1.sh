@@ -153,7 +153,7 @@ if [ -f "${MOD_DIR}/nvidia_rs.ko" ] && [ -f "${MOD_DIR}/nvidia_rs_modeset_bridge
         fi
     fi
 fi
-# The installed Stage 2 modules (580): a failed teardown puts a running Stage 2 back from them.
+# The installed Stage 2 modules: a failed teardown puts a running Stage 2 back from them.
 STAGE2_MODESET_KO=""
 STAGE2_DRM_KO=""
 if [ -f "${MOD_DIR}/nvidia_rs_modeset.ko" ]; then
@@ -205,14 +205,20 @@ if [ "${NV_RS_FORM}" != 580 ]; then
 fi
 # A failed teardown restores the removed modules from the files this reload installs, so the running stack must be
 # the same release. Refuse before anything is replaced when it is not (a driver update since the stack was loaded):
-# boot the Stage 1 entry instead. A running Stage 2 (nvidia_rs_modeset, 580 only) has no stock nvidia_modeset
-# version to compare: it needs a 580 reload and its own modules still installed, which a driver profile's install
-# withdraws, and they must be the builds that run: an install since this boot may have put another generation in
-# their place, whose DRM module the resident modeset refuses, or whose modeset needs exports the running core lacks.
+# boot the Stage 1 entry instead. A running Stage 2 (nvidia_rs_modeset) has no stock nvidia_modeset version to compare,
+# and its modules are the same for every release: the running nvidia_rs must run the form this reload loads. Its own
+# modules must still be installed, and they must be the builds that run: an install since this boot may have put
+# another generation in their place, whose DRM module the resident modeset refuses, or whose modeset needs exports the
+# running core lacks.
 if [ -d /sys/module/nvidia_rs_modeset ] || [ -d /sys/module/nvidia_rs_drm ]; then
-    if [ "${NV_RS_FORM}" != 580 ] || [ -z "${STAGE2_MODESET_KO}" ] || [ -z "${STAGE2_DRM_KO}" ]; then
+    if [ -z "${STAGE2_MODESET_KO}" ] || [ -z "${STAGE2_DRM_KO}" ]; then
         echo "error: Stage 2 (nvidia_rs_modeset) is running and this reload (${DRIVER_VER}) could not restore it" \
             "after a failed teardown. Boot the Stage 1 entry instead." >&2
+        exit 1
+    fi
+    if nv_rs_running_core_differs "${NV_RS_FORM}" "${DRIVER_VER}"; then
+        echo "error: Stage 2 is running on an nvidia_rs that runs ${RUNNING_RM}, this reload loads" \
+            "${DRIVER_VER}; a failed teardown could not restore the running stack. Boot the Stage 1 entry instead." >&2
         exit 1
     fi
     for mod in nvidia_rs_modeset nvidia_rs_drm; do
@@ -414,10 +420,10 @@ fi
 # repository build when present, else the installed one): the copies this reload installs and loads must load
 # together, or a new bridge beside an older core would be installed, and refused at the load after the teardown.
 nv_rs_check_module_pair "${BRIDGE_KO}" "${RS_KO}" "the modeset bridge and nvidia_rs.ko this reload installs" || exit 1
-# The 580 Stage 2 entry loads the installed nvidia_rs_modeset.ko on the core this reload installs, and a load that
+# The Stage 2 entry loads the installed nvidia_rs_modeset.ko on the core this reload installs, and a load that
 # fails after the teardown puts a running Stage 2 back on it: a core that lacks what that module imports (a base
 # artifact installed over a newer Stage 2) is refused too.
-if [ "${NV_RS_FORM}" = 580 ] && [ -n "${STAGE2_MODESET_KO}" ]; then
+if [ -n "${STAGE2_MODESET_KO}" ]; then
     if ! nv_rs_check_module_pair "${STAGE2_MODESET_KO}" "${RS_KO}" \
         "the installed Stage 2 nvidia_rs_modeset.ko and the nvidia_rs.ko this reload installs"; then
         echo "       install a matching set with tools/install_desktop_boot.sh" >&2
@@ -485,11 +491,21 @@ done
 # The modprobe mask the teardown needs (step 3) is written now, while nothing is changed yet, beside the staged modules
 # in /run, and after the teardown only renamed into /run/modprobe.d: a rename within /run needs no space, so neither
 # this run's log nor anything else that fills /run in between can make it fail.
+MODPROBE_MASK=/run/modprobe.d/nvidia-rs-mask.conf
 mkdir -p /run/modprobe.d
 cat > "${STAGE}/nvidia-rs-mask.conf" <<'MASK'
 install nvidia /bin/true
 install nvidia_uvm /bin/true
 MASK
+# The running stack's own mask, which a recovery puts back: Stage 2's masks the stock modeset and DRM modules too.
+RUNNING_MASK=""
+if [ -e "${MODPROBE_MASK}" ]; then
+    RUNNING_MASK="${STAGE}/running-mask.conf"
+    if ! cp -- "${MODPROBE_MASK}" "${RUNNING_MASK}"; then
+        echo "error: cannot copy ${MODPROBE_MASK}; nothing was replaced or torn down" >&2
+        exit 1
+    fi
+fi
 # The installed bridge is replaced below while the running one stays loaded until the teardown removes it, and a
 # teardown that fails before that point leaves it running without the restore that would copy it to /run: the next
 # reload then finds neither file it could restore it from. Its copy goes to /run first, before any change.
@@ -514,14 +530,14 @@ nv_rs_finish_uninterrupted /run/nvidia-rs-reload.log || exit 1
 install -d -m 0755 "${MOD_DIR}"
 install -m 0644 "${RS_KO}" "$(nv_rs_staged "${MOD_DIR}/nvidia_rs.ko")"
 install -m 0644 "${BRIDGE_KO}" "$(nv_rs_staged "${MOD_DIR}/nvidia_rs_modeset_bridge.ko")"
-# A core goes with the installed files when the installed bridge loads against it and, on the 580 form, the installed
-# Stage 2 nvidia_rs_modeset.ko (its checked copy) too, which that entry loads on it: a putting back never restores a
-# core either would refuse, and reports the pair apart instead.
+# A core goes with the installed files when the installed bridge loads against it and the installed Stage 2
+# nvidia_rs_modeset.ko (its checked copy) too, which that entry loads on it: a putting back never restores a core
+# either would refuse, and reports the pair apart instead.
 core_goes_with_installed() { # core_goes_with_installed BRIDGE CORE: PAIRS for nv_rs_publish_pair
     nv_rs_core_goes_with "$1" "$2" || return $?
-    # the 580 Stage 2 entry also loads the installed nvidia_rs_modeset.ko and nvidia_rs_drm.ko on the core, and DRM
+    # the Stage 2 entry also loads the installed nvidia_rs_modeset.ko and nvidia_rs_drm.ko on the core, and DRM
     # imports from both
-    if [ "${NV_RS_FORM}" = 580 ] && [ -n "${STAGE2_MODESET_KO}" ]; then
+    if [ -n "${STAGE2_MODESET_KO}" ]; then
         nv_rs_core_goes_with "${STAGE2_MODESET_KO}" "$2" || return $?
         if [ -n "${STAGE2_DRM_KO}" ]; then
             nv_rs_core_goes_with "${STAGE2_DRM_KO}" "$2" "${STAGE2_MODESET_KO}" || return $?
@@ -540,10 +556,10 @@ elif [ "${PUBLISHED}" -eq 3 ]; then
         "replaced or torn down" >&2
     exit 1
 elif [ "${PUBLISHED}" -ne 0 ]; then
-    # PAIRS checks the whole set the entries load on the core: the bridge and, on the 580 form, the Stage 2 modules
+    # PAIRS checks the whole set the entries load on the core: the bridge and the Stage 2 modules
     echo "error: cannot rename the new modules into ${MOD_DIR}, and no nvidia_rs.ko that the installed bridge and" \
         "Stage 2 modules load against could be put back: ${MOD_DIR} holds an nvidia_rs.ko that one of them does not" \
-        "load against (the installed bridge, or on the 580 form nvidia_rs_modeset.ko or nvidia_rs_drm.ko), so an entry" \
+        "load against (the installed bridge, nvidia_rs_modeset.ko or nvidia_rs_drm.ko), so an entry" \
         "may not load. Nothing was torn down; run the reload again, or tools/install_desktop_boot.sh, before rebooting" >&2
     if [ -e "$(nv_rs_pair_keep "${MOD_DIR}/nvidia_rs.ko")" ]; then
         echo "       the nvidia_rs.ko that goes with the installed bridge is kept at" \
@@ -651,10 +667,24 @@ finish_recovery() {
     exit 1
 }
 
-rollback_teardown() { # rollback_teardown REASON: rebinds the GPU and restores every removed module; exits 1
+restore_mask() { # puts back the modprobe mask the running stack had, or none
+    if [ -n "${RUNNING_MASK}" ]; then
+        mv -fT -- "${RUNNING_MASK}" "${MODPROBE_MASK}"
+    else
+        rm -f -- "${MODPROBE_MASK}"
+    fi
+}
+
+# rollback_teardown REASON: puts the modprobe mask back, rebinds the GPU and restores every removed module; exits 1
+rollback_teardown() {
     local reason="$1"
     echo "error: ${reason}; restoring removed modules..." >&2
     local i failed=0
+    # first: loading the removed modules must not pull in a stock module that the running stack masked
+    if ! restore_mask; then
+        echo "  failed to restore ${MODPROBE_MASK}" >&2
+        failed=1
+    fi
     # a failed rebind is reported, and the other modules are still restored
     if [ "${UNBOUND_NVIDIA_RS}" -eq 1 ]; then
         if ! bind_nvidia_rs; then
@@ -761,7 +791,7 @@ OLD_CORE=0
 echo "=== 3. Loading Stage 1 modules ==="
 # Put in place after the teardown, so a reload refused before it leaves no mask behind (the staged copy goes with
 # ${STAGE}). nvidia_rs is gone at this point: a failure here leaves an incomplete stack.
-if ! mv -fT -- "${STAGE}/nvidia-rs-mask.conf" /run/modprobe.d/nvidia-rs-mask.conf; then
+if ! mv -fT -- "${STAGE}/nvidia-rs-mask.conf" "${MODPROBE_MASK}"; then
     echo "error: cannot write the modprobe mask; the stack is incomplete" >&2
     finish_recovery 1
 fi

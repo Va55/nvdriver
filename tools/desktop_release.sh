@@ -7,13 +7,14 @@
 # Supported releases; any other is refused:
 # - 580.x: nvidia_rs presents the 580 RM API (gsp_abi=580 driver_version=<release>); the stock modules come from
 #   Ubuntu's kernel/nvidia-580{,srv}{-open,} or, failing that, a 580 DKMS build in updates/dkms (unchanged).
-#   Stage 2 (own nvidia_rs_modeset.ko, 580's nvkms-api.h) too.
 # - the release of a compiled-in driver profile (src/nvidia/src/profile/v<major>_<minor>_<patch>.rs, e.g. 615.71.09):
 #   nvidia_rs boots that release's GSP-RM through its profile (ga10x_gsp_rm=<release>, as
 #   `GSP_RM=615 tools/ada_single_gpu_trial.sh run`); the bridge must be built for it
 #   (`make modeset-bridge NV_RS_MODESET_RELEASE=<release>`, MODULE_VERSION = the release); the stock modules are
-#   where modinfo finds them. Stage 1 only: Stage 2's nvkms-api.h is 580's. Its form (NV_RS_FORM, the FORM= of the
-#   boot hook) is the release's major; every form other than 580 is a driver profile's.
+#   where modinfo finds them. Its form (NV_RS_FORM, the FORM= of the boot hook) is the release's major; every form
+#   other than 580 is a driver profile's.
+# Stage 2 (own nvidia_rs_modeset.ko and nvidia_rs_drm.ko, no stock module) is the same build for every form: the
+# modules take the nvkms-api.h and RM layouts of the release nvidia_rs runs.
 
 # The driver profiles compiled into this tree's nvidia_rs.ko: a profile file (src/nvidia/src/profile/
 # v<major>_<minor>_<patch>.rs, the file names the Makefile's modeset-bridge target and tools/stock_abi.py glob) that
@@ -704,12 +705,46 @@ nv_rs_hook_target() {
     sed -n 's/^PCI_BDF=\(.*\)$/\1/p' "${NV_RS_BOOT_HOOK}" | head -n 1
 }
 
+# 0 when HAVE_FORM/HAVE_RELEASE is not what FORM/RELEASE runs: another form, or for a driver profile's form another
+# release (every 580 release runs the 580 form).
+nv_rs_form_differs() { # nv_rs_form_differs HAVE_FORM HAVE_RELEASE FORM RELEASE
+    [ "$1" != "$3" ] || { [ "$3" != 580 ] && [ "$2" != "$4" ]; }
+}
+
 # 0 when an installed boot hook loads another form than FORM, or for a driver profile's form another release than
 # RELEASE: it would refuse a bridge of FORM/RELEASE. Sets HOOK_FORM and HOOK_VER (empty without a hook).
 nv_rs_hook_differs() { # nv_rs_hook_differs FORM RELEASE
     read -r HOOK_FORM HOOK_VER <<< "$(nv_rs_hook_release)"
     [ -n "${HOOK_FORM}" ] || return 1
-    [ "${HOOK_FORM}" != "$1" ] || { [ "$1" != 580 ] && [ "${HOOK_VER}" != "$2" ]; }
+    nv_rs_form_differs "${HOOK_FORM}" "${HOOK_VER}" "$1" "$2"
+}
+
+# Sets VAR to the first word of the module parameter FILE: empty for an empty parameter or for a module that does not
+# have it. 1 when the parameter is there and cannot be read.
+nv_rs_read_module_param() { # nv_rs_read_module_param VAR FILE
+    local text=""
+    if [ -e "$2" ]; then
+        text="$(cat -- "$2" 2>/dev/null)" || return 1
+    fi
+    read -r "$1" <<< "${text}"
+}
+
+# 0 when the loaded nvidia_rs runs another form or driver profile than FORM/RELEASE. Sets RUNNING_RM to what its
+# parameters selected at load, as nv_rs_ga10x_gsp_rm() (kernel-open/nvidia/ga10x_adapter.c) and profile::request()
+# read them: ga10x_gsp_rm, where empty is 580, and 580 whatever it says with ga10x_gsp=0. A core without the parameter
+# is the 580 form. A profile selected by its major or by auto names no release, so it counts as another one, and so
+# does a parameter that is there but cannot be read.
+nv_rs_running_core_differs() { # nv_rs_running_core_differs FORM RELEASE
+    local params="${NV_RS_MODULE_PARAMS_DIR:-/sys/module/nvidia_rs/parameters}" gsp=""
+    if ! nv_rs_read_module_param RUNNING_RM "${params}/ga10x_gsp_rm" ||
+        ! nv_rs_read_module_param gsp "${params}/ga10x_gsp"; then
+        RUNNING_RM="an unknown release (its ga10x_gsp_rm or ga10x_gsp parameter cannot be read)"
+        return 0
+    fi
+    if [ -z "${RUNNING_RM}" ] || [ "${gsp}" = N ]; then
+        RUNNING_RM=580
+    fi
+    nv_rs_form_differs "${RUNNING_RM%%.*}" "${RUNNING_RM}" "$1" "$2"
 }
 
 # 0 when an installed 580 boot hook does not know how to resolve stock modules under STOCK_DIR
@@ -792,9 +827,9 @@ nv_rs_entries_withdrawn() { # nv_rs_entries_withdrawn FORM RELEASE KVER PCI_BDF
 
 # Filter the managed GRUB source. Only a compatible 580 hook can keep booting another kernel while modules
 # change. Keep an entry only if its single linux line names that other kernel explicitly.
-nv_rs_filter_entries() { # nv_rs_filter_entries all|modules|stage2 FORM KVER
+nv_rs_filter_entries() { # nv_rs_filter_entries all|modules FORM KVER
     awk -v mode="$1" -v form="$2" -v kver="$3" '
-        /^menuentry \047/ && (mode != "stage2" || / \(Stage 2\)\047/) {
+        /^menuentry \047/ {
             entry = $0 ORS
             images = other = 0
             next

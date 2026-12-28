@@ -126,7 +126,7 @@ tables = {entry["class_label"]: entry["hal_slots"] for entry in bindings["classe
 for label, slots in EXPECTED.items():
     for slot, function in slots.items():
         assert tables[label][slot]["function"] == function, (label, slot)
-for label, base, slot, function in FOREIGN:
+for label, _base, slot, function in FOREIGN:
     assert tables[label][f"{slot:#x}"]["function"] == function, (label, slot)
 for label, (slot, function) in SERVICES.items():
     assert tables[label][slot]["function"] == function, (label, slot)
@@ -146,7 +146,7 @@ with ORIGINAL.open("rb") as stream:
                    for name in (".text", ".data", ".rodata")}
 section_base = {index[name]: base for name, base in BASES.items()}
 symbols, by_name, externals, functions = [], {}, {}, []
-for name_offset, info, other, section, value, size in struct.iter_unpack("<IBBHQQ", symbol_bytes):
+for name_offset, info, _other, section, value, size in struct.iter_unpack("<IBBHQQ", symbol_bytes):
     name = strings[name_offset:strings.index(b"\0", name_offset)].decode()
     address = None
     if section == 0 and name:
@@ -241,7 +241,7 @@ def leave(value=0):
 
 
 def call(target, *arguments, stack=()):
-    for register, argument in zip(ARGS, arguments):
+    for register, argument in zip(ARGS, arguments, strict=False):
         cpu.reg_write(register, argument & (1 << 64) - 1)
     rsp = (STACK + 0xf0000 - 8 * len(stack)) & ~0xf
     rsp -= 8
@@ -265,7 +265,7 @@ def nested(target, arguments, after):
     rsp = cpu.reg_read(UC_X86_REG_RSP) - 8
     cpu.reg_write(UC_X86_REG_RSP, rsp)
     wq(rsp, CONTINUE)
-    for register, argument in zip(ARGS, arguments):
+    for register, argument in zip(ARGS, arguments, strict=False):
         cpu.reg_write(register, argument)
     cpu.reg_write(UC_X86_REG_RIP, target if isinstance(target, int) else by_name[target])
     state["continuations"].append(after)
@@ -483,7 +483,7 @@ def construct(case):
         call(binder, GPU)
     for slot, function in GPU_SLOTS.items():
         assert q(GPU + slot) == by_name[function], hex(slot)
-    for label, base, slot, function in FOREIGN:
+    for _label, base, slot, function in FOREIGN:
         wq(base + slot, by_name[function])
     wq(TMR + 0x180, TIMER_SLOT)
     for slot in (0x1a0, 0x1a8, 0x1f8, 0x200):
@@ -732,7 +732,7 @@ def main():
         run("L", lpwr={}, fifo={0x810: (4, wait)})
     # Register words: PCI configuration, PMC enable, PBDMA interrupt enables, scheduling
     # disables, status words.
-    for number in range(60):
+    for _number in range(60):
         reads = {0x88004: [random.word()], 0x200: [random.word()], 0x88014: [random.word()],
                  0x88018: [random.word()], 0x2a04: [random.word()],
                  0x2630: [random.word() for unused in range(random.pick((1, 3, 30)))]}

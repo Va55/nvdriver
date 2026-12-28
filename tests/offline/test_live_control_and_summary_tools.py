@@ -55,7 +55,7 @@ class LiveControlAndSummaryToolsTest(unittest.TestCase):
                     values["ga10x_gsp"] = route
                 # A 580.178.04 GSP-RM image is installed, so the host's firmware does not matter.
                 with mock.patch.object(live, "_read_optional_text",
-                                       side_effect=lambda path, default: values.get(path.name, default)), \
+                                       side_effect=lambda path, default, values=values: values.get(path.name, default)), \
                         mock.patch.object(live, "_gsp_firmware_installed", return_value=True):
                     self.assertEqual(live.expected_default_versions(), (expected,))
 
@@ -150,7 +150,7 @@ class LiveControlAndSummaryToolsTest(unittest.TestCase):
                 values = {"driver_version": "auto", "gsp_abi": "620", "ga10x_gsp": "Y"}
                 installed = {"580.178.04": has_178, "580.196.07": has_196}
                 with mock.patch.object(live, "_read_optional_text",
-                                       side_effect=lambda path, default: values.get(path.name, default)), \
+                                       side_effect=lambda path, default, values=values: values.get(path.name, default)), \
                         mock.patch.object(live, "_gsp_firmware_installed", side_effect=installed.get):
                     self.assertEqual(live.expected_default_versions(), expected)
         # With the GA10x GSP route off, installed firmware is not consulted.
@@ -189,11 +189,11 @@ class LiveControlAndSummaryToolsTest(unittest.TestCase):
                 (fake_root / "target").mkdir()
                 (fake_root / "target" / "compat32-rust-driver").write_bytes(b"fake-bin")
 
-                def fake_run(cmd, **_kwargs):
+                def fake_run(cmd, *, _rmmod_exc=rmmod_exc, **_kwargs):
                     if cmd[0] == "insmod":
                         return subprocess.CompletedProcess(cmd, 0, "", "")
                     if cmd[0] == "rmmod":
-                        raise rmmod_exc
+                        raise _rmmod_exc
                     return subprocess.CompletedProcess(cmd, 1, "", "probe failed")
 
                 buf = io.StringIO()
@@ -238,25 +238,25 @@ class LiveControlAndSummaryToolsTest(unittest.TestCase):
                 (root / "target").mkdir()
                 (root / "target/compat32-rust-driver").touch()
 
-                def fake_run(cmd, **_kwargs):
+                def fake_run(cmd, *, _node=node, _existing=existing, _case=case, _params=params, **_kwargs):
                     if cmd[0] == "rmmod":
-                        self.assertEqual(node.exists(), existing or case == "replaced")
+                        self.assertEqual(_node.exists(), _existing or _case == "replaced")
                         return subprocess.CompletedProcess(cmd, 0, "", "")
                     if cmd[0] == "insmod":
-                        params.mkdir(parents=True)
-                        (params / "pci_target").write_text("\n")
+                        _params.mkdir(parents=True)
+                        (_params / "pci_target").write_text("\n")
                         return subprocess.CompletedProcess(cmd, 0, "", "")
-                    self.assertNotEqual(case, "wrong")
-                    self.assertTrue(node.exists())
-                    if case == "replaced":
-                        node.unlink()
-                        node.write_bytes(b"udev")
+                    self.assertNotEqual(_case, "wrong")
+                    self.assertTrue(_node.exists())
+                    if _case == "replaced":
+                        _node.unlink()
+                        _node.write_bytes(b"udev")
                     return subprocess.CompletedProcess(cmd, 1, "", "probe failed")
 
-                def node_stat(path):
+                def node_stat(path, *, _case=case):
                     info = os.lstat(path)
                     return mock.Mock(st_dev=info.st_dev, st_ino=info.st_ino, st_mode=stat.S_IFCHR,
-                                     st_rdev=os.makedev(10, 43 if case == "wrong" else 42))
+                                     st_rdev=os.makedev(10, 43 if _case == "wrong" else 42))
 
                 with (
                     mock.patch.object(runner, "R", root),

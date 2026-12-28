@@ -28,3 +28,42 @@ impl LinuxClock {
         unsafe { nv_rs_clock_tick_resolution_ns() }
     }
 }
+
+#[cfg(test)]
+#[cfg(feature = "host")]
+mod tests {
+    use super::*;
+
+    unsafe extern "C" {
+        fn fixture_clock_stop_host_time(stop: bool);
+        fn fixture_clock_advance(ns: u64);
+    }
+
+    struct ClockReset;
+    impl Drop for ClockReset {
+        fn drop(&mut self) {
+            // SAFETY: Restores the single-threaded test fixture clock mode on exit or unwind.
+            unsafe { fixture_clock_stop_host_time(false) };
+        }
+    }
+
+    #[test]
+    fn linux_clock_delegates_system_time_tick_resolution_and_monotonic_ns() {
+        let _reset = ClockReset;
+        let mut clock = LinuxClock;
+
+        let wall = clock.system_time();
+        assert_eq!(wall.seconds, 7);
+        assert_eq!(wall.microseconds, 8);
+        assert_eq!(clock.tick_resolution_ns(), 4_000_000);
+
+        // SAFETY: Test binary runs with `--test-threads=1`; freezing host time makes monotonic
+        // clock progression depend strictly on `fixture_clock_advance`.
+        unsafe { fixture_clock_stop_host_time(true) };
+        let t0 = clock.monotonic_ns();
+        assert_eq!(clock.monotonic_ns(), t0);
+        // SAFETY: Advances the single-threaded mock clock by a fixed delta.
+        unsafe { fixture_clock_advance(12_345_678) };
+        assert_eq!(clock.monotonic_ns(), t0 + 12_345_678);
+    }
+}

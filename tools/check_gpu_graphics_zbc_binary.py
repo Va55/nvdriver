@@ -11,7 +11,6 @@ RMDisableZBCDefaultLoad that PreInitUnlocked _nv045897rm stores; that body is no
 here, the byte is a case input.
 """
 import hashlib
-import json
 from pathlib import Path
 import struct
 import sys
@@ -173,7 +172,7 @@ def main(check=False):
     status, physical = load("V", real=True, reads={**h.default_case()["reads"], **reads})
     h.trace_functions(False)
     got = registers(physical)
-    for number, (left, right) in enumerate(zip(got, tokens)):
+    for number, (left, right) in enumerate(zip(got, tokens, strict=False)):
         require(left == right, (number, left, right, status, physical[number - 6:number + 30]))
     require(status == 0 and got == tokens, ("transcript", status, len(got)))
     require(
@@ -262,7 +261,7 @@ def main(check=False):
                     dict(reads={0x409b00: [0] * 3 + [0x80000000] * 40, 0x40060c: [1]},
                          check=[0x65] * 40)):
         load("L", **changes)
-    for number in range(8):
+    for _number in range(8):
         load("L", default_read=h.hashed(random.word()), check=[0x65] * 600,
              reads={0x409660: [random.pick((0, 0x3f100, 0x7000, 0x21000))], 0x409b00: [0]})
 

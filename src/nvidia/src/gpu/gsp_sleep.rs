@@ -1,8 +1,12 @@
-//! What GSP-RM needs to save its state for a system sleep and to go on from it, for the 580 GSP ABI.
+//! What GSP-RM needs to save its state for a system sleep and to go on from it, for the 580 GSP ABI and for 615.
 //!
 //! Stock (610.57.04 open sources): `kgspPrepareSuspendResumeData_TU102` makes the save area and its metadata,
 //! `_fbsrInitGsp` tells GSP-RM where they are, `UNLOADING_GUEST_DRIVER` with `bInPMTransition` saves WPR2 there, and the
 //! resume boots with the metadata in place of `GspFwWprMeta` (`kgspSetupGspFmcArgs_GH100`).
+//!
+//! 615.71.09 keeps the save area, `GspFwSRMeta` and `FBSR_INIT`. The request to stop is GMCAPI `GSP_SUSPEND`
+//! ([`suspend_flags`]), the resume arguments are in the new `GSP_ARGUMENTS_CACHED` ([`set_resume_args_gmc`]), and
+//! GSP-RM ends its resume with GMCAPI `GSP_RESUME_DONE` instead of `GSP_INIT_DONE`.
 use crate::le;
 
 pub const SR_META_MAGIC: u64 = 0x8a3b_b9e6_c6c3_9d93;
@@ -10,6 +14,9 @@ pub const SR_META_REVISION: u64 = 2;
 /// `sizeof(GspFwSRMeta)`, the same as `sizeof(GspFwWprMeta)`.
 pub const SR_META_BYTES: usize = 256;
 const SR_META_FLAGS: usize = 0xa0;
+/// `GSP_FW_SR_META_FLAGS_CLOCK_BOOST`, the same bit as in `GspFwWprMeta`: the only one 615 passes on
+/// (`kgspPrepareSuspendResumeData_TU102`).
+pub const SR_META_FLAG_CLOCK_BOOST: u8 = 1;
 
 /// `NV2080_CTRL_CMD_INTERNAL_FBSR_INIT`.
 pub const CMD_FBSR_INIT: u32 = 0x2080_0ac2;
@@ -110,6 +117,24 @@ pub fn set_resume_args(rm_args: &mut [u8], hibernate: bool) {
     le::set::array(rm_args, RM_ARGS_SR + 8, [1u8]);
 }
 
+/// `GmcApiGspSuspendParams.flags` for a sleep (615 `kgspUnloadRm_IMPL`).
+pub const fn suspend_flags(hibernate: bool) -> u64 {
+    use crate::gpu::nvkv::suspend_flags::{HIBERNATE, PM_TRANSITION};
+    if hibernate {
+        PM_TRANSITION | HIBERNATE
+    } else {
+        PM_TRANSITION
+    }
+}
+
+/// [`set_resume_args`] for the 615 `GSP_ARGUMENTS_CACHED`.
+pub fn set_resume_args_gmc(
+    rm_args: &mut [u8],
+    hibernate: bool,
+) -> crate::gpu::ga10x_gsp::Result<()> {
+    crate::gpu::gsp_gmc::set_resume_args(rm_args, level(hibernate), resume_flags(hibernate))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -203,6 +228,11 @@ mod tests {
         assert_eq!((le::u32(&p, 0), le::u32(&p, 4), p[8]), (0xc1, 0xcaf, 1));
         assert!(p[9..16].iter().all(|&b| b == 0));
         assert_eq!(le::u64(&p, 16), 0xab_cdef_0000);
+    }
+
+    #[test]
+    fn suspend_flags_of_615() {
+        assert_eq!((suspend_flags(false), suspend_flags(true)), (0b1, 0b101));
     }
 
     #[test]

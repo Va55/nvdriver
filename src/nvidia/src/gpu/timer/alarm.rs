@@ -241,3 +241,281 @@ pub fn schedule<I: Io>(
         ignored_time_status: Some(sample.status.status()),
     })
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    struct MockIo {
+        disabled: u8,
+        countdown: u8,
+        access_908: u32,
+        times: [TimeRead; 26],
+        time_pos: usize,
+        pendings: [u8; 26],
+        pending_pos: usize,
+        fail_write_at: Option<usize>,
+        writes: [(u32, u32, u64); 26],
+        write_len: usize,
+        access_reads: usize,
+        countdown_reads: usize,
+        disabled_reads: usize,
+        total_calls: usize,
+        diagnostics: [Option<Diagnostic>; 4],
+        diag_len: usize,
+    }
+
+    impl MockIo {
+        fn new() -> Self {
+            Self {
+                disabled: 0,
+                countdown: 0,
+                access_908: 0,
+                times: [const {
+                    TimeRead {
+                        value: 0,
+                        status: ExecutedStatus::completed(NvStatus::OK),
+                    }
+                }; 26],
+                time_pos: 0,
+                pendings: [0; 26],
+                pending_pos: 0,
+                fail_write_at: None,
+                writes: [(0, 0, 0); 26],
+                write_len: 0,
+                access_reads: 0,
+                countdown_reads: 0,
+                disabled_reads: 0,
+                total_calls: 0,
+                diagnostics: [None; 4],
+                diag_len: 0,
+            }
+        }
+    }
+
+    impl Io for MockIo {
+        fn disabled_24c(&mut self) -> Result<u8, NvStatus> {
+            self.total_calls += 1;
+            self.disabled_reads += 1;
+            Ok(self.disabled)
+        }
+
+        fn countdown_248(&mut self) -> Result<u8, NvStatus> {
+            self.total_calls += 1;
+            self.countdown_reads += 1;
+            Ok(self.countdown)
+        }
+
+        fn gpu_access_state_908(&mut self) -> Result<u32, NvStatus> {
+            self.total_calls += 1;
+            self.access_reads += 1;
+            Ok(self.access_908)
+        }
+
+        fn write_timer(&mut self, offset: u32, value: u32, flags: u64) -> Result<(), NvStatus> {
+            self.total_calls += 1;
+            let attempt = self.write_len + 1;
+            if self.fail_write_at == Some(attempt) {
+                return Err(NvStatus(0x40));
+            }
+            self.writes[self.write_len] = (offset, value, flags);
+            self.write_len += 1;
+            Ok(())
+        }
+
+        fn read_time_flags0(&mut self) -> Result<TimeRead, NvStatus> {
+            self.total_calls += 1;
+            let sample = TimeRead {
+                value: self.times[self.time_pos].value,
+                status: self.times[self.time_pos].status,
+            };
+            self.time_pos += 1;
+            Ok(sample)
+        }
+
+        fn alarm_pending_flags0(&mut self) -> Result<u8, NvStatus> {
+            self.total_calls += 1;
+            let val = self.pendings[self.pending_pos];
+            self.pending_pos += 1;
+            Ok(val)
+        }
+
+        fn diagnostic(&mut self, diagnostic: Diagnostic) -> Result<(), NvStatus> {
+            self.total_calls += 1;
+            self.diagnostics[self.diag_len] = Some(diagnostic);
+            self.diag_len += 1;
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn program_alarm_handles_access_rejection_future_pending_backoff_and_retry_limit() {
+        // Access state bits 23:8 nonzero -> AccessRejected with NvStatus(0x11) and zero writes.
+        let mut io = MockIo::new();
+        io.access_908 = 0x0000_0100;
+        let mut state = State::from_owner();
+        let r = program_alarm(&mut io, &mut state, 1000, 7).unwrap();
+        assert_eq!(r.executed, ExecutedStatus::completed(NvStatus(0x11)));
+        assert_eq!(r.stop, AlarmStop::AccessRejected);
+        assert_eq!(r.attempts, 0);
+        assert_eq!(io.write_len, 0);
+        assert_eq!(
+            &io.diagnostics[..io.diag_len],
+            &[Some(Diagnostic::AccessStateRejected8d)]
+        );
+
+        // Unrelated bits outside 0x00ff_ff00 are ignored; now < deadline stops on attempt 1.
+        let mut io = MockIo::new();
+        io.access_908 = 0xff00_00ff;
+        io.times[0].value = 900;
+        let r = program_alarm(&mut io, &mut state, 0x1_0000_03e8, 0x55).unwrap();
+        assert_eq!(r.executed, ExecutedStatus::completed(NvStatus::OK));
+        assert_eq!(r.stop, AlarmStop::Future);
+        assert_eq!(r.attempts, 1);
+        assert_eq!(&io.writes[..io.write_len], &[(ALARM, 0x03e8, 0x55)]);
+        assert_eq!(state.progress().writes_completed, 1);
+        assert_eq!(state.progress().pending_reads_completed, 0);
+
+        // now >= deadline with pending != 0 stops as AlarmStop::Pending.
+        let mut io = MockIo::new();
+        io.times[0].value = 1000;
+        io.pendings[0] = 1;
+        let r = program_alarm(&mut io, &mut state, 1000, 0).unwrap();
+        assert_eq!(r.stop, AlarmStop::Pending);
+        assert_eq!(r.attempts, 1);
+        assert_eq!(state.progress().pending_reads_completed, 1);
+
+        // Exponential backoff: attempt 1 writes 1000 (now=1000 -> +250=1250),
+        // attempt 2 writes 1250 (now=1300 -> +500=1800), attempt 3 writes 1800 (now=1700 < 1800).
+        let mut io = MockIo::new();
+        io.times[0].value = 1000;
+        io.times[1].value = 1300;
+        io.times[2].value = 1700;
+        let r = program_alarm(&mut io, &mut state, 1000, 3).unwrap();
+        assert_eq!(r.stop, AlarmStop::Future);
+        assert_eq!(r.attempts, 3);
+        assert_eq!(
+            &io.writes[..io.write_len],
+            &[(ALARM, 1000, 3), (ALARM, 1250, 3), (ALARM, 1800, 3)]
+        );
+        assert_eq!(state.progress().current_deadline, 1800);
+
+        // 24 missed attempts emit Diagnostic::RetryLimitAf while still returning executed NV_OK.
+        let mut io = MockIo::new();
+        for t in io.times.iter_mut() {
+            t.value = u64::MAX;
+        }
+        let r = program_alarm(&mut io, &mut state, 1000, 0).unwrap();
+        assert_eq!(r.executed, ExecutedStatus::completed(NvStatus::OK));
+        assert_eq!(r.stop, AlarmStop::RetryLimit);
+        assert_eq!(r.attempts, ALARM_ATTEMPTS);
+        assert_eq!(io.write_len, usize::from(ALARM_ATTEMPTS));
+        assert_eq!(
+            &io.diagnostics[..io.diag_len],
+            &[Some(Diagnostic::RetryLimitAf)]
+        );
+    }
+
+    #[test]
+    fn program_countdown_ignores_access_state_and_unavailable_quarantines_state() {
+        let mut io = MockIo::new();
+        io.access_908 = 0x00ff_ff00; // ignored by program_countdown
+        let mut state = State::from_owner();
+        assert_eq!(
+            program_countdown(&mut io, &mut state, 0x1234, 9),
+            Ok(ExecutedStatus::completed(NvStatus::OK))
+        );
+        assert_eq!(io.access_reads, 0);
+        assert_eq!(&io.writes[..io.write_len], &[(COUNTDOWN, 0x1234, 9)]);
+
+        // Write failure quarantines State, retains partial progress, and blocks subsequent calls.
+        let mut io = MockIo::new();
+        io.fail_write_at = Some(1);
+        assert_eq!(
+            program_countdown(&mut io, &mut state, 0x5678, 2),
+            Err(NvStatus(0x40))
+        );
+        assert_eq!(state.unavailable(), Some(NvStatus(0x40)));
+        assert_eq!(state.progress().write_attempts, 1);
+        assert_eq!(state.progress().writes_completed, 0);
+        assert_eq!(state.progress().last_write, Some((COUNTDOWN, 0x5678, 2)));
+
+        // Quarantined state rejects all entrypoints without touching io.
+        io.fail_write_at = None;
+        let calls_before = io.total_calls;
+        assert_eq!(calls_before, 1);
+        assert_eq!(
+            program_alarm(&mut io, &mut state, 500, 0).err(),
+            Some(NvStatus(0x40))
+        );
+        assert_eq!(io.total_calls, calls_before);
+        assert_eq!(
+            program_countdown(&mut io, &mut state, 500, 0),
+            Err(NvStatus(0x40))
+        );
+        assert_eq!(io.total_calls, calls_before);
+        assert_eq!(
+            schedule(&mut io, &mut state, 500).err(),
+            Some(NvStatus(0x40))
+        );
+        assert_eq!(io.total_calls, calls_before);
+        assert_eq!(io.write_len, 0);
+        assert_eq!(io.access_reads, 0);
+        assert_eq!(io.countdown_reads, 0);
+        assert_eq!(io.disabled_reads, 0);
+    }
+
+    #[test]
+    fn schedule_routes_disabled_alarm_and_countdown_with_wrapping_delta_and_error_recording() {
+        // Disabled branch reads disabled_24c once and skips countdown_248 and register writes.
+        let mut io = MockIo::new();
+        io.disabled = 1;
+        let mut state = State::from_owner();
+        let r = schedule(&mut io, &mut state, 5000).unwrap();
+        assert_eq!(r.branch, Branch::Disabled);
+        assert_eq!(r.ignored_dispatch_status, None);
+        assert_eq!(r.ignored_time_status, None);
+        assert_eq!(io.disabled_reads, 1);
+        assert_eq!(io.countdown_reads, 0);
+        assert_eq!(io.write_len, 0);
+        assert_eq!(io.total_calls, 1);
+
+        // Alarm branch records ignored dispatch and time statuses.
+        let mut io = MockIo::new();
+        io.times[0] = TimeRead {
+            value: 100,
+            status: ExecutedStatus::completed(NvStatus(0xf)),
+        };
+        let r = schedule(&mut io, &mut state, 500).unwrap();
+        assert_eq!(r.branch, Branch::Alarm);
+        assert_eq!(r.ignored_dispatch_status, Some(NvStatus::OK));
+        assert_eq!(r.ignored_time_status, Some(NvStatus(0xf)));
+        assert_eq!(state.progress().executed_time_errors, 1);
+        assert_eq!(&io.writes[..io.write_len], &[(ALARM, 500, 0)]);
+
+        // Countdown branch with sample < deadline computes wrapping 32-bit difference.
+        let mut io = MockIo::new();
+        io.countdown = 1;
+        io.times[0] = TimeRead {
+            value: 0x0000_0000_ffff_fff0,
+            status: ExecutedStatus::completed(NvStatus::OK),
+        };
+        let r = schedule(&mut io, &mut state, 0x0000_0001_0000_0010).unwrap();
+        assert_eq!(r.branch, Branch::Countdown);
+        assert_eq!(r.ignored_dispatch_status, Some(NvStatus::OK));
+        assert_eq!(r.ignored_time_status, Some(NvStatus::OK));
+        assert_eq!(&io.writes[..io.write_len], &[(COUNTDOWN, 0x20, 0)]);
+
+        // Countdown branch with executed time error (u64::MAX >= deadline) writes 0 and records status.
+        let mut io = MockIo::new();
+        io.countdown = 1;
+        io.times[0] = TimeRead {
+            value: u64::MAX,
+            status: ExecutedStatus::completed(NvStatus(0x10)),
+        };
+        let r = schedule(&mut io, &mut state, 0x1000).unwrap();
+        assert_eq!(r.branch, Branch::Countdown);
+        assert_eq!(r.ignored_time_status, Some(NvStatus(0x10)));
+        assert_eq!(&io.writes[..io.write_len], &[(COUNTDOWN, 0, 0)]);
+    }
+}

@@ -306,7 +306,7 @@ for coefficient in (0, 1, 0x100, 0x101, 0x63c00, 0x60001, 0x6ff01, 0x601ff, 0x6f
                     0x10801, 0xffffffff, 0x3c02, 0xc803):
     clock_case("C", [3, 0x87100004, 0x2020015, coefficient])
     clock_case("C", [3, 0x87100004, 0x2020017, coefficient], g90e=1)
-for unused in range(120):
+for _unused in range(120):
     clock_case("C", [random.pick(MUX_WORDS[:6] + [3] * 8), random.word(),
                      random.pick((1, 0x2020015, random.word() | 1, random.word())),
                      random.pick((0x63c01, random.word(), random.word() & 0xffff))],
@@ -524,7 +524,7 @@ q(GPU + 0x1f50, saved_lpwr[1])
 import subprocess  # noqa: E402
 
 MEMORY = json.loads(subprocess.run([sys.executable, str(SELF), "--memory"], check=True,
-                                   capture_output=True, text=True).stdout.splitlines()[-1])
+                                   capture_output=True, text=True, timeout=180).stdout.splitlines()[-1])
 for line in MEMORY["rows"]:
     row(*line.split("|"))
 q(GPU + 0x22c8, saved_lpwr[0])

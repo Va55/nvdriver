@@ -20,6 +20,7 @@ import difflib
 import os
 from pathlib import Path
 import re
+import signal
 import subprocess
 import sys
 import tempfile
@@ -29,6 +30,41 @@ from gmc_facts import checkout_release  # noqa: E402
 
 HEADERS = ["uvm_linux_ioctl.h", "uvm_ioctl.h"]
 TYPEDEF = re.compile(r"\}\s*(UVM_\w+_PARAMS)\s*;")
+TOOL_TIMEOUT = 120
+PROBE_TIMEOUT = 30
+
+
+def _run_bounded(cmd: list[str], *, timeout: int, check: bool = False) -> subprocess.CompletedProcess[str]:
+    proc = subprocess.Popen(
+        cmd,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+        start_new_session=True,
+    )
+    try:
+        stdout, stderr = proc.communicate(timeout=timeout)
+    except BaseException:
+        for sig, grace in ((signal.SIGTERM, 2), (signal.SIGKILL, 5)):
+            try:
+                os.killpg(proc.pid, sig)
+            except ProcessLookupError:
+                pass
+            try:
+                proc.wait(timeout=grace)
+                break
+            except subprocess.TimeoutExpired:
+                continue
+        for pipe in (proc.stdout, proc.stderr):
+            if pipe is not None:
+                pipe.close()
+        if proc.poll() is None:
+            proc.wait()
+        raise
+    result = subprocess.CompletedProcess(cmd, proc.returncode, stdout, stderr)
+    if check and result.returncode != 0:
+        raise subprocess.CalledProcessError(result.returncode, cmd, output=stdout, stderr=stderr)
+    return result
 
 
 def collect(root: Path, tmp: Path, tag: str):
@@ -39,8 +75,8 @@ def collect(root: Path, tmp: Path, tag: str):
     hdr = tmp / f"uvm-{tag}-h.c"
     hdr.write_text("\n".join(head) + "\n")
     # what the Linux build sees: macros (-dM) and typedefs after preprocessing (WIN32-only ones drop out)
-    macros = subprocess.run(["gcc", *flags, "-E", "-dM", str(hdr)], capture_output=True, text=True, check=True).stdout
-    pre = subprocess.run(["gcc", *flags, "-E", "-P", str(hdr)], capture_output=True, text=True, check=True).stdout
+    macros = _run_bounded(["gcc", *flags, "-E", "-dM", str(hdr)], timeout=TOOL_TIMEOUT, check=True).stdout
+    pre = _run_bounded(["gcc", *flags, "-E", "-P", str(hdr)], timeout=TOOL_TIMEOUT, check=True).stdout
     # what the Linux build defines, with each macro's replacement text as the preprocessor sees it
     declared = {m.group(1): m.group(2).strip()
                 for m in re.finditer(r"^#define\s+(UVM_\w+)(?:\s+(.*))?$", macros, re.M)
@@ -65,12 +101,14 @@ def collect(root: Path, tmp: Path, tag: str):
         lines.append(f'    printf("{name} %llu\\n", (unsigned long long)({name}));')
     lines.append("    return 0; }")
     src.write_text("\n".join(lines) + "\n")
-    r = subprocess.run(["gcc", *flags, "-g", "-O0", str(src), "-o", str(exe)], capture_output=True, text=True)
+    r = _run_bounded(["gcc", *flags, "-g", "-O0", str(src), "-o", str(exe)], timeout=TOOL_TIMEOUT)
     if r.returncode != 0:
         sys.stderr.write(r.stderr[-4000:])
         raise SystemExit(f"probe build failed for {tag}")
-    numbers = dict(line.split(" ", 1) for line in
-                   subprocess.run([str(exe)], capture_output=True, text=True, check=True).stdout.splitlines())
+    numbers = dict(
+        line.split(" ", 1)
+        for line in _run_bounded([str(exe)], timeout=PROBE_TIMEOUT, check=True).stdout.splitlines()
+    )
     # one number, one command: two names on one number leave the command unidentified
     by_number = {}
     for name, number in numbers.items():
@@ -80,7 +118,7 @@ def collect(root: Path, tmp: Path, tag: str):
     cmd = ["gdb", "-batch", "-nx"]
     for t in types:
         cmd += ["-ex", f"echo @@{t}\\n", "-ex", f"ptype /o {t}"]
-    r = subprocess.run(cmd + [str(exe)], capture_output=True, text=True)
+    r = _run_bounded(cmd + [str(exe)], timeout=TOOL_TIMEOUT)
     layouts = {}
     for chunk in r.stdout.split("@@")[1:]:
         name, _, body = chunk.partition("\n")

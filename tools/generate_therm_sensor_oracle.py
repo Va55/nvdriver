@@ -160,7 +160,7 @@ def main(argv: list[str] | None = None) -> int:
     ]
 
     def call(name: str, params: list[int]) -> int:
-        for reg_id, value in zip(arg_regs, params):
+        for reg_id, value in zip(arg_regs, params, strict=False):
             uc.reg_write(reg_id, value)
         uc.reg_write(x86.UC_X86_REG_RSP, STACK + 0xFFE8)
         uc.reg_write(x86.UC_X86_REG_RBP, STACK + 0x8000)

@@ -28,6 +28,8 @@ ROOT = Path(__file__).resolve().parents[1]
 ARRAY = re.compile(r"static\s+const\s+struct\s+NVOC_EXPORTED_METHOD_DEF\s+(__nvoc_exported_method_def_(\w+))\s*\[\s*\]")
 # any declaration of an exported-method array, parsed or not: one ARRAY misses is reported, not skipped
 DECLARED = re.compile(r"\bNVOC_EXPORTED_METHOD_DEF\s+(__nvoc_exported_method_def_\w+)\s*\[")
+COMPILE_TIMEOUT = 120
+PROBE_TIMEOUT = 30
 
 
 def extract(root: Path, jobs_dir: Path):
@@ -56,14 +58,34 @@ def extract(root: Path, jobs_dir: Path):
         body += ["    return 0;", "}"]
         src, exe = jobs_dir / f"{f.stem}.c", jobs_dir / f.stem
         src.write_text("\n".join(body) + "\n")
-        r = subprocess.run(["gcc", "-std=gnu11", "-w", *DEFINES, *makefile_flags(rm), "-I", str(rm),
-                            "-I", str(rm / "arch/nvalloc/common/inc"), "-include", "stdatomic.h", str(src),
-                            "-o", str(exe), "-no-pie", "-Wl,--unresolved-symbols=ignore-all"],
-                           cwd=rm, capture_output=True, text=True)
+        try:
+            r = subprocess.run(
+                ["gcc", "-std=gnu11", "-w", *DEFINES, *makefile_flags(rm), "-I", str(rm),
+                 "-I", str(rm / "arch/nvalloc/common/inc"), "-include", "stdatomic.h", str(src),
+                 "-o", str(exe), "-no-pie", "-Wl,--unresolved-symbols=ignore-all"],
+                cwd=rm,
+                capture_output=True,
+                text=True,
+                check=False,
+                timeout=COMPILE_TIMEOUT,
+            )
+        except subprocess.TimeoutExpired as error:
+            failed.append((f.name, f"compile timed out after {error.timeout} seconds"))
+            continue
         if r.returncode != 0:
             failed.append((f.name, r.stderr.strip().splitlines()[-1] if r.stderr.strip() else "?"))
             continue
-        run = subprocess.run([str(exe)], capture_output=True, text=True)
+        try:
+            run = subprocess.run(
+                [str(exe)],
+                capture_output=True,
+                text=True,
+                check=False,
+                timeout=PROBE_TIMEOUT,
+            )
+        except subprocess.TimeoutExpired as error:
+            failed.append((f.name, f"probe timed out after {error.timeout} seconds"))
+            continue
         if run.returncode != 0:
             failed.append((f.name, f"probe exited with {run.returncode}"))
             continue

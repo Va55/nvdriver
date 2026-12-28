@@ -120,7 +120,7 @@ with ORIGINAL.open("rb") as stream:
                    for name in (".text", ".data", ".rodata")}
 section_base = {index[name]: base for name, base in BASES.items()}
 symbols, by_name, externals, functions = [], {}, {}, []
-for name_offset, info, other, section, value, size in struct.iter_unpack("<IBBHQQ", symbol_bytes):
+for name_offset, info, _other, section, value, size in struct.iter_unpack("<IBBHQQ", symbol_bytes):
     name = strings[name_offset:strings.index(b"\0", name_offset)].decode()
     address = None
     if section == 0 and name:
@@ -207,7 +207,7 @@ def leave(value=0):
 
 
 def call(target, *arguments, stack=()):
-    for register, argument in zip(ARGS, arguments):
+    for register, argument in zip(ARGS, arguments, strict=False):
         cpu.reg_write(register, argument & (1 << 64) - 1)
     rsp = (STACK + 0xf0000 - 8 * len(stack)) & ~0xf
     rsp -= 8
@@ -227,7 +227,7 @@ def nested(target, arguments, after):
     rsp = cpu.reg_read(UC_X86_REG_RSP) - 8
     cpu.reg_write(UC_X86_REG_RSP, rsp)
     wq(rsp, CONTINUE)
-    for register, argument in zip(ARGS, arguments):
+    for register, argument in zip(ARGS, arguments, strict=False):
         cpu.reg_write(register, argument)
     cpu.reg_write(UC_X86_REG_RIP, target if isinstance(target, int) else by_name[target])
     state["continuations"].append(after)
@@ -607,7 +607,7 @@ PHYSICAL_BAR2 = ["W:fb5d48", "W:fb5d4c", "W:fae000", "W:fae004", "R:fa9000:0", "
 through_bar2 = [token for token in physical if token[0] in "RW"]
 _require(len(through_bar2) == len(PHYSICAL_BAR2))
 _require(all(token == seen or token.startswith(seen + ":")
-           for token, seen in zip(through_bar2, PHYSICAL_BAR2)), through_bar2)
+           for token, seen in zip(through_bar2, PHYSICAL_BAR2, strict=True)), through_bar2)
 transcript = None
 if TRANSCRIPT.exists():
     expected = [token for token in physical if token[0] in "rw"]

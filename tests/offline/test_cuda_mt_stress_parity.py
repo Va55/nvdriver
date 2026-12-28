@@ -5,10 +5,15 @@ import json
 import os
 from pathlib import Path
 import subprocess
+import sys
 import tempfile
 import unittest
 
 ROOT = Path(__file__).resolve().parents[2]
+_VM_TESTS = str(ROOT / "tests/vm")
+if _VM_TESTS not in sys.path:
+    sys.path.insert(0, _VM_TESTS)
+from cc_helper import cc_cmd  # noqa: E402
 SOURCE = ROOT / "tools" / "cuda_mt_stress_parity.c"
 
 STUB_C = r"""
@@ -337,10 +342,9 @@ def _build_probe(tmpdir: Path) -> Path:
     stub = tmpdir / "stub.c"
     probe = tmpdir / "cuda_mt_stress_parity"
     stub.write_text(STUB_C, encoding="utf-8")
-    cc = os.environ.get("CC", "cc")
     subprocess.run(
         [
-            cc,
+            *cc_cmd(),
             "-O2",
             "-Wall",
             "-Wextra",

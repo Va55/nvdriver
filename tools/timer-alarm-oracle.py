@@ -381,7 +381,7 @@ def main(argv=None) -> int:
             call_args.append(current["flags"])
         if kind == "countdown":
             call_args += [0, current["flags"]]
-        for reg, value in zip(arg_regs, call_args):
+        for reg, value in zip(arg_regs, call_args, strict=False):
             uc.reg_write(reg, value)
         uc.reg_write(x86.UC_X86_REG_RSP, STACK + 0xFFF8)
         uc.reg_write(x86.UC_X86_REG_RBP, STACK + 0x8000)

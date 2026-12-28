@@ -71,17 +71,23 @@ struct Locked {
 }
 impl Locked {
     fn acquire() -> Self {
+        // SAFETY: `nv_rs_gpu_registry_lock` disables local IRQs and acquires the global C
+        // GPU-registry spinlock, returning saved IRQ flags for the paired unlock.
         let flags = unsafe { nv_rs_gpu_registry_lock() };
         compiler_fence(Ordering::Acquire);
         Self { flags }
     }
     fn state(&mut self) -> &mut State {
+        // SAFETY: `&mut self` proves this task holds the exclusive GPU-registry spinlock,
+        // so mutable access to `REGISTRY` cannot alias any other holder.
         unsafe { &mut *REGISTRY.0.get() }
     }
 }
 impl Drop for Locked {
     fn drop(&mut self) {
         compiler_fence(Ordering::Release);
+        // SAFETY: `Locked` is created only by `Locked::acquire` and dropped once on the
+        // acquiring CPU with the exact saved `flags` returned by `nv_rs_gpu_registry_lock`.
         unsafe { nv_rs_gpu_registry_unlock(self.flags) }
     }
 }
@@ -127,6 +133,26 @@ pub(crate) fn generation_for_pci(pci: *mut c_void) -> Option<u64> {
         .map(|slot| slot.generation)
 }
 
+/// Acquires a pinned [`GpuLease`] for the live GPU matching `generation`, if still registered.
+///
+/// # Safety
+/// Caller obeys [`acquire`]'s sleepable-context drop contract and holds no lock that
+/// `GpuLease::drop` can acquire.
+#[cfg(not(nv_rs_edu_guest))]
+pub(crate) unsafe fn acquire_by_generation(generation: u64) -> Option<GpuLease> {
+    if generation == 0 {
+        return None;
+    }
+    let mut lock = Locked::acquire();
+    let slot = lock
+        .state()
+        .slots
+        .iter()
+        .find(|slot| !slot.gpu.is_null() && slot.generation == generation)?;
+    // SAFETY: `Locked` keeps `slot.gpu` valid while `acquire_pinned` increments its refcount.
+    unsafe { GpuLease::acquire_pinned(slot.gpu).ok() }
+}
+
 /// # Safety
 /// Caller executes in an active module context and obeys GpuLease's final-Drop
 /// context contract. In IRQ context a separately retained registration owner
@@ -134,6 +160,8 @@ pub(crate) fn generation_for_pci(pci: *mut c_void) -> Option<u64> {
 /// a final IRQ-context DMA cleanup is not supported. No hardware-ready guarantee
 /// or GPU operation lock is granted. Never hold this registry lock across IO.
 pub unsafe fn acquire(key: Key) -> Result<GpuLease, i32> {
+    // SAFETY: `Locked::acquire` keeps `slot.gpu` live and prevents retirement while
+    // `GpuLease::acquire_pinned` takes a pin; caller upholds `acquire`'s context/drop contract.
     unsafe {
         if !key.valid() {
             return Err(-22);
@@ -158,6 +186,9 @@ pub unsafe extern "C" fn nv_rs_gpu_registry_publish(
     pci: *mut c_void,
     out: *mut Key,
 ) -> i32 {
+    // SAFETY: caller upholds `nv_rs_gpu_registry_publish`'s pointer ownership and alignment
+    // contract (null and alignment of `out` are also validated below), `GpuLease::acquire_pinned`
+    // pins `gpu` while checking PCI/identity, and `Locked::acquire` serializes slot publication.
     unsafe {
         if gpu.is_null()
             || pci.is_null()
@@ -233,11 +264,16 @@ pub(crate) fn find_live_generation(mut pred: impl FnMut(*mut c_void) -> bool) ->
 }
 
 /// # Safety
-/// Caller retains the managed driver base. Hardware/IRQ/deferred users must be
-/// quiesced before base release, as for owner_remove. This makes the GPU removed
-/// and unpublishes its key under one registry lock; it does not free the base.
+/// Caller retains the managed driver base and passes a valid, readable pointer
+/// to initialized `Key` storage in `key` (or null, which is rejected).
+/// Hardware/IRQ/deferred users must be quiesced before base release, as for
+/// owner_remove. This makes the GPU removed and unpublishes its key under one
+/// registry lock; it does not free the base.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn nv_rs_gpu_registry_retire(gpu: *mut KernelGpu, key: *const Key) -> i32 {
+    // SAFETY: caller upholds `nv_rs_gpu_registry_retire`'s contract (`gpu` is a live driver
+    // base and non-null `key` points to readable `Key` storage; nullness and alignment are
+    // checked below); `Locked::acquire` serializes slot removal and `nv_rs_gpu_mark_removed`.
     unsafe {
         if gpu.is_null()
             || key.is_null()

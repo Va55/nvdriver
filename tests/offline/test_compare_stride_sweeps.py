@@ -26,7 +26,10 @@ def sweep(label, before, after, rates, extra=""):
 
 class CompareTests(unittest.TestCase):
     def run_tool(self, *args):
-        return subprocess.run([sys.executable, str(TOOL), *map(str, args)], capture_output=True, text=True, timeout=60)
+        return subprocess.run(
+            [sys.executable, str(TOOL), *map(str, args)],
+            capture_output=True, text=True, check=False, timeout=60,
+        )
 
     def test_published_big_page_pair(self):
         with TemporaryDirectory() as tmp:

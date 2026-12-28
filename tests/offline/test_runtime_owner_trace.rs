@@ -69,6 +69,7 @@ unsafe extern "C" fn mock_hold(
         outcome(cleanup),
         outcome(slots),
         7,
+        cleanup == 0,
         |e| {
             assert_eq!(e, cleanup);
             event(pci, b'C');
@@ -87,7 +88,7 @@ unsafe extern "C" fn mock_hold(
         hold,
     );
     if let Some(r) = retirement {
-        assert_eq!((r.slot, r.startup), (7, startup));
+        assert_eq!((r.slot, r.startup, r.engine_retired), (7, startup, cleanup == 0));
         assert_eq!(r.error, if cleanup != 0 { cleanup } else { -5 });
         assert_eq!(result, r.startup.and(Err(r.error)));
         event(pci, b'Q');

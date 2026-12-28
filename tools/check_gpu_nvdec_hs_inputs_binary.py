@@ -224,7 +224,7 @@ cpu.hook_add(UC_HOOK_MEM_WRITE, lambda emu, access, address, size, value, unused
 
 def call(name, *arguments):
     for register, argument in zip((UC_X86_REG_RDI, UC_X86_REG_RSI, UC_X86_REG_RDX,
-                                   UC_X86_REG_RCX, UC_X86_REG_R8, UC_X86_REG_R9), arguments):
+                                   UC_X86_REG_RCX, UC_X86_REG_R8, UC_X86_REG_R9), arguments, strict=False):
         cpu.reg_write(register, argument)
     rsp = STACK + 0xffc8
     cpu.reg_write(UC_X86_REG_RSP, rsp)
@@ -340,7 +340,7 @@ for answers in itertools.product(ANSWERS, repeat=3):
         d(NVDEC + 0x4a0, instance)
         cpu.mem_write(NVDEC + 0xfb, bytes([byte_fb]))
         d(NVDEC + 0x448, 0x77777777)
-        case["registry"] = dict(zip(KEYS, answers))
+        case["registry"] = dict(zip(KEYS, answers, strict=True))
         trace.clear()
         status = call("_nv046468rm", GPU, NVDEC)
         state = (byte(NVDEC + 0x50), byte(NVDEC + 0x420), byte(NVDEC + 0x421),

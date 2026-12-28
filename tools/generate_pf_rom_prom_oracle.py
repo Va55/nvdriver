@@ -300,7 +300,7 @@ def main(argv: list[str] | None = None) -> int:
     ]
 
     def call(name: str, call_args: list[int]) -> None:
-        for reg, value in zip(arg_regs, call_args):
+        for reg, value in zip(arg_regs, call_args, strict=False):
             uc.reg_write(reg, value)
         uc.reg_write(x86.UC_X86_REG_RSP, STACK + 0xFFE8)
         uc.reg_write(x86.UC_X86_REG_RBP, STACK + 0x8000)
@@ -374,7 +374,7 @@ def main(argv: list[str] | None = None) -> int:
         st["rom_trace"].clear()
         st["raw_bytes"] = 0
         st["sourcing"] = True
-        for reg, value in zip(arg_regs[:4], [DATA, vbios, 0, 0]):
+        for reg, value in zip(arg_regs[:4], [DATA, vbios, 0, 0], strict=True):
             uc.reg_write(reg, value)
         uc.reg_write(x86.UC_X86_REG_RSP, STACK + 0xFFE8)
         uc.reg_write(x86.UC_X86_REG_RBP, STACK + 0x8000)

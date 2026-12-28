@@ -303,7 +303,7 @@ for observed in OBSERVED:
 
 def call(name, *arguments):
     for register, argument in zip((UC_X86_REG_RDI, UC_X86_REG_RSI, UC_X86_REG_RDX,
-                                   UC_X86_REG_RCX), arguments):
+                                   UC_X86_REG_RCX), arguments, strict=False):
         cpu.reg_write(register, argument)
     rsp = STACK + 0xffc8
     cpu.reg_write(UC_X86_REG_RSP, rsp)
@@ -365,7 +365,7 @@ def run(kind, flags, state=(0, 0, 0, 0, 0, 1), variant=0, init=0, append_fail=NO
     cpu.mem_write(INTR + 0x3f0, b"\x77" * (0x2000 - 0x3f0))
     cpu.mem_write(TABLE, bytes(0x20))
     cpu.mem_write(KFIFO, bytes(0x1000))
-    for offset, byte in zip((0x3f1, 0x3f2, 0x3f3, 0x3f8, 0x3f9, 0x1569), state):
+    for offset, byte in zip((0x3f1, 0x3f2, 0x3f3, 0x3f8, 0x3f9, 0x1569), state, strict=True):
         cpu.mem_write(INTR + offset, bytes([byte]))
     for base, offset, target in ((GPU, 0x22d0, KFIFO), (GPU, 0x1ea0, KERNEL),
                                  (KERNEL, 0x190, SLOT_190), (INTR, 0x2e0, ROUTE_2E0),

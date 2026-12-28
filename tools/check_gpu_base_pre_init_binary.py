@@ -169,7 +169,7 @@ def leaf(name):
             trace.append("alloc")
             value = case["alloc"]
             if value == 0:
-                for target, handle in zip((c, d, e), (0xc1d00001, 0xc1d00002, 0xc1d00003)):
+                for target, handle in zip((c, d, e), (0xc1d00001, 0xc1d00002, 0xc1d00003), strict=True):
                     write32(target, handle)
         elif name == "_nv056331rm":
             assert (a, c) == (RESOURCE_SERVER, GPU + 0x4258)

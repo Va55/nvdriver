@@ -20,6 +20,17 @@ import subprocess
 import sys
 import tempfile
 
+_TOOLS_DIR = str(Path(__file__).resolve().parent)
+if _TOOLS_DIR not in sys.path:
+    sys.path.insert(0, _TOOLS_DIR)
+from _bench_subprocess import (  # noqa: E402
+    BENCH_TIMEOUT,
+    COMPILE_TIMEOUT,
+    GIT_TIMEOUT,
+    TOOL_TIMEOUT,
+    run_in_process_group,
+)
+
 ROOT = Path(__file__).resolve().parents[1]
 CACHE = "src/nvidia/src/rmapi/cache.rs"
 RUSTC_FLAGS = ["--edition", "2024", "-C", "opt-level=2",
@@ -97,33 +108,36 @@ def main():
     if args.cpu is not None and (allowed is None or args.cpu not in allowed):
         parser.error("--cpu must be in the current process affinity mask")
     base = subprocess.check_output(
-        ["git", "rev-parse", args.base_ref], cwd=ROOT, text=True
+        ["git", "rev-parse", args.base_ref], cwd=ROOT, text=True, timeout=GIT_TIMEOUT
     ).strip()
     with tempfile.TemporaryDirectory(prefix="nvdriver-cache-bench-") as tmp:
         work = Path(tmp)
         (work / "baseline.rs").write_bytes(subprocess.check_output(
-            ["git", "show", f"{base}:{CACHE}"], cwd=ROOT
+            ["git", "show", f"{base}:{CACHE}"], cwd=ROOT, timeout=GIT_TIMEOUT
         ))
         candidate = (ROOT / CACHE).read_bytes()
         (work / "candidate.rs").write_bytes(candidate)
         table = "src/nvidia/src/rmapi/control_table.rs"
         candidate_table = (ROOT / table).read_bytes()
-        baseline_table = subprocess.check_output(["git", "show", f"{base}:{table}"], cwd=ROOT)
+        baseline_table = subprocess.check_output(
+            ["git", "show", f"{base}:{table}"], cwd=ROOT, timeout=GIT_TIMEOUT
+        )
         if baseline_table != candidate_table:
             parser.error("control table changed; choose a baseline with the same table")
         (work / "control_table.rs").write_bytes(candidate_table)
         (work / "rmapi").mkdir()
         (work / "bench.rs").write_text(HARNESS)
         # Invoke rustc from the repository so rustup uses its pinned toolchain.
-        subprocess.run([
+        run_in_process_group([
             "rustc", *RUSTC_FLAGS,
             str(work / "bench.rs"), "-o", str(work / "bench")
-        ], cwd=ROOT, check=True)
+        ], cwd=ROOT, timeout=COMPILE_TIMEOUT)
         def pin():
             os.sched_setaffinity(0, {args.cpu})
         raw = subprocess.check_output(
             [str(work / "bench")], text=True,
             preexec_fn=pin if args.cpu is not None else None,
+            timeout=BENCH_TIMEOUT,
         )
     groups = {}
     for name, rep, old, new, checksum in csv.reader(io.StringIO(raw)):
@@ -152,7 +166,9 @@ def main():
         "cpu_model": cpu_model(),
         "cpu_affinity": args.cpu,
         "kernel_release": platform.release(),
-        "rustc": subprocess.check_output(["rustc", "--version"], cwd=ROOT, text=True).strip(),
+        "rustc": subprocess.check_output(
+            ["rustc", "--version"], cwd=ROOT, text=True, timeout=TOOL_TIMEOUT
+        ).strip(),
         "operations_per_sample": 2000000, "results": results
     }, indent=2))
 

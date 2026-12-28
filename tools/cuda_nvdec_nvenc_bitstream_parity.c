@@ -724,6 +724,7 @@ int main(int argc, char **argv) {
     if (!p_cuInit || (!requested_bdf && !p_cuDeviceGet) || !p_cuDeviceGetName ||
         !p_cuCtxCreate || !p_cuCtxDestroy || !g_cuMemcpyDtoH) {
         printf("{\"passed\":false,\"error\":\"missing_cuda_symbols\"}\n");
+        dlclose(libcuda);
         return 1;
     }
 
@@ -739,10 +740,15 @@ int main(int argc, char **argv) {
         dlclose(libcuda);
         return 1;
     }
-    if (cr == 0) p_cuDeviceGetName(dev_name, sizeof(dev_name), dev);
-    if (cr == 0) cr = p_cuCtxCreate(&ctx, 0, dev);
+    if (p_cuDeviceGetName(dev_name, sizeof(dev_name), dev) != 0) {
+        dev_name[0] = '\0';
+    } else {
+        dev_name[sizeof(dev_name) - 1] = '\0';
+    }
+    cr = p_cuCtxCreate(&ctx, 0, dev);
     if (cr != 0) {
         printf("{\"passed\":false,\"error\":\"cuda_init\",\"cu_rc\":%d}\n", cr);
+        dlclose(libcuda);
         return 1;
     }
 
@@ -1002,5 +1008,8 @@ int main(int argc, char **argv) {
            dst.first_y_sample[0], dst.first_y_sample[1], dst.first_y_sample[2], dst.first_y_sample[3],
            dst.first_y_sample[4], dst.first_y_sample[5], dst.first_y_sample[6], dst.first_y_sample[7]);
 
+    if (libcuvid) dlclose(libcuvid);
+    if (libnvenc) dlclose(libnvenc);
+    dlclose(libcuda);
     return passed ? 0 : 1;
 }

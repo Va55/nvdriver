@@ -24,7 +24,7 @@ class DesktopDevnodePolicy(unittest.TestCase):
         script = f"set -euo pipefail\nsource {shlex.quote(str(DESKTOP_RELEASE))}\n{body}\n"
         return subprocess.run(
             ["bash", "-c", script],
-            env=full_env,
+            check=False, env=full_env,
             capture_output=True,
             text=True,
             timeout=5,
@@ -336,7 +336,7 @@ class DesktopDevnodePolicy(unittest.TestCase):
             with tempfile.TemporaryDirectory() as td:
                 snippet = Path(td) / "embedded.sh"
                 snippet.write_text("#!/bin/bash\nset -euo pipefail\n" + p.stdout, encoding="utf-8")
-                chk = subprocess.run(["bash", "-n", str(snippet)], capture_output=True, text=True, timeout=5)
+                chk = subprocess.run(["bash", "-n", str(snippet)], check=False, capture_output=True, text=True, timeout=5)
                 self.assertEqual(chk.returncode, 0, chk.stderr)
 
     def test_collect_configured_devfile_args_from_modprobe_and_cmdline(self):
@@ -836,7 +836,7 @@ class DesktopDevnodePolicy(unittest.TestCase):
         render_script = f'. {shlex.quote(str(DESKTOP_RELEASE))}\nPCI_BDF=0000:01:00.0\nNV_RS_FORM=580\n' + renderer
         rendered = subprocess.run(
             ["bash", "-c", render_script],
-            capture_output=True,
+            check=False, capture_output=True,
             text=True,
             timeout=5,
         )
@@ -844,7 +844,7 @@ class DesktopDevnodePolicy(unittest.TestCase):
         with tempfile.TemporaryDirectory() as td:
             boot_sh = Path(td) / "nvidia-rs-boot.sh"
             boot_sh.write_text(rendered.stdout, encoding="utf-8")
-            chk = subprocess.run(["bash", "-n", str(boot_sh)], capture_output=True, text=True, timeout=5)
+            chk = subprocess.run(["bash", "-n", str(boot_sh)], check=False, capture_output=True, text=True, timeout=5)
             self.assertEqual(chk.returncode, 0, chk.stderr)
         self.assertIn("nv_rs_collect_configured_devfile_args", rendered.stdout)
         self.assertIn('"${NV_RS_CONFIGURED_DEVFILE_ARGS[@]}"', rendered.stdout)
@@ -870,7 +870,7 @@ class DesktopDevnodePolicy(unittest.TestCase):
                 rfile = Path(td) / "72-nvidia-rs.rules"
                 rfile.write_text(rules_body, encoding="utf-8")
                 version = subprocess.run(
-                    ["udevadm", "--version"], capture_output=True, text=True, timeout=5
+                    ["udevadm", "--version"], check=False, capture_output=True, text=True, timeout=5
                 )
                 match = re.match(r"\s*(\d+)", version.stdout) if version.returncode == 0 else None
                 if match and int(match.group(1)) < 254:
@@ -881,7 +881,7 @@ class DesktopDevnodePolicy(unittest.TestCase):
                     )
                 else:
                     v = subprocess.run(
-                        ["udevadm", "verify", str(rfile)], capture_output=True, text=True, timeout=5
+                        ["udevadm", "verify", str(rfile)], check=False, capture_output=True, text=True, timeout=5
                     )
                     self.assertEqual(v.returncode, 0, f"udevadm verify failed: {v.stdout}\n{v.stderr}")
 
@@ -955,7 +955,7 @@ class DesktopDevnodePolicy(unittest.TestCase):
         )
         self.assertLess(reload_src.index("nv_rs_check_udev_devnode_integration"), install_pos)
         for path in (DESKTOP_RELEASE, INSTALL_BOOT, UNINSTALL_BOOT, RELOAD_STAGE1):
-            p = subprocess.run(["bash", "-n", str(path)], capture_output=True, text=True, timeout=5)
+            p = subprocess.run(["bash", "-n", str(path)], check=False, capture_output=True, text=True, timeout=5)
             self.assertEqual(p.returncode, 0, f"bash -n failed for {path}: {p.stderr}")
 
 

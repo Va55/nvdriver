@@ -81,10 +81,16 @@ pub(crate) struct IrqRegisters<'a>(&'a LinuxPci);
 
 impl RegisterIo for IrqRegisters<'_> {
     fn read32(&mut self, offset: u32) -> Result<u32, NvStatus> {
+        // SAFETY: `IrqRegisters` is only constructed via `LinuxPci::irq_registers`,
+        // whose `# Safety` contract pins D0/BAR, serializes ISR register access,
+        // and restricts callers to admitted ISR-safe offsets.
         unsafe { self.0.read_in_irq(offset.into()) }.map_err(|_| NvStatus(0xffff))
     }
 
     fn write32(&mut self, offset: u32, value: u32) -> Result<(), NvStatus> {
+        // SAFETY: `IrqRegisters` is only constructed via `LinuxPci::irq_registers`,
+        // whose `# Safety` contract pins D0/BAR, serializes ISR register access,
+        // and restricts callers to admitted ISR-safe register writes.
         unsafe { self.0.write_in_irq(offset.into(), value) }.map_err(|_| NvStatus(0xffff))
     }
 }
@@ -97,6 +103,8 @@ struct IrqGuard<'a> {
 
 impl Drop for IrqGuard<'_> {
     fn drop(&mut self) {
+        // SAFETY: `IrqGuard` is only constructed with a live `LinuxPci` handle,
+        // the `flags` saved by the paired lock helper, and the matching C unlock fn.
         unsafe { (self.unlock)(self.pci.raw.as_ptr(), self.flags) }
     }
 }
@@ -108,6 +116,9 @@ impl<'a> interrupt::IrqLock for IrqRegisters<'a> {
         let pci = self.0;
         let _guard = IrqGuard {
             pci,
+            // SAFETY: `pci.raw` is a live `LinuxPci` lease pinned by
+            // `IrqRegisters`, and `_guard` restores `flags` via
+            // `nv_rs_pci_timer_irq_unlock` on drop.
             flags: unsafe { nv_rs_pci_timer_irq_lock(pci.raw.as_ptr()) },
             unlock: nv_rs_pci_timer_irq_unlock,
         };
@@ -231,9 +242,13 @@ impl<'a, 'boot, 'runtime, O: PmuStartupOwner + ?Sized> PmuStartup<'a, 'boot, 'ru
             |owner| {
                 let mailbox = &mut owner.poll.mailbox;
                 let init = command_state(&mut mailbox.boot).map_err(Error::Rejected)?;
+                // SAFETY: `PmuStartup::new` guarantees `owner.pci` is a live
+                // admitted GPU lease serialized against competing PMU/IRQ work.
                 let _guard = unsafe { owner.pci.pmu_dmem_guard() };
                 match mailbox.sequences.stage(
                     &mut init.command_memory,
+                    // SAFETY: `_guard` serializes the PMU DMEM port and
+                    // `PmuStartup::new` pins D0/BAR0 for this boot epoch.
                     &mut unsafe { owner.pci.irq_registers() },
                     &pending,
                 ) {
@@ -253,10 +268,14 @@ impl<'a, 'boot, 'runtime, O: PmuStartupOwner + ?Sized> PmuStartup<'a, 'boot, 'ru
                 |owner| {
                     let mailbox = &mut owner.poll.mailbox;
                     let init = command_state(&mut mailbox.boot).map_err(Error::Rejected)?;
+                    // SAFETY: `PmuStartup::new` guarantees `owner.pci` is a live
+                    // admitted GPU lease serialized against competing PMU/IRQ work.
                     let _guard = unsafe { owner.pci.pmu_dmem_guard() };
                     match mailbox.sequences.publish(
                         init,
                         &mut mailbox.publisher,
+                        // SAFETY: `_guard` serializes the PMU DMEM port and
+                        // `PmuStartup::new` pins D0/BAR0 for this boot epoch.
                         &mut unsafe { owner.pci.irq_registers() },
                         &pending,
                     ) {
@@ -331,6 +350,9 @@ impl<O: PmuStartupOwner + ?Sized> pmu_wait::Services for PmuStartup<'_, '_, '_, 
         if *sources != pmu_wait::WAIT_SOURCES {
             return Err(NvStatus::INVALID_ARGUMENT);
         }
+        // SAFETY: `PmuStartup::new`'s `# Safety` contract guarantees all inputs
+        // belong to the same admitted GPU and live boot epoch and are serialized
+        // against competing interrupt work and teardown.
         unsafe {
             self.pci
                 .poll_pmu_irqs(self.routes, self.registered, self.owner, self.poll)
@@ -372,8 +394,13 @@ impl pmu_irq::Messages for PmuMessages<'_, '_> {
             // that continues refilling the queue is serviced by IRQ reassert.
             for _ in 0..queue.bytes / 4 {
                 let frame = {
+                    // SAFETY: `PmuMessages` is constructed only inside
+                    // `LinuxPci::service_pmu_irq`, which owns the serialized
+                    // D0/BAR0 PMU epoch.
                     let _guard = unsafe { self.pci.pmu_dmem_guard() };
                     self.replies.receive(
+                        // SAFETY: `_guard` serializes the PMU DMEM port and
+                        // `service_pmu_irq` pins D0/BAR0 for this epoch.
                         &mut unsafe { self.pci.irq_registers() },
                         queue,
                         self.scratch,
@@ -394,8 +421,12 @@ impl pmu_irq::Messages for PmuMessages<'_, '_> {
                             continue;
                         }
                         let payload = {
+                            // SAFETY: `service_pmu_irq` owns the serialized
+                            // D0/BAR0 PMU epoch.
                             let _guard = unsafe { self.pci.pmu_dmem_guard() };
                             self.sequences.read_reply(
+                                // SAFETY: `_guard` serializes the PMU DMEM port
+                                // and `service_pmu_irq` pins D0/BAR0.
                                 &mut unsafe { self.pci.irq_registers() },
                                 &init.command_memory,
                                 sequence,
@@ -420,6 +451,9 @@ impl pmu_irq::Messages for PmuMessages<'_, '_> {
             }
             return Ok(());
         }
+        // SAFETY: `PmuMessages` is constructed only inside `service_pmu_irq`,
+        // whose `# Safety` contract guarantees a pinned D0/BAR0 GV100 PF, live
+        // boot epoch, and qualified PMU INIT IRQ.
         let init = unsafe {
             self.pci
                 .receive_pmu_init(self.receiver, self.dmem_bytes, self.scratch)
@@ -436,7 +470,10 @@ impl pmu_irq::Messages for PmuMessages<'_, '_> {
     fn queued(&mut self) -> Result<bool, NvStatus> {
         // The IRQ owner serializes this service. Use the same DMEM lock for
         // the active queue cursor as the writer uses for publishing it.
+        // SAFETY: `service_pmu_irq` owns the serialized D0/BAR0 PMU epoch.
         let _guard = unsafe { self.pci.pmu_dmem_guard() };
+        // SAFETY: `_guard` serializes the PMU DMEM port and `service_pmu_irq`
+        // pins D0/BAR0 for this epoch.
         pmu_dmem::messages_queued(&mut unsafe { self.pci.irq_registers() })
     }
 }
@@ -455,6 +492,9 @@ impl LinuxPci {
         state: &mut lpwr::mutex::Mutex,
         incoming: u32,
     ) -> Result<lpwr::Attempt, NvStatus> {
+        // SAFETY: Caller's `# Safety` contract guarantees a pinned initialized
+        // GV100 PMU and D0/BAR0 lease with direct register routing; `_guard`
+        // serializes the PMU mutex register sequence.
         unsafe {
             let _guard = self.pmu_mutex_guard();
             state.try_acquire(&mut self.irq_registers(), incoming)
@@ -468,6 +508,8 @@ impl LinuxPci {
         state: &mut lpwr::mutex::Mutex,
         incoming: u32,
     ) -> Result<(), NvStatus> {
+        // SAFETY: Caller's `# Safety` contract guarantees the same pinned
+        // GV100 PMU/BAR0 lease and retained mutex state; `_guard` serializes it.
         unsafe {
             let _guard = self.pmu_mutex_guard();
             state.release(&mut self.irq_registers(), incoming)
@@ -484,6 +526,8 @@ impl LinuxPci {
         owner: &mut O,
         poll: &mut PmuPoll<'_, '_>,
     ) -> Result<(), NvStatus> {
+        // SAFETY: Caller's `# Safety` contract guarantees a pinned D0/BAR0
+        // GV100 PMU and serialized source registry, lifecycle, and IRQ service.
         unsafe {
             stall_scope::pmu_wait_pass(
                 &mut self.irq_registers(),
@@ -522,6 +566,8 @@ impl LinuxPci {
         &self,
         poll: &mut PmuPoll<'_, '_>,
     ) -> Result<u32, pmu_irq::Error> {
+        // SAFETY: Caller's `# Safety` contract guarantees serialized direct
+        // GV100 PMU IRQ ownership in D0 and a live BAR0 lease for the epoch.
         unsafe {
             let mut messages = PmuMessages {
                 pci: self,
@@ -552,6 +598,8 @@ impl LinuxPci {
         dmem_bytes: u32,
         scratch: &mut [u8; pmu_init::MAX_FRAME],
     ) -> Result<pmu_init::Init, pmu_init::Error> {
+        // SAFETY: Caller's `# Safety` contract guarantees a pinned D0/BAR0
+        // GV100 PF and qualified PMU INIT IRQ; `_guard` locks the DMEM port.
         unsafe {
             let _guard = self.pmu_dmem_guard();
             pmu_dmem::receive_init(receiver, &mut self.irq_registers(), dmem_bytes, scratch)
@@ -568,6 +616,8 @@ impl LinuxPci {
         offset: u32,
         bytes: &[u8],
     ) -> Result<(), NvStatus> {
+        // SAFETY: Caller's `# Safety` contract guarantees a pinned D0/BAR0
+        // boot epoch and serialized command owner; `_guard` locks the DMEM port.
         unsafe {
             let init = mailbox.boot.runtime_state()?.ok_or(NvStatus(0x40))?;
             let _guard = self.pmu_dmem_guard();
@@ -590,6 +640,8 @@ impl LinuxPci {
         queue_index: u8,
         frame: &[u8],
     ) -> Result<(), pmu_queue::Error> {
+        // SAFETY: Caller's `# Safety` contract guarantees a pinned D0/BAR0
+        // mailbox epoch and encoded command; `_guard` locks the DMEM port.
         unsafe {
             let init = mailbox
                 .boot
@@ -615,6 +667,8 @@ impl LinuxPci {
         mailbox: &mut PmuMailbox,
         request: pmu_sequence::Request<'_>,
     ) -> Result<pmu_sequence::Submitted, pmu_sequence::Error> {
+        // SAFETY: Caller's `# Safety` contract guarantees a pinned D0/BAR0
+        // boot epoch and serialized submission; `_guard` locks the DMEM port.
         unsafe {
             let init = mailbox
                 .boot
@@ -631,7 +685,12 @@ impl LinuxPci {
         }
     }
 
+    /// # Safety
+    /// The caller must not already hold the PMU DMEM lock on this CPU and must
+    /// keep `self` alive for the lifetime of the returned guard.
     unsafe fn pmu_dmem_guard(&self) -> IrqGuard<'_> {
+        // SAFETY: `self.raw` is a live `LinuxPci` lease, the caller guarantees
+        // non-recursive acquisition, and `IrqGuard` unlocks on drop.
         unsafe {
             IrqGuard {
                 pci: self,
@@ -641,7 +700,12 @@ impl LinuxPci {
         }
     }
 
+    /// # Safety
+    /// The caller must not already hold the PMU mutex lock on this CPU and must
+    /// keep `self` alive for the lifetime of the returned guard.
     unsafe fn pmu_mutex_guard(&self) -> IrqGuard<'_> {
+        // SAFETY: `self.raw` is a live `LinuxPci` lease, the caller guarantees
+        // non-recursive acquisition, and `IrqGuard` unlocks on drop.
         unsafe {
             IrqGuard {
                 pci: self,
@@ -662,6 +726,8 @@ impl LinuxPci {
         policy: &preempt::Policy,
         restricted: impl FnMut(u8) -> Result<bool, NvStatus>,
     ) -> Result<ExecutedStatus, NvStatus> {
+        // SAFETY: Caller's `# Safety` contract guarantees a pinned D0/BAR0
+        // GV100 FIFO and an IRQ-safe, non-reentrant `restricted` callback.
         unsafe {
             if command.phase() != context::Phase::New {
                 return Err(NvStatus(0x40));
@@ -670,10 +736,16 @@ impl LinuxPci {
         }
     }
 
+    /// # Safety
+    /// Caller pins D0/BAR0 for this GPU and ensures `operation` is IRQ-safe and
+    /// does not reacquire the context IRQ lock.
     unsafe fn with_fifo_context_registers<R>(
         &self,
         operation: impl FnOnce(&mut IrqRegisters<'_>) -> R,
     ) -> R {
+        // SAFETY: `self.raw` is a live `LinuxPci` lease, caller's `# Safety`
+        // contract pins D0/BAR0 and forbids reentrant locking, and `_guard`
+        // pairs `nv_rs_pci_context_irq_lock`/`unlock`.
         unsafe {
             nv_rs_pci_context_wc_flush();
             let _guard = IrqGuard {
@@ -694,6 +766,8 @@ impl LinuxPci {
         input: context::DispatchInput<'_>,
         owner: &mut dyn context::DispatchServices,
     ) -> Result<ExecutedStatus, NvStatus> {
+        // SAFETY: Caller's `# Safety` contract guarantees a pinned D0/BAR0
+        // GV100 FIFO route and an IRQ-safe, non-reentrant `owner`.
         unsafe {
             transaction.run(input, owner, |command, owner| {
                 self.with_fifo_context_registers(|registers| {
@@ -716,6 +790,9 @@ impl LinuxPci {
     /// pdev must point to the currently probing device owned by nvidia_rs. The
     /// caller is responsible for matching chip/HAL admission and PCI remove.
     pub unsafe fn from_probe(pdev: *mut c_void) -> Result<Self, i32> {
+        // SAFETY: Caller's `# Safety` contract guarantees `pdev` is a valid
+        // probing `pci_dev` owned by `nvidia_rs`; `&mut raw` is a valid aligned
+        // out-pointer and `NonNull::new` checks the returned handle.
         unsafe {
             let mut raw = core::ptr::null_mut();
             status(nv_rs_pci_open(pdev, &mut raw))?;
@@ -729,6 +806,9 @@ impl LinuxPci {
     /// before removal, and serializes chip-specific RMW registers itself.
     /// Unlike process-context read(), this path never takes a sleeping mutex.
     pub unsafe fn read_in_irq(&self, offset: u64) -> Result<u32, i32> {
+        // SAFETY: `self.raw` is a live `LinuxPci` lease, `&mut value` is a
+        // valid aligned out-pointer, and caller's `# Safety` contract satisfies
+        // the IRQ-context serialization and removal invariants.
         unsafe {
             let mut value = 0;
             status(nv_rs_pci_read32_irq(self.raw.as_ptr(), offset, &mut value))?;
@@ -739,9 +819,14 @@ impl LinuxPci {
     /// Same lifetime/serialization requirements as read_in_irq, plus the HAL
     /// must establish that this register write is valid for its IRQ state.
     pub unsafe fn write_in_irq(&self, offset: u64, value: u32) -> Result<(), i32> {
+        // SAFETY: `self.raw` is a live `LinuxPci` lease and caller's `# Safety`
+        // contract satisfies the IRQ-context serialization and write validity
+        // invariants.
         unsafe { status(nv_rs_pci_write32_irq(self.raw.as_ptr(), offset, value)) }
     }
     pub fn try_lease(&self) -> Result<Self, i32> {
+        // SAFETY: `self.raw` is a live refcounted `LinuxPci` handle; on `true`,
+        // `nv_rs_pci_get` acquired a new reference owned by the returned `Self`.
         if unsafe { nv_rs_pci_get(self.raw.as_ptr()) } {
             Ok(Self { raw: self.raw })
         } else {
@@ -750,10 +835,13 @@ impl LinuxPci {
     }
     pub fn read(&mut self, offset: u64) -> Result<u32, i32> {
         let mut value = 0;
+        // SAFETY: `self.raw` is a live `LinuxPci` lease and `&mut value` is a
+        // valid aligned out-pointer for the C BAR0 read helper.
         status(unsafe { nv_rs_pci_read32(self.raw.as_ptr(), offset, &mut value) })?;
         Ok(value)
     }
     pub fn write(&mut self, offset: u64, value: u32) -> Result<(), i32> {
+        // SAFETY: `self.raw` is a live `LinuxPci` lease for the C BAR0 write helper.
         status(unsafe { nv_rs_pci_write32(self.raw.as_ptr(), offset, value) })
     }
     /// Read-only process-context lookup for an existing Linux PCI function.
@@ -764,6 +852,8 @@ impl LinuxPci {
             return Err(-22);
         }
         let mut present = false;
+        // SAFETY: `self.raw` is a live `LinuxPci` lease, BDF bounds were
+        // validated above, and `&mut present` is a valid aligned out-pointer.
         status(unsafe {
             nv_rs_pci_function_present(
                 self.raw.as_ptr(),
@@ -794,6 +884,8 @@ impl LinuxPci {
             return Err(-34);
         }
         let mut value = 0;
+        // SAFETY: `self.raw` is a live `LinuxPci` lease, BDF and aligned config
+        // offset bounds were validated above, and `&mut value` is writable.
         let result = unsafe {
             nv_rs_pci_read_config32(
                 self.raw.as_ptr(),
@@ -814,18 +906,23 @@ impl LinuxPci {
     /// Requires the caller to establish a chip/platform-supported width; the C
     /// domain refuses incompatible changes while any DMA context is alive.
     pub fn negotiate_dma(&mut self, bits: u32) -> Result<(), i32> {
+        // SAFETY: `self.raw` is a live `LinuxPci` lease for the C DMA mask helper.
         status(unsafe { nv_rs_pci_negotiate_dma(self.raw.as_ptr(), bits) })
     }
     /// # Safety
     /// Engine/IRQ ownership, DMA mappings and shutdown ordering must be valid
     /// before enabling bus mastering or disabling a device with pending work.
     pub unsafe fn bus_master(&mut self, enabled: bool) -> Result<(), i32> {
+        // SAFETY: `self.raw` is a live `LinuxPci` lease and caller's `# Safety`
+        // contract satisfies engine/IRQ/DMA and shutdown ordering invariants.
         unsafe { status(nv_rs_pci_bus_master(self.raw.as_ptr(), enabled)) }
     }
     /// # Safety
     /// Caller has quiesced all hardware work and interrupts. Existing DMA leases
     /// may perform cleanup, but subsequent MMIO/new DMA operations must fail.
     pub unsafe fn mark_removed(&mut self) {
+        // SAFETY: `self.raw` is a live `LinuxPci` lease and caller's `# Safety`
+        // contract guarantees hardware work and interrupts have been quiesced.
         unsafe { nv_rs_pci_mark_removed(self.raw.as_ptr()) }
     }
     pub fn lease_pointer(&self) -> *mut c_void {
@@ -838,7 +935,11 @@ pub(crate) fn boot_dma_invalidated(expected: u64, current: u64, revoked: bool) -
     revoked || current != expected
 }
 
+/// # Safety
+/// `pci` must be a valid, live `LinuxPci` lease pointer for the call duration.
 pub(crate) unsafe fn boot_dma_invalidated_for(pci: *mut c_void, generation: u64) -> bool {
+    // SAFETY: Caller's `# Safety` contract guarantees `pci` is a valid live
+    // `LinuxPci` lease pointer for both C suspend-DMA query helpers.
     unsafe {
         let revoked = nv_rs_pci_is_suspend_dma_revoked(pci);
         boot_dma_invalidated(generation, nv_rs_pci_suspend_dma_gen(pci), revoked)
@@ -858,12 +959,26 @@ impl BootBusMaster {
         status(rc)
     }
 
+    /// # Safety
+    /// `pci` must be a valid, live `LinuxPci` lease pointer, and engine/IRQ
+    /// ownership and DMA mappings must allow enabling PCI bus mastering.
     pub(crate) unsafe fn enable(&mut self, pci: *mut c_void) -> Result<(), i32> {
+        // SAFETY: Caller's `# Safety` contract guarantees `pci` is a valid live
+        // `LinuxPci` lease and bus mastering is admitted for this device.
         self.record_enable(unsafe { nv_rs_pci_bus_master(pci, true) })
     }
 
-    pub(crate) unsafe fn confirm_disabled_for_gen(&mut self, pci: *mut c_void, suspend_gen: u64) -> Result<(), i32> {
+    /// # Safety
+    /// `pci` must be a valid, live `LinuxPci` lease pointer, and hardware work
+    /// must allow disabling PCI bus mastering for `suspend_gen`.
+    pub(crate) unsafe fn confirm_disabled_for_gen(
+        &mut self,
+        pci: *mut c_void,
+        suspend_gen: u64,
+    ) -> Result<(), i32> {
         if self.0 {
+            // SAFETY: Caller's `# Safety` contract guarantees `pci` is a valid
+            // live `LinuxPci` lease and bus-master disable is admitted.
             status(unsafe { nv_rs_pci_bus_master_disable_for_gen(pci, suspend_gen) })?;
             self.0 = false;
         }
@@ -883,6 +998,8 @@ fn boot_bus_master_tracks_an_enable_with_failed_readback() {
 
 impl Drop for LinuxPci {
     fn drop(&mut self) {
+        // SAFETY: `self.raw` holds one reference acquired by `nv_rs_pci_open`
+        // or `nv_rs_pci_get` and is released at most once in `Drop`.
         unsafe { nv_rs_pci_put(self.raw.as_ptr()) }
     }
 }

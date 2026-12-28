@@ -35,7 +35,6 @@ fixture: the message contents are what this harness writes, built to satisfy
 the checks the original applies.  No hardware.
 """
 import hashlib
-import json
 from pathlib import Path
 import sys
 

@@ -33,6 +33,8 @@ class TestAcrSec2LsfRecoverAndUnpack(unittest.TestCase):
                 [sys.executable, "-O", str(ROOT / rel), "--help"],
                 capture_output=True,
                 text=True,
+                check=False,
+                timeout=60,
             )
             self.assertEqual(proc.returncode, 0, proc.stderr)
             self.assertIn("--rm-object", proc.stdout)

@@ -23,7 +23,7 @@ with P.open('rb') as f:
  for name in ['_nv049790rm','_nv049791rm','_nv049860rm']:
   for values in specs:
    uc.mem_write(DATA,bytes([0xa5])*4096);accesses.clear()
-   for reg,value in zip([UC_X86_REG_RDI,UC_X86_REG_RSI,UC_X86_REG_RDX,UC_X86_REG_RCX,UC_X86_REG_R8,UC_X86_REG_R9],values):uc.reg_write(reg,value)
+   for reg,value in zip([UC_X86_REG_RDI,UC_X86_REG_RSI,UC_X86_REG_RDX,UC_X86_REG_RCX,UC_X86_REG_R8,UC_X86_REG_R9],values,strict=False):uc.reg_write(reg,value)
    uc.reg_write(UC_X86_REG_RSP,STACK+4088);uc.mem_write(STACK+4088,STOP.to_bytes(8,'little'));uc.reg_write(UC_X86_REG_RAX,0xdeadbeefdeadbeef);uc.emu_start(TEXT+syms[name]['st_value'],STOP,count=20);assert uc.reg_read(UC_X86_REG_RIP)==STOP
    status=uc.reg_read(UC_X86_REG_RAX);assert status==0x56 and not accesses and bytes(uc.mem_read(DATA,4096))==bytes([0xa5])*4096
    rows.append(dict(function=name,arguments=values,status=status,data_accesses=list(accesses)))

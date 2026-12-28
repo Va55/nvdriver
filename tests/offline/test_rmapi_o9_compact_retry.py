@@ -448,6 +448,7 @@ class RmapiO9CompactRetryTests(unittest.TestCase):
             subprocess.run(
                 [cc, "-std=c11", "-Wall", "-Wextra", "-Werror", source, "-o", binary],
                 check=True,
+                timeout=60,
             )
             run_probe(binary, "rmapi_o9_compact_retry")
 

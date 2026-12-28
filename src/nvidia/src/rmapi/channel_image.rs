@@ -153,15 +153,12 @@ fn get(memory: &[u8], offset: u32) -> u32 {
     crate::le::idx::u32(memory, offset as usize)
 }
 
-/// The RAMFC slot sequence of `_nv028300rm` for the image `fifo::initialize_ramfc` built
-/// in `memory` from `parameters`. The word at 0x218 lies beyond the zeroed range, so its
-/// VEID field is a read-modify-write, as in the original.
-pub fn ramfc_words(
-    memory: &[u8; RAMFC_IMAGE_BYTES],
+fn emit_ramfc_words(
+    mut word_at: impl FnMut(u32) -> u32,
     parameters: &RamfcParameters,
     sink: &mut dyn FnMut(Op) -> NvStatus,
 ) -> NvStatus {
-    let word = |offset: u32| (offset, get(memory, offset));
+    let mut word = |offset: u32| (offset, word_at(offset));
     let config = if parameters.flag_3f9 { 0x100 } else { 0 };
     // GP_BASE, GP_BASE_HI, GP_PUT, GP_GET; SIGNATURE; PB_HEADER; SUBDEVICE; ACQUIRE; the
     // timeslice word; the channel id; HCE_CTRL; the VEID.
@@ -206,6 +203,29 @@ pub fn ramfc_words(
         word(0xf4),
         word(0xac),
     ]))
+}
+
+/// The RAMFC slot sequence of `_nv028300rm` for the image `fifo::initialize_ramfc` built
+/// in `memory` from `parameters`. The word at 0x218 lies beyond the zeroed range, so its
+/// VEID field is a read-modify-write, as in the original.
+pub fn ramfc_words(
+    memory: &[u8; RAMFC_IMAGE_BYTES],
+    parameters: &RamfcParameters,
+    sink: &mut dyn FnMut(Op) -> NvStatus,
+) -> NvStatus {
+    emit_ramfc_words(|offset| get(memory, offset), parameters, sink)
+}
+
+/// The RAMFC slot sequence of `_nv028300rm` computed directly from `parameters` via
+/// `fifo::ramfc_words`, avoiding a 552-byte stack buffer in `rmapi::channel::ramfc`.
+pub fn ramfc_from_parameters(
+    parameters: &RamfcParameters,
+    sink: &mut dyn FnMut(Op) -> NvStatus,
+) -> NvStatus {
+    let Ok(words) = fifo::ramfc_words(*parameters) else {
+        return status::INVALID_ARGUMENT;
+    };
+    emit_ramfc_words(|offset| words.word(offset), parameters, sink)
 }
 
 /// TSG header of a runlist: type, timeslice, number of channel entries, group id.

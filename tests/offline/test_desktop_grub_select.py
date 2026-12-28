@@ -35,7 +35,7 @@ class GrubSelectTests(unittest.TestCase):
                  "--setenv", "BASH_ENV", "/work/hooks.sh",
                  "/bin/bash", "-c", '. /work/desktop_release.sh; nv_rs_grub_select; rc=$?; '
                  'printf "%s %s" "$rc" "${NV_RS_GRUB_CFG:-}"'],
-                stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=10)
+                stdin=subprocess.DEVNULL, capture_output=True, text=True, check=False, timeout=10)
             rc, _, cfg = result.stdout.partition(" ")
             return int(rc), cfg, result.stderr
 

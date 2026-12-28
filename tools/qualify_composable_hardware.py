@@ -14,7 +14,7 @@ import re
 
 from arch_gate import from_inventory
 from capture_build_receipt import validate as validate_build
-from compare_performance_evidence import compare, verify_artifacts
+from compare_performance_evidence import STRUCTURED, compare, verify_artifacts
 
 HEX = re.compile(r"[0-9a-f]{64}\Z")
 COMMIT = re.compile(r"[0-9a-f]{40}\Z")
@@ -106,7 +106,9 @@ def qualify(matrix, directory):
                 reasons.append("parity/lifecycle/identity gate failed")
             comparison = compare(perf)
             verify_artifacts(perf, root)
-            contents_checked += int(perf["schema"] == 2)
+            if comparison["comparison"] == "unlocked":
+                reasons.append("unlocked comparison cannot qualify stock-matched performance")
+            contents_checked += int(perf["schema"] in STRUCTURED)
             if not comparison["passes_declared_checks"]:
                 reasons.extend(comparison["blockers"])
             environment = comparison["environment"]

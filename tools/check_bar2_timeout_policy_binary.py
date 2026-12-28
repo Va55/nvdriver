@@ -64,9 +64,9 @@ for name, expected in [('_nv040843rm', (0, 0x105)), ('_nv018613rm', (0, 0))]:
     uc.reg_write(UC_X86_REG_R9, 0xaabbccdd)
     uc.reg_write(UC_X86_REG_R10, 0xabcdef0123456789)
     captured = []
-    def at_call(emulator, pc, size, _):
-        if pc == call.address:
-            captured.append(tuple(emulator.reg_read(reg) for reg in (
+    def at_call(emulator, pc, size, _, _call=call, _captured=captured):
+        if pc == _call.address:
+            _captured.append(tuple(emulator.reg_read(reg) for reg in (
                 UC_X86_REG_RDI, UC_X86_REG_RSI, UC_X86_REG_RDX, UC_X86_REG_RCX)))
             emulator.emu_stop()
     uc.hook_add(UC_HOOK_CODE, at_call)

@@ -7,11 +7,39 @@ from pathlib import Path
 import re
 import shutil
 import subprocess
+import sys
 import tempfile
 import unittest
+from unittest.mock import patch
+
+if __package__:
+    from ._process_group import run_process_group
+else:
+    from _process_group import run_process_group
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 DEB_DIR = REPO_ROOT / "packaging/debian"
+SUBPROCESS_TIMEOUT = 120
+
+
+def _run(cmd: list[str], *, check: bool = False, **kwargs: object) -> subprocess.CompletedProcess[object]:
+    return run_process_group(cmd, check=check, timeout=SUBPROCESS_TIMEOUT, **kwargs)
+
+
+class ProcessGroupRunnerTests(unittest.TestCase):
+    def test_import_as_package(self):
+        subprocess.run(
+            [sys.executable, "-c", "import tests.offline.test_packaging_debian"],
+            cwd=REPO_ROOT, check=True, timeout=SUBPROCESS_TIMEOUT,
+        )
+
+    def test_runner_uses_group_cleanup(self):
+        argv = ["unused"]
+        with patch.object(sys.modules[__name__], "run_process_group") as runner:
+            result = _run(argv, check=True, capture_output=True)
+        runner.assert_called_once_with(argv, check=True, timeout=SUBPROCESS_TIMEOUT,
+                                       capture_output=True)
+        self.assertIs(result, runner.return_value)
 
 
 def _parse_kv_file(text: str) -> dict[str, str]:
@@ -57,7 +85,7 @@ def _non_comment_lines(text: str) -> list[str]:
 
 
 def _render_installer_udev_rules() -> str:
-    return subprocess.run(
+    return _run(
         ["bash", "-euo", "pipefail", "-c", "source tools/install_host_helpers.sh; nvdriver_udev_rules 1"],
         cwd=REPO_ROOT, check=True, capture_output=True, text=True,
     ).stdout
@@ -97,7 +125,7 @@ class DebianPackagingTests(unittest.TestCase):
         self.assertEqual(match.group(1), expected)
 
         if shutil.which("dpkg-parsechangelog"):
-            proc = subprocess.run(
+            proc = _run(
                 ["dpkg-parsechangelog", "-l", str(changelog_path), "-S", "Version"],
                 check=True,
                 capture_output=True,
@@ -267,7 +295,7 @@ class DebianPackagingTests(unittest.TestCase):
         awk_program = awk_match.group(1)
 
         root_dkms_path = REPO_ROOT / "dkms.conf"
-        gen = subprocess.run(
+        gen = _run(
             ["awk", awk_program, str(root_dkms_path)],
             check=True,
             capture_output=True,
@@ -286,7 +314,7 @@ class DebianPackagingTests(unittest.TestCase):
             missing = Path(td) / "missing.conf"
             missing.write_text('PACKAGE_NAME="nvdriver"\n', encoding="utf-8")
             self.assertNotEqual(
-                subprocess.run(["awk", awk_program, str(missing)], capture_output=True, check=False).returncode,
+                _run(["awk", awk_program, str(missing)], capture_output=True, check=False).returncode,
                 0,
             )
             dup = Path(td) / "dup.conf"
@@ -295,7 +323,7 @@ class DebianPackagingTests(unittest.TestCase):
                 encoding="utf-8",
             )
             self.assertNotEqual(
-                subprocess.run(["awk", awk_program, str(dup)], capture_output=True, check=False).returncode,
+                _run(["awk", awk_program, str(dup)], capture_output=True, check=False).returncode,
                 0,
             )
 
@@ -345,7 +373,7 @@ class DebianPackagingTests(unittest.TestCase):
                 else:
                     shutil.copy2(src, dst)
             shutil.copytree(DEB_DIR, src_dir / "debian", symlinks=True)
-            subprocess.run(
+            _run(
                 ["dpkg-buildpackage", "-b", "-us", "-uc"],
                 cwd=src_dir,
                 check=True,
@@ -354,7 +382,7 @@ class DebianPackagingTests(unittest.TestCase):
             )
             debs = list(build_root.glob("nvdriver-dkms_*.deb"))
             self.assertEqual(len(debs), 1, f"expected one built .deb, got {debs}")
-            contents = subprocess.run(
+            contents = _run(
                 ["dpkg-deb", "-c", str(debs[0])],
                 check=True,
                 capture_output=True,
@@ -380,7 +408,7 @@ class DebianPackagingTests(unittest.TestCase):
             ):
                 self.assertIn(expected_path, contents)
             extract_dir = build_root / "extract"
-            subprocess.run(["dpkg-deb", "-x", str(debs[0]), str(extract_dir)], check=True)
+            _run(["dpkg-deb", "-x", str(debs[0]), str(extract_dir)], check=True)
             packaged_dkms = _parse_kv_file(
                 (extract_dir / f"usr/src/nvdriver-{version}/dkms.conf").read_text(encoding="utf-8")
             )
@@ -396,7 +424,7 @@ class DebianPackagingTests(unittest.TestCase):
     def test_udev_rules_match_shared_installer_policy(self) -> None:
         self.assertIn("bash tools/generate_package_udev_rules.sh > debian/70-nvdriver.rules.tmp && mv debian/70-nvdriver.rules.tmp debian/70-nvdriver.rules", (DEB_DIR / "rules").read_text(encoding="utf-8"))
         generator = REPO_ROOT / "tools/generate_package_udev_rules.sh"
-        gen = subprocess.run(["bash", str(generator)], check=True, capture_output=True, text=True)
+        gen = _run(["bash", str(generator)], check=True, capture_output=True, text=True)
         self.assertIn("nvdriver-dkms", gen.stdout.splitlines()[0])
         self.assertEqual(_non_comment_lines(gen.stdout), _non_comment_lines(_render_installer_udev_rules()))
         self.assertEqual(gen.stdout.count("SYMLINK+="), 4)
@@ -410,7 +438,7 @@ class DebianPackagingTests(unittest.TestCase):
                 with self.subTest(content=content):
                     if content is not None:
                         helper.write_text(content)
-                    result = subprocess.run(["bash", str(copy)], capture_output=True, text=True)
+                    result = _run(["bash", str(copy)], capture_output=True, text=True)
                     self.assertNotEqual(result.returncode, 0)
                     self.assertEqual(result.stdout, "")
 

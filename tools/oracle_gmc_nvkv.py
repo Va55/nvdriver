@@ -205,6 +205,10 @@ def build_c(script, overflow):
     return src
 
 
+COMPILE_TIMEOUT = 120
+PROBE_TIMEOUT = 30
+
+
 def run_reference(root: Path) -> str:
     rm = root / "src" / "nvidia"
     with tempfile.TemporaryDirectory() as tmp:
@@ -218,17 +222,35 @@ def run_reference(root: Path) -> str:
         for i, src in enumerate([main_c, rm / "src/libraries/nvkv/nvkv.c"]):
             obj = Path(tmp) / f"o{i}.o"
             pre = ["-include", "stdatomic.h"]
-            r = subprocess.run(["gcc", *flags, *pre, "-c", str(src), "-o", str(obj)], cwd=rm,
-                               capture_output=True, text=True)
+            r = subprocess.run(
+                ["gcc", *flags, *pre, "-c", str(src), "-o", str(obj)],
+                cwd=rm,
+                capture_output=True,
+                text=True,
+                check=False,
+                timeout=COMPILE_TIMEOUT,
+            )
             if r.returncode != 0:
                 sys.stderr.write(r.stderr[-4000:])
                 raise SystemExit(f"compile failed: {src}")
             objs.append(str(obj))
-        r = subprocess.run(["gcc", *objs, str(stubs_c), "-o", str(exe)], capture_output=True, text=True)
+        r = subprocess.run(
+            ["gcc", *objs, str(stubs_c), "-o", str(exe)],
+            capture_output=True,
+            text=True,
+            check=False,
+            timeout=COMPILE_TIMEOUT,
+        )
         if r.returncode != 0:
             sys.stderr.write(r.stderr[-4000:])
             raise SystemExit("link failed")
-        return subprocess.run([str(exe)], capture_output=True, text=True, check=True).stdout
+        return subprocess.run(
+            [str(exe)],
+            capture_output=True,
+            text=True,
+            check=True,
+            timeout=PROBE_TIMEOUT,
+        ).stdout
 
 
 def rust_op(op, index, key, values):

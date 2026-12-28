@@ -51,8 +51,13 @@ def main():
                     "-o", str(obj),
                 ],
                 check=True,
+                timeout=120,
             )
-            subprocess.run(["objcopy", "--dump-section", f".rodata={raw}", str(obj)], check=True)
+            subprocess.run(
+                ["objcopy", "--dump-section", f".rodata={raw}", str(obj)],
+                check=True,
+                timeout=60,
+            )
             data = raw.read_bytes()
             results[str(bits)] = list(struct.unpack("<" + "I" * (len(data) // 4), data))
     if not (results["32"] and results["64"] and results["32"][0] == 4 and results["64"][0] == 8):

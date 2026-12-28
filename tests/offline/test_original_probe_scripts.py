@@ -65,9 +65,9 @@ class OriginalProbeScriptsTest(unittest.TestCase):
                 closed = []
                 opens = []
 
-                def fake_open(path, flags):
-                    opens.append(path)
-                    if len(opens) == 1:
+                def fake_open(path, flags, _opens=opens):
+                    _opens.append(path)
+                    if len(_opens) == 1:
                         return 77
                     raise OSError("second open failed")
 
@@ -76,7 +76,7 @@ class OriginalProbeScriptsTest(unittest.TestCase):
                     mock.patch.object(Path, "read_text", return_value="580.178.04\n"),
                     mock.patch.object(Path, "read_bytes", return_value=b"fake-ko"),
                     mock.patch.object(mod.os, "open", side_effect=fake_open),
-                    mock.patch.object(mod.os, "close", side_effect=lambda fd: closed.append(fd)),
+                    mock.patch.object(mod.os, "close", side_effect=lambda fd, _closed=closed: _closed.append(fd)),
                 ):
                     with self.assertRaisesRegex(OSError, "second open failed"):
                         if argv is not None:

@@ -19,10 +19,10 @@ def main():
         exe = os.path.join(d, "smoke")
         cc = cc_cmd()
         subprocess.run([*cc, "-O0", "-Wall", "-Wextra", "-Werror", "-DSMOKE_PARSE_ONLY", "-o", exe,
-                        os.path.join(ROOT, "tools/desktop_drm_smoke.c")], check=True)
+                        os.path.join(ROOT, "tools/desktop_drm_smoke.c")], check=True, timeout=60)
 
         def run(*args):
-            return subprocess.run([exe, *args], capture_output=True, text=True, timeout=10)
+            return subprocess.run([exe, *args], capture_output=True, text=True, check=False, timeout=10)
 
         # a positional path before --card would be replaced by the card, or replace it: refused at parsing
         for args in ([f"{NO}/modeset", "--card", f"{NO}/card1"], [f"{NO}/modeset", f"--card={NO}/card1"],

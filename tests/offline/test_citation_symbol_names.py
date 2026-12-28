@@ -25,5 +25,5 @@ class CitationSymbolNames(unittest.TestCase):
                 void (*reference)(void) = _nv333333rm;
             """
             subprocess.run(["cc", "-x", "c", "-c", "-o", str(obj), "-"],
-                           input=source, text=True, check=True)
+                           input=source, text=True, check=True, timeout=60)
             self.assertEqual(audit.load_defined_symbols(obj), {"_nv111111rm"})

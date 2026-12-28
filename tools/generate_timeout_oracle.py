@@ -134,8 +134,9 @@ def main(argv=None) -> int:
         subprocess.run(
             ["cc", "-std=c11", "-Werror", "-Wno-error=cpp", str(c), "-o", str(binary)],
             check=True,
+            timeout=120,
         )
-        output = subprocess.check_output([str(binary)], text=True)
+        output = subprocess.check_output([str(binary)], text=True, timeout=60)
 
     rows = output.splitlines()
     destination = ROOT / "tests/oracles/timeout-vectors.rs"
@@ -162,7 +163,7 @@ def main(argv=None) -> int:
         "test_service_sha256": hashlib.sha256(
             (ROOT / "tests/oracles/timeout-shim.h").read_bytes()
         ).hexdigest(),
-        "compiler_version": subprocess.check_output(["cc", "--version"], text=True),
+        "compiler_version": subprocess.check_output(["cc", "--version"], text=True, timeout=30),
         "compile_flags": ["-std=c11", "-Werror", "-Wno-error=cpp"],
         "limitations": [
             "Clock/thread services are test inputs, not original RM execution.",

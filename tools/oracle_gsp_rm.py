@@ -669,9 +669,9 @@ def check_gsp_wpr_meta_all_archs_unicorn() -> dict:
             crash_md: 0x170000000,
         }
         emu.install("_nv042132rm", lambda _a: 0x400000)
-        emu.install("_nv043721rm", lambda a: addr_map[a[0]])
+        emu.install("_nv043721rm", lambda a, _addr_map=addr_map: _addr_map[a[0]])
         emu.install("_nv041332rm", lambda _a: 0x8000000)
-        emu.install("_nv040033rm", lambda _a: crash_md)
+        emu.install("_nv040033rm", lambda _a, _crash_md=crash_md: _crash_md)
         emu.install("_nv030877rm", lambda _a: 1)
 
         emu.wb(gpu + 0xe01, 1)

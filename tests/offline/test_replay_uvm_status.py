@@ -57,14 +57,21 @@ class UvmReplayStatusTests(unittest.TestCase):
                 root = Path(td)
                 golden, raw, baseline = (root / name for name in ("gold.json", "ours.jsonl", "base.json"))
 
-                def compare(step, *options):
+                def compare(
+                    step,
+                    *options,
+                    _direction=direction,
+                    _golden=golden,
+                    _raw=raw,
+                    _baseline=baseline,
+                ):
                     pair = [anchor, step]
-                    gold, ours = ([anchor], pair) if direction == "extra" else (pair, [anchor])
+                    gold, ours = ([anchor], pair) if _direction == "extra" else (pair, [anchor])
                     steps = [replay_diff.step_of(r) for r in gold]
-                    golden.write_text(json.dumps({"workloads": {"sample": steps}}))
-                    raw.write_text("".join(json.dumps(r) + "\n" for r in ours))
-                    return replay_diff.main(["diff", str(golden), "sample", str(raw),
-                                             "--baseline", str(baseline), *options])
+                    _golden.write_text(json.dumps({"workloads": {"sample": steps}}))
+                    _raw.write_text("".join(json.dumps(r) + "\n" for r in ours))
+                    return replay_diff.main(["diff", str(_golden), "sample", str(_raw),
+                                             "--baseline", str(_baseline), *options])
 
                 self.assertEqual(compare(record(rm_status=0), "--update-baseline"), 0)
                 self.assertEqual(compare(record(rm_status=0)), 0)

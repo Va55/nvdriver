@@ -7,6 +7,9 @@ ROOT = Path(__file__).resolve().parents[2]
 MK = ROOT / "tests/software-manager/codegen.mk"
 
 
+SUBPROCESS_TIMEOUT = 30
+
+
 class TestSoftwareManagerCodegenMk(unittest.TestCase):
     def test_missing_rustc_fails_loudly_instead_of_false_green(self):
         with tempfile.TemporaryDirectory() as empty_home:
@@ -27,6 +30,8 @@ class TestSoftwareManagerCodegenMk(unittest.TestCase):
                 env=env,
                 capture_output=True,
                 text=True,
+                check=False,
+                timeout=SUBPROCESS_TIMEOUT,
             )
             self.assertNotEqual(proc.returncode, 0)
             self.assertIn("rustc not found", proc.stderr)
@@ -58,6 +63,8 @@ class TestSoftwareManagerCodegenMk(unittest.TestCase):
                 env=env,
                 capture_output=True,
                 text=True,
+                check=False,
+                timeout=SUBPROCESS_TIMEOUT,
             )
             self.assertEqual(proc.returncode, 0, proc.stderr)
             self.assertEqual(Path(recorded.read_text().strip()).resolve(), ROOT.resolve())

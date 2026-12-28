@@ -1,10 +1,17 @@
 #!/usr/bin/env python3
 """Differential EDID mode selection and host-only paired latency measurement."""
-import argparse, hashlib, json, os, platform, re, statistics, subprocess, tempfile
+import argparse, hashlib, json, os, platform, re, statistics, subprocess, sys, tempfile
 from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "tests/offline"))
+from _process_group import run_process_group  # noqa: E402
 ROOT=Path(__file__).resolve().parents[1]
 SRC='src/nvidia/src/nvkms/modes.rs'
 FLAGS=['--edition=2024','-C','opt-level=2','-C','overflow-checks=yes','-C','codegen-units=1']
+GIT_TIMEOUT = 60
+COMPILE_TIMEOUT = 120
+BENCH_TIMEOUT = 120
+TOOL_TIMEOUT = 30
 HARNESS=r'''
 const EINVAL:i32=-22;
 #[path="modes.rs"] mod modes;
@@ -25,34 +32,39 @@ def validate_oracle(proof):
  if proof['baseline'] != proof['candidate'] or len(proof['baseline'].splitlines()) != 32768:
   raise ValueError('differential oracle output mismatch or incomplete coverage')
 
+
+def _run_rustc(cmd):
+ run_process_group(cmd, timeout=COMPILE_TIMEOUT, check=True)
+
+
 def base_fixture(revision, modes_source):
     embedded = re.search(rb"const VIRTUAL_EDID: \[u8; 128\] = \[(.*?)\];", modes_source, re.S)
     if embedded:
         text = embedded.group(1)
     else:
         path = 'kernel-open/nvidia-modeset/virtual_edid.inc'
-        text = subprocess.check_output(['git', 'show', f'{revision}:{path}'], cwd=ROOT)
+        text = subprocess.check_output(['git', 'show', f'{revision}:{path}'], cwd=ROOT, timeout=GIT_TIMEOUT)
     data = bytes(int(byte, 16) for byte in re.findall(rb'\b0x([0-9a-fA-F]{2})\b', text))
     if len(data) != 128 or sum(data) % 256:
         raise ValueError(f'{revision}: expected a checksummed 128-byte virtual EDID')
     return list(data)
 
 def main():
- p=argparse.ArgumentParser(description=__doc__);p.add_argument('base');p.add_argument('--pairs',type=int,default=15);a=p.parse_args();base=subprocess.check_output(['git','rev-parse',a.base],cwd=ROOT,text=True).strip();old=subprocess.check_output(['git','show',f'{base}:{SRC}'],cwd=ROOT);new=(ROOT/SRC).read_bytes();fixture=str(base_fixture(base, old));cpu=min(os.sched_getaffinity(0));os.sched_setaffinity(0,{cpu});cases=[]
+ p=argparse.ArgumentParser(description=__doc__);p.add_argument('base');p.add_argument('--pairs',type=int,default=15);a=p.parse_args();base=subprocess.check_output(['git','rev-parse',a.base],cwd=ROOT,text=True,timeout=GIT_TIMEOUT).strip();old=subprocess.check_output(['git','show',f'{base}:{SRC}'],cwd=ROOT,timeout=GIT_TIMEOUT);new=(ROOT/SRC).read_bytes();fixture=str(base_fixture(base, old));cpu=min(os.sched_getaffinity(0));os.sched_setaffinity(0,{cpu});cases=[]
  with tempfile.TemporaryDirectory() as tmp:
   bins={};proof={}
   for name,src in [('baseline',old),('candidate',new)]:
-   d=Path(tmp)/name;d.mkdir();(d/'modes.rs').write_bytes(src);(d/'bench.rs').write_text(HARNESS.replace('BASE_BYTES',fixture));b=d/'bench';subprocess.run(['rustc',*FLAGS,'-A','dead_code',str(d/'bench.rs'),'-o',str(b)],check=True);bins[name]=b;proof[name]=subprocess.check_output([str(b),'verify'])
+   d=Path(tmp)/name;d.mkdir();(d/'modes.rs').write_bytes(src);(d/'bench.rs').write_text(HARNESS.replace('BASE_BYTES',fixture));b=d/'bench';_run_rustc(['rustc',*FLAGS,'-A','dead_code',str(d/'bench.rs'),'-o',str(b)]);bins[name]=b;proof[name]=subprocess.check_output([str(b),'verify'],timeout=BENCH_TIMEOUT)
   validate_oracle(proof)
   for ext,index in [(256,0),(256,4),(256,5),(0,0),(0,3),(0,63),(1,0),(1,7),(1,63),(8,0),(8,7),(8,63)]:
    pairs=[]
    for i in range(a.pairs):
     row={}
-    for name in (['baseline','candidate'] if i%2==0 else ['candidate','baseline']):row[name]=list(map(float,subprocess.check_output([str(bins[name]),str(ext),str(index)],text=True).split()))
+    for name in (['baseline','candidate'] if i%2==0 else ['candidate','baseline']):row[name]=list(map(float,subprocess.check_output([str(bins[name]),str(ext),str(index)],text=True,timeout=BENCH_TIMEOUT).split()))
     pairs.append(row)
    summary={}
    for name in bins:
     x=sorted(v for p in pairs for v in p[name]);summary[name]={'median_ns':statistics.median(x),'p99_batch_mean_ns':x[(99*len(x)+99)//100-1]}
    cases.append({'extensions':ext,'index':index,'pairs':pairs,'summary':summary})
- print(json.dumps({'base':base,'candidate_head':subprocess.check_output(['git','rev-parse','HEAD'],cwd=ROOT,text=True).strip(),'baseline_sha256':sha(old),'candidate_sha256':sha(new),'script_sha256':sha(Path(__file__).read_bytes()),'oracle_comparisons':32768,'oracle_sha256':sha(proof['baseline']),'flags':FLAGS,'cpu':cpu,'host':platform.platform(),'rustc':subprocess.check_output(['rustc','--version','--verbose'],text=True),'cases':cases},indent=2))
+ print(json.dumps({'base':base,'candidate_head':subprocess.check_output(['git','rev-parse','HEAD'],cwd=ROOT,text=True,timeout=GIT_TIMEOUT).strip(),'baseline_sha256':sha(old),'candidate_sha256':sha(new),'script_sha256':sha(Path(__file__).read_bytes()),'oracle_comparisons':32768,'oracle_sha256':sha(proof['baseline']),'flags':FLAGS,'cpu':cpu,'host':platform.platform(),'rustc':subprocess.check_output(['rustc','--version','--verbose'],text=True,timeout=TOOL_TIMEOUT),'cases':cases},indent=2))
 if __name__=='__main__':main()

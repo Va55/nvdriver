@@ -154,10 +154,7 @@ impl HwmonSample {
     ) -> Self {
         let mut s = Self::default();
         if let Some(c) = temp_c {
-            if c > 0 && c <= 150 {
-                s.temp_mc = (c * 1000) as i32;
-                s.valid_mask |= VALID_TEMP;
-            }
+            s.set_temp_c(c);
         }
         if let Some(mw) = power_mw {
             if mw > 0 {
@@ -166,11 +163,7 @@ impl HwmonSample {
             }
         }
         if let Some(khz) = gpc_khz {
-            let mhz = khz / 1000;
-            if mhz > 0 {
-                s.gpc_mhz = mhz.min(i32::MAX as u32);
-                s.valid_mask |= VALID_GPC_CLK;
-            }
+            s.set_gpc_khz(khz);
         }
         if let Some(khz) = mclk_khz {
             let mhz = khz / 1000;
@@ -188,6 +181,23 @@ impl HwmonSample {
             s.valid_mask |= VALID_MEM_UTIL;
         }
         s
+    }
+
+    /// Populates `temp_mc` and `VALID_TEMP` in-place when `c` is in `1..=150` °C.
+    pub fn set_temp_c(&mut self, c: u32) {
+        if c > 0 && c <= 150 {
+            self.temp_mc = (c * 1000) as i32;
+            self.valid_mask |= VALID_TEMP;
+        }
+    }
+
+    /// Populates `gpc_mhz` and `VALID_GPC_CLK` in-place when `khz >= 1000`.
+    pub fn set_gpc_khz(&mut self, khz: u32) {
+        let mhz = khz / 1000;
+        if mhz > 0 {
+            self.gpc_mhz = mhz.min(i32::MAX as u32);
+            self.valid_mask |= VALID_GPC_CLK;
+        }
     }
 
     /// Adds rail voltage in millivolts from a microvolt reading when `>= 1 mV`.
@@ -515,13 +525,17 @@ pub fn encode_thermal_policy_control_req(buf: &mut [u8], mask: u32) -> bool {
 /// it (`T.Limit = max_op - T`), so the absolute threshold is `max_op - offset`. The offsets are
 /// not labelled in the header, so the lower threshold is slowdown and the higher is shutdown.
 pub fn decode_thermal_policy_limits(buf: &[u8], gpu_max_idx: u8) -> Option<(i32, i32)> {
-    let max_mc = fxp24_8_to_millic_i64(rd32(buf, 0x24 + 88 * usize::from(gpu_max_idx))? as i32);
-    if !(30_000..=150_000).contains(&max_mc) {
+    let max_raw = rd32(buf, 0x24 + 88 * usize::from(gpu_max_idx))? as i32;
+    if !(30_000..=150_000).contains(&fxp24_8_to_millic_i64(max_raw)) {
         return None;
     }
     let abs = |off: usize| -> Option<i64> {
         let raw = rd32(buf, off)? as i32;
-        (raw != 0xff00).then_some(max_mc - fxp24_8_to_millic_i64(raw))
+        if raw == 0xff00 {
+            return None;
+        }
+        // Subtract in S24.8 so rounding the offset cannot add a millidegree.
+        Some(fxp24_8_to_millic_i64(max_raw.checked_sub(raw)?))
     };
     let (a, b) = (abs(0x18)?, abs(0x1c)?);
     let (lo, hi) = (a.min(b), a.max(b));
@@ -1238,6 +1252,16 @@ mod tests {
             decode_thermal_policy_limits(&rsp, 1),
             Some((89_000, 99_000))
         );
+        // Synthetic fractional offsets on the same layout. One S24.8 step
+        // above a whole degree adds 3.90625 mC, truncated to 3 mC.
+        wr32(&mut rsp, 0x18, (-12i32 * 256 - 1) as u32);
+        wr32(&mut rsp, 0x1c, 2 * 256 - 1);
+        assert_eq!(
+            decode_thermal_policy_limits(&rsp, 1),
+            Some((85_003, 99_003))
+        );
+        wr32(&mut rsp, 0x1c, i32::MIN as u32);
+        assert_eq!(decode_thermal_policy_limits(&rsp, 1), None);
         wr32(&mut rsp, 0x1c, 0xff00); // unset offset
         assert_eq!(decode_thermal_policy_limits(&rsp, 1), None);
         assert_eq!(decode_thermal_policy_limits(&rsp, 0), None); // max op 0

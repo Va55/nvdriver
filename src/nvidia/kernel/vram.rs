@@ -664,3 +664,396 @@ mod audit {
         &mut LockedGpuRegisters,
     ) -> Result<(), ServiceError<Error>> = VramOwner::copy_with_operation;
 }
+
+#[cfg(test)]
+#[cfg(feature = "host")]
+mod tests {
+    use super::*;
+    use crate::gpu::{self, KernelGpu, ProbeInfo};
+    use core::mem::MaybeUninit;
+    use std::boxed::Box;
+
+    unsafe extern "C" {
+        fn fixture_pci_create() -> *mut c_void;
+        fn fixture_pci_remove(pci: *mut c_void);
+        fn fixture_pci_close(pci: *mut c_void) -> i32;
+        fn fixture_mmio_enable();
+        fn fixture_mmio_disable();
+        fn fixture_mmio_set(offset: u64, value: u32);
+        fn fixture_event_process(value: bool);
+        fn fixture_fault_cpu_fail_alloc(value: bool);
+        fn fixture_fault_cpu_fail_free(count: u32);
+        fn fixture_fault_cpu_live() -> u32;
+        fn fixture_fault_size_lock() -> i32;
+        fn fixture_fault_size_unlock();
+        fn fixture_vram_enable(scrub: bool);
+        fn fixture_vram_disable();
+        fn fixture_vram_word(physical: u64) -> u32;
+    }
+
+    unsafe extern "C" fn fixture_gpu_owner_destroy(_owner: *mut c_void) {}
+    unsafe extern "C" fn fixture_gpu_owner_retry(_owner: *mut c_void) {}
+    unsafe extern "C" fn fixture_gpu_owner_lock(_owner: *mut c_void) -> i32 {
+        // SAFETY: Serializes mock VRAM/PRAMIN register access in single-threaded kernel-unit tests.
+        unsafe { fixture_fault_size_lock() }
+    }
+    unsafe extern "C" fn fixture_gpu_owner_unlock(_owner: *mut c_void) {
+        // SAFETY: Pairs with `fixture_gpu_owner_lock`.
+        unsafe { fixture_fault_size_unlock() }
+    }
+
+    struct FixtureReset;
+
+    impl FixtureReset {
+        fn new() -> Self {
+            Self::reset();
+            Self
+        }
+
+        fn reset() {
+            // SAFETY: Resets process-global host mock toggles between serialized kernel-unit tests.
+            unsafe {
+                fixture_event_process(true);
+                fixture_fault_cpu_fail_alloc(false);
+                fixture_fault_cpu_fail_free(0);
+                fixture_mmio_disable();
+                fixture_vram_disable();
+            }
+        }
+    }
+
+    impl Drop for FixtureReset {
+        fn drop(&mut self) {
+            Self::reset();
+        }
+    }
+
+    struct GpuFixture {
+        pci: *mut c_void,
+        raw: *mut KernelGpu,
+    }
+
+    impl GpuFixture {
+        fn new(boot_family: u32, device: u16, flags: u32) -> Self {
+            // SAFETY: Allocates a mock PCI handle and owned `KernelGpu` storage initialized via
+            // `nv_rs_gpu_prepare_owned` and `nv_rs_gpu_set_probe_identity`.
+            unsafe {
+                let boot0 = boot_family | 0xa1;
+                let pci = fixture_pci_create();
+                assert!(!pci.is_null());
+                let storage = Box::into_raw(Box::new(MaybeUninit::<KernelGpu>::uninit()));
+                let info = ProbeInfo {
+                    vendor: 0x10de,
+                    device,
+                    subvendor: 0x10de,
+                    subdevice: 0,
+                    boot0,
+                    boot1: 0,
+                    boot42: boot_family,
+                };
+                assert_eq!(
+                    gpu::nv_rs_gpu_prepare_owned(
+                        pci,
+                        &info,
+                        storage.cast(),
+                        storage.cast(),
+                        Some(fixture_gpu_owner_destroy),
+                        Some(fixture_gpu_owner_retry),
+                        Some(fixture_gpu_owner_lock),
+                        Some(fixture_gpu_owner_unlock),
+                    ),
+                    0
+                );
+                assert_eq!(
+                    gpu::nv_rs_gpu_set_probe_identity(storage.cast(), 0, 1, 0, 0, flags),
+                    0
+                );
+                Self {
+                    pci,
+                    raw: storage.cast(),
+                }
+            }
+        }
+
+        fn lease(&self) -> GpuLease {
+            // SAFETY: `self.raw` remains prepared and pinned for the lifetime of `GpuFixture`.
+            unsafe { GpuLease::acquire_pinned(self.raw) }.expect("acquire_pinned should succeed")
+        }
+    }
+
+    impl Drop for GpuFixture {
+        fn drop(&mut self) {
+            // SAFETY: Releases the mock GPU and PCI storage once all leases are dropped; skips
+            // double-panic during unwinding.
+            unsafe {
+                gpu::nv_rs_gpu_mark_removed(self.raw);
+                fixture_pci_remove(self.pci);
+                gpu::nv_rs_gpu_release_driver(self.raw);
+                let rc = fixture_pci_close(self.pci);
+                if rc == 0 {
+                    drop(Box::from_raw(self.raw.cast::<MaybeUninit<KernelGpu>>()));
+                } else if !std::thread::panicking() {
+                    panic!("fixture_pci_close failed with {rc}");
+                }
+            }
+        }
+    }
+
+    fn valid_request(bytes: u32) -> Request {
+        Request {
+            bytes,
+            alignment: 256,
+            contiguous: true,
+            cache_type: 1,
+            flags: 0,
+            usage: 0x82,
+        }
+    }
+
+    #[test]
+    fn prepare_rejects_context_alloc_vf_vpr_scrub_and_sys_pramin_window() {
+        let _reset = FixtureReset::new();
+        let gv100 = GpuFixture::new(0x1400_0000, 0x1db5, 0);
+        let gv100_vf = GpuFixture::new(0x1400_0000, 0x1db5, 1);
+
+        // Non-process context returns Kernel(-11) with no workspace and GPU lease returned.
+        // SAFETY: Simulates non-process context.
+        unsafe { fixture_event_process(false) };
+        // SAFETY: Valid mock GV100 lease; exercises non-process context rejection.
+        let err = match unsafe { VramOwner::prepare_after_memory_init(gv100.lease()) } {
+            Ok(_) => panic!("non-process context must fail"),
+            Err(e) => e,
+        };
+        assert_eq!(err.error, Error::Kernel(-11));
+        assert!(err.owner.is_none());
+        assert!(err.gpu.is_some());
+        drop(err.gpu);
+
+        // CPU workspace OOM returns Kernel(-12) with GPU lease returned.
+        // SAFETY: Restores process context and injects workspace alloc OOM.
+        unsafe {
+            fixture_event_process(true);
+            fixture_fault_cpu_fail_alloc(true);
+        }
+        // SAFETY: Valid mock GV100 lease; exercises OOM rejection.
+        let err = match unsafe { VramOwner::prepare_after_memory_init(gv100.lease()) } {
+            Ok(_) => panic!("workspace OOM must fail"),
+            Err(e) => e,
+        };
+        assert_eq!(err.error, Error::Kernel(-12));
+        assert!(err.owner.is_none());
+        assert!(err.gpu.is_some());
+        drop(err.gpu);
+        // SAFETY: Restores CPU allocator.
+        unsafe { fixture_fault_cpu_fail_alloc(false) };
+
+        // VF GPU returns Profile(NOT_SUPPORTED) and cleans up workspace on close().
+        // SAFETY: Enables mock VRAM model for register access during profile check.
+        unsafe { fixture_vram_enable(false) };
+        // SAFETY: Valid mock VF GV100 lease; exercises VF profile rejection.
+        let err = match unsafe { VramOwner::prepare_after_memory_init(gv100_vf.lease()) } {
+            Ok(_) => panic!("VF profile must fail"),
+            Err(e) => e,
+        };
+        assert_eq!(err.error, Error::Profile(NvStatus::NOT_SUPPORTED));
+        assert_eq!(err.owner.unwrap().close(), Ok(()));
+
+        // Active VPR scrub returns Memory(VprScrubRequired).
+        // SAFETY: Enables mock VRAM model with active VPR scrub bit set.
+        unsafe { fixture_vram_enable(true) };
+        // SAFETY: Valid mock GV100 lease; exercises VPR scrub rejection.
+        let err = match unsafe { VramOwner::prepare_after_memory_init(gv100.lease()) } {
+            Ok(_) => panic!("VPR scrub must fail"),
+            Err(e) => e,
+        };
+        assert_eq!(err.error, Error::Memory(vram::Error::VprScrubRequired));
+        assert_eq!(err.owner.unwrap().close(), Ok(()));
+        // SAFETY: Disables VRAM model before testing non-FB PRAMIN window via MMIO table.
+        unsafe {
+            fixture_vram_disable();
+            fixture_mmio_enable();
+            fixture_mmio_set(0x1700, 0x0100_0000); // SYS coherent PRAMIN window
+        }
+        // SAFETY: Valid mock GV100 lease; exercises SYS PRAMIN window rejection.
+        let err = match unsafe { VramOwner::prepare_after_memory_init(gv100.lease()) } {
+            Ok(_) => panic!("SYS PRAMIN window must fail"),
+            Err(e) => e,
+        };
+        assert_eq!(err.error, Error::Input);
+        assert_eq!(err.owner.unwrap().close(), Ok(()));
+        // SAFETY: Confirms zero leaked workspace/slot CPU allocations.
+        assert_eq!(unsafe { fixture_fault_cpu_live() }, 0);
+    }
+
+    #[test]
+    fn vram_owner_lifecycle_covers_alloc_pramin_io_gpu_pin_retire_and_close_retry() {
+        let _reset = FixtureReset::new();
+        // SAFETY: Enables 8 MiB mock VRAM + PRAMIN window model without VPR scrub.
+        unsafe { fixture_vram_enable(false) };
+        let gv100 = GpuFixture::new(0x1400_0000, 0x1db5, 0);
+        let other = GpuFixture::new(0x1400_0000, 0x1db5, 0);
+        let gv_lease = gv100.lease();
+        let other_lease = other.lease();
+
+        // SAFETY: Valid mock GV100 lease in host single-threaded context.
+        let mut owner = match unsafe { VramOwner::prepare_after_memory_init(gv100.lease()) } {
+            Ok(owner) => owner,
+            Err(e) => panic!("prepare_after_memory_init failed: {:?}", e.error),
+        };
+        assert!(owner.matches_gpu(&gv_lease));
+        assert!(!owner.matches_gpu(&other_lease));
+
+        // Reject malformed VramIo::create requests.
+        let bad_requests = [
+            Request {
+                bytes: 0,
+                ..valid_request(256)
+            },
+            Request {
+                alignment: 128,
+                ..valid_request(256)
+            },
+            Request {
+                alignment: 300,
+                ..valid_request(256)
+            },
+            Request {
+                contiguous: false,
+                ..valid_request(256)
+            },
+            Request {
+                cache_type: 0,
+                ..valid_request(256)
+            },
+            Request {
+                usage: 0x82,
+                flags: 4,
+                ..valid_request(256)
+            },
+        ];
+        for bad in bad_requests {
+            assert_eq!(
+                owner.create(bad).err(),
+                Some(ServiceError::Unavailable(Error::Input))
+            );
+        }
+
+        // Create and allocate a 512-byte descriptor: backing rounds up to 4096, logical stays 512.
+        let mut desc = owner.create(valid_request(512)).expect("create descriptor");
+        assert_eq!(owner.allocate(&mut desc), Ok(()));
+        assert_eq!(
+            owner.allocate(&mut desc),
+            Err(ServiceError::Unavailable(Error::State))
+        );
+        let backing = owner.physical_backing_range(&desc).expect("backing range");
+        let logical = owner.physical_range(&desc).expect("logical range");
+        assert_eq!(backing.end - backing.start, 4096);
+        assert_eq!(backing.start & 4095, 0);
+        assert_eq!(logical.start, backing.start);
+        assert_eq!(logical.end - logical.start, 512);
+
+        // Exclusive CPU mapping blocks duplicate map_cpu, pin_for_gpu, release, and close.
+        let mut mapping = owner.map_cpu(&mut desc).expect("map_cpu");
+        assert_eq!(
+            owner.map_cpu(&mut desc).err(),
+            Some(ServiceError::Unavailable(Error::State))
+        );
+        assert_eq!(owner.pin_for_gpu(&desc).err(), Some(Error::Input));
+        assert_eq!(
+            owner.release(&mut desc),
+            Err(ServiceError::Unavailable(Error::State))
+        );
+        assert_eq!(owner.close(), Err(Error::State));
+
+        // Copy and read through PRAMIN, and confirm physical VRAM word via fixture_vram_word.
+        let mut payload = [0u8; 256];
+        for (i, b) in payload.iter_mut().enumerate() {
+            *b = (i as u8).wrapping_mul(3).wrapping_add(1);
+        }
+        assert_eq!(owner.copy(&mut mapping, &payload), Ok(()));
+        // SAFETY: `logical.start` lies inside the 8 MiB mock VRAM backing.
+        let first_word = unsafe { fixture_vram_word(logical.start) };
+        assert_eq!(first_word, nv_rs_core::le::idx::u32(&payload, 0));
+        let mut readback = [0u8; 256];
+        assert_eq!(owner.read(&mut mapping, &mut readback), Ok(()));
+        assert_eq!(readback, payload);
+
+        // copy_with_operation / read_with_operation enforce same-GPU guard and mapping bounds.
+        {
+            // SAFETY: Acquires foreign-GPU operation guard in single-threaded host test.
+            let mut foreign_guard = unsafe { other_lease.lock_register_io() }.unwrap();
+            assert_eq!(
+                owner.read_with_operation(&mut mapping, &mut readback, &mut foreign_guard),
+                Err(ServiceError::Unavailable(Error::Input))
+            );
+        }
+        {
+            // SAFETY: Acquires same-GPU operation guard in single-threaded host test.
+            let mut same_guard = unsafe { gv_lease.lock_register_io() }.unwrap();
+            let oversized = [0u8; 513];
+            assert_eq!(
+                owner.copy_with_operation(&mut mapping, &oversized, &mut same_guard),
+                Err(ServiceError::Unavailable(Error::Input))
+            );
+            let pattern = [0x5au8; 16];
+            assert_eq!(
+                owner.copy_with_operation(&mut mapping, &pattern, &mut same_guard),
+                Ok(())
+            );
+            let mut check = [0u8; 16];
+            assert_eq!(
+                owner.read_with_operation(&mut mapping, &mut check, &mut same_guard),
+                Ok(())
+            );
+            assert_eq!(check, pattern);
+        }
+
+        // Unmap enforces flags == 0x10.
+        assert_eq!(
+            owner.unmap_cpu(&mut desc, &mut mapping, 0),
+            Err(ServiceError::Unavailable(Error::State))
+        );
+        assert_eq!(owner.unmap_cpu(&mut desc, &mut mapping, 0x10), Ok(()));
+
+        // GPU pin blocks map_cpu until unpinned after quiescence.
+        let mut gpu_pin = owner.pin_for_gpu(&desc).expect("pin_for_gpu");
+        assert_eq!(
+            owner.map_cpu(&mut desc).err(),
+            Some(ServiceError::Unavailable(Error::State))
+        );
+        // SAFETY: Host mock has no hardware GPU consumers.
+        assert_eq!(
+            unsafe { owner.unpin_after_gpu_quiescence(&desc, &mut gpu_pin) },
+            Ok(())
+        );
+        // Second unpin returns Error::State.
+        // SAFETY: Exercises double-unpin rejection.
+        assert_eq!(
+            unsafe { owner.unpin_after_gpu_quiescence(&desc, &mut gpu_pin) },
+            Err(Error::State)
+        );
+
+        // Retiring blocks new create()/pin_for_gpu() while allowing release() and close().
+        // SAFETY: Host mock has no hardware GPU consumers.
+        assert_eq!(unsafe { owner.retire_after_gpu_quiescence() }, Ok(()));
+        assert_eq!(
+            owner.create(valid_request(256)).err(),
+            Some(ServiceError::Unavailable(Error::State))
+        );
+        assert_eq!(owner.pin_for_gpu(&desc).err(), Some(Error::Input));
+        assert_eq!(owner.release(&mut desc), Ok(()));
+
+        // Close retry: failing the first free (slots) retains both slots and Workspace; retry frees all.
+        // SAFETY: Injects one failure in `nv_rs_clock_store_free`.
+        unsafe { fixture_fault_cpu_fail_free(1) };
+        assert!(matches!(owner.close(), Err(Error::Kernel(_))));
+        // SAFETY: Confirms both `slots` and `Workspace` remain allocated before retry.
+        assert_eq!(unsafe { fixture_fault_cpu_live() }, 2);
+        assert!(owner.matches_gpu(&gv_lease));
+        assert_eq!(owner.close(), Ok(()));
+        assert!(!owner.matches_gpu(&gv_lease));
+        assert_eq!(owner.close(), Ok(()));
+        // SAFETY: Confirms zero leaked CPU allocations.
+        assert_eq!(unsafe { fixture_fault_cpu_live() }, 0);
+    }
+}

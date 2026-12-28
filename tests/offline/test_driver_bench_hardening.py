@@ -831,11 +831,11 @@ class LlmTrustTest(unittest.TestCase):
                 else:
                     final.write_bytes(good)
                 if swap == "after_hash":
-                    report.side_effect = lambda *a: final.write_bytes(bad)
+                    report.side_effect = lambda *a, _final=final: _final.write_bytes(bad)
 
-                def swapping(path, directory):
-                    if swap == "before_extract":
-                        final.write_bytes(bad)
+                def swapping(path, directory, _swap=swap, _final=final):
+                    if _swap == "before_extract":
+                        _final.write_bytes(bad)
                     return real_extract(path, directory)
 
                 with self.subTest(swap=swap), patch.dict(llm.MANIFEST, {"cuda": pin}), \

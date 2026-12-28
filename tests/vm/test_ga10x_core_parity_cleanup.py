@@ -110,33 +110,38 @@ def nvml_cases():
     must(not m.memory_v2_consistent(32768 * MiB, 274 * MiB, 100 * MiB, 32768 * MiB), "used below reserved, sum too big accepted")
     # CUmemAllocationProp is 32 bytes (allocFlags is 8)
     must(ctypes.sizeof(m.CuMemAllocationProp) == 32 and ctypes.sizeof(m.CuMemAllocFlags) == 8, "alloc prop layout")
-    # ProcView: `mount` missing -> RuntimeError and no leaked directory
+    # ProcView: `mount` timeout -> RuntimeError and no leaked directory
     made, o_isfile, o_run, o_mk = [], m.os.path.isfile, m.subprocess.run, m.tempfile.mkdtemp
     m.os.path.isfile = lambda p: False
     m.tempfile.mkdtemp = lambda **k: made.append(o_mk(**k)) or made[-1]
-    def nomount(*a, **k):
-        raise FileNotFoundError("mount")
+    def nomount(argv, *, timeout, **kwargs):
+        must(timeout == 30, timeout)
+        raise m.subprocess.TimeoutExpired(argv, timeout)
     m.subprocess.run = nomount
     try:
         try:
             m.ProcView().__enter__()
         except RuntimeError as e:
-            must("fresh proc mount failed" in str(e), e)
+            must("fresh proc mount failed" in str(e) and "timed out" in str(e), e)
         else:
             raise AssertionError("ProcView entered without mount")
         must(len(made) == 1 and not os.path.exists(made[0]), made)
     finally:
         m.os.path.isfile, m.subprocess.run, m.tempfile.mkdtemp = o_isfile, o_run, o_mk
-    # An unlaunchable umount must not hide a body error or remove a live mount.
+    # An umount timeout must not hide a body error or remove a live mount.
     import contextlib
     import io
     from unittest.mock import patch
+    def timeout_umount(argv, *, timeout, **kwargs):
+        must(timeout == 30, timeout)
+        raise m.subprocess.TimeoutExpired(argv, timeout)
+
     for body_fails in (False, True):
         pv = m.ProcView()
         pv.mnt = "/fake/procview"
         original = ValueError("body failed")
         stderr = io.StringIO()
-        with patch.object(m.subprocess, "run", side_effect=FileNotFoundError("umount")), \
+        with patch.object(m.subprocess, "run", side_effect=timeout_umount), \
              patch.object(m.os, "rmdir") as remove, contextlib.redirect_stderr(stderr):
             if body_fails:
                 try:

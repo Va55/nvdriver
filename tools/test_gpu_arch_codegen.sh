@@ -1,6 +1,6 @@
 #!/bin/sh
 set -eu
-TASK_ROOT=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)
+TASK_ROOT=$(CDPATH='' cd -- "$(dirname -- "$0")/.." && pwd)
 export TASK_ROOT
 cd "$TASK_ROOT"
 if [ -z "${RUSTC:-}" ]; then

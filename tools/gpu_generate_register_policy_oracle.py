@@ -105,8 +105,12 @@ def main(argv=None) -> None:
     c = ROOT / 'tools/gpu_register_policy_oracle.c'
     build = ROOT / 'target/register-policy-oracle'
     build.parent.mkdir(parents=True, exist_ok=True)
-    subprocess.run(['cc', '-std=gnu11', '-O0', '-fno-strict-aliasing', str(c), '-o', str(build)], check=True)
-    result = subprocess.check_output([str(build)], text=True).strip().split()
+    subprocess.run(
+        ['cc', '-std=gnu11', '-O0', '-fno-strict-aliasing', str(c), '-o', str(build)],
+        check=True,
+        timeout=120,
+    )
+    result = subprocess.check_output([str(build)], text=True, timeout=60).strip().split()
     if len(result) != 2:
         raise SystemExit(f'unexpected oracle output: {result!r}')
 

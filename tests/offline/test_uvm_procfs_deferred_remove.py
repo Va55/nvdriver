@@ -67,6 +67,7 @@ static void atomic64_set(atomic64_t *v, s64 value) { v->counter = value; }
 #define BIT(n) (1UL << (n))
 #define READ_ONCE(x) (x)
 #define WRITE_ONCE(x, v) ((x) = (v))
+#define EINTR 4
 #define EINVAL 22
 #define ENOMEM 12
 #define ERESTARTSYS 512
@@ -492,8 +493,11 @@ static bool nv_rs_uvm_file_mm_enabled(const void *file) { (void)file; return fal
 /* only a UVM_INITIALIZE that binds an mm gets here */
 #define pr_warn_ratelimited(...) ((void)0)
 static bool nv_rs_uvm_file_pageable_access(const void *file) { (void)file; abort(); }
-static int nv_rs_hmm_register_mm(struct mm_struct *mm) { (void)mm; abort(); }
-static void nv_rs_uvm_refuse_pageable(struct nv_rs_uvm_handle *handle) { (void)handle; abort(); }
+static int nv_rs_uvm_mm_notifier_ensure(struct nv_rs_uvm_handle *handle, struct mm_struct *mm, bool try)
+{
+    (void)handle; (void)mm; (void)try;
+    abort();
+}
 static struct file *fget(int fd) { (void)fd; return NULL; }
 static void fput(struct file *file) { (void)file; }
 static void *kvmalloc(size_t size, int flags) { (void)flags; return malloc(size); }
@@ -535,14 +539,20 @@ static int nv_rs_uvm_file_tools_copy(void *file, u32 command, u8 *block, size_t 
 }
 /* only for a pageable UVM_MIGRATE, which this fixture's ioctl never defers */
 static int nv_rs_uvm_hmm_migrate_api(struct nv_rs_uvm_handle *handle, u8 *buf, size_t size, bool to_gpu,
-                                     u64 serial)
+                                     bool have_target, u32 gpu_id, u64 va_space, u64 tree_gen, u64 serial)
 {
-    (void)handle; (void)buf; (void)size; (void)to_gpu; (void)serial;
+    (void)handle; (void)buf; (void)size; (void)to_gpu; (void)have_target; (void)gpu_id; (void)va_space;
+    (void)tree_gen; (void)serial;
     abort();
 }
 static u64 nv_rs_uvm_hmm_migrate_serial(struct nv_rs_uvm_handle *handle, const u8 *buf, size_t size)
 {
     (void)handle; (void)buf; (void)size;
+    abort();
+}
+static bool nv_rs_uvm_hmm_migrate_target(void *file, u32 *gpu_id, u64 *va_space, u64 *tree_gen)
+{
+    (void)file; (void)gpu_id; (void)va_space; (void)tree_gen;
     abort();
 }
 /* REGISTER_GPU's retain_gpu -> retain_parent_slot: the pending GPUs first, then the new one. */

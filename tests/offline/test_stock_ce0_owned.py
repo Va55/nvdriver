@@ -61,7 +61,7 @@ class LateStockCaptureTests(unittest.TestCase):
             entry = struct.pack("<II", 0x04201a6c, 0x202 | ((size // 4) << 10))
             with self.subTest(size=size):
                 with patch("stock_ce0_owned.read_owned") as fake:
-                    fake.side_effect = lambda addr, n: entry if addr == GP_SLOT else bytes(n)
+                    fake.side_effect = lambda addr, n, _entry=entry: _entry if addr == GP_SLOT else bytes(n)
                     result = capture(state, fake)
                     self.assertEqual(fake.call_count, 3 if size == 128 else 1)
                 self.assertEqual("unavailable" in result, size > 128)

@@ -20,6 +20,7 @@ pub const INVALID_DATA: NvStatus = NvStatus(0x25);
 pub const INVALID_DEVICE: NvStatus = NvStatus(0x26);
 pub const INVALID_OBJECT_HANDLE: NvStatus = NvStatus(0x33);
 pub const INVALID_OBJECT_PARENT: NvStatus = NvStatus(0x36);
+pub const INVALID_OFFSET: NvStatus = NvStatus(0x37);
 pub const INVALID_PARAM_STRUCT: NvStatus = NvStatus(0x3a);
 pub const INVALID_PARAMETER: NvStatus = NvStatus(0x3b);
 pub const INVALID_POINTER: NvStatus = NvStatus(0x3d);

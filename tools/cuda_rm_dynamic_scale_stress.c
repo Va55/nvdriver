@@ -133,6 +133,16 @@ typedef CUresult (*fn_cuLaunchKernel)(CUfunction, unsigned int, unsigned int, un
 
 #define CHECK_CU(expr, step) CHECK_CU_CLEANUP((expr), (step), NULL)
 
+static void record_first_rc(CUresult *first_rc, const char **first_step, CUresult rc, const char *step) {
+    if (rc != 0) {
+        fprintf(stderr, "FAIL %s: CUresult=%d\n", step, rc);
+        if (*first_rc == 0) {
+            *first_rc = rc;
+            *first_step = step;
+        }
+    }
+}
+
 int main(int argc, char **argv) {
     if (argc != 1) {
         fprintf(stderr, "usage: %s\n", argv[0]);
@@ -181,6 +191,8 @@ int main(int argc, char **argv) {
     ptx_retarget_for_device(PTX_SCALE_KERNEL, dev);
 
     uint64_t digest = 14695981039346656037ull;
+    CUresult rc_teardown = 0;
+    const char *teardown_step = NULL;
 
     /* Phase 1: 3,200 simultaneous distinct 2 MiB device buffers */
     {
@@ -194,6 +206,8 @@ int main(int argc, char **argv) {
         CUdeviceptr *bufs = (CUdeviceptr *)calloc(PHASE1_BUFS, sizeof(CUdeviceptr));
         if (!bufs) {
             fprintf(stderr, "calloc(%d) failed\n", PHASE1_BUFS);
+            (void)cuModuleUnload(mod);
+            (void)cuCtxDestroy_v2(ctx);
             dlclose(lib);
             return 2;
         }
@@ -239,11 +253,11 @@ int main(int argc, char **argv) {
             digest = fnv1a_u32(digest, host_out[PHASE1_CHECK_WORDS - 1]);
         }
         for (int i = 0; i < PHASE1_BUFS; i++) {
-            CHECK_CU_CLEANUP(cuMemFree_v2(bufs[i]), "phase1_free", bufs);
+            record_first_rc(&rc_teardown, &teardown_step, cuMemFree_v2(bufs[i]), "phase1_free");
         }
         free(bufs);
-        CHECK_CU(cuModuleUnload(mod), "phase1_mod_unload");
-        CHECK_CU(cuCtxDestroy_v2(ctx), "phase1_ctx_destroy");
+        record_first_rc(&rc_teardown, &teardown_step, cuModuleUnload(mod), "phase1_mod_unload");
+        record_first_rc(&rc_teardown, &teardown_step, cuCtxDestroy_v2(ctx), "phase1_ctx_destroy");
     }
 
     /* Phase 2: 12 waves x 6 simultaneous contexts (72 total contexts > 64),
@@ -313,20 +327,28 @@ int main(int argc, char **argv) {
             digest = fnv1a_u32(digest, host_out[PHASE2_WORDS - 1]);
         }
         for (int i = 0; i < CTXS_PER_WAVE; i++) {
-            CHECK_CU(cuCtxSetCurrent(ctxs[i]), "phase2_cleanup_ctx");
-            CHECK_CU(cuMemFree_v2(ctx_bufs[i]), "phase2_free");
-            for (int e = 0; e < EVENTS_PER_CTX; e++) {
-                CHECK_CU(cuEventDestroy_v2(events[i][e]), "phase2_ev_destroy");
+            CUresult rc_ctx = cuCtxSetCurrent(ctxs[i]);
+            record_first_rc(&rc_teardown, &teardown_step, rc_ctx, "phase2_cleanup_ctx");
+            if (rc_ctx == 0) {
+                record_first_rc(&rc_teardown, &teardown_step, cuMemFree_v2(ctx_bufs[i]), "phase2_free");
+                for (int e = 0; e < EVENTS_PER_CTX; e++) {
+                    record_first_rc(&rc_teardown, &teardown_step, cuEventDestroy_v2(events[i][e]), "phase2_ev_destroy");
+                }
+                for (int s = 0; s < STREAMS_PER_CTX; s++) {
+                    record_first_rc(&rc_teardown, &teardown_step, cuStreamDestroy_v2(streams[i][s]), "phase2_stream_destroy");
+                }
+                record_first_rc(&rc_teardown, &teardown_step, cuModuleUnload(mods[i]), "phase2_mod_unload");
             }
-            for (int s = 0; s < STREAMS_PER_CTX; s++) {
-                CHECK_CU(cuStreamDestroy_v2(streams[i][s]), "phase2_stream_destroy");
-            }
-            CHECK_CU(cuModuleUnload(mods[i]), "phase2_mod_unload");
-            CHECK_CU(cuCtxDestroy_v2(ctxs[i]), "phase2_ctx_destroy");
+            record_first_rc(&rc_teardown, &teardown_step, cuCtxDestroy_v2(ctxs[i]), "phase2_ctx_destroy");
         }
     }
 
-    printf("{\"passed\":true,\"device_bufs_total\":%d,\"waves\":%d,"
+    int passed = (rc_teardown == 0);
+    printf("{\"passed\":%s,\"rc_teardown\":%d", passed ? "true" : "false", rc_teardown);
+    if (teardown_step) {
+        printf(",\"failed_step\":\"%s\"", teardown_step);
+    }
+    printf(",\"device_bufs_total\":%d,\"waves\":%d,"
            "\"simultaneous_contexts\":%d,\"total_contexts\":%d,"
            "\"simultaneous_streams\":%d,\"total_streams\":%d,"
            "\"simultaneous_events\":%d,\"total_events\":%d,"
@@ -337,5 +359,5 @@ int main(int argc, char **argv) {
            CTXS_PER_WAVE * EVENTS_PER_CTX, PHASE2_WAVES * CTXS_PER_WAVE * EVENTS_PER_CTX,
            (unsigned long long)digest);
     dlclose(lib);
-    return 0;
+    return passed ? 0 : 1;
 }

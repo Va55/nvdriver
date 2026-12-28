@@ -314,9 +314,9 @@ class DmabufBar1BorderTest(unittest.TestCase):
             src, exe = Path(tmp) / "border.c", Path(tmp) / "border"
             src.write_text(code)
             flags = ["-std=gnu11", "-Wall", "-Wextra", "-Werror", "-g", "-fsanitize=address,undefined"]
-            built = subprocess.run([*cc_cmd(), *flags, str(src), "-o", str(exe)], capture_output=True, text=True)
+            built = subprocess.run([*cc_cmd(), *flags, str(src), "-o", str(exe)], check=False, capture_output=True, text=True)
             self.assertEqual(built.returncode, 0, built.stderr)
-            run = subprocess.run([str(exe)], capture_output=True, text=True, timeout=60)
+            run = subprocess.run([str(exe)], check=False, capture_output=True, text=True, timeout=60)
             self.assertEqual((run.returncode, run.stdout), (0, "ok\n"), run.stderr)
 
 

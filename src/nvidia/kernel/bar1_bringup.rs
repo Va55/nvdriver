@@ -732,6 +732,16 @@ pub(crate) struct RuntimeRetirement {
     pub(crate) startup: Result<(), i32>,
     pub(crate) error: i32,
     pub(crate) slot: usize,
+    pub(crate) engine_retired: bool,
+}
+
+impl RuntimeRetirement {
+    /// Returns `true` when RMAPI refused engine retirement (for example IRQ
+    /// quiescence failed), so hardware resources (FIFO, Graphics/Falcons,
+    /// BAR2) must remain active until deferred retirement confirms teardown.
+    pub(crate) const fn retains_hardware(self) -> bool {
+        !self.engine_retired
+    }
 }
 
 #[cfg(not(nv_rs_edu_guest))]
@@ -740,6 +750,8 @@ struct RuntimeHoldState {
     plan: bar2_setup::Plan,
     pages: [u64; BAR2_SLOTS as usize],
     bar2_disable_pending: bool,
+    deferred_fifo_unload: Option<crate::fifo_bringup::DeferredFifoUnload>,
+    deferred_post_unload_skip_reset: Option<bool>,
     pool: Bar1LevelPool,
     mapped_va: Option<u64>,
     saved_pramin_window: Option<u32>,
@@ -757,8 +769,12 @@ impl DeferredRuntimeHold {
         let storage = Storage::zeroed(size_of::<RuntimeHoldState>())
             .filter(|storage| storage.aligned_for::<RuntimeHoldState>())?;
         let state = storage.pointer.cast::<RuntimeHoldState>().as_ptr();
+        // SAFETY: `storage` is exclusively owned, zeroed, and verified sized and
+        // aligned for `RuntimeHoldState`; each field is initialized in place below.
         unsafe {
             addr_of_mut!((*state).plan).write(*plan);
+            addr_of_mut!((*state).deferred_fifo_unload).write(None);
+            addr_of_mut!((*state).deferred_post_unload_skip_reset).write(None);
             addr_of_mut!((*state).mapped_va).write(None);
             addr_of_mut!((*state).saved_pramin_window).write(None);
             addr_of_mut!((*state).default_us).write(default_us);
@@ -799,20 +815,27 @@ impl DeferredRuntimeHold {
             default_us: state.default_us,
             deadline_ns: 0,
         };
-        if state.bar2_disable_pending {
-            bar2_setup::unbind_checked(&mut io).map_err(|_| -5)?;
-            state.bar2_disable_pending = false;
-        }
-        state.space.release_failed_init_levels_after_bar2_retirement(&mut io).map_err(|_| -5)?;
         if !state.space.is_bound() && !state.space.needs_destroy() {
-            return retire_engine().then_some(()).ok_or(-16);
+            return retire_engine_and_bar2(
+                &mut state.deferred_fifo_unload,
+                &mut state.deferred_post_unload_skip_reset,
+                &mut state.bar2_disable_pending,
+                &mut state.space,
+                &mut io,
+                retire_engine,
+            );
         }
         let flush = state.flush.insert(RuntimeFlush::new(pci)?);
         let result = flush.program(pci).and_then(|()| {
             io.restore_window().map_err(|_| -5)?;
-            if !retire_engine() {
-                return Err(-16);
-            }
+            retire_engine_and_bar2(
+                &mut state.deferred_fifo_unload,
+                &mut state.deferred_post_unload_skip_reset,
+                &mut state.bar2_disable_pending,
+                &mut state.space,
+                &mut io,
+                retire_engine,
+            )?;
             release_runtime_space(&mut state.space, &mut state.mapped_va, &state.plan, &mut io)
                 .map_err(|_| -5)
         });
@@ -822,6 +845,17 @@ impl DeferredRuntimeHold {
 
     pub(crate) fn confirm_bar2_disabled(&mut self) {
         self.state().bar2_disable_pending = false;
+    }
+
+    pub(crate) fn set_deferred_fifo_unload(
+        &mut self,
+        unload: crate::fifo_bringup::DeferredFifoUnload,
+    ) {
+        self.state().deferred_fifo_unload = Some(unload);
+    }
+
+    pub(crate) fn set_deferred_post_unload(&mut self, skip_reset: bool) {
+        self.state().deferred_post_unload_skip_reset = Some(skip_reset);
     }
 
     #[cfg(test)]
@@ -1121,6 +1155,52 @@ impl bar1_setup::Io for PraminBar1Io<'_> {
 }
 
 #[cfg(not(nv_rs_edu_guest))]
+fn replay_deferred_unload_steps<F>(
+    fifo_pending: &mut Option<F>,
+    post_unload_pending: &mut Option<bool>,
+    run_fifo: impl FnOnce(&mut F) -> Result<(), i32>,
+    run_post: impl FnOnce(bool) -> Result<(), i32>,
+) -> Result<(), i32> {
+    if let Some(fifo) = fifo_pending.as_mut() {
+        run_fifo(fifo)?;
+        *fifo_pending = None;
+    }
+    if let Some(skip_reset) = *post_unload_pending {
+        run_post(skip_reset)?;
+        *post_unload_pending = None;
+    }
+    Ok(())
+}
+
+#[cfg(not(nv_rs_edu_guest))]
+fn retire_engine_and_bar2(
+    deferred_fifo_unload: &mut Option<crate::fifo_bringup::DeferredFifoUnload>,
+    deferred_post_unload_skip_reset: &mut Option<bool>,
+    bar2_disable_pending: &mut bool,
+    space: &mut Space,
+    io: &mut PraminBar1Io<'_>,
+    retire_engine: impl FnOnce() -> bool,
+) -> Result<(), i32> {
+    if !retire_engine() {
+        return Err(-16);
+    }
+    let pci = io.pci;
+    replay_deferred_unload_steps(
+        deferred_fifo_unload,
+        deferred_post_unload_skip_reset,
+        |fifo| fifo.run_on_pci(pci),
+        |skip| crate::pmu_bringup::run_post_unload_on_pci(pci, skip),
+    )?;
+    if *bar2_disable_pending {
+        bar2_setup::unbind_checked(io).map_err(|_| -5)?;
+        *bar2_disable_pending = false;
+    }
+    space
+        .release_failed_init_levels_after_bar2_retirement(io)
+        .map_err(|_| -5)
+}
+
+#[cfg(not(nv_rs_edu_guest))]
 fn release_runtime_space(
     space: &mut Space,
     mapped_va: &mut Option<u64>,
@@ -1306,8 +1386,15 @@ pub(crate) fn run_runtime_hold(
     let cleanup = retirement.and_then(|()| {
         release_runtime_space(&mut state.space, &mut state.mapped_va, plan, &mut io).map_err(|_| -5)
     });
-    let slots = clear_runtime_bar2_slots(&mut io, plan);
-    let slots = slots.and_then(|()| state.space.release_failed_init_levels_after_bar2_retirement(&mut io));
+    // Leave BAR2 slot PTEs and failed-init levels untouched when RMAPI refused engine
+    // retirement; `bar2_disable_pending = true` below defers BAR2 unbind + level release
+    // to `finish_deferred_runtime_hold` once engine teardown can proceed safely.
+    let slots = if retirement.is_ok() {
+        clear_runtime_bar2_slots(&mut io, plan)
+            .and_then(|()| state.space.release_failed_init_levels_after_bar2_retirement(&mut io))
+    } else {
+        Ok(())
+    };
     for i in 0..POOL {
         state.pool.pages[i] = io.pool.pages[i];
         state.pool.used[i] = io.pool.used[i];
@@ -1317,6 +1404,7 @@ pub(crate) fn run_runtime_hold(
         cleanup,
         slots,
         slot,
+        retirement.is_ok(),
         |error| io.note(NOTE_RUNTIME_DEACTIVATE, error as u32),
         |status| io.note(NOTE_DESTROY, failure(status)),
     );
@@ -1336,6 +1424,7 @@ fn compose_runtime_hold_result(
     cleanup: Result<(), i32>,
     slots: Result<(), NvStatus>,
     slot: usize,
+    engine_retired: bool,
     mut on_cleanup_err: impl FnMut(i32),
     mut on_slots_err: impl FnMut(NvStatus),
 ) -> Result<(), RuntimeHoldError> {
@@ -1344,11 +1433,21 @@ fn compose_runtime_hold_result(
         if let Err(status) = slots {
             on_slots_err(status);
         }
-        return Err(RuntimeHoldError::Retirement(RuntimeRetirement { startup, error, slot }));
+        return Err(RuntimeHoldError::Retirement(RuntimeRetirement {
+            startup,
+            error,
+            slot,
+            engine_retired,
+        }));
     }
     if let Err(status) = slots {
         on_slots_err(status);
-        return Err(RuntimeHoldError::Retirement(RuntimeRetirement { startup, error: -5, slot }));
+        return Err(RuntimeHoldError::Retirement(RuntimeRetirement {
+            startup,
+            error: -5,
+            slot,
+            engine_retired,
+        }));
     }
     startup.map_err(RuntimeHoldError::Startup)
 }
@@ -1477,12 +1576,18 @@ mod runtime_hold_tests {
             Ok(()),
             Err(bar2_setup::TIMEOUT),
             0,
+            true,
             |err| cleanup_note = Some(err),
             |st| slots_note = Some(failure(st)),
         );
         assert!(matches!(
             res,
-            Err(RuntimeHoldError::Retirement(RuntimeRetirement { startup: Ok(()), error: -5, slot: 0 }))
+            Err(RuntimeHoldError::Retirement(RuntimeRetirement {
+                startup: Ok(()),
+                error: -5,
+                slot: 0,
+                engine_retired: true,
+            }))
         ));
         assert_eq!(cleanup_note, None);
         assert_eq!(slots_note, Some(failure(bar2_setup::TIMEOUT)));
@@ -1496,6 +1601,7 @@ mod runtime_hold_tests {
             Ok(()),
             Ok(()),
             0,
+            true,
             |err| cleanup_note = Some(err),
             |st| slots_note = Some(failure(st)),
         );
@@ -1512,15 +1618,46 @@ mod runtime_hold_tests {
             Ok(()),
             Err(NvStatus::INVALID_ARGUMENT),
             0,
+            true,
             |err| cleanup_note = Some(err),
             |st| slots_note = Some(failure(st)),
         );
         assert!(matches!(
             res,
-            Err(RuntimeHoldError::Retirement(RuntimeRetirement { startup: Err(-19), error: -5, slot: 0 }))
+            Err(RuntimeHoldError::Retirement(RuntimeRetirement {
+                startup: Err(-19),
+                error: -5,
+                slot: 0,
+                engine_retired: true,
+            }))
         ));
         assert_eq!(cleanup_note, None);
         assert_eq!(slots_note, Some(failure(NvStatus::INVALID_ARGUMENT)));
+
+        // Case 4: Engine retirement refused -> preserves `engine_retired = false` so outer
+        // BAR2 teardown defers hardware unbind until engine teardown succeeds.
+        let mut cleanup_note = None;
+        let mut slots_note = None;
+        let res = compose_runtime_hold_result(
+            Ok(()),
+            Err(-16),
+            Ok(()),
+            2,
+            false,
+            |err| cleanup_note = Some(err),
+            |st| slots_note = Some(failure(st)),
+        );
+        assert!(matches!(
+            res,
+            Err(RuntimeHoldError::Retirement(RuntimeRetirement {
+                startup: Ok(()),
+                error: -16,
+                slot: 2,
+                engine_retired: false,
+            }))
+        ));
+        assert_eq!(cleanup_note, Some(-16));
+        assert_eq!(slots_note, None);
     }
 
     #[test]
@@ -1743,7 +1880,7 @@ mod runtime_hold_tests {
         io.invalidate_stalled = false;
         let result = release_runtime_space(&mut state.space, &mut state.mapped_va, &plan, &mut io);
         assert!(matches!(
-            compose_runtime_hold_result(Ok(()), result.map_err(|_| -5), Ok(()), 0, |_| {}, |_| {}),
+            compose_runtime_hold_result(Ok(()), result.map_err(|_| -5), Ok(()), 0, true, |_| {}, |_| {}),
             Err(RuntimeHoldError::Retirement(_))
         ));
         let root = state.space.root();
@@ -1769,5 +1906,95 @@ mod runtime_hold_tests {
         );
         assert!(state.space.root().is_none());
         assert!(!state.space.is_bound());
+    }
+
+    #[test]
+    fn deferred_fifo_and_post_unload_replay_once_in_order_after_engine_retirement() {
+        let mut fifo_pending = Some(42u32);
+        let mut post_pending = Some(false);
+        let mut fifo_calls = 0u32;
+        let mut post_calls = 0u32;
+
+        // Transient FIFO unload error: leaves both pending and skips `post_unload`.
+        assert_eq!(
+            replay_deferred_unload_steps(
+                &mut fifo_pending,
+                &mut post_pending,
+                |_| {
+                    fifo_calls += 1;
+                    Err(-5)
+                },
+                |_| {
+                    post_calls += 1;
+                    Ok(())
+                },
+            ),
+            Err(-5)
+        );
+        assert_eq!((fifo_calls, post_calls), (1, 0));
+        assert!(fifo_pending.is_some());
+        assert_eq!(post_pending, Some(false));
+
+        // FIFO unload succeeds, `post_unload` fails transiently: clears FIFO unload so it
+        // will not re-run while retaining `post_unload` for the next retry.
+        assert_eq!(
+            replay_deferred_unload_steps(
+                &mut fifo_pending,
+                &mut post_pending,
+                |tag| {
+                    assert_eq!(*tag, 42);
+                    fifo_calls += 1;
+                    Ok(())
+                },
+                |skip| {
+                    assert!(!skip);
+                    post_calls += 1;
+                    Err(-5)
+                },
+            ),
+            Err(-5)
+        );
+        assert_eq!((fifo_calls, post_calls), (2, 1));
+        assert!(fifo_pending.is_none());
+        assert_eq!(post_pending, Some(false));
+
+        // Next retry skips already-completed FIFO unload and completes `post_unload` once.
+        assert_eq!(
+            replay_deferred_unload_steps(
+                &mut fifo_pending,
+                &mut post_pending,
+                |_| {
+                    fifo_calls += 1;
+                    Ok(())
+                },
+                |skip| {
+                    assert!(!skip);
+                    post_calls += 1;
+                    Ok(())
+                },
+            ),
+            Ok(())
+        );
+        assert_eq!((fifo_calls, post_calls), (2, 2));
+        assert!(fifo_pending.is_none());
+        assert!(post_pending.is_none());
+
+        // Further calls are no-ops: neither FIFO unload nor `post_unload` executes twice.
+        assert_eq!(
+            replay_deferred_unload_steps(
+                &mut fifo_pending,
+                &mut post_pending,
+                |_| {
+                    fifo_calls += 1;
+                    Ok(())
+                },
+                |_| {
+                    post_calls += 1;
+                    Ok(())
+                },
+            ),
+            Ok(())
+        );
+        assert_eq!((fifo_calls, post_calls), (2, 2));
     }
 }

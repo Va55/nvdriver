@@ -208,7 +208,7 @@ for hooked in HOOKED:
 
 
 def call(name, *arguments):
-    for register, argument in zip((UC_X86_REG_RDI, UC_X86_REG_RSI, UC_X86_REG_RDX), arguments):
+    for register, argument in zip((UC_X86_REG_RDI, UC_X86_REG_RSI, UC_X86_REG_RDX), arguments, strict=False):
         cpu.reg_write(register, argument)
     rsp = STACK + 0xffc8
     cpu.reg_write(UC_X86_REG_RSP, rsp)
@@ -331,7 +331,7 @@ for detailed, queueing, locking, stuck, byte_3f7, byte_e00 in itertools.product(
                 extra=lambda: (sum(1 << bit for bit in range(8)
                                    if cpu.mem_read(PEER_INTRS + bit * 0x400 + 0x3f5, 1)[0] == 1),))
     next(steps)
-    case["registry"] = dict(zip(REGISTRY, (detailed, queueing[:2], locking, stuck)))
+    case["registry"] = dict(zip(REGISTRY, (detailed, queueing[:2], locking, stuck), strict=True))
     case["mask"] = mask
     cpu.mem_write(INTR + 0x3f7, bytes([byte_3f7]))
     cpu.mem_write(GPU + 0xe00, bytes([byte_e00]))

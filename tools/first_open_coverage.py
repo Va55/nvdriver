@@ -320,7 +320,7 @@ def walk(raw):
 
 def sizes(original):
     listing = subprocess.run(["nm", "-S", "--defined-only", str(original)], capture_output=True,
-                             text=True, check=True).stdout
+                             text=True, check=True, timeout=60).stdout
     return {fields[3]: int(fields[1], 16) for fields in map(str.split, listing.splitlines())
             if len(fields) == 4}
 
@@ -357,7 +357,7 @@ def build():
     try:
         object_copy = private_object_copy(original_bytes)
         size = sizes(object_copy)
-    except (OSError, subprocess.CalledProcessError) as error:
+    except (OSError, subprocess.CalledProcessError, subprocess.TimeoutExpired) as error:
         raise MissingCoverageInput(f"coverage was not checked; nm input unavailable: {error}") from error
     finally:
         if object_copy is not None:

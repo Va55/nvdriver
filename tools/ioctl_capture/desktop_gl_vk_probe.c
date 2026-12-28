@@ -667,7 +667,7 @@ static int run_egl_gles_on_display(void *libegl, void *libgles, EGLDisplay dpy,
     p_glClear(GL_COLOR_BUFFER_BIT);
 
     int fence_fd = -1;
-    if (p_eglCreateSync && p_eglGetProcAddress) {
+    if (p_eglCreateSync && p_eglDestroySync && p_eglGetProcAddress) {
         eglDupNativeFenceFDANDROID_fn p_dup_fence =
             (eglDupNativeFenceFDANDROID_fn)p_eglGetProcAddress("eglDupNativeFenceFDANDROID");
         if (p_dup_fence) {
@@ -717,7 +717,7 @@ out_egl:
 
 static int test_gbm_egl_gles(const char *drm_path, const char *expect_renderer)
 {
-    int rc = 0;
+    int rc = 1;
     int have_renderer = 0;
     char renderer_str[256] = "none";
     void *libgbm = dlopen("libgbm.so.1", RTLD_NOW | RTLD_LOCAL);
@@ -725,8 +725,8 @@ static int test_gbm_egl_gles(const char *drm_path, const char *expect_renderer)
     void *libgles = dlopen("libGLESv2.so.2", RTLD_NOW | RTLD_LOCAL);
     if (!libgbm || !libegl || !libgles) {
         fprintf(stderr, "dlopen failed: gbm=%p egl=%p gles=%p\n", libgbm, libegl, libgles);
-        printf("gles_result=FAIL renderer=%s\n", renderer_str);
-        return 1;
+        rc = 1;
+        goto out_libs;
     }
 
     gbm_create_device_fn p_gbm_create_device = dlsym(libgbm, "gbm_create_device");
@@ -741,23 +741,23 @@ static int test_gbm_egl_gles(const char *drm_path, const char *expect_renderer)
     if (!p_gbm_create_device || !p_gbm_device_destroy || !p_gbm_bo_create || !p_gbm_bo_destroy ||
         !p_gbm_bo_get_fd || !p_gbm_bo_get_stride || !p_eglGetPlatformDisplay) {
         fprintf(stderr, "dlsym(libgbm/libEGL) missing core symbols\n");
-        printf("gles_result=FAIL renderer=%s\n", renderer_str);
-        return 1;
+        rc = 1;
+        goto out_libs;
     }
 
     int fd = open(drm_path, O_RDWR | O_CLOEXEC);
     if (fd < 0) {
         perror("open drm");
-        printf("gles_result=FAIL renderer=%s\n", renderer_str);
-        return 2;
+        rc = 2;
+        goto out_libs;
     }
 
     void *gbm = p_gbm_create_device(fd);
     if (!gbm) {
         fprintf(stderr, "gbm_create_device(%s) failed\n", drm_path);
         close(fd);
-        printf("gles_result=FAIL renderer=%s\n", renderer_str);
-        return 3;
+        rc = 3;
+        goto out_libs;
     }
     const char *backend = p_gbm_backend ? p_gbm_backend(gbm) : "unknown";
     printf("gbm_backend=%s\n", backend ? backend : "null");
@@ -788,6 +788,11 @@ static int test_gbm_egl_gles(const char *drm_path, const char *expect_renderer)
         fprintf(stderr, "GBM buffer or dma-buf export failed\n");
         rc = 10;
     }
+
+out_libs:
+    if (libgles) dlclose(libgles);
+    if (libegl) dlclose(libegl);
+    if (libgbm) dlclose(libgbm);
     printf("gles_result=%s renderer=%s\n", (rc == 0) ? "PASS" : "FAIL", renderer_str);
     return rc;
 }
@@ -800,16 +805,16 @@ static int test_egl_device_gles(const char *expect_renderer)
     void *libgles = dlopen("libGLESv2.so.2", RTLD_NOW | RTLD_LOCAL);
     if (!libegl || !libgles) {
         fprintf(stderr, "dlopen failed: egl=%p gles=%p\n", libegl, libgles);
-        printf("gles_result=FAIL renderer=%s\n", best_renderer);
-        return 1;
+        rc = 1;
+        goto out_libs;
     }
 
     eglGetProcAddress_fn p_eglGetProcAddress = dlsym(libegl, "eglGetProcAddress");
     eglGetPlatformDisplay_fn p_eglGetPlatformDisplay = dlsym(libegl, "eglGetPlatformDisplay");
     if (!p_eglGetProcAddress) {
         fprintf(stderr, "dlsym(eglGetProcAddress) failed\n");
-        printf("gles_result=FAIL renderer=%s\n", best_renderer);
-        return 1;
+        rc = 1;
+        goto out_libs;
     }
 
     eglQueryDevicesEXT_fn p_eglQueryDevicesEXT =
@@ -821,26 +826,26 @@ static int test_egl_device_gles(const char *expect_renderer)
 
     if (!p_eglQueryDevicesEXT || (!p_eglGetPlatformDisplay && !p_eglGetPlatformDisplayEXT)) {
         fprintf(stderr, "EGL_EXT_device_enumeration / platform_device unavailable\n");
-        printf("gles_result=FAIL renderer=%s\n", best_renderer);
-        return 3;
+        rc = 3;
+        goto out_libs;
     }
 
     EGLDeviceEXT devices[256];
     EGLint num_devices = 0;
     if (!p_eglQueryDevicesEXT(0, NULL, &num_devices) || num_devices <= 0) {
         fprintf(stderr, "eglQueryDevicesEXT failed or returned 0 devices\n");
-        printf("gles_result=FAIL renderer=%s\n", best_renderer);
-        return 3;
+        rc = 3;
+        goto out_libs;
     }
     if (num_devices > 256) {
         fprintf(stderr, "eglQueryDevicesEXT reports %d devices, probe holds 256: search would be incomplete\n", num_devices);
-        printf("gles_result=FAIL renderer=%s\n", best_renderer);
-        return 3;
+        rc = 3;
+        goto out_libs;
     }
     if (!p_eglQueryDevicesEXT(256, devices, &num_devices) || num_devices <= 0) {
         fprintf(stderr, "eglQueryDevicesEXT failed on the second query\n");
-        printf("gles_result=FAIL renderer=%s\n", best_renderer);
-        return 3;
+        rc = 3;
+        goto out_libs;
     }
     printf("egl_platform=device egl_device_count=%d\n", num_devices);
 
@@ -878,6 +883,9 @@ static int test_egl_device_gles(const char *expect_renderer)
             rc = dev_rc;
     }
 
+out_libs:
+    if (libgles) dlclose(libgles);
+    if (libegl) dlclose(libegl);
     printf("gles_result=%s renderer=%s\n", (rc == 0) ? "PASS" : "FAIL", best_renderer);
     return rc;
 }
@@ -885,7 +893,8 @@ static int test_egl_device_gles(const char *expect_renderer)
 static int find_memory_type(const VkPhysicalDeviceMemoryProperties *mem_props,
                             uint32_t type_bits, VkFlags required_flags)
 {
-    for (uint32_t i = 0; i < mem_props->memoryTypeCount; i++) {
+    uint32_t count = mem_props->memoryTypeCount < 32U ? mem_props->memoryTypeCount : 32U;
+    for (uint32_t i = 0; i < count; i++) {
         if ((type_bits & (1U << i)) &&
             (mem_props->memoryTypes[i].propertyFlags & required_flags) == required_flags) {
             return (int)i;
@@ -925,6 +934,7 @@ static int test_vulkan(const char *expect_renderer)
         !p_vkGetPhysicalDeviceMemoryProperties ||
         !p_vkCreateDevice || !p_vkGetDeviceProcAddr) {
         fprintf(stderr, "dlsym(libvulkan.so.1) missing core symbols\n");
+        dlclose(libvk);
         printf("vk_result=FAIL device=none\n");
         return 1;
     }
@@ -945,6 +955,7 @@ static int test_vulkan(const char *expect_renderer)
     VkResult vres = p_vkCreateInstance(&ci, NULL, &inst);
     if (vres != VK_SUCCESS || !inst) {
         fprintf(stderr, "vkCreateInstance failed: %d\n", (int)vres);
+        dlclose(libvk);
         printf("vk_result=FAIL device=none\n");
         return 1;
     }
@@ -955,6 +966,7 @@ static int test_vulkan(const char *expect_renderer)
         fprintf(stderr, "vkEnumeratePhysicalDevices count failed: res=%d count=%u\n",
                 (int)vres, dev_count);
         p_vkDestroyInstance(inst, NULL);
+        dlclose(libvk);
         printf("vk_result=FAIL device=none\n");
         return 1;
     }
@@ -963,6 +975,7 @@ static int test_vulkan(const char *expect_renderer)
     if (dev_count > 256) {
         fprintf(stderr, "vkEnumeratePhysicalDevices reports %u devices, probe holds 256: search would be incomplete\n", dev_count);
         p_vkDestroyInstance(inst, NULL);
+        dlclose(libvk);
         printf("vk_result=FAIL device=none\n");
         return 1;
     }
@@ -971,6 +984,7 @@ static int test_vulkan(const char *expect_renderer)
     if (vres != VK_SUCCESS) {  /* VK_INCOMPLETE means the list changed under us: not a "no match" result */
         fprintf(stderr, "vkEnumeratePhysicalDevices failed or incomplete: %d\n", (int)vres);
         p_vkDestroyInstance(inst, NULL);
+        dlclose(libvk);
         printf("vk_result=FAIL device=none\n");
         return 1;
     }
@@ -1021,6 +1035,7 @@ static int test_vulkan(const char *expect_renderer)
             fprintf(stderr, "no Vulkan physical device matched expect_renderer=%s\n",
                     expect_renderer ? expect_renderer : "(any)");
         p_vkDestroyInstance(inst, NULL);
+        dlclose(libvk);
         printf("vk_result=FAIL device=%s\n", reported_name);
         return (name_matched || qfam_truncated) ? 1 : 9;
     }
@@ -1044,6 +1059,7 @@ static int test_vulkan(const char *expect_renderer)
     if (vres != VK_SUCCESS || !dev) {
         fprintf(stderr, "vkCreateDevice failed: %d\n", (int)vres);
         p_vkDestroyInstance(inst, NULL);
+        dlclose(libvk);
         printf("vk_result=FAIL device=%s\n", reported_name);
         return 1;
     }
@@ -1455,6 +1471,7 @@ cleanup:
         if (img_mem) p_vkFreeMemory(dev, img_mem, NULL);
         if (dev && p_vkDestroyDevice) p_vkDestroyDevice(dev, NULL);
         p_vkDestroyInstance(inst, NULL);
+        dlclose(libvk);
     }
     printf("vk_result=%s device=%s\n", (rc == 0) ? "PASS" : "FAIL", reported_name);
     return rc;

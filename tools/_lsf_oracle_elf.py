@@ -409,6 +409,7 @@ class LsfUnicornHarness:
                 x86.UC_X86_REG_R9,
             ),
             args,
+            strict=False,
         ):
             self.uc.reg_write(reg, value)
         self.uc.mem_write(STACK, bytes(0x10000))

@@ -17,6 +17,29 @@ from unittest.mock import patch
 
 
 class FirstOpenCoverageContextTests(unittest.TestCase):
+    def test_nm_timeout_skips_check_and_removes_snapshot(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            walk = root / "walk.json"
+            walk.touch()
+            snapshot = root / "private.o"
+            snapshot.touch()
+            output = io.StringIO()
+            with patch.object(sys, "argv", ["first_open_coverage.py", "--check"]), \
+                    patch.object(first_open_coverage, "LIVE", walk), \
+                    patch.object(first_open_coverage, "stock_object_snapshot", return_value=(None, b"x", "digest")), \
+                    patch.object(first_open_coverage, "read_input", return_value=b'{"children": []}'), \
+                    patch.object(first_open_coverage, "walk", return_value=([], [])), \
+                    patch.object(first_open_coverage, "connected", return_value={}), \
+                    patch.object(first_open_coverage, "private_object_copy", return_value=snapshot), \
+                    patch.object(subprocess, "run", side_effect=subprocess.TimeoutExpired(["nm"], 60)) as run, \
+                    redirect_stdout(output):
+                self.assertEqual(first_open_coverage.main(), 2)
+            self.assertFalse(snapshot.exists())
+        self.assertEqual(run.call_args.kwargs["timeout"], 60)
+        self.assertIn("SKIP (coverage report not checked)", output.getvalue())
+        self.assertIn("timed out", output.getvalue())
+
     def test_automatic_wrong_candidate_hashing_is_chunk_bounded(self) -> None:
         import tracemalloc
         from _file_digest import pinned_object_snapshot
@@ -46,7 +69,7 @@ class FirstOpenCoverageContextTests(unittest.TestCase):
                 [sys.executable, "-c", code],
                 env=dict(os.environ, PYTHONPATH=str(ROOT / "tools") + os.pathsep +
                          os.environ.get("PYTHONPATH", "")),
-                capture_output=True, text=True, timeout=5)
+                capture_output=True, text=True, check=False, timeout=5)
             self.assertNotEqual(result.returncode, 0)
             self.assertIn("explicit NV_RS_RM_OBJECT object is unreadable", result.stderr)
             self.assertIn("not a regular file", result.stderr)
@@ -468,7 +491,7 @@ class FirstOpenCoverageContextTests(unittest.TestCase):
             [sys.executable, "-O", "-c",
              "from _gpu_bar1_engine_oracle_check import require; "
              "require(False, 'required coverage invariant')"],
-            cwd=ROOT, env=environment, capture_output=True, text=True, timeout=10)
+            cwd=ROOT, env=environment, capture_output=True, text=True, check=False, timeout=10)
         self.assertNotEqual(result.returncode, 0)
         self.assertIn("required coverage invariant", result.stderr)
 
@@ -481,7 +504,7 @@ class FirstOpenCoverageContextTests(unittest.TestCase):
             environment.pop("NV_RS_RM_OBJECT", None)
             result = subprocess.run(
                 [sys.executable, str(ROOT / "tools/first_open_coverage.py"), "--check"],
-                cwd=ROOT, env=environment, capture_output=True, text=True, timeout=30)
+                cwd=ROOT, env=environment, capture_output=True, text=True, check=False, timeout=30)
         self.assertEqual(result.returncode, 1)
         self.assertIn("SHA-256 mismatch", result.stderr)
 
@@ -503,7 +526,7 @@ class FirstOpenCoverageContextTests(unittest.TestCase):
             environment["NV_RS_RM_OBJECT"] = str(valid_object)
             result = subprocess.run(
                 [sys.executable, str(ROOT / "tools/first_open_coverage.py"), "--check"],
-                cwd=ROOT, env=environment, capture_output=True, text=True, timeout=30)
+                cwd=ROOT, env=environment, capture_output=True, text=True, check=False, timeout=30)
         self.assertEqual(result.returncode, 1)
         self.assertIn(PINNED_RM_OBJECT_SHA256, result.stderr)
         self.assertIn("SHA-256 mismatch for explicit NV_KERNEL_O_BINARY", result.stderr)

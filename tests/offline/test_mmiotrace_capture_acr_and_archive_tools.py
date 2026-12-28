@@ -106,8 +106,8 @@ class PrepareKernelArchiveHardeningTest(unittest.TestCase):
             src = root / "source.a"
             dst = root / "nested" / "dir" / "kernel.a"
             subprocess.run(["as", "-o", str(obj)], input=".text\n.globl entry\nentry: ret\n",
-                           text=True, check=True)
-            subprocess.run(["ar", "rcs", str(src), str(obj)], check=True)
+                           text=True, check=True, timeout=60)
+            subprocess.run(["ar", "rcs", str(src), str(obj)], check=True, timeout=60)
             self.mod.prepare(src, dst)
             self.assertTrue(dst.is_file())
             self.assertEqual(dst.read_bytes(), src.read_bytes())

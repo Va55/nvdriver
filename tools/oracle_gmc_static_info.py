@@ -268,6 +268,10 @@ void nvAssertFailedNoLog(void) {}
 """
 
 
+COMPILE_TIMEOUT = 120
+PROBE_TIMEOUT = 30
+
+
 def run(root: Path) -> str:
     rm = root / "src/nvidia"
     strings = (rm / "src/libraries/nvport/string/string_generic.c").read_text()
@@ -282,18 +286,36 @@ def run(root: Path) -> str:
         objs = []
         for i, src in enumerate([main_c, rm / "src/libraries/nvkv/nvkv.c", str_c]):
             obj = Path(tmp) / f"o{i}.o"
-            r = subprocess.run(["gcc", *flags, "-include", "stdatomic.h", "-c", str(src), "-o", str(obj)],
-                               cwd=rm, capture_output=True, text=True)
+            r = subprocess.run(
+                ["gcc", *flags, "-include", "stdatomic.h", "-c", str(src), "-o", str(obj)],
+                cwd=rm,
+                capture_output=True,
+                text=True,
+                check=False,
+                timeout=COMPILE_TIMEOUT,
+            )
             if r.returncode != 0:
                 sys.stderr.write(r.stderr[-6000:])
                 raise SystemExit(f"compile failed: {src}")
             objs.append(str(obj))
         exe = Path(tmp) / "static_ref"
-        r = subprocess.run(["gcc", *objs, str(stub_c), "-o", str(exe)], capture_output=True, text=True)
+        r = subprocess.run(
+            ["gcc", *objs, str(stub_c), "-o", str(exe)],
+            capture_output=True,
+            text=True,
+            check=False,
+            timeout=COMPILE_TIMEOUT,
+        )
         if r.returncode != 0:
             sys.stderr.write(r.stderr[-6000:])
             raise SystemExit("link failed")
-        return subprocess.run([str(exe)], capture_output=True, text=True, check=True).stdout
+        return subprocess.run(
+            [str(exe)],
+            capture_output=True,
+            text=True,
+            check=True,
+            timeout=PROBE_TIMEOUT,
+        ).stdout
 
 
 def render(out: str) -> str:

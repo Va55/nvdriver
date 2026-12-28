@@ -3,8 +3,14 @@ import json
 import os
 from pathlib import Path
 import subprocess
+import sys
 import tempfile
 import unittest
+
+_VM_TESTS = str(Path(__file__).resolve().parents[2] / "tests/vm")
+if _VM_TESTS not in sys.path:
+    sys.path.insert(0, _VM_TESTS)
+from cc_helper import cc_cmd  # noqa: E402
 
 ROOT = Path(__file__).resolve().parents[2]
 SOURCE = ROOT / 'tools/cuda_nvdec_nvenc_bitstream_parity.c'
@@ -102,7 +108,7 @@ class MediaSelectionTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as td:
             out = Path(td) / "media-format"
             fixture = Path(__file__).with_name("media_bitstream_format.c")
-            _run([os.environ.get("CC", "cc"), "-O2", "-Wall", "-Wextra",
+            _run([*cc_cmd(), "-O2", "-Wall", "-Wextra",
                   str(fixture), "-ldl", "-o", str(out)], check=True)
             result = _run([str(out)], capture_output=True, text=True)
             self.assertEqual(result.returncode, 0, result.stderr)

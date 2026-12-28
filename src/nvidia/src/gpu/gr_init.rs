@@ -553,9 +553,7 @@ pub fn init_locked_into<I: Io>(
     geometry.grinfo_558 = 0;
     geometry.grinfo_55c = chip.grinfo_55c;
     geometry.grinfo_560 = 0;
-    for byte in geometry.tile_map.iter_mut() {
-        *byte = black_box(0x1f);
-    }
+    crate::le::idx::fill(&mut geometry.tile_map, 0x1f);
     geometry.late_reads = [0; 3];
     for entry in geometry.sm_tpcs.iter_mut() {
         *entry = black_box(SmTpc::default());

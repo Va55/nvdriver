@@ -2,9 +2,14 @@
 
 from contextlib import redirect_stderr
 from io import StringIO
+import os
 from pathlib import Path
+import shlex
+import signal
 import subprocess
 import sys
+import tempfile
+import time
 import unittest
 from unittest.mock import patch
 
@@ -44,7 +49,7 @@ class VramOvercommit(unittest.TestCase):
                 env.assert_not_called()
 
     def test_scratch_only_skips_companion_and_keeps_refusal(self):
-        with patch.object(runner, "Program") as program, patch.object(subprocess, "run") as run:
+        with patch.object(runner, "Program") as program, patch.object(runner, "run_process_group") as run:
             helper = program.return_value
             helper.result = {"held_mib": 0, "refused": 2}
             helper.finish.return_value = {**helper.result, "exit": 0}
@@ -54,7 +59,7 @@ class VramOvercommit(unittest.TestCase):
             self.assertEqual(result["programs"][0]["refused"], 2)
 
     def test_failed_check_keeps_both_results(self):
-        with patch.object(runner, "Program") as program, patch.object(subprocess, "run") as run:
+        with patch.object(runner, "Program") as program, patch.object(runner, "run_process_group") as run:
             helper = program.return_value
             helper.result = {"held_mib": 2}
             helper.check.side_effect = RuntimeError("helper exited")
@@ -65,6 +70,105 @@ class VramOvercommit(unittest.TestCase):
             self.assertEqual(result["programs"], [{"held_mib": 2}])
             self.assertEqual(result["error"], "helper exited")
             helper.stop.assert_called_once_with()
+
+    def test_beside_timeout_kills_sigterm_ignoring_descendant(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            pid_file = Path(tmp) / "child.pid"
+            tmp_pid = Path(tmp) / "child.pid.tmp"
+            child_py = (
+                "import os, signal, time; "
+                "signal.signal(signal.SIGTERM, signal.SIG_IGN); "
+                f"f = open({str(tmp_pid)!r}, 'w'); f.write(str(os.getpid())); f.close(); "
+                f"os.replace({str(tmp_pid)!r}, {str(pid_file)!r}); "
+                "time.sleep(30)"
+            )
+            cmd = f"{shlex.quote(str(sys.executable))} -c {shlex.quote(child_py)} & wait"
+            real_popen = subprocess.Popen
+            spawned_pgids: list[int] = []
+
+            def popen_and_wait_ready(*args, **kwargs):
+                proc = real_popen(*args, **kwargs)
+                spawned_pgids.append(proc.pid)
+                ready_deadline = time.monotonic() + 5.0
+                while time.monotonic() < ready_deadline:
+                    if pid_file.exists():
+                        break
+                    time.sleep(0.02)
+                else:
+                    raise AssertionError("descendant did not write child.pid before timeout started")
+                return proc
+
+            child_pid: int | None = None
+            try:
+                with patch.object(subprocess, "Popen", side_effect=popen_and_wait_ready):
+                    with self.assertRaises(subprocess.TimeoutExpired):
+                        runner._run_beside(cmd, timeout=0.6)
+                child_pid = int(pid_file.read_text(encoding="utf-8").strip())
+
+                def _is_running(pid: int) -> bool:
+                    try:
+                        os.kill(pid, 0)
+                    except ProcessLookupError:
+                        return False
+                    try:
+                        stat = Path(f"/proc/{pid}/stat").read_text(encoding="utf-8")
+                    except (FileNotFoundError, ProcessLookupError):
+                        return False
+                    rparen = stat.rfind(")")
+                    if rparen != -1:
+                        fields = stat[rparen + 2 :].split()
+                        if fields and fields[0] in ("Z", "X", "x"):
+                            return False
+                    return True
+
+                deadline = time.monotonic() + 2.0
+                while time.monotonic() < deadline:
+                    if not _is_running(child_pid):
+                        break
+                    time.sleep(0.05)
+                else:
+                    self.fail(f"descendant pid {child_pid} survived --beside timeout")
+            finally:
+                if child_pid is None and pid_file.exists():
+                    text = pid_file.read_text(encoding="utf-8").strip()
+                    if text.isdigit():
+                        child_pid = int(text)
+                if child_pid is not None:
+                    try:
+                        os.kill(child_pid, signal.SIGKILL)
+                    except ProcessLookupError:
+                        pass
+                for pgid in spawned_pgids:
+                    try:
+                        os.killpg(pgid, signal.SIGKILL)
+                    except ProcessLookupError:
+                        pass
+
+    def test_beside_interrupt_stops_helpers_and_reraises(self):
+        err = KeyboardInterrupt()
+        with patch.object(runner, "Program") as program, \
+                patch.object(runner, "run_process_group", side_effect=err):
+            helper = program.return_value
+            helper.result = {"held_mib": 2}
+            helper.process.poll.return_value = None
+            with self.assertRaises(KeyboardInterrupt) as raised:
+                runner.together("helper", ["cuda"], 2, "sleep 30", gpu=self.gpu)
+            self.assertIs(raised.exception, err)
+            helper.stop.assert_called_once_with()
+
+    def test_compile_uses_process_group_timeout(self):
+        env = {"memory.total": "8000", "uuid": self.gpu}
+        timeout = subprocess.TimeoutExpired(["cc"], runner.COMPILE_TIMEOUT)
+        with patch.object(sys, "argv", ["runner", "--only", "cuda"]), \
+                patch.object(runner, "environment", return_value=env), \
+                patch.object(runner, "run_process_group", side_effect=timeout) as run, \
+                patch.object(subprocess, "run", side_effect=AssertionError("cc bypassed process-group cleanup")), \
+                self.assertRaises(subprocess.TimeoutExpired) as raised:
+            runner.main()
+        self.assertIs(raised.exception, timeout)
+        self.assertEqual(run.call_args.args[0][0], "cc")
+        self.assertIs(run.call_args.kwargs["check"], True)
+        self.assertEqual(run.call_args.kwargs["timeout"], runner.COMPILE_TIMEOUT)
 
 
 if __name__ == "__main__":

@@ -28,7 +28,7 @@ def write_gguf(path, *, size=4096, split=None, active=8, experts=352, tensors=1,
                    ("step5.expert_used_count", 4, struct.pack("<I", active))]
     if split:
         values.extend((key, 2, struct.pack("<H", value))
-                      for key, value in zip(("split.no", "split.count"), split))
+                      for key, value in zip(("split.no", "split.count"), split, strict=True))
         if total_tensors is not None:
             values.append(("split.tensors.count", 5, struct.pack("<i", total_tensors)))
     with path.open("wb") as stream:
@@ -54,7 +54,7 @@ class ModelLoadTests(unittest.TestCase):
     def invoke(self, *args, model=None, gpu="8,12", env=None):
         return subprocess.run([sys.executable, str(TOOL), str(model or self.model), "--gpu-mib", gpu,
                                "--reserve-mib", "2", "--binary", str(self.binary), *args],
-                              capture_output=True, text=True, timeout=10, env=env)
+                              check=False, capture_output=True, text=True, timeout=10, env=env)
 
     def mock_runtime(self, help_flags="--fit --fit-target --cpu-moe --n-cpu-moe --load-mode --prompt-cache --prompt-cache-ro "
                                       "--threads --threads-batch --batch-size --ubatch-size --flash-attn", cuda=True, needs_trace=False):

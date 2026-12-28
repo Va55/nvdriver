@@ -97,7 +97,7 @@ def main(argv=None):
         "function_addresses_match_snapshot": all(
             e["address"] == e["ip"] == before["symbols"].get(e["symbol"]) for e in events
         ),
-        "ordered_perf_timestamps": all(a["perf_time_ns"] <= b["perf_time_ns"] for a, b in zip(events, events[1:])),
+        "ordered_perf_timestamps": all(a["perf_time_ns"] <= b["perf_time_ns"] for a, b in zip(events, events[1:], strict=False)),
         "no_reported_loss_or_throttle": not any(losses.values()),
         "eight_distinct_gpu_and_timer_owners": len(groups) == len({g["gpu_owner"] for g in groups}) == len({g["timer_owner"] for g in groups}) == 8,
         "all_samples_grouped_by_load_owner": len({g["gpu_owner"] for g in groups}) == len(groups) and sum(

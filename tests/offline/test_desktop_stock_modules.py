@@ -9,14 +9,38 @@ from test_uninstall_unbind_order import sandbox_works
 ROOT = Path(__file__).resolve().parents[2]
 
 
-def _render_boot_loader_580() -> str:
+def _render_boot_loader(settings: str) -> str:
+    """The boot hook the installer writes with SETTINGS (shell assignments) as what it found out about the machine."""
     installer = (ROOT / "tools/install_desktop_boot.sh").read_text()
     renderer = installer.split("\n{\n    cat <<'EOF'\n#!/usr/bin/env bash\n", 1)
     renderer = "{\n    cat <<'EOF'\n#!/usr/bin/env bash\n" + renderer[1]
     renderer = renderer.split('\n} > "$(nv_rs_staged /usr/local/sbin/nvidia-rs-boot.sh)"\n', 1)[0] + "\n}\n"
-    script = '. "$1"\nPCI_BDF=0000:01:00.0\nNV_RS_FORM=580\n' + renderer
+    script = f'. "$1"\nPCI_BDF=0000:01:00.0\n{settings}\n' + renderer
     return subprocess.check_output(
         ["bash", "-c", script, "render", str(ROOT / "tools/desktop_release.sh")], text=True)
+
+
+def _render_boot_loader_580() -> str:
+    return _render_boot_loader("NV_RS_FORM=580")
+
+
+def _run_boot_loader(work: Path) -> subprocess.CompletedProcess:
+    """Runs WORK/loader with WORK's cmdline, sys, modules and firmware in place of the machine's, and WORK/hooks as the
+    stand-ins for the commands it calls."""
+    return subprocess.run(
+        ["bwrap", "--unshare-all", "--die-with-parent", "--cap-drop", "ALL",
+         "--ro-bind", "/usr", "/usr", "--symlink", "usr/bin", "/bin",
+         "--symlink", "usr/lib", "/lib", "--symlink", "usr/lib64", "/lib64",
+         "--dev", "/dev", "--tmpfs", "/run", "--bind", str(work), "/work",
+         "--ro-bind", str(work / "sys"), "/sys",
+         "--ro-bind", str(work / "cmdline"), "/proc/cmdline",
+         "--ro-bind", str(work / "modules"), "/usr/lib/modules",
+         "--ro-bind", str(work / "firmware"), "/usr/lib/firmware",
+         "--clearenv", "--setenv", "PATH", "/usr/bin:/bin",
+         "--setenv", "BASH_ENV", "/work/hooks",
+         "/bin/bash", "/work/loader"],
+        capture_output=True, text=True, timeout=5, check=False,
+    )
 
 
 @unittest.skipUnless(sandbox_works(), "requires bubblewrap and a usable namespace")
@@ -57,7 +81,7 @@ class DesktopStockModulesTests(unittest.TestCase):
                              "--ro-bind", str(work / "cmdline"), "/proc/cmdline",
                              "--ro-bind", str(work / "modules"), "/usr/lib/modules", "--clearenv",
                              "--setenv", "PATH", "/usr/bin:/bin", "--setenv", "BASH_ENV", "/work/hooks",
-                             "/bin/bash", "/work/loader"], capture_output=True, text=True, timeout=5,
+                             "/bin/bash", "/work/loader"], check=False, capture_output=True, text=True, timeout=5,
                         )
                         selected = [Path(line).name for line in (work / "loaded").read_text().splitlines()]
                         self.assertEqual(selected, [file.name for file in files])
@@ -88,20 +112,7 @@ class DesktopStockModulesTests(unittest.TestCase):
                 "udevadm() { :; }\n"
                 "insmod() { echo \"$*\" >> /work/insmods; }\n"
             )
-            proc = subprocess.run(
-                ["bwrap", "--unshare-all", "--die-with-parent", "--cap-drop", "ALL",
-                 "--ro-bind", "/usr", "/usr", "--symlink", "usr/bin", "/bin",
-                 "--symlink", "usr/lib", "/lib", "--symlink", "usr/lib64", "/lib64",
-                 "--dev", "/dev", "--tmpfs", "/run", "--bind", tmp, "/work",
-                 "--ro-bind", str(work / "sys"), "/sys",
-                 "--ro-bind", str(work / "cmdline"), "/proc/cmdline",
-                 "--ro-bind", str(work / "modules"), "/usr/lib/modules",
-                 "--ro-bind", str(work / "firmware"), "/usr/lib/firmware",
-                 "--clearenv", "--setenv", "PATH", "/usr/bin:/bin",
-                 "--setenv", "BASH_ENV", "/work/hooks",
-                 "/bin/bash", "/work/loader"],
-                capture_output=True, text=True, timeout=5,
-            )
+            proc = _run_boot_loader(work)
             self.assertEqual(proc.returncode, 0, proc.stderr)
             insmods = (work / "insmods").read_text()
             self.assertIn("driver_version=580.178.04", insmods)
@@ -126,7 +137,7 @@ class DesktopStockModulesTests(unittest.TestCase):
                 proc = subprocess.run(
                     ["bash", "-c",
                      f'. "{release_sh}"; NV_RS_BOOT_HOOK="{hook}"; nv_rs_hook_missing_580_dir "{stock_dir}"'],
-                    capture_output=True, text=True, timeout=5,
+                    check=False, capture_output=True, text=True, timeout=5,
                 )
                 self.assertEqual(proc.returncode, expected_rc, (hook, stock_dir, proc.stderr))
 
@@ -212,7 +223,7 @@ class DesktopStockModulesTests(unittest.TestCase):
                      "--ro-bind", str(work / "cmdline"), "/proc/cmdline",
                      "--ro-bind", str(work / "modules"), "/usr/lib/modules", "--clearenv",
                      "--setenv", "PATH", "/usr/bin:/bin", "--setenv", "BASH_ENV", "/work/hooks",
-                     "/bin/bash", "/work/loader"], capture_output=True, text=True, timeout=5,
+                     "/bin/bash", "/work/loader"], check=False, capture_output=True, text=True, timeout=5,
                 )
                 loaded = work / "loaded"
                 return proc.returncode, loaded.read_text().splitlines() if loaded.exists() else []
@@ -268,22 +279,43 @@ class DesktopStockModulesTests(unittest.TestCase):
                 "udevadm() { :; }\n"
                 "insmod() { echo \"$*\" >> /work/insmods; }\n"
             )
-            proc = subprocess.run(
-                ["bwrap", "--unshare-all", "--die-with-parent", "--cap-drop", "ALL",
-                 "--ro-bind", "/usr", "/usr", "--symlink", "usr/bin", "/bin",
-                 "--symlink", "usr/lib", "/lib", "--symlink", "usr/lib64", "/lib64",
-                 "--dev", "/dev", "--tmpfs", "/run", "--bind", tmp, "/work",
-                 "--ro-bind", str(work / "sys"), "/sys",
-                 "--ro-bind", str(work / "cmdline"), "/proc/cmdline",
-                 "--ro-bind", str(work / "modules"), "/usr/lib/modules",
-                 "--ro-bind", str(work / "firmware"), "/usr/lib/firmware",
-                 "--clearenv", "--setenv", "PATH", "/usr/bin:/bin",
-                 "--setenv", "BASH_ENV", "/work/hooks",
-                 "/bin/bash", "/work/loader"],
-                capture_output=True, text=True, timeout=5,
-            )
+            proc = _run_boot_loader(work)
             self.assertEqual(proc.returncode, 0, proc.stderr)
             self.assertIn("driver_version=580.196.07", (work / "insmods").read_text())
+
+    def test_a_driver_profile_stage2_loads_no_stock_module(self) -> None:
+        # Stage 1 needs the stock modules and the bridge of the installed release; Stage 2 loads its own modules on an
+        # nvidia_rs of that release whatever the stock modules have become since.
+        release = "615.71.09"
+        for stage, stock, loaded in (
+            ("stage2", "620.85.02", ["nvidia_rs.ko", "nvidia_rs_modeset.ko", "nvidia_rs_drm.ko"]),
+            ("stage1", "620.85.02", []),
+            ("stage1", release, ["nvidia_rs.ko", "nvidia_rs_modeset_bridge.ko", "nvidia-modeset.ko", "nvidia-drm.ko"]),
+        ):
+            with self.subTest(stage=stage, stock=stock), tempfile.TemporaryDirectory() as tmp:
+                work = Path(tmp)
+                (work / "loader").write_text(_render_boot_loader(
+                    f"NV_RS_FORM=615\nNV_RS_RELEASE={release}\nKVER=test-kernel\n"
+                    "STOCK_MODESET=/work/stock/nvidia-modeset.ko\nSTOCK_DRM=/work/stock/nvidia-drm.ko"))
+                (work / "cmdline").write_text(f"nv_rs_desktop={stage}\n")
+                for directory in ("modules", "firmware", "stock", "sys/bus/pci/drivers/nvidia_rs/0000:01:00.0"):
+                    (work / directory).mkdir(parents=True)
+                for name in ("nvidia-modeset.ko", "nvidia-drm.ko"):
+                    (work / "stock" / name).touch()
+                (work / "hooks").write_text(
+                    "uname() { echo test-kernel; }\nmodprobe() { :; }\nmknod() { :; }\nudevadm() { :; }\n"
+                    "modinfo() { case \"$*\" in *'-F depends'*) ;; "
+                    f"*/work/stock/*) echo {stock} ;; *) echo {release} ;; esac; }}\n"
+                    "insmod() { echo \"$*\" >> /work/insmods; }\n"
+                )
+                proc = _run_boot_loader(work)
+                self.assertEqual(proc.returncode == 0, bool(loaded), proc.stderr)
+                insmods = (work / "insmods").read_text().splitlines() if (work / "insmods").exists() else []
+                self.assertEqual([Path(line.split()[0]).name for line in insmods], loaded, proc.stderr)
+                if loaded:
+                    self.assertIn(f"ga10x_gsp_rm={release} driver_version={release}", insmods[0])
+                else:
+                    self.assertIn(f"nvidia-modeset.ko is version '{stock}', not {release}", proc.stderr)
 
     def test_gsp_image_present_maps_non_196_580_releases_to_580_178_04(self) -> None:
         release_sh = Path(__file__).resolve().parents[2] / "tools/desktop_release.sh"
@@ -308,7 +340,7 @@ class DesktopStockModulesTests(unittest.TestCase):
                      "--clearenv", "--setenv", "PATH", "/usr/bin:/bin",
                      "/bin/bash", "-c",
                      f'. /release.sh; nv_rs_gsp_image_present test-kernel "{ver}" 0000:01:00.0'],
-                    capture_output=True, text=True, timeout=5,
+                    check=False, capture_output=True, text=True, timeout=5,
                 )
                 self.assertEqual(proc.returncode, expected_rc, (ver, proc.stderr))
 
@@ -329,7 +361,7 @@ class DesktopStockModulesTests(unittest.TestCase):
                  "--setenv", "NV_RS_PCI_SYSFS", "/pci",
                  "/bin/bash", "-c",
                  '. /release.sh; nv_rs_gsp_image_present test-kernel "580.196.07" 0000:01:00.0'],
-                capture_output=True, text=True, timeout=5,
+                check=False, capture_output=True, text=True, timeout=5,
             )
             self.assertEqual(proc_ga100.returncode, 0, proc_ga100.stderr)
 

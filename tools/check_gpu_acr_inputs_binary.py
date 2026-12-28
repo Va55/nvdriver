@@ -180,7 +180,7 @@ for hooked in HOOKED:
 
 
 def call(name, *arguments):
-    for register, argument in zip(ARGS, arguments):
+    for register, argument in zip(ARGS, arguments, strict=False):
         cpu.reg_write(register, argument)
     rsp = STACK + 0xffc8
     cpu.reg_write(UC_X86_REG_RSP, rsp)
@@ -233,7 +233,7 @@ for flags in itertools.product((0, 1), repeat=len(BYTES)):
         if (flags[1] or flags[2] or flags[3] or flags[4] or not flags[0]) and (mode or child):
             continue
         reset(bridge=bridge)
-        for offset, value in zip(BYTES, flags):
+        for offset, value in zip(BYTES, flags, strict=True):
             cpu.mem_write(GPU + offset, bytes([value]))
         cpu.mem_write(GPU + 0x908, struct.pack("<I", attach))
         cpu.mem_write(GPU + 0x69e4, struct.pack("<I", mode))

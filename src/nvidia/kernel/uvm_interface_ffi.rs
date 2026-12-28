@@ -870,7 +870,12 @@ pub unsafe extern "C" fn nv_rs_uvm_reclaim_backings() {
         }
         reclaim_backings(iface_mut(), true);
     }
-    schedule_retirement_retry(retry_unpins || crate::gsp_bringup::retry_access_bits_buf_frees());
+    let deferred_irq_pending = crate::irq::retry_all_deferred_cold_irq_closes();
+    let deferred_pci_pending = crate::rmapi_node::retire_deferred_irq_removed_pcis();
+    let access_bits_pending = crate::gsp_bringup::retry_access_bits_buf_frees();
+    schedule_retirement_retry(
+        retry_unpins || deferred_irq_pending || deferred_pci_pending || access_bits_pending,
+    );
     finish_retiring_parents();
 }
 
@@ -1527,9 +1532,20 @@ pub unsafe extern "C" fn nv_rs_uvm_iface_own_page_fault_intr(device: u64, own: b
     // replay nvidia_rs owed written and an owed cancel left for the give-back (`ReplayableFaultRing::hand_over`);
     // giving it back has nvidia_rs service the ring again from the hardware GET. The node lock is taken after the
     // bridge lock is released, as the teardown entry points do, so stopping the worker never waits under `rm_api`.
+    // `nv_rs_uvm_lock` is held with it: a take also maps the managed pages this GPU left to nvidia_rs's own fault
+    // service (`change_fault_intr_owner`), and no managed mmap runs across the change, so each mmap maps its range for
+    // this GPU either eagerly or for demand faults, not partly each way.
     #[cfg(not(nv_rs_edu_guest))]
-    if let Err(st) = crate::rmapi_node::with_uvm_backing(|engines, _| engines.set_fault_intr_owner(gpu_id, own)) {
-        // no slot for the take: refused, and nvidia_rs keeps servicing the ring
+    if let Err(st) = crate::rmapi_node::with_uvm_backing_and_uvm_lock(|| {
+        use crate::uvm_node::{map_managed_for_take, with_rmapi_lock};
+        crate::rmapi_node::change_fault_intr_owner(gpu_id, own, || {
+            // As an entry holding the node lock, as the worker's retry maps, so new tables of a video-memory tree go to
+            // video memory there too.
+            // SAFETY: `with_uvm_backing_and_uvm_lock` holds the RM API node lock and then `nv_rs_uvm_lock`.
+            unsafe { with_rmapi_lock(|| map_managed_for_take(gpu_id, false)) }
+        })
+    }) {
+        // refused, and nvidia_rs keeps servicing the ring
         return st.0;
     }
     #[cfg(nv_rs_edu_guest)]
@@ -3417,14 +3433,7 @@ pub unsafe extern "C" fn nv_rs_uvm_iface_get_external_alloc_ptes(
                                 && crate::rmapi_node::nvlink_link_count(mem_gpu_id, vas_gpu_id) > 0;
                         prot = mmu_v2::peer_protection(prot, has_nvlink);
                     }
-                    let kind = if is_peer_vram {
-                        // whatever the object recorded (stock divergence SD-52)
-                        mmu_v2::PTE_KIND_PITCH
-                    } else if format_type == 1 {
-                        mmu_v2::PTE_KIND_GENERIC_16BX2
-                    } else {
-                        u64::from(backing.pte_kind_on(vas_gpu_id))
-                    };
+                    let kind = backing.external_pte_kind(vas_gpu_id, format_type);
                     if let Err(st) = write_external_pages(
                         pin,
                         is_video,

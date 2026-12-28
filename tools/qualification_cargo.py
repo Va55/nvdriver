@@ -60,6 +60,9 @@ def prepare(repo, cache_root, commit, env=None):
     return repo, env, identity, target
 
 
+CARGO_TEST_TIMEOUT = 900
+
+
 def run(repo, cache_root, commit):
     repo, env, identity, target = prepare(repo, cache_root, commit)
     print(json.dumps({**identity, "target": str(target),
@@ -67,7 +70,7 @@ def run(repo, cache_root, commit):
                       "compiler_wrappers_disabled_for_run": True},
                      sort_keys=True), file=sys.stderr, flush=True)
     result = subprocess.run(["cargo", "test", "--workspace", "--locked"],
-                            cwd=repo, env=env)
+                            cwd=repo, env=env, check=False, timeout=CARGO_TEST_TIMEOUT)
     require(source(repo) == (identity["commit"], identity["tree"]),
             "checkout changed during qualification")
     return result.returncode

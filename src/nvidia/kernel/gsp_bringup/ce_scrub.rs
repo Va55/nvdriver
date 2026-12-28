@@ -2109,7 +2109,7 @@ mod tests {
 
     #[test]
     fn bar1_identity_window_locked_requires_exact_gpu_id_and_returns_base_and_len() {
-        let _lock = super::super::test_quarantine_lock();
+        let _lock = crate::gsp_quarantine::test_quarantine_lock();
         let pool = unsafe { &mut *ptr::addr_of_mut!(GSP_SESSIONS) };
         let prev_active = pool.sessions[0].active.load(Ordering::Acquire);
         let prev_gpu = pool.sessions[0].gpu_id;
@@ -2141,7 +2141,7 @@ mod tests {
 
     #[test]
     fn has_scrub_provider_and_async_ready_gate_uninitialized_sessions() {
-        let _lock = super::super::test_quarantine_lock();
+        let _lock = crate::gsp_quarantine::test_quarantine_lock();
         let pool = unsafe { &mut *ptr::addr_of_mut!(GSP_SESSIONS) };
         let prev_active = pool.sessions[0].active.load(Ordering::Acquire);
         let prev_gpu = pool.sessions[0].gpu_id;

@@ -199,10 +199,10 @@ pub mod idx {
         }
     }
 
-    /// Copy `len` bytes from `buf[src..src + len]` to `buf[dst..dst + len]`, handling overlap
-    /// byte-by-byte through `black_box` so the kernel object never calls `memmove`/`memcpy`.
+    /// Copy `len` elements from `buf[src..src + len]` to `buf[dst..dst + len]`, handling overlap
+    /// one scalar at a time through `black_box` to keep `memmove` and `memcpy` out of the kernel object.
     #[inline]
-    pub fn copy_within(buf: &mut [u8], src: usize, len: usize, dst: usize) {
+    pub fn copy_within<T: Copy>(buf: &mut [T], src: usize, len: usize, dst: usize) {
         assert!(src.checked_add(len).is_some_and(|end| end <= buf.len()));
         assert!(dst.checked_add(len).is_some_and(|end| end <= buf.len()));
         if dst > src {

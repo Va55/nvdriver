@@ -18,7 +18,7 @@ def write_regions(rows):
     o.wd(o.MEMMGR + 0x850, len(rows))
     for n, row in enumerate(rows):
         address = o.MEMMGR + 0x858 + n * 0x28
-        for offset, value in zip((0, 8, 16), row[:3]):
+        for offset, value in zip((0, 8, 16), row[:3], strict=True):
             o.wq(address + offset, value)
         o.wb(address + 0x18, row[3])
         o.wd(address + 0x1c, row[4])
@@ -29,7 +29,7 @@ def main():
     o.TEMPLATE = o.build_template(0x20, 0x136000a1, 0x136a1000)
     callback = o.SERVICE + 0x900
     def sizes(args):
-        for pointer, size in zip(args[2:5], o.state['case']['components']):
+        for pointer, size in zip(args[2:5], o.state['case']['components'], strict=True):
             o.wq(pointer, size)
         return 0
     o.install(callback, sizes)

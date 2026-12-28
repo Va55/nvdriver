@@ -33,6 +33,24 @@ def decode(boot42):
             "minor_ext_rev": (boot42 >> 8) & 0xf}
 
 
+def gsp_firmware_family(architecture):
+    """Expected family note for a decoded PMC_BOOT_42, or None outside the GSP path.
+
+    The offline report reader cannot call the kernel. Mirror GspFirmwareChipFamily::from_boot_id
+    in src/nvidia/src/gpu/gsp_boot.rs so the note is checked independently of the driver.
+    """
+    impl = architecture.get("implementation")
+    return {
+        0x16: 2 if impl in (7, 8) else 1,       # TU11x / TU10x
+        0x17: 3 if impl == 0 else 4,            # GA100 / GA10x
+        0x18: 6,                                 # GH100
+        0x19: 5,                                 # AD10x
+        0x1a: 11 if impl == 0xb else 8,         # GB10y / GB10x
+        0x1b: 12 if impl in (0xb, 0xc) else 9,  # GB20y / GB20x
+        0x1c: 9,                                 # Rubin uses GB20x
+    }.get(architecture.get("arch"))
+
+
 def _inventory_word(inventory, key, register):
     if not isinstance(inventory, dict):
         return {"passed": False, "reason": "the inventory is not a mapping"}
@@ -116,7 +134,7 @@ def main():
         report = json.loads(arguments.report.read_text(encoding="utf-8"))
     except (OSError, UnicodeError, json.JSONDecodeError) as exc:
         print(json.dumps({"passed": False, "reason": f"failed to read report: {exc}"}, indent=2))
-        raise SystemExit(1)
+        raise SystemExit(1) from exc
     if not isinstance(report, dict):
         print(json.dumps({"passed": False, "reason": "report root is not a JSON object"}, indent=2))
         raise SystemExit(1)

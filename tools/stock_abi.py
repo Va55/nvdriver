@@ -72,6 +72,11 @@ def uvm_symbol_count(target: str | None) -> int:
     return UVM_SYMBOL_COUNT[(target or "580").split(".")[0]]
 
 
+_NVIDIA_DEBIAN_ALIASES = frozenset(
+    {"nvidia", "nvidia-uvm", "nvidia-modeset", "nvidia-drm"}
+)
+
+
 def stock_module(explicit: str | None, env: str, module: str, *,
                  run: Callable[..., str], find_tool: Callable[[str], str]) -> Path:
     """Locate the stock module, accepting Debian's nvidia-current names as fallback."""
@@ -81,10 +86,23 @@ def stock_module(explicit: str | None, env: str, module: str, *,
     if from_env:
         return Path(from_env)
     modinfo = find_tool("modinfo")
-    try:
-        return Path(run(modinfo, "-n", module).strip())
-    except subprocess.CalledProcessError:
-        if module not in ("nvidia", "nvidia-uvm", "nvidia-modeset", "nvidia-drm"):
-            raise
-        alias = module.replace("nvidia", "nvidia-current", 1)
-        return Path(run(modinfo, "-n", alias).strip())
+    tried = [module]
+    if module in _NVIDIA_DEBIAN_ALIASES:
+        tried.append(module.replace("nvidia", "nvidia-current", 1))
+    for name in tried:
+        try:
+            resolved = run(modinfo, "-n", name).strip()
+        except subprocess.CalledProcessError:
+            continue
+        if resolved:
+            return Path(resolved)
+    names = " or ".join(f"'{name}'" for name in tried)
+    hint = (
+        "install the stock NVIDIA kernel modules (do not use --no-kernel-module) "
+        f"or set {env} to the path of {module}.ko"
+        if module in _NVIDIA_DEBIAN_ALIASES
+        else f"set {env} to the path of {module}.ko"
+    )
+    raise SystemExit(
+        f"ERROR: stock kernel module {names} not found via modinfo; {hint}"
+    )

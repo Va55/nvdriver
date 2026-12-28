@@ -65,7 +65,7 @@ def w32(address,value):uc.mem_write(address,struct.pack('<I',value))
 def w64(address,value):uc.mem_write(address,struct.pack('<Q',value))
 def r32(address):return struct.unpack('<I',uc.mem_read(address,4))[0]
 def call(name, *args):
-    for reg, value in zip((UC_X86_REG_RDI, UC_X86_REG_RSI, UC_X86_REG_RDX), args):
+    for reg, value in zip((UC_X86_REG_RDI, UC_X86_REG_RSI, UC_X86_REG_RDX), args, strict=False):
         uc.reg_write(reg, value)
     uc.reg_write(UC_X86_REG_RSP, STACK + 0xfff8)
     uc.reg_write(UC_X86_REG_RBP, STACK + 0x8000)

@@ -38,6 +38,9 @@ class PeerRingTests(unittest.TestCase):
                     self.assertEqual(report["passed"], code == 0)
                     self.assertEqual(result.returncode, int(code != 0))
                     self.assertEqual(result.stderr.count("ring kernel launched"), 16 if code == 0 else 0)
+                    if flag in ("QUERY_ERROR", "ENABLE_ERROR"):
+                        call = "cuDeviceCanAccessPeer" if flag == "QUERY_ERROR" else "cuCtxEnablePeerAccess"
+                        self.assertEqual(result.stderr.splitlines(), [f"GPU 0: {call} failed with {code}"])
                     if code == 217:
                         source = 1 if flag == "MISSING_RETURN_LINK" else 0
                         peer = 1 - source

@@ -13,14 +13,25 @@ the compiler computes. What the RM later removes from the database is decided at
 import argparse
 import hashlib
 import json
+import os
 from pathlib import Path
 import re
 import subprocess
 import sys
 import tempfile
 
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "tests/offline"))
+from _process_group import run_process_group  # noqa: E402
+
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from gmc_facts import checkout  # noqa: E402
+
+COMPILE_TIMEOUT = 120
+PROBE_TIMEOUT = 30
+
+
+def _run_bounded(cmd: list[str], *, timeout: int, check: bool = False) -> subprocess.CompletedProcess[str]:
+    return run_process_group(cmd, timeout=timeout, check=check, capture_output=True, text=True)
 
 ROOT = Path(__file__).resolve().parents[1]
 # chip name -> PMC_BOOT_42 architecture | implementation: the known identities, which a class database recorded
@@ -169,10 +180,10 @@ def extract(tree: Path, extra_chips=(), review_only=False):
     with tempfile.TemporaryDirectory() as d:
         c, exe = Path(d) / "db.c", Path(d) / "db"
         c.write_text("\n".join(src) + "\n")
-        r = subprocess.run(["gcc", "-w", "-DNVCPU_X86_64", *inc, str(c), "-o", str(exe)], capture_output=True, text=True)
+        r = _run_bounded(["gcc", "-w", "-DNVCPU_X86_64", *inc, str(c), "-o", str(exe)], timeout=COMPILE_TIMEOUT)
         if r.returncode:
             sys.exit(r.stderr[-3000:])
-        out = subprocess.run([str(exe)], capture_output=True, text=True, check=True).stdout
+        out = _run_bounded([str(exe)], timeout=PROBE_TIMEOUT, check=True).stdout
     values = {k: int(v) for t, k, v in (line.split() for line in out.splitlines())}
     db = {}
     unknown = set()

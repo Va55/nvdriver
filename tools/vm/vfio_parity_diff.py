@@ -5,8 +5,9 @@ Runs the exact same workload inside disposable QEMU/KVM VFIO VMs on the same GPU
 under `--driver stock` and `--driver rust` via `tools/vm/run_vfio_guest.py`,
 collects `nvidia-smi -q -x`, `/sys/class/hwmon`, VRAM overhead, power, and workload
 results, and diffs the fields into a JSON report. `gsp_init_ms` is read from the
-Rust driver's `ga10x: GSP-RM up` line only (first GPU, and only on the code path
-that prints it); no stock figure is compared.
+Rust driver's first GSP-RM result line only if the initialization status
+is zero. `gsp_init_status` carries the numeric status even on failure. Neither
+metric is compared to stock.
 
 Supports `--compare-only` to diff previously captured VFIO guest logs/reports
 offline without touching any GPU.
@@ -41,7 +42,8 @@ HWMON_END = "NV_PARITY_HWMON_END"
 # Custom workloads can also report `NAME: FAIL ...`.
 SMOKE_LINE_RE = re.compile(r"^(?:([A-Z][A-Z0-9_]*):\s+(OK|FAIL)\b|(GA10X_CUDA_SMOKE_PASS)$|(GA10X_CUDA_SMOKE_FAIL)\b:?)\s*(.*)$")
 BASELINE_STOCK_VERSION = "580.178.04"  # the only stock driver this parity baseline is defined against
-GSP_UP_RE = re.compile(r"ga10x:\s*GSP-RM up:.*?result\s+([0-9a-fA-F]+)\s+")
+GSP_INIT_RE = re.compile(r"ga10x:[ \t]*GSP-RM (up|init failed):[^\r\n]*")
+GSP_RESULT_RE = re.compile(r"\bresult[ \t]+([0-9a-fA-F]{1,16})[ \t]+([0-9a-fA-F]{1,8})(?=[ \t]|$)")
 DEVICE_LINE_RE = re.compile(r"^DEVICE:\s+(.+)$")  # name, compute capability, VRAM: must be the same device
 PARITY_LINE_RE = re.compile(r"^\s*(PASS|FAIL|SKIP)\s+([A-Za-z0-9_.:-]+)(?:\s+(.*))?$")
 
@@ -155,8 +157,9 @@ def parse_nvidia_smi_xml(xml_text: str) -> dict[str, Any]:
     }
 
 
-def parse_hwmon_block(block: str) -> dict[str, dict[str, str]]:
-    """Parse `hwmon_name[@gpu_id]:channel=value` lines emitted inside the guest."""
+def parse_hwmon_block(block: str, duplicates: list[str] | None = None) -> dict[str, dict[str, str]]:
+    """Parse `hwmon_name[@gpu_id]:channel=value` lines emitted inside the guest. The probe prints each channel
+    of a device once; the first reading is kept and every repeated `device:channel` is added to `duplicates`."""
     devices: dict[str, dict[str, str]] = {}
     for raw_line in block.splitlines():
         line = raw_line.strip()
@@ -166,7 +169,12 @@ def parse_hwmon_block(block: str) -> dict[str, dict[str, str]]:
         if ":" not in lhs:
             continue
         dev_key, chan = lhs.rsplit(":", 1)
-        devices.setdefault(dev_key.strip(), {})[chan.strip()] = val.strip()
+        dev_key, chan = dev_key.strip(), chan.strip()
+        channels = devices.setdefault(dev_key, {})
+        if chan not in channels:
+            channels[chan] = val.strip()
+        elif duplicates is not None:
+            duplicates.append(f"{dev_key}:{chan}")
     return devices
 
 
@@ -201,8 +209,12 @@ def parse_workload_summary(log_text: str) -> dict[str, Any]:
             n = occurrences[name] = occurrences.get(name, 0) + 1
             key = name if n == 1 else f"{name}#{n}"
             checks[key] = {"status": status, "detail": detail}
-    gsp_match = GSP_UP_RE.search(log_text)
-    gsp_init_ms = int(gsp_match.group(1), 16) if gsp_match else None
+    gsp_match = GSP_INIT_RE.search(log_text)
+    # Older logs used "up" even on failure. Require both the success label
+    # and a zero GSP_INIT_DONE status, without falling through to another GPU.
+    result = GSP_RESULT_RE.search(gsp_match.group()) if gsp_match else None
+    gsp_status = int(result.group(2), 16) if result else None
+    gsp_init_ms = int(result.group(1), 16) if gsp_match and gsp_match[1] == "up" and result and gsp_status == 0 else None
     return {
         "suite_json": suite_json,
         "suite_jsons": suite_jsons,
@@ -211,6 +223,7 @@ def parse_workload_summary(log_text: str) -> dict[str, Any]:
         "suite_failed": not rvg.suites_passed(suite_jsons),
         "checks": checks,
         "gsp_init_ms": gsp_init_ms,
+        "gsp_init_status": gsp_status,
         "counts": {
             "pass": sum(1 for v in checks.values() if v["status"] == "PASS"),
             "fail": sum(1 for v in checks.values() if v["status"] == "FAIL"),
@@ -335,6 +348,7 @@ def extract_telemetry_metrics(
     return {
         "elapsed_ms": report.get("elapsed_ms"),
         "gsp_init_ms": summary["gsp_init_ms"],
+        "gsp_init_status": summary["gsp_init_status"],
         "reserved_vram_mib": _parse_num_unit(fb.get("reserved")),
         "total_vram_mib": _parse_num_unit(fb.get("total")),
         "power_draw_w": _power_w(pwr),
@@ -703,8 +717,9 @@ def compare_artifacts(
             return ""
     stock_smi = parse_nvidia_smi_xml(block("stock", stock_log, "smi", SMI_XML_START, SMI_XML_END))
     rust_smi = parse_nvidia_smi_xml(block("rust", rust_log, "smi", SMI_XML_START, SMI_XML_END))
-    stock_hwmon = parse_hwmon_block(block("stock", stock_log, "hwmon", HWMON_START, HWMON_END, True))
-    rust_hwmon = parse_hwmon_block(block("rust", rust_log, "hwmon", HWMON_START, HWMON_END, True))
+    hwmon_dups: dict[str, list[str]] = {"stock": [], "rust": []}
+    stock_hwmon = parse_hwmon_block(block("stock", stock_log, "hwmon", HWMON_START, HWMON_END, True), hwmon_dups["stock"])
+    rust_hwmon = parse_hwmon_block(block("rust", rust_log, "hwmon", HWMON_START, HWMON_END, True), hwmon_dups["rust"])
     for arm, log in (("stock", stock_log), ("rust", rust_log)):
         for field, marker, regex, label, nonzero_fmt in (
             ("hwmon.timeouts", HWMON_END, HWMON_TO_RE, "NV_PARITY_HWMON_TIMEOUTS",
@@ -828,6 +843,12 @@ def compare_artifacts(
     odd = sorted(c for c in set(s_vals) & set(r_vals) if _value_class(s_vals[c]) != _value_class(r_vals[c]))
     if odd:  # a numeric channel that reads as text or N/A in one arm is a difference, not telemetry
         hwmon_strict.append({"field": "hwmon.value_class", "channels": odd})
+
+    for arm, gh in (("stock", stock_gpu_hw), ("rust", rust_gpu_hw)):
+        repeated = sorted({d for d in hwmon_dups[arm] if d.rsplit(":", 1)[0] in gh})  # only the GPU's readings are compared
+        if repeated:  # which reading is the sensor's is unknown: neither may stand for it
+            hwmon_strict.append({"field": f"hwmon.duplicate.{arm}", "channels": repeated,
+                                 "problem": "a GPU hwmon channel is recorded more than once in the probe block"})
 
     if len(stock_report.get("bdfs") or []) > 1:  # several GPUs: every reading must carry a PCI BDF tag (not bare or @hwmon0)
         bdf_re = _rvg()._BDF_RE
@@ -1251,6 +1272,8 @@ def _main(argv: list[str] | None, flag: Any) -> int:
                     with_companions=args.with_companions, modparams=args.modparams, pass_audio=args.pass_audio, arm_dir=run_dir / driver,
                     allow_stock_version=args.allow_stock_version if driver == "stock" else False, flag=flag, phase=phase,
                     require_uvm=args.cmd is None)
+                if driver == "stock" and not arms[driver][0]["passed"]:
+                    raise RuntimeError("stock workload failed; see stock/report.json in the parity directory")
             (s_rep, s_log), (r_rep, r_log) = arms["stock"], arms["rust"]
             return {**compare_artifacts(s_rep, s_log, r_rep, r_log, same_invocation=True), **stock_fields(s_rep)}
 

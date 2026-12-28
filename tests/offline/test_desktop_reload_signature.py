@@ -1,5 +1,6 @@
 """reload_stage1.sh replaces the installed modules that the published boot entries load: NV_RS_ALLOW_UNSIGNED=1 is
 refused before anything is replaced when one of those entries enforces signatures on its command line."""
+import os
 from pathlib import Path
 import shutil
 import subprocess
@@ -41,12 +42,27 @@ def stage1(arguments):
             f"\tlinux\t/vmlinuz root=UUID=root-uuid ro {arguments} nv_rs_desktop=stage1\n}}\n")
 
 
-def run_reload(published_arguments, bridge=b"", core=b"", tools=(), hooks=HOOKS + PAIR_PASSES):
+def run_reload(published_arguments, bridge=b"", core=b"", tools=(), hooks=HOOKS + PAIR_PASSES, installed=(),
+               running=None):
     """Runs the reload with NV_RS_ALLOW_UNSIGNED=1; /boot/grub/grub.cfg offers a Stage 1 entry with
     PUBLISHED_ARGUMENTS on its command line. BRIDGE and CORE are the repository build's modules, TOOLS more scripts of
-    tools/ the reload runs. Returns the result and the recorded steps."""
+    tools/ the reload runs. INSTALLED names the (empty) modules an earlier install left, RUNNING maps each loaded
+    module to its parameters. Returns the result and the recorded steps."""
     with tempfile.TemporaryDirectory() as tmp:
         work = Path(tmp)
+        module_binds = []
+        if installed:
+            installed_dir = work / "modules" / os.uname().release / "updates/nvidia-rs"
+            installed_dir.mkdir(parents=True)
+            for name in installed:
+                (installed_dir / name).touch()
+            module_binds += ["--ro-bind", str(work / "modules"), "/usr/lib/modules"]
+        if running:
+            for name, parameters in running.items():
+                (work / "running" / name / "parameters").mkdir(parents=True)
+                for parameter, value in parameters.items():
+                    (work / "running" / name / "parameters" / parameter).write_text(value + "\n")
+            module_binds += ["--ro-bind", str(work / "running"), "/sys/module"]
         (work / "tools").mkdir()
         for script in ("reload_stage1.sh", "desktop_release.sh", *tools):
             shutil.copyfile(ROOT / "tools" / script, work / "tools" / script)
@@ -72,14 +88,14 @@ def run_reload(published_arguments, bridge=b"", core=b"", tools=(), hooks=HOOKS 
              *sandbox_empty_dir_args(("/usr/local/sbin",)),
              "--dir", "/run/systemd/system",
              "--bind", tmp, "/work", *profile_registry_binds(), "--bind", str(work / "boot"), "/boot",
-             "--ro-bind", str(work / "lockdown"), "/sys/kernel/security/lockdown",
+             "--ro-bind", str(work / "lockdown"), "/sys/kernel/security/lockdown", *module_binds,
              "--clearenv", "--setenv", "PATH", "/usr/bin:/bin",
              "--setenv", "NV_RS_DRIVER_VERSION", RELEASE,
              "--setenv", "NV_RS_ALLOW_UNSIGNED", "1",
              "--setenv", "NV_RS_ALLOW_MISSING_FW", "1",
              "--setenv", "BASH_ENV", "/work/hooks.sh",
              "/bin/bash", "/work/tools/reload_stage1.sh"],
-            capture_output=True, text=True, timeout=30,
+            check=False, capture_output=True, text=True, timeout=30,
         )
         ops = (work / "ops").read_text().splitlines() if (work / "ops").exists() else []
         return result, ops

@@ -9,11 +9,13 @@ import json
 import os
 from pathlib import Path
 import shutil
+import signal
 import subprocess
 import sys
 import tempfile
 import threading
 import unittest
+from unittest.mock import Mock, patch
 
 ROOT = Path(__file__).resolve().parents[2]
 SPEC = importlib.util.spec_from_file_location(
@@ -26,11 +28,48 @@ SPEC.loader.exec_module(mod)
 
 
 class EnsureHostRlibsTests(unittest.TestCase):
+    def test_rustc_sigterm_cancels_the_compiler(self):
+        child = (
+            "import os, signal, time; "
+            "signal.signal(signal.SIGTERM, signal.SIG_IGN); "
+            "os.kill(os.getppid(), signal.SIGTERM); "
+            "time.sleep(5)"
+        )
+        wrapper = (
+            "import sys, ensure_host_rlibs as builder; "
+            "builder._run_rustc([sys.executable, '-c', sys.argv[1]], cwd='.')"
+        )
+        result = subprocess.run(
+            [sys.executable, "-c", wrapper, child], cwd=ROOT / "tools",
+            capture_output=True, timeout=3,
+        )
+        self.assertEqual(result.returncode, 128 + signal.SIGTERM, result.stderr)
+
+    def test_rustc_cleanup_preserves_timeout_and_interrupt(self):
+        cmd = ["rustc"]
+        for error in (subprocess.TimeoutExpired(cmd, 1), KeyboardInterrupt()):
+            with self.subTest(error=type(error)):
+                proc = Mock(pid=1234, returncode=None, stdin=None, stdout=None, stderr=None)
+                proc.communicate.side_effect = error
+                proc.wait.side_effect = [error, None]
+                with (
+                    patch.object(subprocess, "Popen", return_value=proc),
+                    patch.object(os, "waitid", create=True),
+                    patch.object(os, "killpg") as kill,
+                    self.assertRaises(type(error)) as raised,
+                ):
+                    mod._run_rustc(cmd, cwd=ROOT, timeout=1)
+                self.assertIs(raised.exception, error)
+                kill.assert_called_once_with(1234, signal.SIGKILL)
+                proc.wait.assert_called_once_with(timeout=1)
     @staticmethod
     def _copy_builder(root: Path) -> Path:
         script = root / "tools/ensure_host_rlibs.py"
         script.parent.mkdir(parents=True, exist_ok=True)
         shutil.copyfile(ROOT / "tools/ensure_host_rlibs.py", script)
+        helper = Path("tests/offline/_process_group.py")
+        (root / helper).parent.mkdir(parents=True, exist_ok=True)
+        shutil.copyfile(ROOT / helper, root / helper)
         toolchain_file = ROOT / "rust-toolchain.toml"
         if toolchain_file.is_file():
             shutil.copyfile(toolchain_file, root / "rust-toolchain.toml")

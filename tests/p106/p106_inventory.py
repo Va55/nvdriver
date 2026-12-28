@@ -106,7 +106,7 @@ def parse_smi_csv(text: str) -> dict[str, dict[str, str]]:
     for row in reader:
         if len(row) != len(SMI_QUERY_FIELDS):
             continue
-        rec = {k: v.strip() for k, v in zip(SMI_QUERY_FIELDS, row)}
+        rec = {k: v.strip() for k, v in zip(SMI_QUERY_FIELDS, row, strict=True)}
         bdf = normalize_bdf(rec["pci.bus_id"])
         if bdf is not None:
             by_bdf[bdf] = rec
@@ -231,7 +231,7 @@ def gpu_entry(bdf: str, sys_root: Path, proc_root: Path,
     if lspci:
         try:
             result = subprocess.run(
-                ["lspci", "-vvnnD", "-s", bdf], capture_output=True, text=True, timeout=15
+                ["lspci", "-vvnnD", "-s", bdf], capture_output=True, text=True, check=False, timeout=15
             )
             if result.returncode == 0:
                 entry["lspci"] = result.stdout
@@ -279,7 +279,7 @@ def collect(sys_root: Path = Path("/sys"), proc_root: Path = Path("/proc"),
                     "--format=csv,noheader,nounits"]
         smi["command"] = " ".join(command)
         try:
-            result = subprocess.run(command, capture_output=True, text=True, timeout=15)
+            result = subprocess.run(command, capture_output=True, text=True, check=False, timeout=15)
             smi["returncode"] = result.returncode
             smi["stderr"] = result.stderr.strip()[:2000] or None
             if result.returncode == 0:

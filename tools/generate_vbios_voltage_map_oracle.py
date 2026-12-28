@@ -251,7 +251,7 @@ class Oracle:
             x86.UC_X86_REG_R8,
             x86.UC_X86_REG_R9,
         ]
-        for reg, value in zip(regs, args):
+        for reg, value in zip(regs, args, strict=False):
             self.uc.reg_write(reg, value & 0xFFFFFFFFFFFFFFFF)
         sp = STACK + 0x8000
         for value in reversed(stack):

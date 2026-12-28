@@ -223,7 +223,7 @@ def main(argv: list[str] | None = None) -> int:
         uc.reg_write(x86.UC_X86_REG_RSP, STACK + 0xFFF8)
         uc.mem_write(STACK + 0xFFF8, struct.pack("<Q", STOP))
         uc.reg_write(x86.UC_X86_REG_RBP, STACK + 0x8000)
-        for reg, value in zip(arg_regs, args):
+        for reg, value in zip(arg_regs, args, strict=False):
             uc.reg_write(reg, value)
         try:
             uc.emu_start(TEXT + functions[name][0], STOP, count=1000)

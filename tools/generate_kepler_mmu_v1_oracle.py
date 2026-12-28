@@ -779,6 +779,7 @@ def main(argv: list[str] | None = None) -> int:
                 check=True,
                 capture_output=True,
                 text=True,
+                timeout=120,
             )
             proc = subprocess.run(
                 [str(bin_file)],
@@ -787,7 +788,7 @@ def main(argv: list[str] | None = None) -> int:
                 text=True,
                 timeout=120,
             )
-        except subprocess.CalledProcessError as exc:
+        except (subprocess.CalledProcessError, subprocess.TimeoutExpired) as exc:
             print("470 UVM C oracle compile/run failed:", file=sys.stderr)
             print(exc.stderr or exc.stdout or str(exc), file=sys.stderr)
             return 1

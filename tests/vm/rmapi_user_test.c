@@ -369,7 +369,8 @@ static int graphics_info_matches(int fd, uint32_t client, uint32_t device, uint3
         return 0;
     if (control(fd, client, device, 0x801104, &legacy, sizeof(legacy), &status) || status)
         return 0;
-    return sub_list[1] == 8 && sub_list[3] == 0x700 && sub_list[5] == 80 &&
+    /* MAXCLIPS: 1 once the attach has read the brand fuses and the board is no Quadro (GpuFacts::gr_max_clips) */
+    return sub_list[1] == 1 && sub_list[3] == 0x700 && sub_list[5] == 80 &&
            !memcmp(device_list, sub_list, sizeof(sub_list));
 }
 

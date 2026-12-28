@@ -398,11 +398,16 @@ pub fn sm_lrf_reference_lane(tid: u32, iters: u32, alpha: f32) -> (f32, u32) {
 /// RAII guard for a `dlopen` handle so partial initialization errors always call `dlclose`.
 struct DlHandle(*mut c_void);
 
+// SAFETY: glibc/POSIX `dlopen` handles are process-global opaque pointers that can be shared
+// across threads for `dlsym` and released once on drop.
 unsafe impl Send for DlHandle {}
+// SAFETY: concurrent `dlsym` calls on a live shared-library handle are thread-safe.
 unsafe impl Sync for DlHandle {}
 
 impl DlHandle {
     fn open(name: &std::ffi::CStr) -> Option<Self> {
+        // SAFETY: `name` is a valid NUL-terminated C string and `RTLD_LAZY | RTLD_LOCAL` are valid
+        // Linux `dlopen(3)` flags.
         let ptr = unsafe { sys::dlopen(name.as_ptr(), sys::RTLD_LAZY | sys::RTLD_LOCAL) };
         if ptr.is_null() {
             None
@@ -411,11 +416,17 @@ impl DlHandle {
         }
     }
 
-    unsafe fn load_sym<T: Copy>(&self, name: &[u8]) -> Option<T> {
-        let ptr = unsafe { sys::dlsym(self.0, name.as_ptr().cast::<c_char>()) };
+    unsafe fn load_sym<T: Copy>(&self, name: &std::ffi::CStr) -> Option<T> {
+        const {
+            assert!(std::mem::size_of::<T>() == std::mem::size_of::<*mut c_void>());
+        }
+        // SAFETY: `self.0` is a live `dlopen` handle owned by `self`, and `name` is NUL-terminated.
+        let ptr = unsafe { sys::dlsym(self.0, name.as_ptr()) };
         if ptr.is_null() {
             return None;
         }
+        // SAFETY: `ptr` is non-null, `T` is verified above to have pointer size, and the caller
+        // guarantees the resolved symbol has the exact ABI signature of `T` and outlives use via `self`.
         Some(unsafe { std::mem::transmute_copy(&ptr) })
     }
 }
@@ -423,6 +434,7 @@ impl DlHandle {
 impl Drop for DlHandle {
     fn drop(&mut self) {
         if !self.0.is_null() {
+            // SAFETY: `self.0` was returned by `dlopen` and is closed at most once in `Drop`.
             unsafe {
                 sys::dlclose(self.0);
             }
@@ -487,25 +499,27 @@ struct CudaApi {
 impl CudaApi {
     fn open() -> Option<Arc<Self>> {
         let lib = DlHandle::open(c"libcuda.so.1")?;
+        // SAFETY: each symbol is part of the stable `libcuda.so.1` Driver API ABI matching its
+        // function pointer type alias, and `_lib` stays alive inside `Self` for all calls.
         let api = unsafe {
             Self {
-                cu_init: lib.load_sym(b"cuInit\0")?,
-                cu_dev_by_bus: lib.load_sym(b"cuDeviceGetByPCIBusId\0")?,
-                cu_dev_attr: lib.load_sym(b"cuDeviceGetAttribute\0")?,
-                cu_ctx_create: lib.load_sym(b"cuCtxCreate_v2\0")?,
-                cu_ctx_destroy: lib.load_sym(b"cuCtxDestroy_v2\0")?,
-                cu_event_create: lib.load_sym(b"cuEventCreate\0")?,
-                cu_event_destroy: lib.load_sym(b"cuEventDestroy_v2\0")?,
-                cu_event_record: lib.load_sym(b"cuEventRecord\0")?,
-                cu_event_query: lib.load_sym(b"cuEventQuery\0")?,
-                cu_mod_load_data: lib.load_sym(b"cuModuleLoadData\0")?,
-                cu_mod_unload: lib.load_sym(b"cuModuleUnload\0")?,
-                cu_mod_get_fn: lib.load_sym(b"cuModuleGetFunction\0")?,
-                cu_mem_alloc: lib.load_sym(b"cuMemAlloc_v2\0")?,
-                cu_mem_free: lib.load_sym(b"cuMemFree_v2\0")?,
-                cu_memset_d32: lib.load_sym(b"cuMemsetD32_v2\0")?,
-                cu_memcpy_dtoh: lib.load_sym(b"cuMemcpyDtoH_v2\0")?,
-                cu_launch_kernel: lib.load_sym(b"cuLaunchKernel\0")?,
+                cu_init: lib.load_sym(c"cuInit")?,
+                cu_dev_by_bus: lib.load_sym(c"cuDeviceGetByPCIBusId")?,
+                cu_dev_attr: lib.load_sym(c"cuDeviceGetAttribute")?,
+                cu_ctx_create: lib.load_sym(c"cuCtxCreate_v2")?,
+                cu_ctx_destroy: lib.load_sym(c"cuCtxDestroy_v2")?,
+                cu_event_create: lib.load_sym(c"cuEventCreate")?,
+                cu_event_destroy: lib.load_sym(c"cuEventDestroy_v2")?,
+                cu_event_record: lib.load_sym(c"cuEventRecord")?,
+                cu_event_query: lib.load_sym(c"cuEventQuery")?,
+                cu_mod_load_data: lib.load_sym(c"cuModuleLoadData")?,
+                cu_mod_unload: lib.load_sym(c"cuModuleUnload")?,
+                cu_mod_get_fn: lib.load_sym(c"cuModuleGetFunction")?,
+                cu_mem_alloc: lib.load_sym(c"cuMemAlloc_v2")?,
+                cu_mem_free: lib.load_sym(c"cuMemFree_v2")?,
+                cu_memset_d32: lib.load_sym(c"cuMemsetD32_v2")?,
+                cu_memcpy_dtoh: lib.load_sym(c"cuMemcpyDtoH_v2")?,
+                cu_launch_kernel: lib.load_sym(c"cuLaunchKernel")?,
                 _lib: lib,
             }
         };
@@ -558,11 +572,23 @@ struct NvmlApi {
 impl NvmlApi {
     fn open() -> Option<Self> {
         let lib = DlHandle::open(c"libnvidia-ml.so.1")?;
-        let init: NvmlInitFn = unsafe { lib.load_sym(b"nvmlInit_v2\0")? };
-        let shutdown: NvmlShutdownFn = unsafe { lib.load_sym(b"nvmlShutdown\0")? };
-        let dev_by_bus: NvmlDevByBusFn =
-            unsafe { lib.load_sym(b"nvmlDeviceGetHandleByPciBusId_v2\0")? };
-        let total_ecc: NvmlTotalEccFn = unsafe { lib.load_sym(b"nvmlDeviceGetTotalEccErrors\0")? };
+        let (init, shutdown, dev_by_bus, total_ecc): (
+            NvmlInitFn,
+            NvmlShutdownFn,
+            NvmlDevByBusFn,
+            NvmlTotalEccFn,
+        ) =
+            // SAFETY: each symbol is part of the stable `libnvidia-ml.so.1` C ABI matching its
+            // function pointer type alias, and `lib` remains alive across `init` and inside `Self`.
+            unsafe {
+                (
+                    lib.load_sym(c"nvmlInit_v2")?,
+                    lib.load_sym(c"nvmlShutdown")?,
+                    lib.load_sym(c"nvmlDeviceGetHandleByPciBusId_v2")?,
+                    lib.load_sym(c"nvmlDeviceGetTotalEccErrors")?,
+                )
+            };
+        // SAFETY: `init` is `nvmlInit_v2` loaded from `libnvidia-ml.so.1` and takes no arguments.
         if unsafe { init() } != 0 {
             // `lib` drops here and calls `dlclose`.
             return None;
@@ -578,13 +604,17 @@ impl NvmlApi {
     fn read_volatile_ecc(&self, bdf: &str) -> Option<EccSnapshot> {
         let c_bdf = CString::new(bdf).ok()?;
         let mut dev: *mut c_void = ptr::null_mut();
+        // SAFETY: NVML is initialized for the lifetime of `self`, `c_bdf` is NUL-terminated, and
+        // `dev` is a valid out-pointer.
         if unsafe { (self.dev_by_bus)(c_bdf.as_ptr(), &mut dev) } != 0 || dev.is_null() {
             return None;
         }
         let mut sbe: c_ulonglong = 0;
         let mut dbe: c_ulonglong = 0;
         // NVML_MEMORY_ERROR_TYPE_CORRECTED = 0, UNCORRECTED = 1; NVML_VOLATILE_ECC = 0.
+        // SAFETY: `dev` is a valid NVML device handle returned above and `sbe` is a valid out-pointer.
         let rc0 = unsafe { (self.total_ecc)(dev, 0, 0, &mut sbe) };
+        // SAFETY: `dev` is a valid NVML device handle returned above and `dbe` is a valid out-pointer.
         let rc1 = unsafe { (self.total_ecc)(dev, 1, 0, &mut dbe) };
         if rc0 != 0 && rc1 != 0 {
             return None;
@@ -598,6 +628,7 @@ impl NvmlApi {
 
 impl Drop for NvmlApi {
     fn drop(&mut self) {
+        // SAFETY: `nvmlInit_v2` succeeded in `NvmlApi::open` and `_lib` is dropped after `Drop::drop`.
         unsafe {
             (self.shutdown)();
         }
@@ -613,8 +644,8 @@ struct TeardownHandles {
     bufs: Vec<u64>,
 }
 
-// Ownership of the CUDA handles is exclusively transferred to the teardown thread after the probe
-// stops touching them.
+// SAFETY: ownership of the CUDA handles is exclusively transferred to the teardown thread after
+// the probe stops touching them.
 unsafe impl Send for TeardownHandles {}
 
 impl TeardownHandles {
@@ -622,6 +653,10 @@ impl TeardownHandles {
     /// context was created). When `cuCtxDestroy` fails, keeps `self.ctx` non-null so the teardown
     /// worker can retry destruction cleanly.
     fn destroy_step(&mut self) -> bool {
+        // SAFETY: `self` uniquely owns each non-null resource created on `self.ctx` via `self.api`.
+        // Synchronous cleanup runs with that context current; the teardown worker does not make
+        // it current. Each resource release is best-effort and attempted once before clearing
+        // the handle. Context destruction reclaims any remaining resources.
         unsafe {
             if !self.event.is_null() {
                 let _ = (self.api.cu_event_destroy)(self.event);
@@ -711,21 +746,25 @@ impl CuContextGuard {
             })
             .map_err(|e| format!("failed to spawn CUDA teardown worker: {e}"))?;
 
+        // SAFETY: `cu_init` is `cuInit` from `libcuda.so.1`; flags = 0 is the only valid value.
         let st = unsafe { (api.cu_init)(0) };
         if st != CUDA_SUCCESS {
             return Err(format!("cuInit failed: {st}"));
         }
         let c_bdf = CString::new(bdf).map_err(|_| "invalid BDF".to_string())?;
         let mut dev: c_int = 0;
+        // SAFETY: `cuInit` succeeded above, `dev` is a valid out-pointer, and `c_bdf` is NUL-terminated.
         let st = unsafe { (api.cu_dev_by_bus)(&mut dev, c_bdf.as_ptr()) };
         if st != CUDA_SUCCESS {
             return Err(format!("cuDeviceGetByPCIBusId({bdf}) failed: {st}"));
         }
         let mut sm_count: c_int = 16;
+        // SAFETY: `dev` is a valid CUDA device ordinal and `sm_count` is a valid out-pointer.
         let _ = unsafe {
             (api.cu_dev_attr)(&mut sm_count, CU_DEVICE_ATTRIBUTE_MULTIPROCESSOR_COUNT, dev)
         };
         let mut ctx: CuHandle = ptr::null_mut();
+        // SAFETY: `dev` is a valid CUDA device ordinal and `ctx` is a valid out-pointer.
         let st = unsafe { (api.cu_ctx_create)(&mut ctx, 0, dev) };
         if st != CUDA_SUCCESS {
             return Err(format!("cuCtxCreate_v2 failed: {st}"));
@@ -741,6 +780,7 @@ impl CuContextGuard {
             teardown_tx: Some(teardown_tx),
         };
         let mut ev: CuHandle = ptr::null_mut();
+        // SAFETY: `guard.ctx` is current on this thread and `ev` is a valid out-pointer.
         let st = unsafe { (guard.api.cu_event_create)(&mut ev, CU_EVENT_DISABLE_TIMING) };
         if st != CUDA_SUCCESS {
             return Err(format!("cuEventCreate failed: {st}"));
@@ -752,6 +792,8 @@ impl CuContextGuard {
     fn load_ptx(&mut self, ptx: &str, entry: &str) -> Result<CuHandle, String> {
         let c_ptx = CString::new(ptx).map_err(|_| "PTX contains NUL".to_string())?;
         let mut module: CuHandle = ptr::null_mut();
+        // SAFETY: `self.ctx` is current, `c_ptx` is NUL-terminated PTX source, and `module` is a
+        // valid out-pointer.
         let st = unsafe { (self.api.cu_mod_load_data)(&mut module, c_ptx.as_ptr().cast()) };
         if st != CUDA_SUCCESS {
             return Err(format!("cuModuleLoadData failed: {st}"));
@@ -759,6 +801,8 @@ impl CuContextGuard {
         self.module = module;
         let c_entry = CString::new(entry).map_err(|_| "invalid entry".to_string())?;
         let mut func: CuHandle = ptr::null_mut();
+        // SAFETY: `module` was returned by `cuModuleLoadData` above, `c_entry` is NUL-terminated,
+        // and `func` is a valid out-pointer.
         let st = unsafe { (self.api.cu_mod_get_fn)(&mut func, module, c_entry.as_ptr()) };
         if st != CUDA_SUCCESS {
             return Err(format!("cuModuleGetFunction({entry}) failed: {st}"));
@@ -768,6 +812,7 @@ impl CuContextGuard {
 
     fn alloc(&mut self, bytes: usize) -> Result<u64, String> {
         let mut ptr_dev = 0u64;
+        // SAFETY: `self.ctx` is current on this thread and `ptr_dev` is a valid out-pointer.
         let st = unsafe { (self.api.cu_mem_alloc)(&mut ptr_dev, bytes) };
         if st != CUDA_SUCCESS {
             return Err(format!("cuMemAlloc_v2({bytes}) failed: {st}"));
@@ -792,6 +837,8 @@ impl CuContextGuard {
         FReadClock: FnMut() -> Option<u32>,
         FAcceptClock: FnMut(u32),
     {
+        // SAFETY: `self.event` is a live event created on `self.ctx` and null stream is the
+        // CUDA default stream.
         let st = unsafe { (self.api.cu_event_record)(self.event, ptr::null_mut()) };
         if st != CUDA_SUCCESS {
             return Err(ProbeOutcome::Failed {
@@ -800,6 +847,7 @@ impl CuContextGuard {
         }
         let deadline = Instant::now() + SLICE_TIMEOUT;
         loop {
+            // SAFETY: `self.event` is a live event owned by `self` and recorded above.
             let st = unsafe { (self.api.cu_event_query)(self.event) };
             match st {
                 CUDA_SUCCESS => {
@@ -812,6 +860,7 @@ impl CuContextGuard {
                     let sampled = read_clock();
                     // Re-check the event AFTER reading the clock so a sample captured after the
                     // slice completed between `cuEventQuery` and `read_clock` is discarded.
+                    // SAFETY: `self.event` remains live for the duration of `wait_slice_bounded`.
                     match unsafe { (self.api.cu_event_query)(self.event) } {
                         CUDA_ERROR_NOT_READY => {
                             if let Some(clk) = sampled {
@@ -981,6 +1030,7 @@ where
         if let Some(reason) = check_fault() {
             return ProbeOutcome::Failed { reason };
         }
+        // SAFETY: `d_err` is a live 4-byte device allocation created via `guard.alloc(4)`.
         let st = unsafe { (cuda.cu_memset_d32)(d_err, 0, 1) };
         if st != CUDA_SUCCESS {
             return ProbeOutcome::Failed {
@@ -999,6 +1049,8 @@ where
                 (&raw mut d_err).cast(),
             ];
             guard.work_in_flight = true;
+            // SAFETY: `func` is `hbm_stream_verify` on `guard`'s current context, and `params`
+            // points to five valid stack arguments matching its PTX parameter signature.
             let st = unsafe {
                 (cuda.cu_launch_kernel)(
                     func,
@@ -1035,6 +1087,7 @@ where
             return outcome;
         }
         let mut errs: u32 = 0;
+        // SAFETY: `errs` is a valid 4-byte host destination and `d_err` is a live 4-byte device buffer.
         let st = unsafe { (cuda.cu_memcpy_dtoh)((&raw mut errs).cast(), d_err, 4) };
         if st != CUDA_SUCCESS {
             return ProbeOutcome::Failed {
@@ -1154,6 +1207,8 @@ where
             (&raw mut alpha).cast(),
         ];
         guard.work_in_flight = true;
+        // SAFETY: `func` is `sm_lrf_fma_stress` on `guard`'s current context, and `params`
+        // points to three valid stack arguments matching its PTX parameter signature.
         let st = unsafe {
             (cuda.cu_launch_kernel)(
                 func,
@@ -1191,6 +1246,8 @@ where
         ) {
             return outcome;
         }
+        // SAFETY: `host_out` has `total_threads` elements of `[u32; 2]` (8 bytes each), matching
+        // `d_out`'s `total_threads * 8` byte allocation, and `wait_slice_bounded` confirmed completion.
         let st = unsafe {
             (cuda.cu_memcpy_dtoh)(host_out.as_mut_ptr().cast(), d_out, total_threads * 8)
         };

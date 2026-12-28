@@ -273,7 +273,7 @@ def main(argv: list[str] | None = None) -> int:
     arg_regs = [x86.UC_X86_REG_RDI, x86.UC_X86_REG_RSI, x86.UC_X86_REG_RDX, x86.UC_X86_REG_RCX]
 
     def call(name: str, call_args: list[int]) -> None:
-        for reg, value in zip(arg_regs, call_args):
+        for reg, value in zip(arg_regs, call_args, strict=False):
             uc.reg_write(reg, value)
         uc.reg_write(x86.UC_X86_REG_RSP, STACK + 0xFFE8)
         uc.reg_write(x86.UC_X86_REG_RBP, STACK + 0x8000)
@@ -380,7 +380,7 @@ def main(argv: list[str] | None = None) -> int:
         st["stop_kind"] = None
         st["prehook_calls"] = 0
         for reg, value in zip(
-            arg_regs, [DATA, vbios, input_address if data is not None else 0, len(data) if data is not None else 0]
+            arg_regs, [DATA, vbios, input_address if data is not None else 0, len(data) if data is not None else 0], strict=False
         ):
             uc.reg_write(reg, value)
         uc.reg_write(x86.UC_X86_REG_RSP, STACK + 0xFFE8)

@@ -153,6 +153,7 @@ def _wrapper_slot_from_bytes(code: bytes, sym_size: int) -> int | None:
         out = subprocess.check_output(
             ["objdump", "-b", "binary", "-m", "i386:x86-64", "-D", "-M", "intel", tmp.name],
             text=True,
+            timeout=60,
         )
     loads = [
         m.group(0)

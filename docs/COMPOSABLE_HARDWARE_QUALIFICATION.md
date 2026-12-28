@@ -153,7 +153,9 @@ This applies to report inputs, matrix and performance manifests, and the
 build audit. It preserves valid JSON evidence and adds no hardware operation.
 
 Performance manifests may independently use schema 2 (structured capture
-content verification). Both matrix schemas check these artifacts against
+content verification) or schema 3 (schema 2 with a declared comparison). The
+matrix refuses a schema-3 `unlocked` comparison, and checkers from before
+schema 3 refuse the whole manifest. Both matrix schemas check these artifacts against
 the manifest, not only their hashes. The verdict reports
 all_performance_capture_contents_checked=true only when all architecture
 rows' structured performance artifacts were verified. Legacy opaque
@@ -171,7 +173,7 @@ python3 tools/qualify_composable_hardware.py matrix.json --artifact-dir /path/to
 
 The optional gate exits successfully only when the declared matrix checks
 pass, every architecture in the schema-2 matrix has a verified build receipt,
-and every performance manifest has verified schema-2 structured capture contents.
+and every performance manifest has verified schema-2 or schema-3 structured capture contents.
 The verdict always includes `passes_content_checked_gate` and
 `content_checked_gate_blockers` so automation can distinguish legacy
 consistency from full content coverage. The default exit status remains

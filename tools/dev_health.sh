@@ -13,7 +13,7 @@ if [ "$#" -gt 1 ]; then
     echo "usage: $0 [pre|post]" >&2
     exit 2
 fi
-ROOT=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)
+ROOT=$(CDPATH='' cd -- "$(dirname -- "$0")/.." && pwd)
 MODE=${1:-pre}
 case "$MODE" in pre|post) ;; *) echo "usage: $0 [pre|post]" >&2; exit 2 ;; esac
 BAD=0

@@ -128,7 +128,7 @@ case $HOLD_MS in ''|*[!0-9]*) die 2 "--hold-ms must be a number" ;; esac
 # descriptor: a parent renamed after validation can no longer redirect a root
 # write or a helper execution to another inode.
 check_work_path() {
-  local dir=$1 create_missing=${2:-0} prefix= comp rest owner mode
+  local dir=$1 create_missing=${2:-0} prefix='' comp rest owner mode
   local -a parts=()
   local i last
 
@@ -578,8 +578,12 @@ build_helper() {
 HELPER=$WORK/kms-scanout
 PROBE=$WORK/nv_conn_probe
 
-build_helper "$TOOLS_DIR/kms-scanout.c" "$HELPER" $(pkg-config --cflags --libs libdrm)
-build_helper "$TOOLS_DIR/nv_conn_probe.c" "$PROBE" $(pkg-config --cflags libdrm)
+libdrm_build_flags_str=$(pkg-config --cflags --libs libdrm)
+read -r -a libdrm_build_flags <<<"$libdrm_build_flags_str"
+libdrm_cflags_str=$(pkg-config --cflags libdrm)
+read -r -a libdrm_cflags <<<"$libdrm_cflags_str"
+build_helper "$TOOLS_DIR/kms-scanout.c" "$HELPER" "${libdrm_build_flags[@]}"
+build_helper "$TOOLS_DIR/nv_conn_probe.c" "$PROBE" "${libdrm_cflags[@]}"
 
 # --- kernel log window ----------------------------------------------------
 #

@@ -104,7 +104,7 @@ def main(argv=None):
                 'engine_owner_count': len(set(e['engine_owner'] for e in es)),
                 'stage_counts': dict(collections.Counter(e['stage'] for e in es)),
                 'timestamp_ordered': (
-                    all(x['perf_time_ns'] <= y['perf_time_ns'] for x, y in zip(es, es[1:]))
+                    all(x['perf_time_ns'] <= y['perf_time_ns'] for x, y in zip(es, es[1:], strict=False))
                     if all(e['perf_time_ns'] is not None for e in es)
                     else None
                 ),

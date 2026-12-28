@@ -343,8 +343,8 @@ class DesktopOutputRouteTests(unittest.TestCase):
     def test_selects_connected_encoder_crtc_and_primary_plane(self):
         with tempfile.TemporaryDirectory() as tmp:
             probe = Path(tmp) / "probe"
-            subprocess.run([*cc_cmd(), "-Wall", "-Wextra", "-Werror", "-x", "c", "-", "-o", str(probe)],
-                           input=FIXTURE, text=True, cwd=ROOT, check=True)
+            subprocess.run([*cc_cmd(), "-UNDEBUG", "-Wall", "-Wextra", "-Werror", "-x", "c", "-", "-o", str(probe)],
+                           input=FIXTURE, text=True, cwd=ROOT, check=True, timeout=60)
             run_probe(probe, "desktop_output_route", cwd=tmp, capture_output=True, text=True)
 
 

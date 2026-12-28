@@ -51,3 +51,117 @@ pub fn from_attach(gv100: bool, pci_device_id: u32, pci_subsystem_id: u32, words
     };
     professional().unwrap_or(0) | if titan { TITAN } else { 0 }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const fn pci_id(device: u16) -> u32 {
+        (device as u32) << 16 | 0x10de
+    }
+
+    #[test]
+    fn professional_nvs_quadro_and_consumer_gating() {
+        // Consumer device (low 6 bits < 0x30) never gets NVS or Quadro even with fuses set.
+        assert_eq!(from_attach(false, pci_id(0x1b06), 0, [0, 1, 1 << 16, 0]), 0);
+        // Professional device (low 6 bits >= 0x30): NVS takes precedence over Quadro.
+        assert_eq!(
+            from_attach(false, pci_id(0x1bb0), 0, [0, 1, 1 << 16, 0]),
+            NVS
+        );
+        assert_eq!(
+            from_attach(false, pci_id(0x1bb0), 0, [0, 0, 1 << 16, 0]),
+            QUADRO
+        );
+        assert_eq!(from_attach(false, pci_id(0x1bb0), 0, [0, 0, 0, 0]), 0);
+        // Tesla fuse suppresses NVS/Quadro on non-virtual-workstation boards.
+        assert_eq!(from_attach(false, pci_id(0x1bb0), 0, [1, 1, 1 << 16, 0]), 0);
+    }
+
+    #[test]
+    fn virtual_workstation_allowlist_and_subsystems() {
+        let quadro_tesla = [1, 0, 1 << 16, 0];
+        // 0x13bd and 0x1df6 require exact upper-16 subsystem IDs.
+        assert_eq!(
+            from_attach(false, pci_id(0x13bd), 0x1160_10de, quadro_tesla),
+            QUADRO
+        );
+        assert_eq!(
+            from_attach(false, pci_id(0x13bd), 0x1161_10de, quadro_tesla),
+            0
+        );
+        assert_eq!(
+            from_attach(true, pci_id(0x1df6), 0x13d6_10de, quadro_tesla),
+            QUADRO
+        );
+        assert_eq!(
+            from_attach(true, pci_id(0x1df6), 0x13d7_10de, quadro_tesla),
+            0
+        );
+        // GV100 allowlisted IDs keep Quadro regardless of subsystem; 0x1db2 is excluded.
+        for dev in [0x1db1, 0x1db3, 0x1db4, 0x1db5, 0x1db6] {
+            assert_eq!(from_attach(true, pci_id(dev), 0, quadro_tesla), QUADRO);
+        }
+        assert_eq!(from_attach(true, pci_id(0x1db2), 0, quadro_tesla), 0);
+    }
+
+    #[test]
+    fn titan_detection_pascal_vs_gv100() {
+        // Pascal TITAN X (0x1b00) and TITAN Xp (0x1b02) match by PCI ID, ignoring words[3].
+        assert_eq!(from_attach(false, pci_id(0x1b00), 0, [0, 0, 0, 0]), TITAN);
+        assert_eq!(from_attach(false, pci_id(0x1b02), 0, [0, 0, 0, 0]), TITAN);
+        assert_eq!(from_attach(false, pci_id(0x1b04), 0, [0, 0, 0, 1]), 0);
+        // GV100 uses fuse bit 0 of words[3] and can combine with Quadro.
+        assert_eq!(from_attach(true, pci_id(0x1b00), 0, [0, 0, 0, 0]), 0);
+        assert_eq!(from_attach(true, pci_id(0x1d81), 0, [0, 0, 0, 1]), TITAN);
+        assert_eq!(
+            from_attach(true, pci_id(0x1db4), 0, [1, 0, 1 << 16, 1]),
+            QUADRO | TITAN
+        );
+    }
+
+    #[test]
+    fn pri_fault_words_suppress_affected_brand_bits() {
+        let fault = 0xbadf_1201;
+        // Unreadable Tesla fuse suppresses NVS/Quadro on non-vWS devices.
+        assert_eq!(
+            from_attach(false, pci_id(0x1bb0), 0, [u32::MAX, 1, 1 << 16, 0]),
+            0
+        );
+        assert_eq!(
+            from_attach(false, pci_id(0x1bb0), 0, [fault, 0, 1 << 16, 0]),
+            0
+        );
+        // Unreadable Tesla word with bit 0 clear: must still suppress both NVS and Quadro.
+        assert_eq!(
+            from_attach(false, pci_id(0x1bb0), 0, [0xbadf_1200, 0, 1 << 16, 0]),
+            0
+        );
+        assert_eq!(
+            from_attach(false, pci_id(0x1bb0), 0, [0xbadf_1200, 1, 1 << 16, 0]),
+            0
+        );
+        // On a vWS device, short-circuiting skips the Tesla fuse read.
+        assert_eq!(
+            from_attach(true, pci_id(0x1db4), 0, [fault, 0, 1 << 16, 0]),
+            QUADRO
+        );
+        // Unreadable NVS fuse suppresses both NVS and Quadro.
+        assert_eq!(
+            from_attach(false, pci_id(0x1bb0), 0, [0, fault, 1 << 16, 0]),
+            0
+        );
+        // Unreadable Quadro word suppresses Quadro, while readable NVS still wins.
+        assert_eq!(from_attach(false, pci_id(0x1bb0), 0, [0, 0, fault, 0]), 0);
+        assert_eq!(from_attach(false, pci_id(0x1bb0), 0, [0, 1, fault, 0]), NVS);
+        // Unreadable Titan word on GV100 suppresses Titan without losing Quadro.
+        assert_eq!(
+            from_attach(true, pci_id(0x1db4), 0, [1, 0, 1 << 16, u32::MAX]),
+            QUADRO
+        );
+        assert_eq!(
+            from_attach(true, pci_id(0x1db4), 0, [1, 0, 1 << 16, fault]),
+            QUADRO
+        );
+    }
+}

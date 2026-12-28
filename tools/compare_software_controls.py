@@ -65,7 +65,7 @@ def compare_records(original, rust):
 
     mapping = {}
     cases = []
-    for old, new in zip(orig_records, rust_records):
+    for old, new in zip(orig_records, rust_records, strict=True):
         issues = []
         req = int(old["request"], 16)
         kind = req & 255

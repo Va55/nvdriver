@@ -80,7 +80,7 @@ bindings = json.loads((ROOT / "reports/gv100-engine-hal-bindings.json").read_tex
 assert bindings["original_sha256"] == DIGEST
 tables = {entry["class_label"]: entry["hal_slots"] for entry in bindings["classes"]}
 tables["gpu_object"] = bindings["gpu_object"]["hal_slots"]
-for label, unused, slot, function in FOREIGN:
+for label, _unused, slot, function in FOREIGN:
     assert tables[label][f"{slot:#x}"]["function"] == function, (label, slot)
 for label, (slot, function) in SERVICES.items():
     assert tables[label][slot]["function"] == function, (label, slot)
@@ -210,7 +210,7 @@ for label, entry in (("FIFO_1B8", FIFO_1B8), ("TIMER_180", TIMER_180), ("BUS_220
 
 def call(name, *arguments):
     for register, argument in zip((UC_X86_REG_RDI, UC_X86_REG_RSI, UC_X86_REG_RDX,
-                                   UC_X86_REG_RCX), arguments):
+                                   UC_X86_REG_RCX), arguments, strict=False):
         cpu.reg_write(register, argument)
     rsp = STACK + 0xffc8
     cpu.reg_write(UC_X86_REG_RSP, rsp)
@@ -311,7 +311,7 @@ bound = {f"{slot:#x}": entries[struct.unpack("<Q", cpu.mem_read(MC + slot, 8))[0
          for slot in (0x130, 0x138, 0x140, 0x148)}
 assert bound == {"0x130": "_nv043609rm", "0x138": "_nv043605rm", "0x140": "_nv043583rm",
                  "0x148": "_nv043623rm"}, bound
-for label, base, slot, function in FOREIGN:
+for _label, base, slot, function in FOREIGN:
     q(base + slot, TEXT + by_name[function]["st_value"])
 q(FIFO + 0x1b8, FIFO_1B8)
 q(TIMER + 0x180, TIMER_180)
@@ -354,7 +354,7 @@ def run(engines, delay=0, child=0, byte_190a=0, gpu_52fc=0, gpu_6d29=0, pmu=0, b
     allowed = {GPU + 0x96c, *range(GPU + 0xde8, GPU + 0xdec), *range(MC + 0x1c0, MC + 0x1c4),
                *range(KERNEL_BIF + 0x2358, KERNEL_BIF + 0x235c),
                *range(INTR + 0x16d0, INTR + 0x16d4)}
-    for (base, size), old in zip(WATCHED, before):
+    for (base, size), old in zip(WATCHED, before, strict=True):
         new = cpu.mem_read(base, size)
         assert all(old[i] == new[i] or base + i in allowed for i in range(size)), hex(base)
     state = (cpu.mem_read(GPU + 0x96c, 1)[0], word(GPU + 0xde8), word(MC + 0x1c0),
@@ -411,7 +411,7 @@ for command, service_status, high in itertools.product(
 
 # Partial reset: at least one of the 0xb3 bits is clear.
 for selected in itertools.product((0, 1), repeat=4):
-    chosen = [engine for engine, wanted in zip((0x54, 4, 2, 0xd), selected) if wanted]
+    chosen = [engine for engine, wanted in zip((0x54, 4, 2, 0xd), selected, strict=True) if wanted]
     for (child, byte_190a), first, delay in itertools.product(
             CHILDREN, (0x42001120, 0xffffffff, 0, 0x1fecdff1), (0, 3, 0x00418938)):
         run(bits(*chosen), delay=delay, child=child, byte_190a=byte_190a, gpu_96c=delay & 1,
@@ -430,7 +430,7 @@ for fail, status, first in itertools.product((0, 1, 7, 19), (0x56, 0xffff),
 for missing, (child, byte_190a), first, service_status in itertools.product(
         (0, 2, 4, 0xd, 0xe, 0xf, 0x22, 0x23, 0x54, 0x80, 0xb2), CHILDREN,
         (0x42001120, 0xffffffff, 0), (0, 0x56)):
-    engines = tuple(value & ~mask for value, mask in zip(ALL, bits(missing)))
+    engines = tuple(value & ~mask for value, mask in zip(ALL, bits(missing), strict=True))
     run(engines, delay=1, child=child, byte_190a=byte_190a, fifo_base=3, fifo_step=7,
         service_status=service_status, reads=(0x100506, first))
 # Engines the routine does not look at, and the empty list.

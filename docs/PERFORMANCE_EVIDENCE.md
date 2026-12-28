@@ -17,6 +17,19 @@ Repeat the same set of exercised features in every capture for a given driver. T
 
 The tool reports each pair and median/min/max ratios (higher always better), adverse-pair counts, and blockers for mismatches, failures, lost features, unverified quality, nonphysical data or material regressions. It is an initial consistency gate, not a significance test. Examine variance, every adverse pair, stress and lifecycle tests, and architecture-specific limitations before accepting a change. Do not use a successful comparison as evidence for unrelated workloads or other chips.
 
+## Latency samples, unlock state and run conditions
+
+- `latency_samples_ms` on each capture is optional in every schema. It holds the raw positive latencies, at least 100 per capture. Require `latency_ms`, `latency_p95_ms` and `latency_p99_ms` together. The tool derives the median and the nearest-rank p95 and p99, and refuses precomputed values next to raw samples. Each pair also reports sample count, minimum, maximum and sample variance in `latency_spread`. A precomputed `latency_ms` alone is still accepted, but then no tail latency can be claimed. With few samples p99 is close to the maximum, so collect more for a robust tail.
+- `comparison` on the manifest requires, and is required by, performance manifest schema 3. Schema 3 is schema 2 (structured captures and `--artifact-dir`, see below) plus this declaration. Checkers from before schema 3 refuse such a manifest instead of ignoring the unlock state. The value is `stock-matched` (driver overhead, both drivers with the same unlock state) or `unlocked` (added capability, different unlock states). Use separate manifests for the two. Every capture then needs `unlock_state`, a nonempty description that stays constant for each driver, and `conditions` with exactly these keys, identical in every capture:
+  - `workload_size`: nonempty string, for example `4 KiB control payload`.
+  - `cache_state`: `cold` (zero warmup iterations) or `warm` (at least one).
+  - `concurrent_clients`: integer, at least 1.
+  - `warmup_iterations`: integer, excluded from the samples.
+
+Compare each size, client count and cold or warm path in its own manifest. With schema 1 or 2 the result reports `comparison` as `null`: the unlock state is then unverified. The hardware qualification matrix refuses an `unlocked` comparison.
+
+`failure_counts` reports incomplete captures, captures with unverified output and captures with errors (or no error count) for each driver. A capture can count in several of these.
+
 ## Structured capture content (schema 2)
 
 Schema 1 checks opaque capture file digests, not whether the reported

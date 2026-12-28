@@ -99,7 +99,7 @@ impl<const N: usize> Table<N> {
         if lengths.len() > N {
             return Err(Kind::InvalidTree);
         }
-        self.count.fill(0);
+        crate::mmu::fill_slice(&mut self.count, 0);
         self.bits = 0;
         for &length in lengths {
             if length > 15 {
@@ -237,7 +237,7 @@ impl Decoder<'_, '_> {
                     _ => 8,
                 };
             }
-            workspace.lengths[288..320].fill(5);
+            crate::le::idx::fill(&mut workspace.lengths[288..320], 5);
             workspace.literal.build(&workspace.lengths[..288], true)?;
             workspace
                 .distance
@@ -280,11 +280,7 @@ impl Decoder<'_, '_> {
                 .checked_add(count)
                 .filter(|n| *n <= total)
                 .ok_or(Kind::InvalidRepeat)?;
-            // Keep this bounded scalar write usable in a kernel build without
-            // compiler-generated GOT calls to memory intrinsics.
-            for byte in &mut workspace.lengths[index..end] {
-                *byte = core::hint::black_box(value);
-            }
+            crate::le::idx::fill(&mut workspace.lengths[index..end], value);
             index = end;
         }
         if workspace.lengths[256] == 0 {

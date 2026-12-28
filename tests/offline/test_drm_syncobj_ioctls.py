@@ -363,7 +363,7 @@ class DrmSyncobjIoctlTest(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             binary = Path(tmp) / "syncobj_ioctls"
             Path(tmp, "test.c").write_text(code, encoding="utf-8")
-            build = [*cc_cmd(), "-std=gnu11", "-Wall", "-Wextra", "-Werror", "-Wno-unused-parameter"]
+            build = [*cc_cmd(), "-UNDEBUG", "-std=gnu11", "-Wall", "-Wextra", "-Werror", "-Wno-unused-parameter"]
             subprocess.run([*build, str(Path(tmp, "test.c")), "-o", str(binary)], check=True, timeout=60)
             run_probe(binary, "drm_syncobj_ioctls", timeout=60)
 

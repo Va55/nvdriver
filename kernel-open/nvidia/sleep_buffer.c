@@ -141,7 +141,8 @@ int nv_rs_sleep_buffer_alloc(struct nv_rs_pci *pci, u64 bytes, void **out)
 		goto fail;
 	while (left) {
 		struct nv_rs_sleep_chunk *c = &b->chunks[b->count];
-		gfp_t gfp = GFP_KERNEL | __GFP_NOWARN;
+		/* zeroed: a save need not fill the buffer, and all of it goes into a hibernation image */
+		gfp_t gfp = GFP_KERNEL | __GFP_NOWARN | __GFP_ZERO;
 
 		while ((PAGE_SIZE << order) > left)
 			--order;

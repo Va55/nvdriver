@@ -16,6 +16,8 @@ struct Card {
     fail_preempt: Option<u32>,
     status_override: Option<Result<u32, NvStatus>>,
     writes: Vec<(u32, u32)>,
+    reject_release_readback: bool,
+    refuse_remasks: u32,
 }
 
 impl Card {
@@ -29,6 +31,8 @@ impl Card {
             fail_preempt: None,
             status_override: None,
             writes: Vec::new(),
+            reject_release_readback: false,
+            refuse_remasks: 0,
         }
     }
 }
@@ -50,6 +54,9 @@ impl RegisterIo for Card {
             return Ok(u32::from(self.running));
         }
         Ok(match offset {
+            SCHEDULING_DISABLE if self.reject_release_readback && self.disabled == 2 => {
+                return Err(NvStatus(0x1f));
+            }
             SCHEDULING_DISABLE => self.disabled,
             _ if self.table_lost => u32::MAX,
             _ => PTOP_GV100
@@ -62,7 +69,13 @@ impl RegisterIo for Card {
     fn write32(&mut self, offset: u32, value: u32) -> Result<(), NvStatus> {
         self.writes.push((offset, value));
         match offset {
-            SCHEDULING_DISABLE => self.disabled = value & 0x1fff,
+            SCHEDULING_DISABLE => {
+                if value != 2 && self.disabled == 2 && self.refuse_remasks != 0 {
+                    self.refuse_remasks -= 1;
+                    return Err(NvStatus(0x1f));
+                }
+                self.disabled = value & 0x1fff;
+            }
             PREEMPT => {
                 assert_eq!(value.count_ones(), 1, "one runlist per write");
                 if self.fail_preempt == Some(value) {
@@ -222,4 +235,28 @@ fn failed_pause_read_preempts_all_known_runlists_even_on_a_later_tick() {
     let stopped = stop_runlists(&mut card, &mut Some(0));
     assert_eq!(stopped.pause.added, None);
     assert_eq!((stopped.due, stopped.preempted), (0x1fff, 0x1fff));
+}
+
+#[test]
+fn an_unconfirmed_release_retries_the_pause_and_refuses_to_open() {
+    for (refusals, mask) in [(1, 0x1fff), (3, 2)] {
+        let mut card = Card::new(None);
+        card.disabled = 0x1fff;
+        card.reject_release_readback = true;
+        card.refuse_remasks = refusals;
+        assert!(!release_runlists(&mut card, 2));
+        assert_eq!(card.disabled, mask);
+
+        // Even when all remasks failed, a later release must pause first.
+        card.reject_release_readback = false;
+        card.writes.clear();
+        assert!(release_runlists(&mut card, 2));
+        if mask == 2 {
+            assert_eq!(
+                card.writes,
+                [(SCHEDULING_DISABLE, 0x1fff), (SCHEDULING_DISABLE, 2)]
+            );
+        }
+        assert_eq!(card.disabled, 2);
+    }
 }

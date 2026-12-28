@@ -2542,20 +2542,29 @@ def companion_bdfs_for(bdf: str, sys_root: Path = Path("/sys")) -> List[str]:
     return [m for m in bindable_members(bdf, members) if m != bdf]
 
 
+# Keep teardown evidence even when a later kernel dump pushes it out of the
+# guest's 120-line tail. A successful rmmod cannot clear a DMA quarantine.
+RUST_UNLOAD_ERRORS = (
+    "unload: falcon reset failed",
+    "unload: GSP mailbox0",
+    "unload: BAR0 reads all-ones",
+    "GSP-RM not confirmed stopped",
+    "GSP-RM slot quarantined",
+    "quarantined DMA context",
+    "booter-unload: failed",
+    "booter-unload: transport failed",
+    "booter-unload: WPR2 still up",
+)
+
+
 def evaluate_clean_unload(driver: str, serial_log: str) -> bool:
     """Checks whether the guest driver unloaded cleanly across GV100, Maxwell/Pascal, and GSP-RM."""
     if any(tok in serial_log for tok in ("BUG:", "Oops:", "Kernel panic")):
         return False
     if driver != "rust":
         return True
-    for bad in (
-        "unload: falcon reset failed",
-        "unload: GSP mailbox0",
-        "unload: BAR0 reads all-ones",
-        "GSP-RM not confirmed stopped",
-    ):
-        if bad in serial_log:
-            return False
+    if any(bad in serial_log for bad in RUST_UNLOAD_ERRORS):
+        return False
     if "NV_RS_VFIO_RMMOD_OK" not in serial_log:
         return False
     # Only enforce GV100 GR teardown sentinel `4752001a 00000000` when GV100 GR bring-up ran.
@@ -2852,7 +2861,7 @@ mark "NV_RS_VFIO_RUN_START"
 RC=$?
 mark "NV_RS_VFIO_RUN_END rc=$RC"
 {unload_block}
-dmesg | grep -E 'unload: (falcon reset failed|GSP mailbox0|BAR0 reads all-ones)|GSP-RM not confirmed stopped|4752001a|BUG:|Oops:|Kernel panic' || true
+dmesg | grep -F {" ".join("-e " + shlex.quote(token) for token in RUST_UNLOAD_ERRORS)} -e 4752001a -e BUG: -e Oops: -e 'Kernel panic' || true
 dmesg | grep -E 'nvidia_rs|ga10x|NVRM|4752001a|BUG|Oops' | tail -n 120
 sync
 if dmesg | grep -q 'Waking up from system sleep state S3'; then

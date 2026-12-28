@@ -93,7 +93,6 @@ import bisect
 from _binary_path import resolve_580_binary
 import hashlib
 import json
-import os
 from pathlib import Path
 import struct
 import sys
@@ -185,7 +184,7 @@ with ORIGINAL.open("rb") as stream:
                    for name in (".text", ".data", ".rodata")}
 section_base = {index[name]: base for name, base in BASES.items()}
 symbols, by_name, externals, functions = [], {}, {}, []
-for name_offset, info, other, section, value, size in struct.iter_unpack("<IBBHQQ", symbol_bytes):
+for name_offset, info, _other, section, value, size in struct.iter_unpack("<IBBHQQ", symbol_bytes):
     name = strings[name_offset:strings.index(b"\0", name_offset)].decode()
     address = None
     if section == 0 and name:
@@ -281,7 +280,7 @@ class Aborted(Exception):
 
 
 def call(target, *arguments, stack=()):
-    for register, argument in zip(ARGS, arguments):
+    for register, argument in zip(ARGS, arguments, strict=False):
         cpu.reg_write(register, argument & (1 << 64) - 1)
     rsp = (STACK + 0xf0000 - 8 * len(stack)) & ~0xf
     rsp -= 8
@@ -469,7 +468,7 @@ FAULT_FB = service("KernelGmmu+128")(sized("fault"))
 
 for name, handler in HANDLERS.items():
     install(externals[name] if name in externals else by_name[name], handler)
-for address, (name, handler) in SERVICES.items():
+for address, (_name, handler) in SERVICES.items():
     install(address, handler)
 for name, address in externals.items():
     if name.startswith("__x86_indirect_thunk_"):
@@ -737,8 +736,8 @@ SIZE_KEYS = ("attribute", "runlists", "userd", "context", "fault")
 
 
 def run_chain(kind, registers, war=0, sizes=(0, 0, 0, 0, 0), operations=None, store=False):
-    case = dict(registers=dict(zip(CHAIN_KEYS, registers)), registry={},
-                sizes=dict(zip(SIZE_KEYS, sizes)), console_feature=1, console=(MASK, 0))
+    case = dict(registers=dict(zip(CHAIN_KEYS, registers, strict=True)), registry={},
+                sizes=dict(zip(SIZE_KEYS, sizes, strict=True)), console_feature=1, console=(MASK, 0))
     if war:
         case["registry"]["RMBug1848110War"] = war
     reset(case)
@@ -783,7 +782,7 @@ def run_chain(kind, registers, war=0, sizes=(0, 0, 0, 0, 0), operations=None, st
 def run_hidden(visible, base, limit, uvm, gmmu, override, ce, registers):
     """KernelBus+170 _nv039316rm and KernelBus+168 _nv039317rm on given aperture state."""
     keys = (0x100a0c, 0x100e34, 0x100e48, 0x2008, 0x104028)
-    reset(dict(registers=dict(zip(keys, registers)), registry={}, sizes={}))
+    reset(dict(registers=dict(zip(keys, registers, strict=True)), registry={}, sizes={}))
     for offset, value in ((0x45d8, visible), (0x45e0, base), (0x45e8, limit)):
         wq(BUS + offset, value)
     if uvm is None:
@@ -799,7 +798,7 @@ def run_hidden(visible, base, limit, uvm, gmmu, override, ce, registers):
         wq(GPU + 0x2130, 0)
     size = status(call(q(BUS + 0x170), GPU))
     asserts = [token for token in state["events"] if token.startswith("A:")]
-    reset(dict(state["case"], registers=dict(zip(keys, registers))))
+    reset(dict(state["case"], registers=dict(zip(keys, registers, strict=True))))
     for offset, value in ((0x45d8, visible), (0x45e0, base), (0x45e8, limit)):
         wq(BUS + offset, value)
     if uvm is None:
@@ -912,7 +911,7 @@ if __name__ == "__main__":
          "mmu_read_page", "mmu_write_page", "flush_page", "test_page", "later_e0000_request"),
         (0x800000000, 0x8000, 0x10, 0x2000000, 0xa090fff, 4, 81, 0x2000, 0x6000, 0x57000, 0x3ffff,
          0x2000000, 0x20000, 1, 0x7fffa0000, 0x60000, 0x7fffa0000, 0x7f99a0000, 0x7fffa0000,
-         0x7fdfa0000, 0x7fdf90000, 0x7fdf80000, 0x7fdf7f000, 0x7fdf7e000, 0x7fde80000)))
+         0x7fdfa0000, 0x7fdf90000, 0x7fdf80000, 0x7fdf7f000, 0x7fdf7e000, 0x7fde80000), strict=True))
     assert v100 == list(EXPECTED_V100.values()), [hex(value) for value in v100]
     reads = [token for token in events if token[0] in "rw"]
     transcript = None
@@ -980,7 +979,7 @@ if __name__ == "__main__":
     # Size combinations with the workaround key and with cross-object heap sizes.
     for raw in (0x4a, 0x8a, 0xca, 0x10a, 0x18a, 0x20a, 0x30a):
         for ecc in (0, ECC):
-            for round_ in range(6):
+            for _round in range(6):
                 registers = list(V100_REGISTERS)
                 registers[0] = raw | ecc
                 registers[1] = generator.pick((0x400, 0x1000, 0x1800, 0x4000, 0x10000))
@@ -1012,7 +1011,7 @@ if __name__ == "__main__":
         registers[2] = 0x60000000 | generator.pick((0x2061, 0x2061, 0x4000, 0x800, 0x7000))
         registers[7] = generator.pick((16, 16, 8, 6, 24))
         operations, live = [], 0
-        for unused in range(4 + generator.below(9)):
+        for _unused in range(4 + generator.below(9)):
             if live and generator.below(4) == 0:
                 operations.append(("f", generator.below(live)))
             else:
@@ -1033,7 +1032,7 @@ if __name__ == "__main__":
         for uvm in (None, 0, 1, 2, 3):
             for gmmu, override, ce in ((1, None, 1), (0, None, 1), (1, 0x800, 1), (1, 0x2000, 1),
                                        (1, 0, 1), (1, None, 0)):
-                for round_ in range(6):
+                for _round in range(6):
                     registers = (generator.pick((0, 0x1000, 0x80, 0x7ffffff, 0xffffffff, 0x333)),
                                  generator.pick((0x60002061, 0x60000001, 0xe00fffff, 0x40000000,
                                                  0x7ff, 0x60002000)),
@@ -1140,8 +1139,8 @@ if __name__ == "__main__":
     # Direct ACR path: the requests after the BAR2 test page in the original order, each made by
     # its original requester, appended after every earlier row.
     EARLIER_ROWS = len(rows)
-    QUIET = dict(registers=dict(zip(CHAIN_KEYS, V100_REGISTERS)), registry={},
-                 sizes=dict(zip(SIZE_KEYS, (0,) * 5)), console_feature=1, console=(MASK, 0))
+    QUIET = dict(registers=dict(zip(CHAIN_KEYS, V100_REGISTERS, strict=True)), registry={},
+                 sizes=dict(zip(SIZE_KEYS, (0,) * 5, strict=True)), console_feature=1, console=(MASK, 0))
     reset(dict(QUIET))
     call("_nv005825rm", GPU)
     assert cpu.mem_read(GPU + 0x5310, 1)[0] == 1
@@ -1214,7 +1213,7 @@ if __name__ == "__main__":
 
 
     def run_direct(registers, wpr, pmu, chip, buffers, bytes_each, image_bytes, traced=False):
-        reset(dict(QUIET, registers=dict(zip(CHAIN_KEYS, registers))))
+        reset(dict(QUIET, registers=dict(zip(CHAIN_KEYS, registers, strict=True))))
         cpu.mem_write(GPU + 0x5300, LOCATION_WORDS)
         # KernelGmmu constructor _nv040666rm: framebuffer unless a location word overrides it.
         word = d(GPU + 0x5300)
@@ -1248,7 +1247,7 @@ if __name__ == "__main__":
             words.append(surface_request(pmu_instance)[0])
         if chip:
             words.append(surface_request(super_surface(chip))[0])
-        for number in range(buffers):
+        for _number in range(buffers):
             descriptor, text_ = allocation(bytes_each, 0x1000, 0, 0)
             assert descriptor, text_
             words.append(int(text_, 16))

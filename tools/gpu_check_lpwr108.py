@@ -86,8 +86,12 @@ def main(argv=None) -> None:
     fixture = ROOT / 'tools/gpu_gv100_lpwr108_bindings_eval.c'
     binary = ROOT / 'target/lpwr108-binding-oracle'
     binary.parent.mkdir(parents=True, exist_ok=True)
-    subprocess.run(['cc', '-std=gnu11', '-O0', '-fno-strict-aliasing', str(fixture), '-o', str(binary)], check=True)
-    lines = subprocess.check_output([str(binary)], text=True).splitlines()
+    subprocess.run(
+        ['cc', '-std=gnu11', '-O0', '-fno-strict-aliasing', str(fixture), '-o', str(binary)],
+        check=True,
+        timeout=120,
+    )
+    lines = subprocess.check_output([str(binary)], text=True, timeout=60).splitlines()
     expected_lines = [
         f'chip{chip:02x} RM{i} +108={fn}'
         for chip, fn in [(0x23, '_nv019295rm'), (0x34, '_nv019288rm'), (0x3D, '_nv019290rm'), (0x3C, '_nv019294rm')]

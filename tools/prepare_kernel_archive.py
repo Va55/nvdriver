@@ -14,6 +14,9 @@ import subprocess
 import tempfile
 
 
+TOOL_TIMEOUT = 60
+
+
 def prepare(source: Path, destination: Path, ar: str = "ar", nm: str = "nm") -> None:
     if not source.is_file():
         raise FileNotFoundError(f"source archive not found: {source}")
@@ -21,7 +24,7 @@ def prepare(source: Path, destination: Path, ar: str = "ar", nm: str = "nm") -> 
         raise ValueError("source and destination must differ")
     output = subprocess.check_output(
         [nm, "--format=posix", "--print-file-name", "--extern-only", "--defined-only", str(source)],
-        text=True, env=dict(os.environ, LC_ALL="C"),
+        text=True, env=dict(os.environ, LC_ALL="C"), timeout=TOOL_TIMEOUT,
     )
     pattern = re.compile(re.escape(str(source)) + r"\[(.+)\]: (\S+)\s+(\S)(?:\s|$)")
     exports = {}
@@ -47,7 +50,7 @@ def prepare(source: Path, destination: Path, ar: str = "ar", nm: str = "nm") -> 
         if any(s in kernel_c_builtins for s, _ in symbols)
     ]
     members = subprocess.check_output(
-        [ar, "t", str(source)], text=True, env=dict(os.environ, LC_ALL="C")
+        [ar, "t", str(source)], text=True, env=dict(os.environ, LC_ALL="C"), timeout=TOOL_TIMEOUT
     ).splitlines()
     for member in remove:
         sym_names = {s for s, _ in exports[member]}
@@ -64,7 +67,7 @@ def prepare(source: Path, destination: Path, ar: str = "ar", nm: str = "nm") -> 
         temporary = Path(directory) / "kernel.a"
         shutil.copyfile(source, temporary)
         if remove:
-            subprocess.run([ar, "d", str(temporary), *remove], check=True)
+            subprocess.run([ar, "d", str(temporary), *remove], check=True, timeout=TOOL_TIMEOUT)
         temporary.replace(destination)
 
 

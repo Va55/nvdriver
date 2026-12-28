@@ -81,7 +81,7 @@ def conditional(name, function):
 
 def continue_in(emu, name, *arguments):
     """Leave a fixture by entering an original function with the fixture's return address."""
-    for register, value in zip(ARGUMENTS, arguments):
+    for register, value in zip(ARGUMENTS, arguments, strict=False):
         emu.reg_write(register, value)
     emu.reg_write(UC_X86_REG_RIP, text(name))
 

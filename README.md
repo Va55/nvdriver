@@ -124,7 +124,7 @@ The module options (clocks, HBM tuning, P2P, NVENC, hwmon, GSP-RM version) are i
 ### 4. Desktop
 
 - **Stage 1:** `nvidia_rs.ko` and a bridge module, with the stock `nvidia-modeset.ko` and `nvidia-drm.ko` on top.
-- **Stage 2:** `nvidia_rs.ko`, `nvidia_rs_modeset.ko` and `nvidia_rs_drm.ko`, with no stock module at all (580 driver).
+- **Stage 2:** `nvidia_rs.ko`, `nvidia_rs_modeset.ko` and `nvidia_rs_drm.ko`, with no stock module at all.
 
 Setup, boot entries, the bridges and the way back to the stock driver are in [docs/DESKTOP.md](docs/DESKTOP.md). Read it
 before you rely on the stock boot entry: an earlier install with `AUTOLOAD=1` blocks the stock modules.

@@ -200,6 +200,8 @@ pub(super) unsafe fn gp100_inforom_release_slot(gpu_id: u32, slot: usize) {
 /// The caller holds the RM API lock and the RMAPI node lock, and `facts` is the live row of
 /// `gpu_id`.
 #[cfg(not(nv_rs_edu_guest))]
+// Keep the clock-table reader's stack out of the runtime activation frame.
+#[inline(never)]
 pub(super) unsafe fn activate_tesla_clocks(
     facts: &mut nv_rs_core::rmapi::gpu::GpuFacts,
     gpu_id: u32,

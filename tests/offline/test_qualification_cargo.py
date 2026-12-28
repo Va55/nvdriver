@@ -14,7 +14,12 @@ sys.path.insert(0, str(REPO / "tools"))
 from qualification_cargo import prepare, run
 from git_isolation import isolate_git_env
 
+SUBPROCESS_TIMEOUT = 120
 _saved_toolchain = None
+
+
+def _run(cmd, *, check=False, timeout=SUBPROCESS_TIMEOUT, **kwargs):
+    return subprocess.run(cmd, check=check, timeout=timeout, **kwargs)
 
 
 def setUpModule():
@@ -54,8 +59,8 @@ class QualificationCargoTests(unittest.TestCase):
         (p / "src/lib.rs").write_text(f"#[test] fn checkout_{name}() {{}}\n")
         env = dict(os.environ, RUSTC_WRAPPER="", RUSTC_WORKSPACE_WRAPPER="",
                    CARGO_NET_OFFLINE="true")
-        subprocess.run(["cargo", "generate-lockfile", "--offline"], cwd=p, env=env,
-                       check=True, capture_output=True)
+        _run(["cargo", "generate-lockfile", "--offline"], cwd=p, env=env,
+             check=True, capture_output=True)
         self.git(p, "init", "-q")
         self.git(p, "add", ".")
         self.git(p, "-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid",
@@ -63,7 +68,7 @@ class QualificationCargoTests(unittest.TestCase):
         return p
 
     def git(self, p, *args):
-        return subprocess.check_output(["git", "-C", str(p), *args], text=True).strip()
+        return _run(["git", "-C", str(p), *args], check=True, capture_output=True, text=True).stdout.strip()
 
     def prep(self, p):
         return prepare(p, self.cache, self.git(p, "rev-parse", "HEAD"),
@@ -81,16 +86,16 @@ class QualificationCargoTests(unittest.TestCase):
             if name in paths:
                 self.assertEqual(target, paths[name])
             paths[name] = target
-            r = subprocess.run(["cargo", "test", "--workspace", "--locked", "--", "--list"],
-                               cwd=p, env=env, check=True, capture_output=True, text=True)
+            r = _run(["cargo", "test", "--workspace", "--locked", "--", "--list"],
+                     cwd=p, env=env, check=True, capture_output=True, text=True)
             self.assertIn(f"checkout_{name}: test", r.stdout)
             self.assertNotIn("checkout_beta: test" if name == "alpha" else "checkout_alpha: test", r.stdout)
         self.assertNotEqual(paths["alpha"], paths["beta"])
 
     def test_identical_commit_in_another_checkout_has_own_namespace(self):
         other = self.root / "clone"
-        subprocess.run(["git", "clone", "--quiet", "--local", str(self.a), str(other)],
-                       check=True, capture_output=True)
+        _run(["git", "clone", "--quiet", "--local", str(self.a), str(other)],
+             check=True, capture_output=True)
         a, b = self.prep(self.a), self.prep(other)
         self.assertEqual(a[2]["commit"], b[2]["commit"])
         self.assertEqual(a[2]["tree"], b[2]["tree"])
@@ -124,17 +129,25 @@ class QualificationCargoTests(unittest.TestCase):
     def test_run_propagates_test_failure_and_detects_checkout_change(self):
         commit = self.git(self.a, "rev-parse", "HEAD")
         real_run = subprocess.run
+
         def test_failure(command, *args, **kwargs):
             if command[:2] == ["cargo", "test"]:
                 return subprocess.CompletedProcess(command, 7)
+            if kwargs.get("timeout") is None:
+                kwargs["timeout"] = SUBPROCESS_TIMEOUT
             return real_run(command, *args, **kwargs)
+
         with patch("qualification_cargo.subprocess.run", side_effect=test_failure):
             self.assertEqual(run(self.a, self.cache, commit), 7)
+
         def change(command, *args, **kwargs):
             if command[:2] == ["cargo", "test"]:
                 (self.a / "src/lib.rs").write_text("dirty")
                 return subprocess.CompletedProcess(command, 0)
+            if kwargs.get("timeout") is None:
+                kwargs["timeout"] = SUBPROCESS_TIMEOUT
             return real_run(command, *args, **kwargs)
+
         with patch("qualification_cargo.subprocess.run", side_effect=change):
             with self.assertRaisesRegex(ValueError, "clean checkout"):
                 run(self.a, self.cache, commit)

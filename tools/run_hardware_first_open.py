@@ -81,10 +81,17 @@ arguments = parser.parse_args()
 # Validate the extra parameters before the root check: a wrong key or a duplicate
 # must fail whether or not the caller can load a module.
 TOOL_PARAMETERS = {"pci_target", "hardware_inventory", "bringup", "bringup_bar1"}
+PROBE_TIMEOUT = 30
 
 def module_parameters():
     """The parameter names this module image accepts."""
-    result = subprocess.run(["modinfo", "-p", str(MODULE)], capture_output=True, text=True)
+    result = subprocess.run(
+        ["modinfo", "-p", str(MODULE)],
+        capture_output=True,
+        text=True,
+        check=False,
+        timeout=PROBE_TIMEOUT,
+    )
     if result.returncode != 0:
         raise SystemExit(f"modinfo -p {MODULE} failed: {result.stderr.strip()}")
     return {line.split(":", 1)[0] for line in result.stdout.splitlines() if ":" in line}
@@ -120,7 +127,7 @@ node = Path("/dev") / f"nvidia-rs-{bdf}"
 
 
 def run(*command, json_report=False, timeout=300):
-    result = subprocess.run(command, capture_output=True, text=True, timeout=timeout)
+    result = subprocess.run(command, capture_output=True, text=True, check=False, timeout=timeout)
     step = {"command": list(command), "exit_code": result.returncode,
             "stdout": result.stdout[-4000:], "stderr": result.stderr[-4000:]}
     if json_report:
@@ -144,7 +151,13 @@ def driver():
 
 
 def kernel_log():
-    result = subprocess.run(["dmesg"], capture_output=True, text=True)
+    result = subprocess.run(
+        ["dmesg"],
+        capture_output=True,
+        text=True,
+        check=False,
+        timeout=PROBE_TIMEOUT,
+    )
     return result.returncode, result.stderr.strip(), result.stdout.splitlines()
 
 
@@ -272,11 +285,16 @@ finally:
                    f"sudo python3 tools/gpu_binding.py restore {bdf}")
         print("=" * 78 + "\n" + message + "\n" + "=" * 78, file=sys.stderr)
         failure = f"{failure}; {message}"
-dmesg_status, dmesg_error, lines = kernel_log()
+try:
+    dmesg_status, dmesg_error, lines = kernel_log()
+except subprocess.TimeoutExpired as error:
+    dmesg_status, dmesg_error, lines = None, str(error), []
+    report["kernel_log_error"] = dmesg_error
 if dmesg_status != 0:
     lines = []
     if failure is None:
-        failure = f"dmesg failed (exit {dmesg_status}): {dmesg_error}"
+        failure = (f"dmesg timed out: {dmesg_error}" if dmesg_status is None
+                   else f"dmesg failed (exit {dmesg_status}): {dmesg_error}")
 elif log_marker is None:
     lines = lines[log_before:]
 else:
@@ -290,9 +308,13 @@ else:
 report["kernel_log"] = [line for line in lines if "nvidia_rs" in line or bdf in line
                         or "inventory" in line]
 # One pass is logged at entry; a second follows when a bring-up level ran.
+# dev_info includes the PCI function. Interleaved opens on a different card
+# must not supply this card's identity or look like its second register pass.
+target_prefix = f" {bdf}: "
+target_lines = [line.partition(target_prefix)[2] for line in lines if target_prefix in line]
 passes = []
-for line in lines:
-    match = re.search(r"inventory ([0-9a-f]{6}) ([0-9a-f]{8})", line)
+for line in target_lines:
+    match = re.match(r"inventory ([0-9a-f]{6}) ([0-9a-f]{8})", line)
     if match:
         if not passes or match[1] in passes[-1]:
             passes.append({})
@@ -335,8 +357,8 @@ if report["inventory_after_bringup"]:
     report["bus_interrupt_mask_after"] = report["inventory_after_bringup"].get("001140")
     report["ptimer_after"] = {key: report["inventory_after_bringup"].get(key)
                               for key in ("009400", "009410")}
-report["bringup_notes"] = [line.split("bringup note", 1)[1].strip() for line in lines
-                           if "bringup note" in line]
+report["bringup_notes"] = [line.removeprefix("bringup note ").strip() for line in target_lines
+                           if line.startswith("bringup note ")]
 # Maxwell and Pascal do not run the levels below. Their first open is boot_maxwell_pascal_pre_gsp
 # (src/nvidia/kernel/adapter_start.rs): level 0 ends at stage 1, level 1 at stage 2, and 2 to 9
 # only repeat level 1. The table gives the HAL index that the driver notes for each chip
@@ -352,6 +374,14 @@ PRE_GSP_NOTES = {
     0x4c470004: "fecs_context_size", 0x4c470005: "firmware_records", 0x4c470006: "acr_mailbox0"}
 pre_gsp_failures = []
 architecture = report.get("architecture", {})
+# boot_gsp_rm logs the firmware family and stage 1 before its level-zero
+# EOPNOTSUPP. An earlier refusal can return the same errno without reaching it.
+gsp_family = arch_gate.gsp_firmware_family(architecture) if architecture.get("passed") else None
+if gsp_family is not None and arguments.bringup == 0 and not report.get("effective_runtime_engines"):
+    expected = [f"47530002 {gsp_family:08x}", "47530001 00000001"]
+    observed = [note for note in report["bringup_notes"] if note.startswith(("47530002", "47530001"))]
+    if observed != expected:
+        arch_failure = f"GSP level 0: expected family and stage notes {expected}, got {observed}"
 hal_index = PRE_GSP_HAL.get((architecture.get("arch"), architecture.get("implementation")))
 if hal_index is not None:
     pre_gsp = report["pre_gsp_start"] = {}

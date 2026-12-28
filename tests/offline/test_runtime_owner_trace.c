@@ -12,6 +12,7 @@
 #endif
 
 typedef uint32_t u32;
+typedef uint64_t u64;
 struct task_struct { int result; unsigned puts; };
 struct pm_state { bool suspended, resume_failed; };
 struct nv_rs_pci { int id; };
@@ -20,14 +21,15 @@ struct nv_rs_gpu_owner {
     struct task_struct *runtime_task;
     struct pm_state *gpu;
     bool open_removing, aer_recovering;
-    bool runtime_gr_reset_spin, runtime_gr_reset_lock;
+    bool runtime_gr_reset_spin, runtime_gr_reset_lock, runtime_hshub_lock;
     int runtime_gr_reset_rc, runtime_hshub_rc;
-    u32 runtime_hshub_cfg[4];
+    u64 runtime_hshub_pending_seq, runtime_hshub_claimed_seq, runtime_hshub_done_seq;
+    u32 runtime_hshub_pending_cfg[4], runtime_hshub_cfg[4];
     unsigned runtime_gr_reset_done, runtime_hshub_done;
     int runtime_starting;
     int key, runtime_error, runtime_gr_reset_state;
     bool runtime_parked, runtime_started, runtime_stopping, runtime_stop_req;
-    bool runtime_hshub_req, runtime_lock, runtime_pm_parked, runtime_short_wait;
+    bool runtime_lock, runtime_pm_parked, runtime_short_wait;
     int runtime_wq;
     unsigned runtime_ready, runtime_stopped, runtime_stop;
 };
@@ -55,6 +57,9 @@ void record(struct nv_rs_pci *pci, unsigned char tag)
     assert(pci == active->pci && length + 1 < sizeof(trace));
     if (tag == 'G')
         assert(active->runtime_gr_reset_state == 2);
+    if (tag == 'H')
+        assert(active->runtime_hshub_claimed_seq == active->runtime_hshub_pending_seq &&
+               active->runtime_hshub_claimed_seq);
     assert(api == (strchr("ARLDFCSQ", tag) != NULL));
     trace[length++] = tag;
     trace[length] = 0;
@@ -181,7 +186,8 @@ static void complete(unsigned *p)
                (active->runtime_stop_req ? -ENODEV : test->fail_gr ? -5 : 0));
         record(active->pci, 'g');
     } else if (p == &active->runtime_hshub_done) {
-        assert(!active->runtime_hshub_req);
+        assert(active->runtime_gr_reset_spin && !active->runtime_hshub_claimed_seq &&
+               active->runtime_hshub_done_seq == active->runtime_hshub_pending_seq);
         assert(active->runtime_hshub_rc ==
                (active->runtime_stop_req ? -ENODEV : test->fail_hshub ? -5 : 0));
         record(active->pci, 'h');
@@ -297,16 +303,16 @@ static void schedule_wait(struct nv_rs_gpu_owner *owner, const int *wq, bool pen
     case 2: // competing requests, after a fast tick
         nv_rs_runtime_set_short_wait(owner->pci, false);
         owner->runtime_gr_reset_state = 1;
-        owner->runtime_hshub_req = true;
+        owner->runtime_hshub_pending_seq = owner->runtime_hshub_done_seq + 1;
         break;
     case 3:
-        assert(pending && owner->runtime_hshub_req);
+        assert(pending && owner->runtime_hshub_pending_seq > owner->runtime_hshub_done_seq);
         assert(owner->runtime_gr_reset_done == 1 && !owner->runtime_gr_reset_spin);
         nv_rs_runtime_set_short_wait(owner->pci, true);
         break;
     case 4: // model the stop caller while the worker is asleep
         owner->runtime_gr_reset_state = 1;
-        owner->runtime_hshub_req = true;
+        owner->runtime_hshub_pending_seq = owner->runtime_hshub_done_seq + 1;
         assert(owner->runtime_hshub_done == 1);
         stop_worker(owner);
         break;
@@ -341,7 +347,8 @@ static void check_admission(struct pm_state *pm)
 // The stop has answered both requests that the worker had not taken yet.
 static void check_refused(const struct nv_rs_gpu_owner *owner, unsigned answers)
 {
-    assert(!owner->runtime_gr_reset_state && !owner->runtime_hshub_req);
+    assert(!owner->runtime_gr_reset_state && !owner->runtime_hshub_claimed_seq &&
+           owner->runtime_hshub_done_seq == owner->runtime_hshub_pending_seq);
     assert(owner->runtime_gr_reset_done == answers && owner->runtime_hshub_done == answers);
     assert(owner->runtime_gr_reset_rc == -ENODEV && owner->runtime_hshub_rc == -ENODEV);
 }
@@ -359,11 +366,12 @@ static void check_late_requests(struct nv_rs_pci *pci)
     assert(!owner.runtime_gr_reset_spin && !owner.runtime_gr_reset_lock);
     owner.runtime_stop_req = false;
     assert(nv_rs_runtime_request_hshub_update(pci, 1, 2, 3, 4) == -ENODEV);
-    assert(owner.runtime_stop_req && !owner.runtime_hshub_req && !owner.runtime_gr_reset_spin);
+    assert(owner.runtime_stop_req && !owner.runtime_hshub_pending_seq &&
+           !owner.runtime_gr_reset_spin && !owner.runtime_hshub_lock);
     late_stop = false;
     // The other park, which has no caller today, answers what was posted before the stop too.
     owner.runtime_gr_reset_state = 1;
-    owner.runtime_hshub_req = true;
+    owner.runtime_hshub_pending_seq = 1;
     nv_rs_runtime_wait_stop(pci);
     check_refused(&owner, 1);
     nv_rs_runtime_owners[1] = NULL;
@@ -400,7 +408,7 @@ static bool run_scenario(struct pm_state *pm, struct nv_rs_pci *target, bool rem
     struct nv_rs_gpu_owner owner = {
         .pci = target, .runtime_task = &worker, .gpu = pm,
         .runtime_error = 1,
-        .runtime_hshub_cfg = {1, 2, 3, 4},
+        .runtime_hshub_pending_cfg = {1, 2, 3, 4},
     };
     active = nv_rs_runtime_owners[1] = &owner;
     current = nv_rs_runtime_tasks[1] = &worker;

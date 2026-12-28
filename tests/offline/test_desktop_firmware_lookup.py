@@ -32,7 +32,7 @@ def found(files, custom=None, config=""):
             ["bash", "-c", '. "$1"; NV_RS_FIRMWARE_DIR="$2" NV_RS_FW_PATH_PARAM="$3" NV_RS_KERNEL_CONFIG="$4" '
              'fw_file_exists "$5" "$6"',
              "found", str(ROOT / "tools/desktop_release.sh"), str(root), str(param), str(work / "config"), KVER, NAME],
-            capture_output=True, text=True, timeout=10)
+            check=False, capture_output=True, text=True, timeout=10)
         if result.returncode not in (0, 1):
             raise AssertionError(result.stderr)
         return result.returncode == 0
@@ -85,7 +85,7 @@ class UnknownCompressionTests(unittest.TestCase):
                 env += f'NV_RS_FW_COMPRESSION="{compression}" '
             result = subprocess.run(["bash", "-c", '. "$1"; ' + env + 'fw_file_exists "$4" "$5"', "x",
                                      str(ROOT / "tools/desktop_release.sh"), str(work / "firmware"), tmp,
-                                     "0.0.0-no-such-kernel", NAME], capture_output=True, text=True, timeout=10)
+                                     "0.0.0-no-such-kernel", NAME], check=False, capture_output=True, text=True, timeout=10)
             return result.returncode, result.stderr
 
     def test_unknown_support_is_not_reported_as_missing(self):
@@ -118,7 +118,7 @@ class FirmwareDiagnosticsTests(unittest.TestCase):
             return subprocess.run(
                 ["bash", "-c", '. "$1"; export NV_RS_FIRMWARE_DIR="$2/firmware" NV_RS_FW_CLASS_PATH="" '
                  'NV_RS_KERNEL_CONFIG="$2/none" NV_RS_PCI_SYSFS="$2/pci"; ' + script, "x",
-                 str(ROOT / "tools/desktop_release.sh"), tmp], capture_output=True, text=True, timeout=10)
+                 str(ROOT / "tools/desktop_release.sh"), tmp], check=False, capture_output=True, text=True, timeout=10)
 
     def test_release_firmware(self):
         result = self.run_checks(["nvidia/615.71.09/gsp_ga10x.bin.zst"],
@@ -142,7 +142,7 @@ class EntryFirmwarePathTests(unittest.TestCase):
         """(printed path, status) of nv_rs_cmdline_firmware_path TEXT."""
         result = subprocess.run(["bash", "-c", '. "$1"; nv_rs_cmdline_firmware_path "$2"', "path",
                                  str(ROOT / "tools/desktop_release.sh"), text],
-                                capture_output=True, text=True, timeout=10)
+                                check=False, capture_output=True, text=True, timeout=10)
         return result.stdout, result.returncode
 
     def test_the_entrys_own_path(self):
@@ -179,13 +179,13 @@ class EntryFirmwarePathTests(unittest.TestCase):
                 return subprocess.run(["bash", "-c", '. "$1"; ' + env + 'fw_file_exists "$5" "$6"', "x",
                                        str(ROOT / "tools/desktop_release.sh"), str(work / "firmware"),
                                        str(work / "param"), str(work / "config"), KVER, NAME],
-                                      capture_output=True, text=True, timeout=10).returncode
+                                      check=False, capture_output=True, text=True, timeout=10).returncode
             self.assertEqual(lookup(None), 0)
             # a relative path is not this script's working directory
             relative = subprocess.run(
                 ["bash", "-c", '. "$1"; NV_RS_FIRMWARE_DIR="$2" NV_RS_FW_CLASS_PATH=custom NV_RS_KERNEL_CONFIG="$3" '
                  'fw_file_exists "$4" "$5"', "x", str(ROOT / "tools/desktop_release.sh"), str(work / "firmware"),
-                 str(work / "config"), KVER, NAME], cwd=work, capture_output=True, text=True, timeout=10)
+                 str(work / "config"), KVER, NAME], check=False, cwd=work, capture_output=True, text=True, timeout=10)
             self.assertEqual(relative.returncode, 1)
             self.assertEqual(lookup(""), 1)
             self.assertEqual(lookup(str(work / "custom")), 0)

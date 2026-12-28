@@ -137,7 +137,7 @@ def no_interrupt():
 
 
 def blocked_nvidia_task():
-    result = subprocess.run(["ps", "-eo", "stat,comm"], capture_output=True, text=True, timeout=15)
+    result = subprocess.run(["ps", "-eo", "stat,comm"], check=False, capture_output=True, text=True, timeout=15)
     if result.returncode != 0:
         detail = result.stderr.strip() or f"exit status {result.returncode}"
         raise SystemExit(f"failed to inspect process list via ps ({detail}); refusing to touch /dev/nvidia*")
@@ -155,7 +155,7 @@ def check_no_d_state():
 
 
 def smi(*query):
-    result = subprocess.run(["nvidia-smi", *query], capture_output=True, text=True, timeout=120)
+    result = subprocess.run(["nvidia-smi", *query], check=False, capture_output=True, text=True, timeout=120)
     return result.returncode, result.stdout.strip(), result.stderr.strip()
 
 
@@ -337,7 +337,7 @@ def restore(bdf, report):
                     raise SystemExit(f"could not unbind {bdf} from nvidia_rs: {error}") from error
                 steps.append("unbound from nvidia_rs")
             with no_interrupt():  # Else rmmod could go on after this process and its lock.
-                result = subprocess.run(["rmmod", "nvidia_rs"], capture_output=True, text=True, timeout=120,
+                result = subprocess.run(["rmmod", "nvidia_rs"], check=False, capture_output=True, text=True, timeout=120,
                                         close_fds=False)
             steps.append({"rmmod_nvidia_rs": result.returncode, "stderr": result.stderr.strip()})
             if result.returncode != 0:

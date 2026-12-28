@@ -4,12 +4,17 @@ loading when nvidia_rs registered its module notifier.
 The uvm_node.c functions run on the host against a fixture of the kernel calls they make.
 """
 
-import os
 import re
 import subprocess
+import sys
 import tempfile
 import unittest
 from pathlib import Path
+
+_VM_TESTS = str(Path(__file__).resolve().parents[2] / "tests/vm")
+if _VM_TESTS not in sys.path:
+    sys.path.insert(0, _VM_TESTS)
+from cc_helper import cc_cmd  # noqa: E402
 
 ROOT = Path(__file__).resolve().parents[2]
 SOURCE = ROOT / "kernel-open/nvidia/uvm_node.c"
@@ -182,8 +187,9 @@ class StockUvmOwnerTest(unittest.TestCase):
                 CHECKS,
             )))
             subprocess.run(
-                [os.environ.get("CC", "cc"), "-std=c11", "-Wall", "-Wextra", "-Werror", src, "-o", binary],
+                [*cc_cmd(), "-UNDEBUG", "-std=c11", "-Wall", "-Wextra", "-Werror", src, "-o", binary],
                 check=True,
+                timeout=60,
             )
             subprocess.run([binary], check=True, timeout=5)
 

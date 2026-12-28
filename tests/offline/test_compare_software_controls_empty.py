@@ -30,7 +30,7 @@ class EmptyControlsTests(unittest.TestCase):
             result = subprocess.run([
                 sys.executable, str(SCRIPT), "--original", str(original),
                 "--rust", str(rust), "--out", str(output),
-            ], capture_output=True, text=True)
+            ], capture_output=True, text=True, check=False, timeout=60)
             return result, output.read_text()
 
     def test_empty_captures_do_not_replace_an_existing_report(self):

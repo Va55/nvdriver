@@ -42,8 +42,8 @@ class SweepTests(unittest.TestCase):
 
     def test_changed_device_or_failed_copy(self):
         for key,value in [('pci_bdf',None),('round_trip_verified',False),('d2d_verified',False)]:
-            def bad(n):
-                r=capture(n);r['transfer_evidence'][key]=value;return r
+            def bad(n, _key=key, _value=value):
+                r=capture(n);r['transfer_evidence'][_key]=_value;return r
             with self.assertRaises(ValueError):p.sweep([4,8,12],2,bad)
 
     def test_publish_is_atomic_and_never_overwrites(self):

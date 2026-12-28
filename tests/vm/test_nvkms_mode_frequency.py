@@ -58,8 +58,8 @@ class FrequencyRangeTests(unittest.TestCase):
         end = c.index('/* Encode nv_rs_nvkms_mode_timing', start)
         with tempfile.TemporaryDirectory() as tmp:
             probe = Path(tmp) / 'probe'
-            subprocess.run([*cc_cmd(), '-std=c11', '-Wall', '-Werror', '-x', 'c', '-', '-o', str(probe)],
-                           input=MOCK + c[start:end] + TEST, text=True, check=True)
+            subprocess.run([*cc_cmd(), '-UNDEBUG', '-std=c11', '-Wall', '-Werror', '-x', 'c', '-', '-o', str(probe)],
+                           input=MOCK + c[start:end] + TEST, text=True, check=True, timeout=60)
             run_probe(probe, 'explicit_ranges_and_overrides', cwd=tmp)
 
 

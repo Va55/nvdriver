@@ -177,15 +177,6 @@ fn decode(record: &Record<'_>, target: &mut [u8], workspace: &mut Workspace) -> 
     .map_err(|failure| Error::Unpack(failure.kind))
 }
 
-fn store(output: &mut [u8], offset: usize, value: u32) {
-    for (destination, source) in output[offset..offset + 4]
-        .iter_mut()
-        .zip(value.to_le_bytes())
-    {
-        *destination = core::hint::black_box(source);
-    }
-}
-
 /// Compose the image of `clients`, given in image order, into `output`.
 ///
 /// `region_base` is the address of the region as the Falcons will see it; it
@@ -284,13 +275,12 @@ fn compose_with_region<'c, C: core::borrow::BorrowMut<Client<'c>>>(
         .and_then(|storage| storage.get_mut(..bytes))
         .ok_or(Error::Output)?;
     let region_base = region(request)?;
-    for byte in output.iter_mut() {
-        *byte = core::hint::black_box(0);
-    }
+    crate::le::idx::zero(output);
     composed.total_bytes = total_bytes;
     composed.request = request;
     composed.count = usize::from(count);
     for client in composed.clients.iter_mut() {
+        // hygiene-allow: black_box (prevent LLVM memset lowering for Option<Placed> array in kernel object)
         *client = core::hint::black_box(None);
     }
     let mut slot = 0;
@@ -328,9 +318,7 @@ fn compose_with_region<'c, C: core::borrow::BorrowMut<Client<'c>>>(
         match client.image {
             Image::Bytes(source) => {
                 let source = source.get(..bytes).ok_or(Error::ImageBytes(falcon_id))?;
-                for (destination, value) in target.iter_mut().zip(source) {
-                    *destination = core::hint::black_box(*value);
-                }
+                crate::le::idx::copy(&mut target[..bytes], source);
             }
             Image::Packed(record) => {
                 if record.header.decoded_size != entry.image_bytes() || bytes != target.len() {
@@ -353,7 +341,7 @@ fn compose_with_region<'c, C: core::borrow::BorrowMut<Client<'c>>>(
         });
         slot += 1;
     }
-    store(output, slot * WPR_HEADER_BYTES, u32::MAX);
+    crate::le::idx::put_u32_opaque(output, slot * WPR_HEADER_BYTES, u32::MAX);
     Ok(())
 }
 

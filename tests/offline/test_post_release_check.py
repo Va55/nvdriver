@@ -1,6 +1,9 @@
+from contextlib import redirect_stderr
 import hashlib
+import io
 import json
 import subprocess
+import sys
 import unittest
 from pathlib import Path
 from unittest.mock import patch
@@ -9,6 +12,21 @@ from tools import post_release_check
 
 
 class ReleaseCheckTests(unittest.TestCase):
+    def test_cli_reports_gh_timeout(self):
+        def gh_times_out(argv, *, timeout, **kwargs):
+            self.assertEqual(argv[:3], ("gh", "release", "view"))
+            self.assertEqual(timeout, 120)
+            raise subprocess.TimeoutExpired(argv, timeout)
+
+        errors = io.StringIO()
+        with patch.object(sys, "argv", ["post_release_check.py", "v0.3.2-rc1"]), \
+                patch.object(subprocess, "run", side_effect=gh_times_out), redirect_stderr(errors), \
+                self.assertRaises(SystemExit) as result:
+            post_release_check.main()
+        self.assertEqual(result.exception.code, 1)
+        self.assertIn("FAIL:", errors.getvalue())
+        self.assertIn("timed out", errors.getvalue())
+
     def setUp(self):
         self.tag = "v0.3.2-rc1"
         self.assets = {

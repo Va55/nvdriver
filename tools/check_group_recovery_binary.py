@@ -94,7 +94,7 @@ for failure_kind in range(6):
       put(RC+0x178,KERNELS+0x800)
       for reg in [UC_X86_REG_RAX,UC_X86_REG_RBX,UC_X86_REG_RCX,UC_X86_REG_RDX,UC_X86_REG_RSI,UC_X86_REG_RDI,UC_X86_REG_R8,UC_X86_REG_R9,UC_X86_REG_R12,UC_X86_REG_R13,UC_X86_REG_R14,UC_X86_REG_R15]:uc.reg_write(reg,0)
       uc.reg_write(UC_X86_REG_RSP,STACK+0x1fff8);put(STACK+0x1fff8,STOP);uc.reg_write(UC_X86_REG_RBP,STACK+0x10000)
-      for reg,val in zip([UC_X86_REG_RDI,UC_X86_REG_RSI,UC_X86_REG_RDX,UC_X86_REG_RCX],[GPU,FIFO,DATA+0x80000,KERNELS]):uc.reg_write(reg,val)
+      for reg,val in zip([UC_X86_REG_RDI,UC_X86_REG_RSI,UC_X86_REG_RDX,UC_X86_REG_RCX],[GPU,FIFO,DATA+0x80000,KERNELS],strict=True):uc.reg_write(reg,val)
       uc.emu_start(TEXT+functions['_nv028131rm'][0],STOP,count=30000);assert uc.reg_read(UC_X86_REG_RIP)==STOP
       status=uc.reg_read(UC_X86_REG_RAX)&0xffffffff;assert status==0
       state=[(get(KERNELS+i*0x3000+0x800+0x378+gpu_index*4,4),get(KERNELS+i*0x3000+0x800+0x3d8+gpu_index*4,4))for i in range(2)]

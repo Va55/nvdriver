@@ -1,10 +1,15 @@
 """Exercise kernel-open/nvidia/sleep_buffer.c with host mock memory/DMA/locking primitives."""
 
-import os
 import subprocess
+import sys
 import tempfile
 import unittest
 from pathlib import Path
+
+_VM_TESTS = str(Path(__file__).resolve().parents[2] / "tests/vm")
+if _VM_TESTS not in sys.path:
+    sys.path.insert(0, _VM_TESTS)
+from cc_helper import cc_cmd  # noqa: E402
 
 ROOT = Path(__file__).resolve().parents[2]
 
@@ -41,6 +46,7 @@ static inline unsigned int get_order(unsigned long size)
 #define __GFP_NORETRY      0x04U
 #define __GFP_COMP         0x08U
 #define __GFP_RETRY_MAYFAIL 0x10U
+#define __GFP_ZERO         0x20U
 
 enum dma_data_direction { DMA_BIDIRECTIONAL };
 #define DMA_MAPPING_ERROR ((dma_addr_t)UINTPTR_MAX)
@@ -250,8 +256,9 @@ static struct page *alloc_pages(gfp_t gfp, unsigned int order)
     struct page *pg = malloc(sizeof(*pg));
     assert(pg);
     pg->order = order;
-    pg->data = calloc(1, PAGE_SIZE << order);
+    pg->data = malloc(PAGE_SIZE << order);
     assert(pg->data);
+    memset(pg->data, gfp & __GFP_ZERO ? 0 : 0xa5, PAGE_SIZE << order);
     ++page_allocs;
     pthread_mutex_unlock(&mock_lock);
     return pg;
@@ -443,6 +450,10 @@ static void test_fallback_and_fault_injection(void)
     }
     assert(sum == aligned && idx >= 2);
 
+    /* What a save does not fill holds nothing of the host: a hibernation image takes all of it. */
+    for (u64 o = 0; o < aligned; o += sizeof(u64))
+        assert(*(u64 *)nv_rs_sleep_buffer_at(out, o) == 0);
+
     /* Verify binary search in nv_rs_sleep_buffer_at across all chunks. */
     u64 chunk_start = 0;
     for (size_t k = 0; k < idx; ++k) {
@@ -628,7 +639,7 @@ class SleepBufferAdapterTests(unittest.TestCase):
         source_path = ROOT / "kernel-open/nvidia/sleep_buffer.c"
         source = source_path.read_text(encoding="utf-8")
         source = source[source.index("#define NV_RS_SLEEP_MAX_ORDER"):]
-        cc = os.environ.get("CC", "cc")
+        cc = cc_cmd()
         with tempfile.TemporaryDirectory() as d:
             p = Path(d)
             (p / "fixture.c").write_text(PRELUDE + source + MAIN, encoding="utf-8")
@@ -637,7 +648,8 @@ class SleepBufferAdapterTests(unittest.TestCase):
                     exe = p / f"fixture_{shift}"
                     subprocess.run(
                         [
-                            cc,
+                            *cc,
+"-UNDEBUG",
                             "-std=c11",
                             "-O2",
                             "-UNDEBUG",

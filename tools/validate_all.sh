@@ -348,6 +348,7 @@ needs=kernel_rlibs secs=7 step test_capture_verdict_tools python3 tests/offline/
 step desktop_output_route python3 tests/vm/test_desktop_output_route.py
 step connector_edid python3 tests/vm/test_connector_edid.py
 step drm_imported_framebuffer python3 tests/vm/test_drm_imported_framebuffer.py
+step drm_prime_after_removal python3 tests/vm/test_drm_prime_after_removal.py
 step nvkms_boot_displays python3 tests/vm/test_nvkms_boot_displays.py
 step gl_vk_probe_args python3 tests/vm/test_gl_vk_probe_args.py
 step gl_vk_probe_egl_device python3 tests/vm/test_gl_vk_probe_egl_device.py

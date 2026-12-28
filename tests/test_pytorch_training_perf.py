@@ -158,7 +158,7 @@ class TorchMath(unittest.TestCase):
             deadline = time.monotonic() + 45
             outputs = [worker.communicate(timeout=max(0.1, deadline - time.monotonic()))[0]
                        for worker in processes]
-            for worker, output in zip(processes, outputs):
+            for worker, output in zip(processes, outputs, strict=True):
                 self.assertEqual(worker.returncode, 0, output)
             self.assertEqual(json.loads(outputs[0].splitlines()[-1]),
                              {"passed": True, "ranks": 2, "reductions_each": 3, "reductions_update": 1})
@@ -175,10 +175,10 @@ class TorchMath(unittest.TestCase):
         optimizer = torch.optim.SGD(model.parameters(), lr=0.2)
         reference_opt = torch.optim.SGD(reference.parameters(), lr=0.2)
         sum_loss = lambda result, target: torch.nn.functional.mse_loss(result, target, reduction="sum")
-        train_update(model, optimizer, list(zip(x.split((4, 2, 1)), y.split((4, 2, 1)))), sum_loss)
+        train_update(model, optimizer, list(zip(x.split((4, 2, 1)), y.split((4, 2, 1)), strict=True)), sum_loss)
         torch.nn.functional.mse_loss(reference(x), y).backward()
         reference_opt.step()
-        for actual, expected in zip(model.parameters(), reference.parameters()):
+        for actual, expected in zip(model.parameters(), reference.parameters(), strict=True):
             torch.testing.assert_close(actual, expected, rtol=1e-12, atol=1e-12)
 
     def test_ignored_labels_use_the_supplied_valid_count(self):
@@ -193,10 +193,10 @@ class TorchMath(unittest.TestCase):
         optimizer = torch.optim.SGD(model.parameters(), lr=0.2)
         reference_optimizer = torch.optim.SGD(reference.parameters(), lr=0.2)
         loss_sum = lambda result, labels: torch.nn.functional.cross_entropy(result, labels, reduction="sum")
-        train_update(model, optimizer, list(zip(x.split(2), target.split(2))), loss_sum, loss_normalizer=3)
+        train_update(model, optimizer, list(zip(x.split(2), target.split(2), strict=True)), loss_sum, loss_normalizer=3)
         torch.nn.functional.cross_entropy(reference(x), target).backward()
         reference_optimizer.step()
-        for actual, expected in zip(model.parameters(), reference.parameters()):
+        for actual, expected in zip(model.parameters(), reference.parameters(), strict=True):
             torch.testing.assert_close(actual, expected, rtol=1e-12, atol=1e-12)
 
     def test_tensor_digest_without_numpy_matches_raw_tensor_bytes(self):
@@ -288,8 +288,8 @@ def check_ddp():
             )
             calls = []
 
-            def count_hook(state, bucket):
-                calls.append(bucket.index())
+            def count_hook(state, bucket, _calls=calls):
+                _calls.append(bucket.index())
                 return allreduce_hook(state, bucket)
 
             model.register_comm_hook(dist.group.WORLD, count_hook)
@@ -309,7 +309,7 @@ def check_ddp():
             counts.append(len(calls))
         if counts != [3, 1]:
             raise RuntimeError(f"unexpected DDP reduction counts: {counts}")
-        for actual, reference in zip(*weights):
+        for actual, reference in zip(*weights, strict=True):
             torch.testing.assert_close(actual, reference, rtol=1e-12, atol=1e-12)
         if rank == 0:
             print(json.dumps({"passed": True, "ranks": dist.get_world_size(), "reductions_each": 3,

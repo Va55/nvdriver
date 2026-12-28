@@ -6,11 +6,16 @@ all of it. dEQP-VK.ssbo.unsized_array_length.float_offset_explicit_size_64b_leng
 buffer of 18 GiB, which a 32 GiB host must admit.
 """
 
-import os
 from pathlib import Path
 import subprocess
+import sys
 import tempfile
 import unittest
+
+_VM_TESTS = str(Path(__file__).resolve().parents[2] / "tests/vm")
+if _VM_TESTS not in sys.path:
+    sys.path.insert(0, _VM_TESTS)
+from cc_helper import cc_cmd  # noqa: E402
 
 
 SOURCE = Path(__file__).resolve().parents[2] / "kernel-open/nvidia/rmapi_node.c"
@@ -84,11 +89,11 @@ class SysmemBudget(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             exe = Path(tmp) / "budget"
             subprocess.run(
-                [os.getenv("CC", "cc"), "-Wall", "-Werror", "-x", "c", "-", "-o", str(exe)],
+                [*cc_cmd(), "-UNDEBUG", "-Wall", "-Werror", "-x", "c", "-", "-o", str(exe)],
                 check=True, text=True, input=FIXTURE.replace("CEILINGS", ceilings_source()),
                 timeout=120,
             )
-            run = subprocess.run([exe], capture_output=True, text=True, timeout=60)
+            run = subprocess.run([exe], capture_output=True, text=True, check=False, timeout=60)
             self.assertEqual(run.returncode, 0, run.stderr)
             self.assertEqual(run.stdout.strip(), "ok")
 

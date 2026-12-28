@@ -51,7 +51,7 @@ class FormatFailure(unittest.TestCase):
             formatter.write_text("#!/bin/sh\ncat\n")
             formatter.chmod(0o755)
             result = subprocess.run([sys.executable, str(script)], cwd=tmp, capture_output=True,
-                                    env={**os.environ, "RUSTFMT": "./format"})
+                                    env={**os.environ, "RUSTFMT": "./format"}, check=False, timeout=60)
             self.assertEqual(result.returncode, 0, result.stderr)
             self.assertIn("pub struct PciInfo", target.read_text())
 

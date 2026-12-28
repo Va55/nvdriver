@@ -134,6 +134,7 @@ unsafe impl Send for LinuxDma {}
 impl Drop for LinuxDma {
     fn drop(&mut self) {
         if let Some(context) = self.context.take() {
+            // SAFETY: `context` is the live C DMA context owned by `self` that was not closed before drop.
             unsafe { nv_rs_dma_context_leaked(context.as_ptr()) };
         }
     }
@@ -150,6 +151,8 @@ impl LinuxDma {
     /// The caller separately keeps this module's code alive until close (GPU
     /// lease, active driver callback, or exit-joined owner); PCI krefs do not.
     pub unsafe fn from_owned_pci(pci: *mut c_void, bits: u32) -> Result<Self, BackendError> {
+        // SAFETY: caller upholds `from_owned_pci` preconditions; null `pci` is rejected before FFI
+        // and `raw` is a valid stack out-pointer.
         unsafe {
             if pci.is_null() {
                 return Err(BackendError(EINVAL));
@@ -166,6 +169,8 @@ impl LinuxDma {
     /// is no removal tracking: the owner closes the context before unbinding.
     /// The caller keeps this module's code alive until close.
     pub unsafe fn from_device(dev: *mut c_void, bits: u32) -> Result<Self, BackendError> {
+        // SAFETY: caller upholds `from_device` preconditions; null `dev` is rejected before FFI
+        // and `raw` is a valid stack out-pointer.
         unsafe {
             if dev.is_null() {
                 return Err(BackendError(ENODEV));
@@ -190,6 +195,8 @@ impl LinuxDma {
         offset: u64,
         destination: &mut [u8],
     ) -> Result<(), BackendError> {
+        // SAFETY: `self.context()?` is live, `destination` is writable for `destination.len()` bytes,
+        // and caller guarantees exclusive CPU ownership or a verified GPU-coherent protocol.
         unsafe {
             status(nv_rs_dma_read(
                 self.context()?,
@@ -210,6 +217,8 @@ impl LinuxDma {
         offset: u64,
         source: &[u8],
     ) -> Result<(), BackendError> {
+        // SAFETY: `self.context()?` is live, `source` is readable for `source.len()` bytes,
+        // and caller guarantees no racing GPU accesses per `write_backing`'s safety contract.
         unsafe {
             status(nv_rs_dma_write(
                 self.context()?,
@@ -232,6 +241,8 @@ impl LinuxDma {
         m: &DeviceMapping,
         offset: u64,
     ) -> Result<u32, BackendError> {
+        // SAFETY: `self.context()?` is live, `value` is a valid stack out-pointer, and caller
+        // upholds the shared-word retention and barrier protocol.
         unsafe {
             let mut value = 0;
             status(nv_rs_dma_read_word(
@@ -254,6 +265,8 @@ impl LinuxDma {
         offset: u64,
         value: u32,
     ) -> Result<(), BackendError> {
+        // SAFETY: `self.context()?` is live and caller upholds the shared-word retention and
+        // exclusive-producer contract.
         unsafe {
             status(nv_rs_dma_write_word(
                 self.context()?,
@@ -275,6 +288,8 @@ impl LinuxDma {
         b: &Backing,
         m: &DeviceMapping,
     ) -> Result<(*mut u8, usize), BackendError> {
+        // SAFETY: `self.context()?` is live, `cpu` and `bytes` are valid stack out-pointers,
+        // and caller upholds `shared_cpu_ptr`'s lifetime and barrier contract.
         unsafe {
             let mut cpu = core::ptr::null_mut();
             let mut bytes = 0u64;
@@ -294,6 +309,7 @@ impl LinuxDma {
     /// Actual CPU full publication fence on a retained coherent mapping. This
     /// does not touch payload bytes, invalidate GPU caches or complete GPU work.
     pub fn flush_backing(&self, b: &Backing) -> Result<(), BackendError> {
+        // SAFETY: `self.context()?` is a live C DMA context owned by `self` and C validates `b`.
         status(unsafe { nv_rs_dma_flush_sysmem(self.context()?, &backing(b)) })
     }
     /// Outer `dma_rmb` after a device store. An Acquire fence is an inner barrier
@@ -305,6 +321,7 @@ impl LinuxDma {
         offset: u64,
         bytes: u64,
     ) -> Result<(), BackendError> {
+        // SAFETY: `self.context()?` is a live C DMA context owned by `self` and C validates `b`/`m`.
         status(unsafe {
             nv_rs_dma_sync_cpu(self.context()?, &backing(b), &mapping(m), offset, bytes)
         })
@@ -316,6 +333,7 @@ impl LinuxDma {
     }
     pub fn close_in_place(&mut self) -> Result<(), BackendError> {
         let context = self.context()?;
+        // SAFETY: `context` is uniquely owned by `self` and cleared immediately on success.
         status(unsafe { nv_rs_dma_context_close(context) })?;
         self.context = None;
         Ok(())
@@ -328,6 +346,7 @@ impl LinuxDma {
     /// created and this abandonment keeps its token (#1038).
     pub fn abandon_pci(&mut self) -> Result<(), BackendError> {
         let context = self.context()?;
+        // SAFETY: `context` is uniquely owned by `self` and cleared immediately on success.
         status(unsafe { nv_rs_dma_context_abandon_pci(context) })?;
         self.context = None;
         Ok(())
@@ -340,6 +359,8 @@ impl LinuxDma {
     /// device that can still write through an address of this context
     /// writes into freed pages afterwards.
     pub unsafe fn force_close(&mut self) -> Result<u32, BackendError> {
+        // SAFETY: `context` is uniquely owned by `self`, `freed` is a valid stack out-pointer,
+        // and caller guarantees the device can no longer access system memory.
         unsafe {
             let context = self.context()?;
             let mut freed = 0;
@@ -361,6 +382,7 @@ impl LinuxDma {
 impl Backend for LinuxDma {
     fn allocate(&mut self, bytes: u64, alignment: u64) -> Result<Backing, BackendError> {
         let mut raw = RawBacking::default();
+        // SAFETY: `self.context()?` is live and `raw` is a valid stack out-pointer.
         status(unsafe { nv_rs_dma_allocate(self.context()?, bytes, alignment, &mut raw) })?;
         Ok(Backing {
             token: raw.token,
@@ -372,6 +394,7 @@ impl Backend for LinuxDma {
     }
     fn map(&mut self, b: &Backing) -> Result<DeviceMapping, BackendError> {
         let mut raw = RawMapping::default();
+        // SAFETY: `self.context()?` is live, `raw` is a valid stack out-pointer, and C validates `b`.
         status(unsafe { nv_rs_dma_map(self.context()?, &backing(b), &mut raw) })?;
         Ok(DeviceMapping {
             token: raw.token,
@@ -386,6 +409,7 @@ impl Backend for LinuxDma {
         o: u64,
         n: u64,
     ) -> Result<(), BackendError> {
+        // SAFETY: `self.context()?` is live and C validates the backing/mapping tokens and range.
         status(unsafe { nv_rs_dma_sync_device(self.context()?, &backing(b), &mapping(m), o, n) })
     }
     fn sync_for_cpu(
@@ -395,12 +419,15 @@ impl Backend for LinuxDma {
         o: u64,
         n: u64,
     ) -> Result<(), BackendError> {
+        // SAFETY: `self.context()?` is live and C validates the backing/mapping tokens and range.
         status(unsafe { nv_rs_dma_sync_cpu(self.context()?, &backing(b), &mapping(m), o, n) })
     }
     fn unmap(&mut self, b: &Backing, m: &DeviceMapping) -> Result<(), BackendError> {
+        // SAFETY: `self.context()?` is live and C validates the backing/mapping tokens.
         status(unsafe { nv_rs_dma_unmap(self.context()?, &backing(b), &mapping(m)) })
     }
     fn release(&mut self, b: &Backing) -> Result<(), BackendError> {
+        // SAFETY: `self.context()?` is live and C validates that `b` is unmapped before release.
         status(unsafe { nv_rs_dma_release(self.context()?, &backing(b)) })
     }
 }
@@ -414,7 +441,7 @@ impl nv_rs_core::dma::CpuAccessBackend for LinuxDma {
         offset: u64,
         destination: &mut [u8],
     ) -> Result<(), BackendError> {
-        // Manager alone constructs this permit after checking both pin counts.
+        // SAFETY: `Manager` alone constructs `CpuAccess` after verifying exclusive CPU ownership.
         unsafe { self.read_backing(access.backing(), offset, destination) }
     }
     fn write_cpu(
@@ -423,6 +450,7 @@ impl nv_rs_core::dma::CpuAccessBackend for LinuxDma {
         offset: u64,
         source: &[u8],
     ) -> Result<(), BackendError> {
+        // SAFETY: `Manager` alone constructs `CpuAccess` after verifying exclusive CPU ownership.
         unsafe { self.write_backing(access.backing(), offset, source) }
     }
 }
@@ -432,6 +460,7 @@ impl nv_rs_core::dma::SystemMemoryBackend for LinuxDma {
         &mut self,
         access: nv_rs_core::dma::CpuAccess<'_>,
     ) -> Result<(), BackendError> {
+        // SAFETY: `self.context()?` is live and `access` proves the backing is currently valid.
         status(unsafe { nv_rs_dma_flush_sysmem(self.context()?, &backing(access.backing())) })
     }
 }

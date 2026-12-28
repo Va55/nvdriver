@@ -2021,6 +2021,47 @@ pub(crate) mod tests {
         });
     }
 
+    /// Used runs of video memory lie one after the other in the buffer, whose chunks they do not line up with: each
+    /// push names the video memory and the place in the buffer that belong together, in both directions.
+    #[test]
+    fn a_sleep_copy_packs_the_used_runs() {
+        const MIB: u64 = 1 << 20;
+        // where the stub puts the first chunk of 2 MiB; the others follow
+        const DMA: u64 = 0x1_0000_0000;
+        let runs = [(0u64, MIB), (0x4000_0000, 2 * MIB), (0x8000_1000, 0x3000)].map(|(base, bytes)| {
+            nv_rs_core::rmapi::memory::Extent { base, last: base + bytes - 1 }
+        });
+        with_test_ring(0x7777_00fb, |g| {
+            g.scrub.state = STATE_ACTIVE;
+            let buffer = sleep_copy::SleepBuffer::new(g.pci, 4 * MIB).expect("test buffer");
+            for save in [true, false] {
+                let first = g.scrub.last_submit;
+                // the semaphore says that every push has ended
+                g.scrub.ring.wr32(g.sys.dma(), SEM_OFF, first + 4).expect("semaphore");
+                assert_eq!(sleep_copy::copy_runs(g, runs.into_iter(), &buffer, save), Ok(()));
+                assert_eq!(g.scrub.last_submit, first + 4);
+                let pushes = [
+                    (0, DMA, MIB),
+                    (0x4000_0000, DMA + MIB, MIB),
+                    (0x4000_0000 + MIB, DMA + 2 * MIB, MIB),
+                    (0x8000_1000, DMA + 3 * MIB, 0x3000),
+                ];
+                for (i, (vram, dma, bytes)) in (0..).zip(pushes) {
+                    let seq = first + 1 + i;
+                    // SAFETY: the test holds the GPU as the RM API lock would, so it alone uses the scratch.
+                    let words = unsafe { slot_scratch() };
+                    let push = ce::encode_vram_sysmem_copy_push(vram, dma, save, bytes, SCRUB_SEM_VA, seq, words);
+                    let (dwords, covered) = push.expect("encode");
+                    assert_eq!(covered, bytes);
+                    assert_eq!(ring_push(g, u64::from(first + i)).1, words[..dwords], "push {i}, save {save}");
+                }
+            }
+            // the runs need more than the buffer has
+            let runs = [nv_rs_core::rmapi::memory::Extent { base: 0, last: 4 * MIB }];
+            assert_eq!(sleep_copy::copy_runs(g, runs.into_iter(), &buffer, true), Err(EINVAL));
+        });
+    }
+
     /// Runs `test` on a GPU with the scrubber's ring and its USERD, the fourth page of a 64 KiB area at 16 MiB
     /// ([`RING_TEST_AREA`]) that the BAR1 window covers, as on Ampere.
     pub(crate) fn with_test_ring(gpu: u32, test: impl FnOnce(&mut Ga10xGpu)) {

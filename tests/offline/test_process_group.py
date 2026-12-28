@@ -120,15 +120,21 @@ class ProcessGroupTests(unittest.TestCase):
                 stdin = None
                 broken_pipe = BrokenPipeError(errno.EPIPE, "synchronous EPIPE")
 
-                def spawn(*args, **kwargs):
+                def spawn(
+                    *args,
+                    _ready_read=ready_read,
+                    _error=error,
+                    _broken_pipe=broken_pipe,
+                    **kwargs,
+                ):
                     nonlocal proc, stdin
                     proc = popen(*args, **kwargs)
                     stdin = proc.stdin
-                    readable, _, _ = select.select([ready_read], [], [], 2)
-                    self.assertEqual(readable, [ready_read], "synthetic child not ready")
-                    self.assertEqual(os.read(ready_read, 1), b"R")
-                    if error is BrokenPipeError:
-                        proc.communicate = mock.Mock(side_effect=broken_pipe)
+                    readable, _, _ = select.select([_ready_read], [], [], 2)
+                    self.assertEqual(readable, [_ready_read], "synthetic child not ready")
+                    self.assertEqual(os.read(_ready_read, 1), b"R")
+                    if _error is BrokenPipeError:
+                        proc.communicate = mock.Mock(side_effect=_broken_pipe)
                         proc.stdin = mock.Mock(wraps=stdin)
                         proc.stdin.close.side_effect = BrokenPipeError(errno.EPIPE, "closing stdin")
                     return proc
@@ -146,7 +152,8 @@ class ProcessGroupTests(unittest.TestCase):
                     os.close(ready_write)
                     ready_write = None
                     status = subprocess.run(
-                        ["ps", "-o", "stat=", "-p", str(proc.pid)], capture_output=True, text=True, timeout=2,
+                        ["ps", "-o", "stat=", "-p", str(proc.pid)],
+                        capture_output=True, text=True, check=False, timeout=2,
                     ).stdout.strip()
                     readable, _, _ = select.select([ready_read], [], [], 0.2)
                     self.assertEqual(

@@ -50,7 +50,11 @@ def main(argv=None) -> None:
             raise SystemExit(f'symbol {name!r} is not in .text')
         off = s[2]
         raw = text[off:off + 24]
-        output = subprocess.check_output(['objdump', '-d', '--disassemble=' + name, str(module_path)], text=True)
+        output = subprocess.check_output(
+            ['objdump', '-d', '--disassemble=' + name, str(module_path)],
+            text=True,
+            timeout=60,
+        )
         instructions = [line.strip() for line in output.splitlines() if re.match(r'^\s*[0-9a-f]+:\s', line)][:6]
         is_endbr = raw[:4] == bytes.fromhex('f30f1efa')
         rows.append({

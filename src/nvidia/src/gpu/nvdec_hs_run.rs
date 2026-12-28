@@ -837,7 +837,7 @@ pub(super) fn small<const N: usize>(
 pub(super) fn words<const N: usize, const W: usize>(bytes: [u8; N]) -> [u32; W] {
     let mut out = [0u32; W];
     for (word, chunk) in out.iter_mut().zip(bytes.as_chunks::<4>().0) {
-        *word = u32::from_le_bytes(*chunk);
+        *word = crate::le::idx::u32(chunk, 0);
     }
     out
 }

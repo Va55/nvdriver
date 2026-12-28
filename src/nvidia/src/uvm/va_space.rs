@@ -76,6 +76,11 @@ pub struct Environment {
     pub va_space_mm: bool,
     /// Whether a VA space with an mm can access pageable memory (ATS enabled, or HMM).
     pub pageable_memory: bool,
+    /// Whether the module configuration gives a VA space with an mm pageable memory: [`Self::pageable_memory`] as
+    /// [`Self::stock`] decides it, before [`Self::limited_to`] takes away what no GPU services now. With it set and
+    /// `pageable_memory` clear, pageable access is off for want of a GPU's pageable fault service, not by
+    /// configuration (`uvm_disable_hmm`) or for want of the mm half ([`HmmSupport::va_space_mm`]).
+    pub pageable_configured: bool,
     /// `uvm_cpu_num_va_bits()`: `fls64(TASK_SIZE - 1) + 1`, 48 with four-level paging.
     pub cpu_va_bits: u8,
     /// `g_uvm_global.fatal_error`.
@@ -88,6 +93,7 @@ impl Environment {
     pub const PROPRIETARY_BUILD: Self = Self {
         va_space_mm: false,
         pageable_memory: false,
+        pageable_configured: false,
         cpu_va_bits: 48,
         global_status: status::OK,
     };
@@ -114,6 +120,7 @@ impl Environment {
         Self {
             va_space_mm,
             pageable_memory: hmm_system_wide,
+            pageable_configured: hmm_system_wide,
             ..Self::PROPRIETARY_BUILD
         }
     }
@@ -127,6 +134,8 @@ impl Environment {
         Self {
             va_space_mm,
             pageable_memory: self.pageable_memory && va_space_mm && support.pageable_faults,
+            // without the mm half nothing can service a pageable fault, whatever a GPU offers
+            pageable_configured: self.pageable_configured && va_space_mm,
             ..self
         }
     }
@@ -542,18 +551,36 @@ pub trait Backend {
     ) -> Result<NvStatus, Unavailable> {
         Ok(status::OK)
     }
-    /// Backing access-permission preflight (e.g. rejecting writable `mapping_type` on a
-    /// `device_read_only` backing with `INVALID_ACCESS_TYPE`) before any overlapping external
-    /// mapping is removed or page tables are prepared.
-    fn external_alloc_access(
-        &mut self,
+    /// Read-only check for initial multi-GPU maps. Only `Ok(false)` means an incompatible
+    /// layout. Other refusals defer to the normal per-entry checks, in request order.
+    fn external_layout_supported(
+        &self,
         _gpu_va_space: u64,
         _memory: &RmUserObject,
         _length: u64,
         _offset: u64,
         _attributes: &MappingAttributes,
+    ) -> Result<bool, NvStatus> {
+        Ok(true)
+    }
+    /// Backing access-permission preflight (e.g. rejecting writable `mapping_type` on a
+    /// `device_read_only` backing with `INVALID_ACCESS_TYPE`) before any overlapping external
+    /// mapping is removed or page tables are prepared.
+    fn external_alloc_access(
+        &mut self,
+        gpu_va_space: u64,
+        memory: &RmUserObject,
+        length: u64,
+        offset: u64,
+        attributes: &MappingAttributes,
     ) -> Result<NvStatus, Unavailable> {
-        Ok(status::OK)
+        Ok(
+            match self.external_layout_supported(gpu_va_space, memory, length, offset, attributes) {
+                Ok(true) => status::OK,
+                Ok(false) => status::NOT_SUPPORTED,
+                Err(st) => st,
+            },
+        )
     }
     /// `uvm_map_external_allocation_on_gpu` after its address checks, the bounds
     /// preflight, and the removal of overlapping mappings: placement,
@@ -611,6 +638,11 @@ pub trait Backend {
         _gpu_va_space: u64,
     ) -> Result<(), Unavailable> {
         Ok(())
+    }
+    /// Can the layout scan pass this intermediate target without skipping a possible
+    /// readiness error? False defers to the ordered flush and pin-capacity check.
+    fn external_map_ready_without_work(&self, _gpu_va_space: u64, _pins: usize) -> bool {
+        false
     }
     /// Reserves capacity in `gpu_va_space` for up to `count` deferred external pins so a later
     /// VA-space teardown (`defer_external_pin_on_va_space_destroy`) cannot run out of memory and
@@ -851,9 +883,16 @@ pub trait Backend {
     }
     /// `UVM_MIGRATE` over pageable memory (`uvm_api_migrate`'s `UVM_API_RANGE_TYPE_CDMM`, [OGKM 615]
     /// `uvm_migrate.c:991-1006`): the checks the VA space makes passed, and the kernel side finishes the call
-    /// without the ioctl's locks (the VMA half of the type check, the migration, the semaphore), to a GPU when
-    /// `to_gpu`, else to the CPU.
-    fn defer_pageable_migrate(&mut self, _to_gpu: bool) {}
+    /// without the ioctl's locks (the VMA half of the type check, the migration, the semaphore): to the GPU whose GPU
+    /// VA space is `gpu_va_space` (its [`Backend::create_gpu_va_space`] token), else to the CPU.
+    fn defer_pageable_migrate(&mut self, _gpu_va_space: Option<u64>) {}
+    /// Whether the pageable fault service of the GPU whose GPU VA space is `gpu_va_space` was withdrawn because its
+    /// UVM kernel channel broke (nvidia_rs, stock divergence SD-172): a pageable `UVM_MIGRATE` to it fails with
+    /// `NV_ERR_RC_ERROR` also when that withdrawal took the system's last pageable fault service and with it the
+    /// VA space's pageable access.
+    fn pageable_service_withdrawn(&self, _gpu_va_space: u64) -> bool {
+        false
+    }
     /// Release a 32-bit UVM semaphore in a semaphore pool (`uvm_migrate.c:semaphore_release`).
     fn semaphore_pool_release(
         &mut self,
@@ -2489,6 +2528,35 @@ impl<const R: usize, const C: usize> VaSpace<R, C> {
         }
     }
 
+    /// The checks preceding backing lookup in `uvm_map_external_allocation_on_gpu`.
+    fn external_map_target(
+        &self,
+        environment: &Environment,
+        block: &[u8],
+        index: usize,
+        base: u64,
+        length: u64,
+    ) -> Result<(GpuProperties, u64, MappingAttributes), NvStatus> {
+        let attributes = MappingAttributes::read(block, 0x18 + ioctl::ATTRIBUTES_SIZE * index);
+        if mapping_type_invalid(attributes.mapping_type)
+            || caching_type_invalid(attributes.caching_type)
+            || kind_type_invalid(&attributes)
+        {
+            return Err(status::INVALID_ARGUMENT);
+        }
+        let Some((gpu, token)) = self.gpu_with_va_space(&attributes.gpu_uuid) else {
+            return Err(status::INVALID_DEVICE);
+        };
+        // uvm_map_external_allocation_on_gpu.
+        if attributes.compression_type == COMPRESSION_ENABLED_NO_PLC && !gpu.plc_supported {
+            return Err(status::INVALID_DEVICE);
+        }
+        if !can_address(environment, &gpu, base, length) {
+            return Err(status::OUT_OF_RANGE);
+        }
+        Ok((gpu, token, attributes))
+    }
+
     /// Validates one per-GPU entry of `UVM_MAP_EXTERNAL_ALLOCATION` before any
     /// table preflight or unmap side effects.
     #[allow(clippy::too_many_arguments)]
@@ -2503,23 +2571,11 @@ impl<const R: usize, const C: usize> VaSpace<R, C> {
         offset: u64,
         memory: &RmUserObject,
     ) -> Result<Result<(GpuProperties, u64, MappingAttributes), NvStatus>, Unavailable> {
-        let attributes = MappingAttributes::read(block, 0x18 + ioctl::ATTRIBUTES_SIZE * index);
-        if mapping_type_invalid(attributes.mapping_type)
-            || caching_type_invalid(attributes.caching_type)
-            || kind_type_invalid(&attributes)
-        {
-            return Ok(Err(status::INVALID_ARGUMENT));
-        }
-        let Some((gpu, token)) = self.gpu_with_va_space(&attributes.gpu_uuid) else {
-            return Ok(Err(status::INVALID_DEVICE));
-        };
-        // uvm_map_external_allocation_on_gpu.
-        if attributes.compression_type == COMPRESSION_ENABLED_NO_PLC && !gpu.plc_supported {
-            return Ok(Err(status::INVALID_DEVICE));
-        }
-        if !can_address(environment, &gpu, base, length) {
-            return Ok(Err(status::OUT_OF_RANGE));
-        }
+        let (gpu, token, attributes) =
+            match self.external_map_target(environment, block, index, base, length) {
+                Ok(target) => target,
+                Err(st) => return Ok(Err(st)),
+            };
         // A rejected object or a range past the allocation must not drop the
         // mapping that already covers this VA. Addressability alone does not
         // check either. The 57-bit window reaches this path; the old 49-bit
@@ -2662,7 +2718,8 @@ impl<const R: usize, const C: usize> VaSpace<R, C> {
             }
             let mut mapped = 0u32;
             let mut result = status::OK;
-            for index in 0..count as usize {
+            let mut scan_at = 0;
+            'targets: for index in 0..count as usize {
                 let (gpu, token, attributes) = match self.validate_external_map_entry(
                     environment,
                     backend,
@@ -2687,6 +2744,51 @@ impl<const R: usize, const C: usize> VaSpace<R, C> {
                 if reserve_status != status::OK {
                     result = reserve_status;
                     break;
+                }
+                // On an initial map, reject incompatible peer layouts before publication
+                // where possible (SD-52). Never skip a flush or fallible reservation to do
+                // so. Resume the scan after that target passes its normal readiness check.
+                if index == scan_at && index + 1 < count as usize && prepared_gpus == 0 {
+                    scan_at = count as usize;
+                    let mut seen = mapped;
+                    let mut projected = self.map_count;
+                    let mut previous = gpu.id;
+                    for next in index + 1..count as usize {
+                        // A repeated GPU replaces the same window, consuming no extra slot.
+                        if seen & (1 << previous) == 0 {
+                            if projected >= R {
+                                break;
+                            }
+                            seen |= 1 << previous;
+                            projected += 1;
+                        }
+                        let Ok((other, target, attrs)) =
+                            self.external_map_target(environment, block, next, base, length)
+                        else {
+                            break;
+                        };
+                        match backend
+                            .external_layout_supported(target, &memory, length, offset, &attrs)
+                        {
+                            Ok(false) => {
+                                // A resumed scan can have earlier mappings to roll back.
+                                result = status::NOT_SUPPORTED;
+                                break 'targets;
+                            }
+                            Ok(true) => {}
+                            Err(_) => break,
+                        }
+                        if next + 1 < count as usize
+                            && !backend.external_map_ready_without_work(
+                                target,
+                                projected.saturating_add(2),
+                            )
+                        {
+                            scan_at = next;
+                            break;
+                        }
+                        previous = other.id;
+                    }
                 }
                 // For multi-GPU replacements, Phase 1 already prepared boundary splits and
                 // unpublished page-table reservations for every target GPU. A repeated entry for
@@ -4627,13 +4729,35 @@ impl<const R: usize, const C: usize> VaSpace<R, C> {
                 // access and an mm make it `UVM_API_RANGE_TYPE_CDMM` (`pageable.cdmm_enabled` holds for every GPU
                 // without a NUMA node, `uvm_va_space.c:318` and `:845`) once the kernel side has found VMAs over it.
                 // That side migrates it after the ioctl's locks and releases the semaphore then.
-                if !self.range_empty(base, length) || !self.pageable_mm(environment) {
+                if !self.range_empty(base, length) {
                     return Ok(status::INVALID_ADDRESS);
+                }
+                if !self.pageable_mm(environment) {
+                    // nvidia_rs (stock divergence SD-172): pageable access is off only because the destination GPU's
+                    // pageable fault service, the system's last, was withdrawn by its broken channel: the call fails
+                    // as the kernel side fails it when that GPU's service goes after this point; any other refusal,
+                    // the configuration's (`uvm_disable_hmm`) included, stays `NV_ERR_INVALID_ADDRESS`
+                    let serviced = Environment {
+                        pageable_memory: true,
+                        ..*environment
+                    };
+                    let withdrawn = !environment.pageable_memory
+                        && environment.pageable_configured
+                        && self.pageable_mm(&serviced)
+                        && dest_gpu
+                            .is_some_and(|(_, token)| backend.pageable_service_withdrawn(token));
+                    return Ok(if withdrawn {
+                        status::RC_ERROR
+                    } else {
+                        status::INVALID_ADDRESS
+                    });
                 }
                 // a GPU destination with pageable migrations off goes to the CPU (`uvm_migrate.c:984-987` and
                 // `:992-995`: `dest_gpu && !va_space->pageable.migrations_enabled`)
                 backend.defer_pageable_migrate(
-                    dest_gpu.is_some() && self.pageable_migrations(environment),
+                    dest_gpu
+                        .filter(|_| self.pageable_migrations(environment))
+                        .map(|(_, token)| token),
                 );
                 return Ok(status::OK);
             }

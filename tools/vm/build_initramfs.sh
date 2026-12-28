@@ -1,6 +1,6 @@
 #!/bin/sh
 set -eu
-ROOT=$(CDPATH= cd -- "$(dirname -- "$0")/../.." && pwd)
+ROOT=$(CDPATH='' cd -- "$(dirname -- "$0")/../.." && pwd)
 OUT="$ROOT/target/vm"
 FS="$OUT/root"
 mkdir -p "$OUT"
@@ -84,7 +84,7 @@ mirror_lib_dir_links() {
             continue
         fi
         mkdir -p "$m_root$m_target" "$m_root$m_parent"
-        rm -rf "$m_root/$m_dir"
+        rm -rf "${m_root:?}/${m_dir:?}"
         ln -s "$m_rel" "$m_root/$m_dir"
     done
 }

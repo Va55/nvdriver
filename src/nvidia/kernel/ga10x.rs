@@ -22,6 +22,7 @@ use crate::pci::{
 };
 use nv_rs_core::gpu::ga10x_gsp::{self as fw, function};
 use nv_rs_core::gpu::gsp_xid::ChannelProcess;
+use nv_rs_core::gpu::{nvlink_gsp, nvlink_gsp_ctrl};
 use nv_rs_core::gpu::gsp_rpc::{
     FREE_PAYLOAD_BYTES, RM_ALLOC_HEADER_BYTES, RM_CONTROL_HEADER_BYTES,
 };
@@ -66,6 +67,8 @@ const LAPTOP_TGP_APPLY_RETRY_MAX: u8 = 5;
 
 unsafe extern "C" {
     fn nv_rs_ga10x_gsp_enabled() -> bool;
+    /// `ga10x_nvlink` (ga10x_adapter.c): never NULL.
+    fn nv_rs_ga10x_nvlink() -> *const core::ffi::c_char;
     fn nv_rs_pci_gpu_id(pci: *mut c_void) -> u32;
     fn nv_rs_pci_dsn(pci: *mut c_void) -> u64;
     fn nv_rs_pci_is_removed(pci: *mut c_void) -> bool;
@@ -1026,6 +1029,29 @@ pub(crate) struct NvencOverflowSlot {
     pub count: u32,
 }
 
+/// The NVLink queries of `ga10x_nvlink` on GSP-RM's internal client and subdevice. Only the probe's read-only
+/// controls leave through it.
+struct NvlinkGsp<'a>(&'a mut Ga10xGpu);
+
+impl nvlink_gsp::ProbeTransport for NvlinkGsp<'_> {
+    fn control(&mut self, cmd: u32, params: &mut [u8]) -> Result<(u32, bool), i32> {
+        if !nvlink_gsp::is_probe_command(cmd) {
+            return Err(EINVAL);
+        }
+        let (c, s) = (self.0.mem.info.client, self.0.mem.info.subdevice);
+        self.0.rm_control_with_copyback(c, s, cmd, params)
+    }
+}
+
+/// The probe's lines, as `ga10x:` notes of the GPU.
+struct NvlinkLog(*mut c_void);
+
+impl nvlink_gsp::ProbeLog for NvlinkLog {
+    fn note(&mut self, what: &'static [u8], a: u64, b: u64, c: u64, d: u64) {
+        ga10x_gsp::note(self.0, what, a, b, c, d);
+    }
+}
+
 /// One GA10x GPU. Valid all-zero.
 pub(crate) struct Ga10xGpu {
     pub gpu_id: u32,
@@ -1072,7 +1098,7 @@ pub(crate) struct Ga10xGpu {
     /// Runlist of each RM engine type (`NV2080_ENGINE_TYPE`: GR0 1, COPY0.. 9..), from GSP-RM's device info.
     pub runlist: [u8; 0x40],
     pub runlist_valid: [bool; 0x40],
-    /// BAR0 offset of the channel RAM of GR0's runlist (`ENGINE_INFO_TYPE_CHRAM_PRI_BASE`, 580), 0 when unknown.
+    /// BAR0 offset of the channel RAM of GR0's runlist (`gsp_device_info::gr0_chram_base`), 0 when unknown.
     pub gr0_chram: u32,
     /// GR0 got quiet for the sleep that begins (`nv_rs_ga10x_sleep_quiesce`), so its state may be saved.
     pub sleep_ready: bool,
@@ -1224,6 +1250,9 @@ pub(crate) struct Ga10xGpu {
     mig_partitionable_start: u64,
     mig_partitionable_end: u64,
     mig_mem_sizes: nv_rs_core::gpu::mig_partitions::MigPartitionMemSizes,
+    /// `ga10x_nvlink=status`: the kernel side's KernelNvlink, set at each boot ([`Self::nvlink_probe`]); all-zero is
+    /// absent, and `GET_NVLINK_CAPS`/`GET_NVLINK_STATUS` then go to GSP-RM as before.
+    pub nvlink: nvlink_gsp_ctrl::KernelNvlinkLite,
     /// Test-only slot for `ga10x_kchan` unit tests (no runtime consumers bound yet on this branch).
     #[cfg(test)]
     pub(crate) test_kchan: crate::ga10x_kchan::KernelCeChannel,
@@ -2373,32 +2402,6 @@ impl Ga10xGpu {
         }
     }
 
-    /// A pass found the head of the RC queue busy at `now_ns`: whether the GPU's Xid lines still wait for it
-    /// (`Ga10xGsp::rc_busy_holds_xids`); `false` without GSP-RM state.
-    pub(crate) fn rc_busy_holds_xids(&mut self, now_ns: u64) -> bool {
-        if self.gsp.is_null() {
-            return false;
-        }
-        // SAFETY: as in `pop_rc_notify`.
-        unsafe { (*self.gsp).rc_busy_holds_xids(now_ns) }
-    }
-
-    /// A pass wrote every queued RC without a busy write (`Ga10xGsp::rc_not_busy`).
-    pub(crate) fn rc_not_busy(&mut self) {
-        if !self.gsp.is_null() {
-            // SAFETY: as in `pop_rc_notify`.
-            unsafe { (*self.gsp).rc_not_busy() };
-        }
-    }
-
-    /// Keeps the record [`Self::peek_rc_notify`] returned queued with its progress (`Ga10xGsp::keep_rc_notify`).
-    pub(crate) fn keep_rc_notify(&mut self, rc: crate::ga10x_gsp::RcNotify) {
-        if !self.gsp.is_null() {
-            // SAFETY: as in `pop_rc_notify`.
-            unsafe { (*self.gsp).keep_rc_notify(rc) };
-        }
-    }
-
     /// A channel was allocated with `alloc_seq` `last + 1`: the queued RCs reach no TSG member allocated from now on
     /// (`Ga10xGsp::limit_rc_notify_members`).
     pub(crate) fn limit_rc_notify_members(&mut self, last: u64) {
@@ -2607,6 +2610,15 @@ impl Ga10xGpu {
     /// GSP-RM 615.71.09 (`ga10x_gsp_rm=615`).
     pub(crate) fn gmc(&self) -> bool {
         !self.gsp.is_null() && unsafe { (*self.gsp).gmc }
+    }
+
+    /// The reserved regions of GSP-RM's region table (615+); all zero without one.
+    pub(crate) fn reserved_regions(&self) -> nv_rs_core::gpu::fb_heap_gmc::ReservedRegions {
+        if self.gsp.is_null() {
+            return Default::default();
+        }
+        // SAFETY: `gsp` is not null, and the transport lives as long as this GPU's state; the caller has the GPU
+        unsafe { (*self.gsp).reserved_gmc }
     }
 
     pub(crate) fn turing(&self) -> bool {
@@ -3568,6 +3580,25 @@ impl Ga10xGpu {
         }
     }
 
+    fn sample_thermal_limits(
+        &self,
+        sample: &mut nv_rs_core::gpu::hwmon_telemetry::HwmonSample,
+        include_slowdown: bool,
+    ) {
+        use nv_rs_core::gpu::hwmon_telemetry as ht;
+        if include_slowdown
+            && self.hwmon_disc.temp_max_state == ht::PROBE_READY
+            && self.hwmon_temp_max_mc > 0
+        {
+            sample.temp_max_mc = self.hwmon_temp_max_mc;
+            sample.valid_mask |= ht::VALID_TEMP_MAX;
+        }
+        if self.hwmon_disc.temp_crit_state == ht::PROBE_READY && self.hwmon_temp_crit_mc > 0 {
+            sample.temp_crit_mc = self.hwmon_temp_crit_mc;
+            sample.valid_mask |= ht::VALID_TEMP_CRIT;
+        }
+    }
+
     /// Shutdown temperature in millidegrees Celsius from the cached thermal limits, running the
     /// lazy hwmon probe when the limits are still pending. On R580 GSP-RM
     /// `0x2080_8546` answers the shutdown event with `NOT_SUPPORTED`; the
@@ -3578,14 +3609,22 @@ impl Ga10xGpu {
     /// the `0x2080_8546` event reply (whole degrees) divide by 1000; the hwmon sample keeps
     /// the cached millidegrees so it matches what ordinary polling publishes (`94500` mC is
     /// not truncated to `94000` mC).
-    pub(crate) fn thermal_shutdown_mc(&mut self) -> Option<i32> {
+    pub(crate) fn thermal_shutdown_mc(
+        &mut self,
+        sample: &mut nv_rs_core::gpu::hwmon_telemetry::HwmonSample,
+    ) -> Option<i32> {
         use nv_rs_core::gpu::hwmon_telemetry as ht;
+        // A direct event reply may have updated hwmon since discovery. Mirror
+        // slowdown only when this probe supplies it for the first time.
+        let had_slowdown = self.hwmon_disc.temp_max_state == ht::PROBE_READY;
         let pending = self.hwmon_disc.temp_crit_state == ht::PROBE_PENDING
             || (self.hwmon_disc.temp_crit_state != ht::PROBE_READY
                 && self.hwmon_disc.therm_pol_state == ht::PROBE_PENDING);
         if pending && self.hwmon_disc.should_probe() {
             self.probe_hwmon_static();
         }
+        // A successful slowdown probe is not repeated if shutdown fails.
+        self.sample_thermal_limits(sample, !had_slowdown);
         if self.hwmon_disc.temp_crit_state == ht::PROBE_READY
             && (30_000..=150_000).contains(&self.hwmon_temp_crit_mc)
         {
@@ -3993,14 +4032,7 @@ impl Ga10xGpu {
             true
         };
         let mut s = ht::HwmonSample::default();
-        if self.hwmon_disc.temp_max_state == ht::PROBE_READY && self.hwmon_temp_max_mc > 0 {
-            s.temp_max_mc = self.hwmon_temp_max_mc;
-            s.valid_mask |= ht::VALID_TEMP_MAX;
-        }
-        if self.hwmon_disc.temp_crit_state == ht::PROBE_READY && self.hwmon_temp_crit_mc > 0 {
-            s.temp_crit_mc = self.hwmon_temp_crit_mc;
-            s.valid_mask |= ht::VALID_TEMP_CRIT;
-        }
+        self.sample_thermal_limits(&mut s, true);
         if !transport_ok {
             return s;
         }
@@ -4490,19 +4522,14 @@ impl Ga10xGpu {
             fw::zero(b);
             fw::wr32(b, 0, base).map_err(|_| EINVAL)?;
             self.internal_control(0x2080_1112, &mut b[..len])?;
+            let layout = nv_rs_core::gpu::gsp_device_info::PageLayout {
+                stride, entries_offset: entries_off, engine_offset: eng_off, runlist_offset: rl_off,
+            };
             let page = nv_rs_core::gpu::gsp_device_info::apply_runlist_page(
-                b, nv_rs_core::gpu::gsp_device_info::PageLayout {
-                    stride, entries_offset: entries_off, engine_offset: eng_off, runlist_offset: rl_off,
-                }, &mut self.runlist, &mut self.runlist_valid, &mut self.engines, &mut count,
+                b, layout, &mut self.runlist, &mut self.runlist_valid, &mut self.engines, &mut count,
             );
-            if !self.gmc() {
-                const GR0: u32 = 1;
-                const CHRAM_PRI_BASE: usize = 14 * 4;
-                for entry in b[entries_off..len].chunks_exact(stride).take(page.consumed as usize) {
-                    if fw::rd32(entry, eng_off) == Ok(GR0) {
-                        self.gr0_chram = fw::rd32(entry, CHRAM_PRI_BASE).unwrap_or(0);
-                    }
-                }
+            if let Some(base) = nv_rs_core::gpu::gsp_device_info::gr0_chram_base(b, layout, page.consumed) {
+                self.gr0_chram = base;
             }
             if diagnostic {
                 if page.reported != page.consumed || page.missing_header_fields != 0
@@ -4622,6 +4649,148 @@ impl Ga10xGpu {
             hi | u64::from(hubs & 0xff) << 48 | u64::from(gen4) << 63,
         );
     }
+    /// Whether GSP-RM has left any request unanswered (or there is no transport): an opt-in NVLink request is then
+    /// not sent ([`Self::nvlink_boot_budget_spent`], [`Self::nvlink_status`]).
+    fn nvlink_query_budget_spent(&self) -> bool {
+        // SAFETY: `gsp` is checked non-null first and points to this GPU's transport, owned by `self`; this is a
+        // plain read of one field.
+        self.gsp.is_null() || unsafe { (*self.gsp).rpc_timeouts() } != 0
+    }
+
+    /// Whether the opt-in NVLink boot step (`ga10x_nvlink=probe` or `status`) must be skipped. It shares boot's GSP-RM
+    /// transport, whose third unanswered request gives GSP-RM up (`rpc_timed_out`). The step stops at its first
+    /// transport error, so it can add at most one; it runs only while none has been counted, so an optional NVLink
+    /// step can never be the request that fails the boot. Logged when it skips.
+    fn nvlink_boot_budget_spent(&self) -> bool {
+        if self.gsp.is_null() {
+            return true;
+        }
+        // SAFETY: `gsp` is non-null (checked above) and points to this GPU's transport, owned by `self` for the
+        // whole boot; this is a plain read of one field.
+        let timeouts = unsafe { (*self.gsp).rpc_timeouts() };
+        if timeouts != 0 {
+            ga10x_gsp::error(
+                self.pci,
+                b"ga10x_nvlink: skipped, GSP-RM already left requests unanswered this boot (count)\0",
+                u64::from(timeouts),
+                0,
+                0,
+                0,
+            );
+        }
+        timeouts != 0
+    }
+
+    /// `ga10x_nvlink`, once GSP-RM is up. Off (the default) sends nothing; an unknown value is logged and sends
+    /// nothing; no failure of either value fails the boot.
+    /// - `probe`: the read-only NVLink queries stock's CPU-RM sends GSP-RM (discovery, IOCTRL info,
+    ///   ARE_LINKS_TRAINED, link and clock info; [`nvlink_gsp::run_probe`]) on GSP-RM's internal client, each answer
+    ///   logged, nothing kept (stock divergence SD-300).
+    /// - `status`: [`Self::nvlink_discover`], which keeps what it finds for `GET_NVLINK_CAPS`/`GET_NVLINK_STATUS`
+    ///   (stock divergence SD-301).
+    #[inline(never)]
+    pub(crate) fn nvlink_probe(&mut self) -> Option<nvlink_gsp::ProbeReport> {
+        self.nvlink = nvlink_gsp_ctrl::KernelNvlinkLite::ABSENT;
+        // SAFETY: no arguments; reads a module parameter that is a NUL-terminated string for the module's life.
+        let value = unsafe { core::ffi::CStr::from_ptr(nv_rs_ga10x_nvlink()) }.to_bytes();
+        match nvlink_gsp::Mode::parse(value) {
+            Some(nvlink_gsp::Mode::Off) => return None,
+            Some(nvlink_gsp::Mode::Probe) => {}
+            Some(nvlink_gsp::Mode::Status) => {
+                if !self.nvlink_boot_budget_spent() {
+                    self.nvlink_discover();
+                }
+                return None;
+            }
+            None => {
+                ga10x_gsp::error(self.pci, b"ga10x_nvlink: unknown value (off, probe or status); off\0", 0, 0, 0, 0);
+                return None;
+            }
+        }
+        if self.nvlink_boot_budget_spent() {
+            return None;
+        }
+        let layout = nvlink_gsp::Layout::for_firmware(self.gmc());
+        let Ok(mut pb) = crate::ga10x_mem::params(layout.map_or(0, |l| l.max_param_bytes())) else {
+            ga10x_gsp::error(self.pci, b"nvlink probe: no memory for its parameters; skipped\0", 0, 0, 0, 0);
+            return None;
+        };
+        let mut log = NvlinkLog(self.pci);
+        Some(nvlink_gsp::run_probe(layout, &mut NvlinkGsp(self), pb.get(), &mut log))
+    }
+
+    /// `ga10x_nvlink=status` on a GA10x other than GA100: stock's `knvlinkIsPresent_IMPL` (`GET_NVLINK_DEVICE_INFO`,
+    /// then `GET_IOCTRL_DEVICE_INFO` per IOCTRL; [`nvlink_gsp_ctrl::discover`]) on GSP-RM's internal client, and the
+    /// state stock's StateLoad would leave kept in [`Self::nvlink`]. Nothing else of StateLoad is sent (no SYNC, no
+    /// ENABLE_LINKS, no training; stock divergence SD-301). A failed query leaves NVLink absent, as in stock.
+    fn nvlink_discover(&mut self) {
+        let ga10x = self.boot_id().profile().is_some_and(|p| {
+            p.family == nv_rs_core::gpu::chip_arch::ArchFamily::Ampere && p.boot42_impl != 0
+        });
+        if !ga10x {
+            ga10x_gsp::note(self.pci, b"nvlink status: GA10x (GA102-GA107) only; nothing sent\0", 0, 0, 0, 0);
+            return;
+        }
+        let layout = nvlink_gsp::Layout::for_firmware(self.gmc());
+        let bytes = layout.map_or(0, |l| l.param_bytes(nvlink_gsp::CMD_GET_NVLINK_DEVICE_INFO));
+        let Ok(mut pb) = crate::ga10x_mem::params(bytes) else {
+            ga10x_gsp::error(self.pci, b"nvlink status: no memory for discovery; NVLink absent\0", 0, 0, 0, 0);
+            return;
+        };
+        // `pGpu->idInfo.PCIDeviceID`: device << 16 | NVIDIA's vendor ID
+        let pci_device_id = u32::from(self.pci_device_id) << 16 | 0x10de;
+        let found = nvlink_gsp_ctrl::discover(layout, &mut NvlinkGsp(self), pb.get(), pci_device_id);
+        match found {
+            Ok(state) => {
+                self.nvlink = state;
+                ga10x_gsp::note(
+                    self.pci,
+                    b"nvlink status: KernelNvlink kept (discovered links, enabled links, ipVerNvlink, layout 580 = 0, 620 = 1)\0",
+                    state.discovered.0[0],
+                    state.enabled.0[0],
+                    u64::from(state.ip_ver_nvlink),
+                    state.layout.log_id(),
+                );
+            }
+            Err(absent) => ga10x_gsp::note(
+                self.pci,
+                b"nvlink status: no NVLink (command, RM status or -errno, 0 = no layout or short reply, 0)\0",
+                u64::from(absent.cmd),
+                absent.status,
+                0,
+                0,
+            ),
+        }
+    }
+
+    /// `ga10x_nvlink=status`: GSP-RM's `GET_LINK_AND_CLOCK_INFO` (`0x20800a93`) for the links `GET_NVLINK_STATUS`
+    /// reports, on GSP-RM's internal client as stock sends it (`common_nvlinkapi.c` 580.178.04 :922-934), and the
+    /// caller's block answered from it ([`nvlink_gsp_ctrl::encode_status`]). `Err` is the status to answer with:
+    /// GSP-RM's refusal, `INVALID_STATE` for a lost reply. Once GSP-RM has left any request unanswered nothing is
+    /// sent and the answer is that of a lost reply: as with the boot step ([`Self::nvlink_boot_budget_spent`]), an
+    /// opt-in NVLink query is never the request that gives GSP-RM up (`rpc_timed_out`). Not logged: STATUS is polled.
+    pub(crate) fn nvlink_status(&mut self, params: &mut [u8]) -> Result<(), u32> {
+        if self.nvlink_query_budget_spent() {
+            return Err(nv_rs_core::rmapi::status::INVALID_STATE.0);
+        }
+        let state = self.nvlink;
+        let links = nvlink_gsp_ctrl::status_links(&state);
+        let (client, subdevice, gpu_id) = (self.mem.info.client, self.mem.info.subdevice, self.gpu_id);
+        let bytes = state.layout.param_bytes(nvlink_gsp::CMD_GET_LINK_AND_CLOCK_INFO);
+        let r = self.rm_control_in_scratch(client, subdevice, nvlink_gsp::CMD_GET_LINK_AND_CLOCK_INFO, bytes, |b| {
+            nvlink_gsp::encode_link_and_clock(state.layout, links, b).map(|_| ()).ok_or(0x40)
+        });
+        let reply = match r {
+            Ok((0, Some(reply))) => reply,
+            Ok((st, _)) if st != 0 => return Err(st),
+            // a short reply, or none
+            _ => return Err(nv_rs_core::rmapi::status::INVALID_STATE.0),
+        };
+        let lc = nvlink_gsp_ctrl::LinkAndClock { layout: state.layout, reply };
+        // no core library: no link has a known far end (stock divergence SD-301)
+        nvlink_gsp_ctrl::encode_status(&state, gpu_id, Some(lc), |_| None, params)
+            .ok_or(nv_rs_core::rmapi::status::INVALID_ARGUMENT.0)
+    }
     /// Whether a channel of GR0's runlist keeps the engine busy (`NV_CHRAM_CHANNEL_ENG_BUSY`). Work that waits for a
     /// semaphore does not. Without the address of the channel RAM the answer is yes. `seen` collects the status bits of
     /// all channels.
@@ -4718,9 +4887,11 @@ impl Ga10xGpu {
     #[inline(never)]
     fn sleep_allocate_gsp(&mut self, ids: [u32; 3], gcoff: bool, heap_end: u64) -> Result<ga10x_gsp::HeapRequest, i32> {
         let [client, device, _] = ids;
-        // NV0080_CTRL_CMD_FB_GET_COMPBIT_STORE_INFO, `Size` first; stock saves the store when RTD3 GCOFF is supported
+        // NV0080_CTRL_CMD_FB_GET_COMPBIT_STORE_INFO, `Size` first; stock saves the store when RTD3 GCOFF is supported,
+        // 615 only when it told GSP-RM to preserve it (`PRESERVE_VIDEO_MEM_ALLOCS`), which nvdriver does not
         let mut store = [0u8; 80];
-        if gcoff && self.rm_control_with_copyback(client, device, 0x0080_1306, &mut store)? != (0, true) {
+        let ask = gcoff && !self.gmc();
+        if ask && self.rm_control_with_copyback(client, device, 0x0080_1306, &mut store)? != (0, true) {
             return Err(EIO);
         }
         let comptag_bytes = fw::rd64(&store, 0).unwrap_or(0);
@@ -4865,18 +5036,34 @@ impl Ga10xGpu {
         let gsp = unsafe { &mut *self.gsp };
         gsp.sleep_unload()?;
         gsp.sleep_resume()?;
-        let after = self.static_info()?;
-        let same = (after.client, after.device, after.subdevice, after.heap_base, after.heap_limit)
-            == (info.client, info.device, info.subdevice, info.heap_base, info.heap_limit);
+        // 615 sends its static info only in the answer to GSP_INIT, which a resume does not repeat: nothing to compare
+        let compares = !self.gmc();
+        let same = !compares || {
+            let after = self.static_info()?;
+            (after.client, after.device, after.subdevice, after.heap_base, after.heap_limit)
+                == (info.client, info.device, info.subdevice, info.heap_base, info.heap_limit)
+        };
         let freed = self.rm_free(info.client, info.subdevice, KEPT);
-        ga10x_gsp::note(
-            self.pci,
-            b"sleep self-test: PASSED if 1, 0 (same static info, free of the object made before it)\0",
-            u64::from(same),
-            freed.map_or_else(|e| e as u64, u64::from),
-            0,
-            0,
-        );
+        let code = freed.map_or_else(|e| e as u64, u64::from);
+        if compares {
+            ga10x_gsp::note(
+                self.pci,
+                b"sleep self-test: PASSED if 1, 0 (same static info, free of the object made before it)\0",
+                u64::from(same),
+                code,
+                0,
+                0,
+            );
+        } else {
+            ga10x_gsp::note(
+                self.pci,
+                b"sleep self-test: PASSED if 0 (free of the object made before it)\0",
+                code,
+                0,
+                0,
+                0,
+            );
+        }
         if same && freed == Ok(0) {
             self.sleep_release_gsp(); // as stock at the end of a resume (`gpuPowerManagementResume`)
             Ok(())
@@ -4918,11 +5105,29 @@ impl Ga10xGpu {
         let gr_ctx_bytes = fw::align_up(ctx[0], 0x1000)
             + fw::align_up(ctx[1], 0x1000)
             + fw::align_up(ctx[2], 0x1000);
+        // the stock CPU-RM's reserved heap where it is modeled: the default kernel-side area withholds the same
+        // (stock divergence SD-177). The access map it includes is GSP-RM's answer; without one the area keeps its
+        // own sizing.
+        let usable = info.heap_limit.saturating_add(1).saturating_sub(info.heap_base);
+        let stock_extra = self
+            .boot_id()
+            .profile()
+            .and_then(|p| nv_rs_core::gpu::fb_heap_gmc::stock_extra_context(p.family, p.boot42_impl, usable));
+        let early_access_map = match stock_extra {
+            Some(_) if r580_pma => Some(r580_access_map),
+            Some(_) => self.user_register_access_map(&info).ok(),
+            None => None,
+        };
+        let stock_reserved_heap = match (stock_extra, early_access_map) {
+            (Some(extra), Some(map)) => nv_rs_core::gpu::fb_heap_gmc::reserved_heap(usable, map, extra),
+            _ => 0,
+        };
         let pool = crate::ga10x_mem::PoolFootprint {
             gr_global_bytes,
             gr_global_max_align,
             gr_ctx_bytes,
             has_display: !self.display_fused_off(),
+            stock_reserved_heap,
         };
         self.sys.open(self.pci, self.host_page_size)?;
         let zero_fb = !self.gsp.is_null()
@@ -4948,7 +5153,10 @@ impl Ga10xGpu {
             self.mem.pma_extra_context =
                 nv_rs_core::gpu::fb_heap_gmc::GB20X_CLIENT_CONTEXT_RESERVE;
         } else if has_pma {
-            self.mem.access_map = self.user_register_access_map(&info)?;
+            self.mem.access_map = match early_access_map {
+                Some(map) => map,
+                None => self.user_register_access_map(&info)?,
+            };
             self.mem.pma_extra_context =
                 if arch == Some(nv_rs_core::gpu::chip_arch::ArchFamily::Blackwell2) {
                     nv_rs_core::gpu::fb_heap_gmc::GB20X_CLIENT_CONTEXT_RESERVE
@@ -5074,6 +5282,12 @@ impl Ga10xGpu {
         }
         // optional (`uvm_kchan=1`): a failure only leaves the GPU without the UVM kernel channel
         crate::uvm_kchan::bring_up(self);
+        // opt-in (`ga10x_nvlink=probe`) and read-only, and the last request of `boot_rm`: skipped once a request went
+        // unanswered and stopped at its first transport error, so it adds at most one unanswered request and is never
+        // itself the one that gives GSP-RM up. That one counts toward the session's limit like any other (SD-40): so does
+        // stock's own `GET_NVLINK_DEVICE_INFO`, sent at KernelNvlink's construction on every boot of a GPU with NVLink
+        // (SD-300). Later requests, `publish_facts`' among them, find the count where it left it.
+        let _ = self.nvlink_probe();
         // the best-effort steps above swallow RPC errors; a transport any of them stopped must not be published
         nv_rs_core::gpu::class_list_gmc::boot_transport_check(self.transport_running()).map_err(|_| {
             ga10x_gsp::error(
@@ -6637,7 +6851,7 @@ pub extern "C" fn nv_rs_ga10x_sleep_quiesce(gpu_id: u32) -> bool {
         let mut now = begin;
         while now - begin < TRY_NS {
             {
-                let _guard = crate::gsp_bringup::NodeLockGuard::acquire();
+                let _guard = crate::gsp_quarantine::NodeLockGuard::acquire();
                 let Some(g) = get(gpu_id) else {
                     break;
                 };
@@ -6666,6 +6880,17 @@ pub extern "C" fn nv_rs_ga10x_sleep_quiesce(gpu_id: u32) -> bool {
         // SAFETY: as above
         unsafe { nv_rs_rmapi_pause_user_mappings(gpu_id, false) };
         if ga10x_gsp::now_ns() - start >= ALL_NS {
+            let _guard = crate::gsp_quarantine::NodeLockGuard::acquire();
+            if let Some(g) = get(gpu_id) {
+                ga10x_gsp::error(
+                    g.pci,
+                    b"sleep: GR0 stayed busy (tries, all channel status bits seen, channel RAM at)\0",
+                    tries,
+                    u64::from(seen),
+                    u64::from(g.gr0_chram),
+                    0,
+                );
+            }
             return false;
         }
         ga10x_gsp::sleep_us(30_000);
@@ -6679,6 +6904,14 @@ pub extern "C" fn nv_rs_ga10x_sleep_quiesce(gpu_id: u32) -> bool {
 pub extern "C" fn nv_rs_ga10x_sleep_reserve(gpu_id: u32, reserve: bool) {
     use crate::ga10x_scrub::sleep_copy;
     if reserve { sleep_copy::reserve(gpu_id) } else { sleep_copy::unreserve(gpu_id) }
+}
+
+/// Whether the programs took more video memory since [`nv_rs_ga10x_sleep_reserve`] than it left room for, so that a sleep
+/// has to be refused, or it would end them. They are frozen.
+#[cfg(not(test))]
+#[unsafe(no_mangle)]
+pub extern "C" fn nv_rs_ga10x_sleep_outgrown(gpu_id: u32) -> bool {
+    crate::ga10x_scrub::sleep_copy::outgrown(gpu_id)
 }
 
 /// Transitions `gpu_id`'s slot `ACTIVE -> SLEEPING` with `SeqCst` and drains all in-flight
@@ -6757,7 +6990,7 @@ fn run_sleep_restore(gpu_id: u32, wake_fn: impl FnOnce(&mut Ga10xGpu) -> i32) ->
 #[cfg(not(test))]
 #[unsafe(no_mangle)]
 pub extern "C" fn nv_rs_ga10x_sleep_save(gpu_id: u32, hibernate: bool) -> i32 {
-    let _guard = crate::gsp_bringup::NodeLockGuard::acquire();
+    let _guard = crate::gsp_quarantine::NodeLockGuard::acquire();
     run_sleep_save(gpu_id, |g| crate::ga10x_scrub::sleep_copy::sleep(g, hibernate))
 }
 
@@ -6766,7 +6999,7 @@ pub extern "C" fn nv_rs_ga10x_sleep_save(gpu_id: u32, hibernate: bool) -> i32 {
 #[cfg(not(test))]
 #[unsafe(no_mangle)]
 pub extern "C" fn nv_rs_ga10x_sleep_restore(gpu_id: u32, powered: bool) -> i32 {
-    let _guard = crate::gsp_bringup::NodeLockGuard::acquire();
+    let _guard = crate::gsp_quarantine::NodeLockGuard::acquire();
     run_sleep_restore(gpu_id, |g| crate::ga10x_scrub::sleep_copy::wake(g, powered))
 }
 
@@ -6775,7 +7008,7 @@ pub extern "C" fn nv_rs_ga10x_sleep_restore(gpu_id: u32, powered: bool) -> i32 {
 #[cfg(not(test))]
 #[unsafe(no_mangle)]
 pub extern "C" fn nv_rs_ga10x_sleep_end(gpu_id: u32) -> bool {
-    let _guard = crate::gsp_bringup::NodeLockGuard::acquire();
+    let _guard = crate::gsp_quarantine::NodeLockGuard::acquire();
     if let Some(g) = get(gpu_id) {
         g.sleep_ready = false;
         if g.user_channels_off {
@@ -6792,7 +7025,7 @@ pub extern "C" fn nv_rs_ga10x_sleep_end(gpu_id: u32) -> bool {
 #[cfg(not(test))]
 #[unsafe(no_mangle)]
 pub extern "C" fn nv_rs_ga10x_sleep_discard(gpu_id: u32) {
-    let _guard = crate::gsp_bringup::NodeLockGuard::acquire();
+    let _guard = crate::gsp_quarantine::NodeLockGuard::acquire();
     crate::ga10x_scrub::sleep_copy::discard(gpu_id);
 }
 
@@ -6809,7 +7042,7 @@ pub extern "C" fn nv_rs_ga10x_asleep(gpu_id: u32) -> bool {
 #[cfg(not(test))]
 #[unsafe(no_mangle)]
 pub extern "C" fn nv_rs_ga10x_sleep_supported(gpu_id: u32) -> bool {
-    let _guard = crate::gsp_bringup::NodeLockGuard::acquire();
+    let _guard = crate::gsp_quarantine::NodeLockGuard::acquire();
     // SAFETY: `gsp` is live while the slot is published, which the lock keeps so.
     get(gpu_id).is_some_and(|g| !g.gsp.is_null() && unsafe { (*g.gsp).sleep_supported() })
         && !crate::uvm_r620::published(gpu_id)
@@ -6820,7 +7053,7 @@ pub extern "C" fn nv_rs_ga10x_sleep_supported(gpu_id: u32) -> bool {
 #[unsafe(no_mangle)]
 pub extern "C" fn nv_rs_ga10x_gsp_alive(gpu_id: u32) -> bool {
     #[cfg(not(test))]
-    let _guard = crate::gsp_bringup::NodeLockGuard::acquire();
+    let _guard = crate::gsp_quarantine::NodeLockGuard::acquire();
     // SAFETY: `gsp` is live while the slot is published, which the lock keeps so.
     get(gpu_id).is_some_and(|g| !g.gsp.is_null() && unsafe { (*g.gsp).still_runs() })
 }
@@ -6830,7 +7063,7 @@ pub extern "C" fn nv_rs_ga10x_gsp_alive(gpu_id: u32) -> bool {
 #[unsafe(no_mangle)]
 pub extern "C" fn nv_rs_ga10x_sleep_perf_boosts(gpu_id: u32, asleep: bool) {
     #[cfg(not(test))]
-    let _guard = crate::gsp_bringup::NodeLockGuard::acquire();
+    let _guard = crate::gsp_quarantine::NodeLockGuard::acquire();
     match get(gpu_id) {
         Some(g) if asleep => crate::gsp_route::pause_perf_boosts(g),
         Some(g) => crate::gsp_route::resume_perf_boosts(g),
@@ -7186,7 +7419,7 @@ fn boot(
     gpu_id: u32,
 ) -> Result<crate::rmapi_node::Ga10xVbiosFacts, i32> {
     let suspend_gen = unsafe { nv_rs_pci_suspend_dma_gen(pci) };
-    if crate::gsp_bringup::native_dma_quarantined(gpu_id) {
+    if crate::gsp_quarantine::native_dma_quarantined(gpu_id) {
         ga10x_gsp::error(
             pci,
             b"GSP-RM slot quarantined after skipped or failed teardown: hardware reset required (gpu_id)\0",
@@ -7199,7 +7432,7 @@ fn boot(
     }
     let cur_dsn = unsafe { nv_rs_pci_dsn(pci) };
     #[cfg(not(test))]
-    let reserve_guard = crate::gsp_bringup::NodeLockGuard::acquire();
+    let reserve_guard = crate::gsp_quarantine::NodeLockGuard::acquire();
     // Check any quarantined slot for this `gpu_id`:
     // - If DMA/falcons were not confirmed stopped (`dma_leaked`), refuse new boots until hardware reset.
     // - If quarantined solely for an unrestored GA100 HBM baseline, retry the baseline restore when
@@ -7239,7 +7472,7 @@ fn boot(
     }
     if SLOTS.iter().any(|s| {
         s.state.load(Ordering::Acquire) != FREE && s.gpu_id.load(Ordering::Relaxed) == gpu_id
-    }) || crate::gsp_bringup::native_dma_quarantined(gpu_id)
+    }) || crate::gsp_quarantine::native_dma_quarantined(gpu_id)
     {
         return Err(EBUSY);
     }
@@ -7326,11 +7559,11 @@ fn boot(
         Default::default()
     };
     #[cfg(not(test))]
-    let publish_guard = crate::gsp_bringup::NodeLockGuard::acquire();
+    let publish_guard = crate::gsp_quarantine::NodeLockGuard::acquire();
     match r {
         Ok((mut h, rm)) => {
             if !slot.boot_publishable()
-                || crate::gsp_bringup::native_dma_quarantined(gpu_id)
+                || crate::gsp_quarantine::native_dma_quarantined(gpu_id)
                 || unsafe {
                     nv_rs_pci_is_removed(pci) || boot_dma_invalidated_for(pci, suspend_gen)
                 }
@@ -7522,18 +7755,39 @@ fn start_client_heap_scrub(gpu_id: u32, g: &mut Ga10xGpu, base: u64, last: u64) 
         const BYTES: u64 = 256 << 20;
         let at = (base + (last - base) / 2) & !0x1f_ffff;
         if last - at >= BYTES && !crate::ga10x_scrub::sleep_copy::selftest(g, at, BYTES) {
-            crate::ga10x_scrub::fail(g);
-            hold_if_unclean(gpu_id, g);
-            unsafe { crate::rmapi_node::ga10x_disarm_scrub(gpu_id) };
+            scrubber_off(gpu_id, g);
             return;
         }
     }
     if !unsafe { crate::rmapi_node::ga10x_arm_scrub(gpu_id) }
         || !boot_zero_heap(gpu_id, g, base, last)
     {
-        crate::ga10x_scrub::fail(g);
-        hold_if_unclean(gpu_id, g);
-        unsafe { crate::rmapi_node::ga10x_disarm_scrub(gpu_id) };
+        scrubber_off(gpu_id, g);
+    }
+}
+
+/// The scrubber stops for this load: memory is zeroed when it is allocated.
+fn scrubber_off(gpu_id: u32, g: &mut Ga10xGpu) {
+    crate::ga10x_scrub::fail(g);
+    hold_if_unclean(gpu_id, g);
+    // SAFETY: the RM node lock is held, as for the scrubber's start.
+    unsafe { crate::rmapi_node::ga10x_disarm_scrub(gpu_id) };
+}
+
+/// After a system sleep that restored only the used memory: the free client heap has lost its zeros with the power, so
+/// they are queued again before a program can allocate from it. Without the scrubber memory is zeroed when it is
+/// allocated. The caller holds the RM node lock.
+#[inline(never)]
+pub(crate) fn zero_heap_after_sleep(g: &mut Ga10xGpu) {
+    let gpu_id = g.gpu_id;
+    // SAFETY: the caller's lock.
+    let armed = unsafe {
+        crate::rmapi_node::ga10x_forget_heap_zeroed(gpu_id);
+        crate::rmapi_node::ga10x_scrub_armed(gpu_id)
+    };
+    let (base, last) = (g.mem.client_base, g.mem.client_last);
+    if armed && !boot_zero_heap(gpu_id, g, base, last) {
+        scrubber_off(gpu_id, g);
     }
 }
 
@@ -7904,7 +8158,7 @@ pub(crate) fn mark_suspend_teardown_skipped(gpu_id: u32) {
 /// or had suspend teardown skipped while active/booting: system memory it was given may still be
 /// written.
 pub(crate) fn dma_quarantined(gpu_id: u32) -> bool {
-    quarantine_state(gpu_id) != crate::gsp_bringup::PM_QUARANTINE_NONE
+    quarantine_state(gpu_id) != crate::gsp_quarantine::PM_QUARANTINE_NONE
 }
 
 /// Caller holds the RM API node lock.
@@ -7924,7 +8178,7 @@ pub(crate) fn retry_retained_dma(gpu_id: u32) -> bool {
 
 /// Reports the PM/AER quarantine state for `gpu_id`'s GA10x slot.
 pub(crate) fn quarantine_state(gpu_id: u32) -> u32 {
-    use crate::gsp_bringup::{
+    use crate::gsp_quarantine::{
         PM_QUARANTINE_BOOT_IN_PROGRESS, PM_QUARANTINE_NONE, PM_QUARANTINE_PERMANENT,
     };
     SLOTS
@@ -8081,7 +8335,7 @@ pub(crate) fn set_leaked_slot_for_test(gpu_id: u32) {
 
 #[cfg(test)]
 pub(crate) fn with_test_control_gpu<T>(gpu_id: u32, gsp: &mut Ga10xGsp, run: impl FnOnce() -> T) -> T {
-    let _guard = crate::gsp_bringup::test_quarantine_lock();
+    let _guard = crate::gsp_quarantine::test_quarantine_lock();
     with_test_control_gpu_in_slot(0, gpu_id, gsp, run)
 }
 
@@ -8092,7 +8346,7 @@ pub(crate) fn with_two_test_control_gpus<T>(
     gsp: &mut Ga10xGsp,
     run: impl FnOnce() -> T,
 ) -> T {
-    let _guard = crate::gsp_bringup::test_quarantine_lock();
+    let _guard = crate::gsp_quarantine::test_quarantine_lock();
     let gsp_ptr = gsp as *mut Ga10xGsp;
     with_test_control_gpu_in_slot(0, gpu_a, unsafe { &mut *gsp_ptr }, || {
         with_test_control_gpu_in_slot(1, gpu_b, unsafe { &mut *gsp_ptr }, run)
@@ -8120,9 +8374,104 @@ mod tests {
     use super::*;
     use crate::gsp_bringup::{
         nv_rs_gpu_pm_mark_suspend_teardown_skipped, nv_rs_gpu_pm_quarantine_state,
-        nv_rs_gpu_pm_suspend_cleanup, reset_native_quarantine_for_test, test_quarantine_lock,
-        PM_QUARANTINE_BOOT_IN_PROGRESS, PM_QUARANTINE_NONE, PM_QUARANTINE_PERMANENT,
+        nv_rs_gpu_pm_suspend_cleanup, reset_native_quarantine_for_test,
     };
+    use crate::gsp_quarantine::{
+        test_quarantine_lock, PM_QUARANTINE_BOOT_IN_PROGRESS, PM_QUARANTINE_NONE,
+        PM_QUARANTINE_PERMANENT,
+    };
+
+    fn pending_thermal_limits() -> nv_rs_core::gpu::hwmon_telemetry::HwmonDiscovery {
+        use nv_rs_core::gpu::hwmon_telemetry as ht;
+        ht::HwmonDiscovery {
+            therm_ch_state: ht::PROBE_UNSUPPORTED,
+            pwr_mon_state: ht::PROBE_UNSUPPORTED,
+            pwr_pol_info_state: ht::PROBE_UNSUPPORTED,
+            pwr_pol_limit_state: ht::PROBE_UNSUPPORTED,
+            volt_rail_state: ht::PROBE_UNSUPPORTED,
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn shutdown_fallback_publishes_slowdown_before_shutdown_retry() {
+        use nv_rs_core::gpu::hwmon_telemetry as ht;
+        let mut slow = [0u8; RM_CONTROL_HEADER_BYTES + ht::LEN_THERMAL_EVENT_TEMP];
+        fw::wr32(&mut slow, RM_CONTROL_HEADER_BYTES + 4, 89 * 256 + 128).unwrap();
+        let mut shutdown = slow;
+        fw::wr32(&mut shutdown, RM_CONTROL_HEADER_BYTES + 4, 99 << 8).unwrap();
+        let mut transient = [0u8; RM_CONTROL_HEADER_BYTES];
+        fw::wr32(&mut transient, 12, 0x40).unwrap();
+        let rpc = function::GSP_RM_CONTROL;
+        let replies: [(u32, &[u8]); 4] = [
+            (rpc, &slow),
+            (rpc, &transient),
+            (rpc, &transient),
+            (rpc, &shutdown),
+        ];
+        crate::ga10x_gsp::with_test_rm_replies(&replies, |gsp| {
+            let id = 0x0007_0a02;
+            with_test_control_gpu(id, gsp, || {
+                let g = get(id).unwrap();
+                g.hwmon_disc = pending_thermal_limits();
+                let mut first = ht::HwmonSample::default();
+                assert_eq!(g.thermal_shutdown_mc(&mut first), None);
+                assert_eq!(first.valid_mask, ht::VALID_TEMP_MAX);
+                assert_eq!(first.temp_max_mc, 89_500);
+
+                // One more transient result, then two calls skipped by discovery backoff.
+                for _ in 0..3 {
+                    let mut sample = ht::HwmonSample::default();
+                    assert_eq!(g.thermal_shutdown_mc(&mut sample), None);
+                    assert_eq!(sample.valid_mask, 0);
+                }
+                let mut retry = ht::HwmonSample::default();
+                assert_eq!(g.thermal_shutdown_mc(&mut retry), Some(99_000));
+                assert_eq!(retry.valid_mask, ht::VALID_TEMP_CRIT);
+                assert_eq!(retry.temp_crit_mc, 99_000);
+            });
+            assert_eq!(gsp.test_cmdq_writes(), 4);
+        });
+    }
+
+    #[test]
+    fn shutdown_fallback_mirrors_slowdown_only_when_discovered_together() {
+        use nv_rs_core::gpu::hwmon_telemetry as ht;
+        let h = RM_CONTROL_HEADER_BYTES;
+        let mut refused = [0u8; RM_CONTROL_HEADER_BYTES];
+        fw::wr32(&mut refused, 12, 0x56).unwrap();
+        let mut info = std::vec![0u8; h + ht::LEN_THERMAL_POLICY_GET_INFO];
+        fw::wr32(&mut info, h + 8, 3).unwrap();
+        info[h + 0x13] = 1;
+        let mut control = std::vec![0u8; h + ht::LEN_THERMAL_POLICY_GET_CONTROL];
+        fw::wr32(&mut control, h + 0x24 + 88, 87 << 8).unwrap();
+        fw::wr32(&mut control, h + 0x18, (-12i32 * 256) as u32).unwrap();
+        fw::wr32(&mut control, h + 0x1c, (-2i32 * 256) as u32).unwrap();
+        let rpc = function::GSP_RM_CONTROL;
+        let replies: [(u32, &[u8]); 4] = [
+            (rpc, &refused),
+            (rpc, &refused),
+            (rpc, &info),
+            (rpc, &control),
+        ];
+        crate::ga10x_gsp::with_test_rm_replies(&replies, |gsp| {
+            let id = 0x0007_0a02;
+            with_test_control_gpu(id, gsp, || {
+                let g = get(id).unwrap();
+                g.hwmon_disc = pending_thermal_limits();
+                let mut first = ht::HwmonSample::default();
+                assert_eq!(g.thermal_shutdown_mc(&mut first), Some(99_000));
+                assert_eq!(first.valid_mask, ht::VALID_TEMP_MAX | ht::VALID_TEMP_CRIT);
+                assert_eq!((first.temp_max_mc, first.temp_crit_mc), (89_000, 99_000));
+                // A later shutdown request must leave any newer mirrored slowdown alone.
+                let mut again = ht::HwmonSample::default();
+                assert_eq!(g.thermal_shutdown_mc(&mut again), Some(99_000));
+                assert_eq!(again.valid_mask, ht::VALID_TEMP_CRIT);
+                assert_eq!(again.temp_crit_mc, 99_000);
+            });
+            assert_eq!(gsp.test_cmdq_writes(), 4);
+        });
+    }
 
     /// The boot step that reads the static info decides whether GR information may be shared between clients: on a
     /// chip without MIG and on one where GSP-RM says MIG is not supported, not on one that has it.
@@ -8629,6 +8978,214 @@ mod tests {
             },
         );
         assert_eq!(dup_res, Ok(0x57));
+    }
+
+    unsafe extern "C" {
+        fn fixture_set_ga10x_nvlink(value: *const core::ffi::c_char);
+    }
+
+    /// Sets `ga10x_nvlink` for one test and puts `off` back after it.
+    struct NvlinkParam;
+    impl NvlinkParam {
+        fn set(value: &'static core::ffi::CStr) -> Self {
+            // SAFETY: the fixture keeps the pointer; `value` lives for the whole program.
+            unsafe { fixture_set_ga10x_nvlink(value.as_ptr()) };
+            NvlinkParam
+        }
+    }
+    impl Drop for NvlinkParam {
+        fn drop(&mut self) {
+            // SAFETY: as in `set`.
+            unsafe { fixture_set_ga10x_nvlink(c"off".as_ptr()) };
+        }
+    }
+
+    /// `ga10x_nvlink` off (the default) or an unknown value: the boot step sends no control at all.
+    #[test]
+    fn nvlink_param_off_sends_nothing() {
+        for value in [c"off", c"", c"bogus"] {
+            let _param = NvlinkParam::set(value);
+            let (report, writes) = crate::ga10x_gsp::with_test_rm_replies(&[], |gsp| {
+                let report = crate::ga10x::with_test_control_gpu(0x0007_0201, &mut *gsp, || {
+                    crate::ga10x::get(0x0007_0201).unwrap().nvlink_probe()
+                });
+                (report, gsp.test_cmdq_writes())
+            });
+            assert_eq!(report, None, "{value:?}");
+            assert_eq!(writes, 0, "{value:?}");
+        }
+    }
+
+    /// `ga10x_nvlink=probe` on 580 GSP-RM: the four read-only controls on the internal subdevice, each answered,
+    /// decoded in the 580 layout; a GA102 with 4 trained links.
+    #[test]
+    fn nvlink_probe_sends_the_read_only_controls_and_decodes_them() {
+        use nv_rs_core::gpu::nvlink_gsp::Layout;
+        let _param = NvlinkParam::set(c"probe");
+        let h = RM_CONTROL_HEADER_BYTES;
+        let reply = |n: usize, fill: &dyn Fn(&mut [u8])| {
+            let mut b = std::vec![0u8; h + n];
+            fill(&mut b[h..]);
+            b
+        };
+        let device = reply(1056, &|p| {
+            fw::wr32(p, 0, 1).unwrap(); // ioctrlMask
+            fw::wr64(p, 16, 0xf).unwrap(); // discoveredLinks
+            fw::wr32(p, 24, 5).unwrap(); // ipVerNvlink: 3.0
+            fw::wr32(p, 28, 4).unwrap(); // maxSupportedLinks
+        });
+        let ioctrl = reply(32, &|_| {});
+        let trained = reply(72, &|p| p[5..9].copy_from_slice(&[1; 4]));
+        let clock = reply(3616, &|p| {
+            for i in 0..4 {
+                fw::wr32(p, 32 + 56 * i + 4, 3).unwrap(); // LINK_STATE_ACTIVE
+                p[32 + 56 * i + 1] = 1; // bLinkConnectedToPeer
+            }
+        });
+        let replies: [(u32, &[u8]); 4] = [
+            (fw::function::GSP_RM_CONTROL, &device),
+            (fw::function::GSP_RM_CONTROL, &ioctrl),
+            (fw::function::GSP_RM_CONTROL, &trained),
+            (fw::function::GSP_RM_CONTROL, &clock),
+        ];
+        let (report, first) = crate::ga10x_gsp::with_test_rm_replies(&replies, |gsp| {
+            let report = crate::ga10x::with_test_control_gpu(0x0007_0202, &mut *gsp, || {
+                crate::ga10x::get(0x0007_0202).unwrap().nvlink_probe()
+            });
+            (report, gsp.test_cmdq_payload(0, h))
+        });
+        // the first control is GET_NVLINK_DEVICE_INFO with its 580 size
+        assert_eq!(fw::rd32(&first, 8).ok(), Some(0x2080_0a87));
+        assert_eq!(fw::rd32(&first, 16).ok(), Some(1056));
+        let r = report.unwrap();
+        assert_eq!(r.layout, Some(Layout::R580));
+        assert_eq!((r.sent, r.failed, r.transport_error), (4, 0, false));
+        assert!(r.device_answered && r.trained_answered);
+        assert_eq!((r.discovered, r.trained, r.active, r.peer), (0xf, 0xf, 0xf, 0xf));
+    }
+
+    /// `ga10x_nvlink=status` on a GA102 with 580 GSP-RM: discovery only (device info, then IOCTRL 0), and the state
+    /// stock's StateLoad keeps; on another chip nothing is sent and NVLink stays absent.
+    #[test]
+    fn nvlink_status_discovers_and_keeps_the_state_on_ga10x_only() {
+        use nv_rs_core::gpu::nvlink_gsp::{Layout, LinkMask};
+        let _param = NvlinkParam::set(c"status");
+        let h = RM_CONTROL_HEADER_BYTES;
+        let mut device = std::vec![0u8; h + 1056];
+        fw::wr32(&mut device[h..], 0, 1).unwrap(); // ioctrlMask
+        fw::wr64(&mut device[h..], 16, 0xf).unwrap(); // discoveredLinks
+        fw::wr32(&mut device[h..], 24, 6).unwrap(); // ipVerNvlink: 3.1, as an RTX 3090 answers
+        fw::wr32(&mut device[h..], 28, 12).unwrap(); // maxSupportedLinks
+        let ioctrl = std::vec![0u8; h + 32];
+        let replies: [(u32, &[u8]); 2] =
+            [(fw::function::GSP_RM_CONTROL, &device), (fw::function::GSP_RM_CONTROL, &ioctrl)];
+        let (report, state, sent) = crate::ga10x_gsp::with_test_rm_replies(&replies, |gsp| {
+            let (report, state) = crate::ga10x::with_test_control_gpu(0x0007_0204, &mut *gsp, || {
+                let g = crate::ga10x::get(0x0007_0204).unwrap();
+                g.test_set_ga102();
+                g.pci_device_id = 0x2204;
+                (g.nvlink_probe(), g.nvlink)
+            });
+            let sent = [0, 1].map(|page| {
+                let p = gsp.test_cmdq_payload(page, h);
+                (fw::rd32(&p, 8).ok(), fw::rd32(&p, 16).ok())
+            });
+            (report, state, sent)
+        });
+        assert_eq!(report, None);
+        assert_eq!(sent, [(Some(0x2080_0a87), Some(1056)), (Some(0x2080_0a8e), Some(32))]);
+        assert!(state.present && state.nvlink_enabled);
+        assert_eq!((state.layout, state.ip_ver_nvlink, state.pci_device_id), (Layout::R580, 6, 0x2204_10de));
+        assert_eq!((state.discovered, state.enabled), (LinkMask([0xf, 0]), LinkMask([0xf, 0])));
+
+        let (state, writes) = crate::ga10x_gsp::with_test_rm_replies(&[], |gsp| {
+            let state = crate::ga10x::with_test_control_gpu(0x0007_0205, &mut *gsp, || {
+                let g = crate::ga10x::get(0x0007_0205).unwrap();
+                g.nvlink.present = true; // a previous boot's state goes away
+                let _ = g.nvlink_probe();
+                g.nvlink
+            });
+            (state, gsp.test_cmdq_writes())
+        });
+        assert!(!state.present);
+        assert_eq!(writes, 0);
+    }
+
+    /// A GA102 whose GSP-RM refuses discovery keeps NVLink absent.
+    #[test]
+    fn nvlink_status_refused_discovery_leaves_nvlink_absent() {
+        let _param = NvlinkParam::set(c"status");
+        let mut refused = std::vec![0u8; RM_CONTROL_HEADER_BYTES + 1056];
+        fw::wr32(&mut refused, 12, 0x56).unwrap();
+        let state = crate::ga10x_gsp::with_test_rm_replies(&[(fw::function::GSP_RM_CONTROL, &refused)], |gsp| {
+            crate::ga10x::with_test_control_gpu(0x0007_0206, &mut *gsp, || {
+                let g = crate::ga10x::get(0x0007_0206).unwrap();
+                g.test_set_ga102();
+                let _ = g.nvlink_probe();
+                g.nvlink
+            })
+        });
+        assert!(!state.present);
+    }
+
+    /// A refused discovery (`NV_ERR_NOT_SUPPORTED`, as on a GPU without NVLink) ends the probe after one control.
+    #[test]
+    fn nvlink_probe_stops_when_gsp_has_no_nvlink() {
+        let _param = NvlinkParam::set(c"probe");
+        let mut refused = std::vec![0u8; RM_CONTROL_HEADER_BYTES + 1056];
+        fw::wr32(&mut refused, 12, 0x56).unwrap();
+        let (report, writes) =
+            crate::ga10x_gsp::with_test_rm_replies(&[(fw::function::GSP_RM_CONTROL, &refused)], |gsp| {
+                let report = crate::ga10x::with_test_control_gpu(0x0007_0203, &mut *gsp, || {
+                    crate::ga10x::get(0x0007_0203).unwrap().nvlink_probe()
+                });
+                (report, gsp.test_cmdq_writes())
+            });
+        let r = report.unwrap();
+        assert_eq!((r.sent, r.failed, r.device_answered), (1, 1, false));
+        assert!(writes >= 1);
+    }
+
+    /// `ga10x_nvlink=probe` or `status` after GSP-RM already left a request unanswered this boot: skipped, no control
+    /// sent, so the optional NVLink step never spends the unanswered-request budget the boot needs (`rpc_timed_out`).
+    #[test]
+    fn nvlink_probe_is_skipped_once_a_request_went_unanswered() {
+        for (value, counted) in [(c"probe", 1u8), (c"probe", 2), (c"status", 1), (c"status", 2)] {
+            let _param = NvlinkParam::set(value);
+            let (report, writes) = crate::ga10x_gsp::with_test_rm_replies(&[], |gsp| {
+                gsp.set_rpc_timeouts_for_test(counted);
+                let report = crate::ga10x::with_test_control_gpu(0x0007_0204, &mut *gsp, || {
+                    let g = crate::ga10x::get(0x0007_0204).unwrap();
+                    // a GA102, so that without the guard `status` would go on to discovery and send a control
+                    g.test_set_ga102();
+                    g.nvlink_probe()
+                });
+                (report, gsp.test_cmdq_writes())
+            });
+            assert_eq!(report, None, "{value:?} {counted}");
+            assert_eq!(writes, 0, "{value:?} {counted}");
+        }
+    }
+
+    /// `GET_NVLINK_STATUS` under `ga10x_nvlink=status` once GSP-RM has left a request unanswered: nothing is sent and
+    /// the answer is that of a lost reply, so a polled STATUS query cannot add the request that gives GSP-RM up.
+    #[test]
+    fn nvlink_status_sends_nothing_once_a_request_went_unanswered() {
+        let _param = NvlinkParam::set(c"status");
+        for counted in [1u8, 2] {
+            let (st, writes) = crate::ga10x_gsp::with_test_rm_replies(&[], |gsp| {
+                gsp.set_rpc_timeouts_for_test(counted);
+                let st = crate::ga10x::with_test_control_gpu(0x0007_0205, &mut *gsp, || {
+                    let g = crate::ga10x::get(0x0007_0205).unwrap();
+                    g.test_set_ga102();
+                    let mut params = std::vec![0u8; 27_704];
+                    g.nvlink_status(&mut params)
+                });
+                (st, gsp.test_cmdq_writes())
+            });
+            assert_eq!(st, Err(nv_rs_core::rmapi::status::INVALID_STATE.0), "{counted}");
+            assert_eq!(writes, 0, "{counted}");
+        }
     }
 
     #[test]

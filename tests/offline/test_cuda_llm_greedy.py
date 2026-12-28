@@ -37,5 +37,5 @@ class LlmGreedyTests(unittest.TestCase):
             probe = Path(directory) / "greedy"
             subprocess.run(["c++", "-std=c++11", "-Wall", "-Wextra", "-Werror", "-I", str(ROOT / "tools"),
                             "-x", "c++", "-", "-o", str(probe)],
-                           input=HARNESS, text=True, check=True)
-            subprocess.run([str(probe)], check=True)
+                           input=HARNESS, text=True, check=True, timeout=60)
+            subprocess.run([str(probe)], check=True, timeout=60)

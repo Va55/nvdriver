@@ -46,7 +46,7 @@ variant=0;resets=0;hyper_calls=0;visited=set()
 def hook(emu,pc,size,user):
  global resets,hyper_calls
  if pc==STOP:emu.emu_stop();return
- for n,(off,z) in offsets.items():
+ for n,(off,_z) in offsets.items():
   if pc==TEXT+off:visited.add(n)
  if pc==TEXT+defined['_nv036619rm']['st_value']:
   hyper_calls+=1;ret((variant>>6)&1)
@@ -55,7 +55,7 @@ def hook(emu,pc,size,user):
 u.hook_add(UC_HOOK_CODE,hook)
 def call(name,params):
  for reg in [UC_X86_REG_RAX,UC_X86_REG_RBX,UC_X86_REG_RCX,UC_X86_REG_RDX,UC_X86_REG_RSI,UC_X86_REG_RDI,UC_X86_REG_R8,UC_X86_REG_R9,UC_X86_REG_R12,UC_X86_REG_R13,UC_X86_REG_R14,UC_X86_REG_R15]:u.reg_write(reg,0)
- for reg,v in zip([UC_X86_REG_RDI,UC_X86_REG_RSI,UC_X86_REG_RDX,UC_X86_REG_RCX],params):u.reg_write(reg,v)
+ for reg,v in zip([UC_X86_REG_RDI,UC_X86_REG_RSI,UC_X86_REG_RDX,UC_X86_REG_RCX],params,strict=False):u.reg_write(reg,v)
  w64(STACK+0xff00,STOP);u.reg_write(UC_X86_REG_RSP,STACK+0xff00);u.reg_write(UC_X86_REG_RBP,STACK+0x8000)
  u.emu_start(TEXT+offsets[name][0],STOP,count=1000);assert u.reg_read(UC_X86_REG_RIP)==STOP
 rows=[]

@@ -63,6 +63,7 @@ class LedgerValidationOrderTest(unittest.TestCase):
             (stock / "nvidia" / "nv-kernel.o_binary").touch()
             result = subprocess.run(
                 ["bash", str(tools / "validate_all.sh"), "--offline"],
+                check=False,
                 env=dict(os.environ, NV_RS_STOCK_KMODS_DIR=str(stock)),
                 text=True, capture_output=True,
             )
@@ -714,19 +715,20 @@ fn copy(&self, out: &mut [u32; 64]) -> Result<(), NvStatus> {
         canonical = """
         let v = self.pci_read32_checked(REG)?;
         if v == u32::MAX { break; }"""
+        def fixture(body, bound):
+            return _poll_fixture(body).replace("0..10_000 {", f"{bound} {{")
+
         for bound in ("0..10_000", "0../*x*/10_000", "0.. 10_000", "0..  /* a */ /* b */ 10_000",
                       "0..10000", "0..10_000u32", "0..0x2710", "0..100000", "0..1_000_000usize"):
             with self.subTest(bound):
-                fixture = lambda body: _poll_fixture(body).replace("0..10_000 {", f"{bound} {{")
-                self.assertEqual(self.scan(fixture(polling)), [False])
-                self.assertEqual(self.scan(fixture(canonical)), [True])
+                self.assertEqual(self.scan(fixture(polling, bound)), [False])
+                self.assertEqual(self.scan(fixture(canonical, bound)), [True])
         # A gap before a textual hint in a bound that is not a plain literal: inventoried, and
         # never certified (the certified forms need a literal bound).
         for bound in ("0.. 10_000 + 1", "0../*x*/10_000 + 1"):
             with self.subTest(bound):
-                fixture = lambda body: _poll_fixture(body).replace("0..10_000 {", f"{bound} {{")
-                self.assertEqual(self.scan(fixture(polling)), [False])
-                self.assertEqual(self.scan(fixture(canonical)), [False])
+                self.assertEqual(self.scan(fixture(polling, bound)), [False])
+                self.assertEqual(self.scan(fixture(canonical, bound)), [False])
         # A bound that is not a poll hint is still outside the inventory, gap or not.
         self.assertEqual(self.scan(_poll_fixture(polling).replace("0..10_000 {", "0../*x*/64 {")), [])
         # The inherited view is not changed: it joins the tokens around a comment, and a
@@ -894,7 +896,7 @@ class SemanticDiffTest(unittest.TestCase):
                     run = subprocess.run(
                         [sys.executable, str(ROOT / "tools/build_parity_ledger.py"),
                          "--semantic-diff", str(path), str(path), flag],
-                        capture_output=True, text=True)
+                        check=False, capture_output=True, text=True)
                     self.assertEqual(run.returncode, 2)
                     self.assertIn("cannot be combined", run.stderr)
 
@@ -984,7 +986,7 @@ class SemanticDiffTest(unittest.TestCase):
                 result = subprocess.run(
                     ["python3", str(ROOT / "tools/build_parity_ledger.py"), "--semantic-diff",
                      str(paths[old]), str(paths[new])],
-                    env=env, text=True, capture_output=True,
+                    check=False, env=env, text=True, capture_output=True,
                 )
                 self.assertEqual(result.returncode, code, result.stderr)
                 self.assertEqual(json.loads(result.stdout)["verdict"], verdict)

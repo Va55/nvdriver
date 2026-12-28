@@ -83,7 +83,7 @@ class DesktopBootGrubTests(unittest.TestCase):
                  "--setenv", "NV_RS_DRIVER_VERSION", "580.178.04",
                  "--setenv", "BASH_ENV", "/work/hooks.sh",
                  "/bin/bash", "/work/tools/install_desktop_boot.sh"],
-                capture_output=True, text=True, timeout=15,
+                check=False, capture_output=True, text=True, timeout=15,
             )
             self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
             self.boot_loader = (work / "sbin/nvidia-rs-boot.sh").read_text()
@@ -114,7 +114,7 @@ class DesktopBootGrubTests(unittest.TestCase):
                  "--bind", tmp, "/work", "--bind", str(work / "run"), "/run",
                  "--clearenv", "--setenv", "PATH", "/usr/bin:/bin",
                  "--setenv", "BASH_ENV", "/work/hooks.sh", "/bin/bash", "/work/boot.sh"],
-                capture_output=True, text=True, timeout=10,
+                check=False, capture_output=True, text=True, timeout=10,
             )
             self.assertNotEqual(result.returncode, 0)
             self.assertFalse((work / "operations").exists(), result.stderr)
@@ -151,7 +151,7 @@ class DesktopBootGrubTests(unittest.TestCase):
                  "--bind", tmp, "/work", "--bind", str(work / "run"), "/run",
                  "--clearenv", "--setenv", "PATH", "/usr/bin:/bin",
                  "--setenv", "BASH_ENV", "/work/hooks.sh", "/bin/bash", "/work/boot.sh"],
-                capture_output=True, text=True, timeout=10,
+                check=False, capture_output=True, text=True, timeout=10,
             )
             self.assertNotIn("uvm_sysfs_compat", result.stderr)
             operations = (work / "operations").read_text() if (work / "operations").exists() else ""

@@ -760,7 +760,7 @@ def other_bars():
         return None
     try:
         text = subprocess.run(["grep", "-E", r"^[RW] [0-9] [0-9.]+ [0-9]+ 0x39a[0-8]", str(FULL_TRACE)],
-                              check=True, capture_output=True, text=True, env={"LC_ALL": "C"}).stdout
+                              check=True, capture_output=True, text=True, env={"LC_ALL": "C"}, timeout=60).stdout
     except (OSError, subprocess.CalledProcessError):
         return None
     out = []
@@ -1010,7 +1010,11 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__.split("\n")[0])
     parser.add_argument("--check", action="store_true", help="compare with the existing report")
     arguments = parser.parse_args()
-    report = build()
+    try:
+        report = build()
+    except subprocess.TimeoutExpired as error:
+        print(f"failed to build report: {error}", file=sys.stderr)
+        return 1
     if report["problems"]:
         for problem in report["problems"]:
             print("PROBLEM:", problem, file=sys.stderr)

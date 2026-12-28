@@ -186,6 +186,8 @@ class TestGpuStageEngineWorklist(unittest.TestCase):
             [sys.executable, "-O", str(SCRIPT), "--check"],
             capture_output=True,
             text=True,
+            check=False,
+            timeout=120,
         )
         self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
         self.assertIn("class-vtable", proc.stdout)

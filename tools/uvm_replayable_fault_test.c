@@ -107,6 +107,13 @@ static char PTX_SHMEM_ATOMIC[] =
     } \
 } while (0)
 
+static void record_first_rc(CUresult *dst, CUresult rc, const char *what) {
+    if (rc != 0) {
+        fprintf(stderr, "Teardown error %d in %s\n", rc, what);
+        if (*dst == 0) *dst = rc;
+    }
+}
+
 static void *must_sym(void *h, const char *name) {
     void *p = dlsym(h, name);
     if (!p) {
@@ -173,6 +180,8 @@ int main(int argc, char **argv) {
         }
     }
 
+    CUresult rc_teardown = 0;
+
     CUmodule mod1 = NULL;
     CUfunction fn1 = NULL;
     CHECK(cuModuleLoadData(&mod1, PTX_MULTIPAGE_FAULT));
@@ -180,7 +189,7 @@ int main(int argc, char **argv) {
     void *args1[2] = { &d_pages, &d_sum };
     CHECK(cuLaunchKernel(fn1, (unsigned int)num_pages, 1, 1, 256, 1, 1, 0, NULL, args1, NULL));
     CHECK(cuCtxSynchronize());
-    CHECK(cuModuleUnload(mod1));
+    record_first_rc(&rc_teardown, cuModuleUnload(mod1), "cuModuleUnload(mod1)");
 
     uint32_t multipage_mismatches = 0;
     uint32_t multipage_digest = 2166136261u;
@@ -199,43 +208,50 @@ int main(int argc, char **argv) {
     uint32_t expected_block_sum = (uint32_t)(num_pages * (num_pages + 1) / 2); /* 2080 */
     int multipage_ok = (multipage_mismatches == 0 && block_sum == expected_block_sum);
 
-    CHECK(cuMemFree(d_sum));
-    CHECK(cuMemFree(d_pages));
+    record_first_rc(&rc_teardown, cuMemFree(d_sum), "cuMemFree(d_sum)");
+    record_first_rc(&rc_teardown, cuMemFree(d_pages), "cuMemFree(d_pages)");
 
     /* Test 2: Exact shmem_atomic_sum on 64 KiB managed allocation */
-    CUdeviceptr d_uvm = 0;
-    CHECK(cuMemAllocManaged(&d_uvm, 65536u, 1));
-    volatile uint32_t *uptr = (volatile uint32_t *)(uintptr_t)d_uvm;
-    memset((void *)(uintptr_t)d_uvm, 0, 65536u);
-
-    CUmodule mod2 = NULL;
-    CUfunction fn2 = NULL;
-    CHECK(cuModuleLoadData(&mod2, PTX_SHMEM_ATOMIC));
-    CHECK(cuModuleGetFunction(&fn2, mod2, "shmem_atomic_sum"));
-    uint32_t scale = 7u;
-    void *args2[2] = { &d_uvm, &scale };
-    CHECK(cuLaunchKernel(fn2, 64, 1, 1, 256, 1, 1, 0, NULL, args2, NULL));
-    CHECK(cuCtxSynchronize());
-    CHECK(cuModuleUnload(mod2));
-
     uint32_t uvm_managed_digest = 2166136261u;
-    for (size_t i = 0; i < 65; i++) {
-        uvm_managed_digest ^= uptr[i];
-        uvm_managed_digest *= 16777619u;
+    uint32_t shmem_total = 0;
+    int shmem_ok = 0;
+    if (rc_teardown == 0) {
+        CUdeviceptr d_uvm = 0;
+        CHECK(cuMemAllocManaged(&d_uvm, 65536u, 1));
+        volatile uint32_t *uptr = (volatile uint32_t *)(uintptr_t)d_uvm;
+        memset((void *)(uintptr_t)d_uvm, 0, 65536u);
+
+        CUmodule mod2 = NULL;
+        CUfunction fn2 = NULL;
+        CHECK(cuModuleLoadData(&mod2, PTX_SHMEM_ATOMIC));
+        CHECK(cuModuleGetFunction(&fn2, mod2, "shmem_atomic_sum"));
+        uint32_t scale = 7u;
+        void *args2[2] = { &d_uvm, &scale };
+        CHECK(cuLaunchKernel(fn2, 64, 1, 1, 256, 1, 1, 0, NULL, args2, NULL));
+        CHECK(cuCtxSynchronize());
+        record_first_rc(&rc_teardown, cuModuleUnload(mod2), "cuModuleUnload(mod2)");
+
+        for (size_t i = 0; i < 65; i++) {
+            uvm_managed_digest ^= uptr[i];
+            uvm_managed_digest *= 16777619u;
+        }
+        shmem_total = uptr[0];
+        shmem_ok = (shmem_total == 2719744u && uvm_managed_digest == 0x5050221fu);
+
+        record_first_rc(&rc_teardown, cuMemFree(d_uvm), "cuMemFree(d_uvm)");
     }
-    uint32_t shmem_total = uptr[0];
-    int shmem_ok = (shmem_total == 2719744u && uvm_managed_digest == 0x5050221fu);
+    record_first_rc(&rc_teardown, cuCtxDestroy(ctx), "cuCtxDestroy");
+    dlclose(lib);
 
-    CHECK(cuMemFree(d_uvm));
-    CHECK(cuCtxDestroy(ctx));
-
-    int passed = (multipage_ok && shmem_ok);
+    int passed = (multipage_ok && shmem_ok && rc_teardown == 0);
     printf("{\"passed\":%s,\"multipage_ok\":%s,\"multipage_pages\":%zu,\"multipage_mismatches\":%u,"
            "\"block_sum\":%u,\"multipage_digest\":\"0x%08x\","
-           "\"shmem_ok\":%s,\"shmem_total\":%u,\"uvm_managed_digest\":\"0x%08x\"}\n",
+           "\"shmem_ok\":%s,\"shmem_total\":%u,\"uvm_managed_digest\":\"0x%08x\","
+           "\"rc_teardown\":%d}\n",
            passed ? "true" : "false",
            multipage_ok ? "true" : "false", num_pages, multipage_mismatches,
            block_sum, multipage_digest,
-           shmem_ok ? "true" : "false", shmem_total, uvm_managed_digest);
+           shmem_ok ? "true" : "false", shmem_total, uvm_managed_digest,
+           rc_teardown);
     return passed ? 0 : 1;
 }

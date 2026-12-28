@@ -33,6 +33,8 @@ impl Buffer {
         }
     }
     fn allocate(&mut self, bytes: usize) -> Result<(), Error> {
+        // SAFETY: `initialize` verified sleepable process context; `nv_rs_clock_store_alloc`
+        // returns `bytes` zeroed bytes or null (checked via `NonNull::new`).
         let pointer = NonNull::new(unsafe { nv_rs_clock_store_alloc(bytes) }.cast())
             .ok_or(Error::Allocation)?;
         self.pointer = Some(pointer);
@@ -41,6 +43,8 @@ impl Buffer {
     }
     fn close(&mut self) -> Result<(), Error> {
         if let Some(pointer) = self.pointer {
+            // SAFETY: `LsfImage::close` verified process context and `pointer` was returned by
+            // `nv_rs_clock_store_alloc` and is cleared below on successful free.
             let code = unsafe { nv_rs_clock_store_free(pointer.as_ptr().cast()) };
             if code != 0 {
                 return Err(Error::Cleanup(code));
@@ -51,11 +55,15 @@ impl Buffer {
         Ok(())
     }
     fn bytes(&self) -> Result<&[u8], Error> {
+        // SAFETY: `self.pointer` points to a live, zero-initialized allocation of `self.bytes`
+        // bytes owned by `self` with no concurrent mutable borrow.
         Ok(unsafe {
             core::slice::from_raw_parts(self.pointer.ok_or(Error::State)?.as_ptr(), self.bytes)
         })
     }
     fn bytes_mut(&mut self) -> Result<&mut [u8], Error> {
+        // SAFETY: `&mut self` grants exclusive access to the live, zero-initialized allocation
+        // of `self.bytes` bytes at `self.pointer`.
         Ok(unsafe {
             core::slice::from_raw_parts_mut(self.pointer.ok_or(Error::State)?.as_ptr(), self.bytes)
         })
@@ -88,6 +96,8 @@ impl LsfImage {
         }
     }
     fn initialize(&mut self, plan: &Plan<'_>, max_bytes: u32) -> Result<(), Error> {
+        // SAFETY: `nv_rs_clock_store_process_context` queries Linux task/sleepable context
+        // with no pointer arguments.
         if !unsafe { nv_rs_clock_store_process_context() } {
             return Err(Error::Context);
         }
@@ -130,6 +140,8 @@ impl LsfImage {
         self.layout.ok_or(Error::State)
     }
     pub fn close(&mut self) -> Result<(), Error> {
+        // SAFETY: `nv_rs_clock_store_process_context` queries Linux task/sleepable context
+        // with no pointer arguments.
         if !unsafe { nv_rs_clock_store_process_context() } {
             return Err(Error::Context);
         }

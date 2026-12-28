@@ -1,4 +1,4 @@
-//! The GV100 board-power samples returned by 0x2080a60b.
+//! The physical GPU board-power samples returned by 0x2080a60b.
 
 use crate::le::idx::{put_u32, put_u64, zero};
 use crate::rmapi::status;
@@ -23,6 +23,10 @@ impl PowerLog {
         place: 0,
         used: 0,
     };
+
+    pub fn is_empty(&self) -> bool {
+        self.used == 0
+    }
 
     pub fn clear(&mut self) {
         self.place = 0;
@@ -50,5 +54,84 @@ impl PowerLog {
             put_u32(params, at + 12, self.power_mw[i]);
         }
         status::OK
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::le::idx::{u32 as get_u32, u64 as get_u64};
+
+    const REPLY_BYTES: usize = HEADER_BYTES + RECORDS * RECORD_BYTES;
+
+    #[test]
+    fn note_clear_and_reply_encode_header_records_and_unused_zeroing() {
+        let mut log = PowerLog::EMPTY;
+        assert!(log.is_empty());
+
+        let mut buf = [0xaau8; REPLY_BYTES];
+        put_u32(&mut buf, 0, 0xfeed_face);
+        assert_eq!(log.reply(&mut buf), status::OK);
+        assert_eq!(get_u32(&buf, 0), 0xfeed_face);
+        assert_eq!(get_u32(&buf, 4), 0);
+        assert!(buf[HEADER_BYTES..].iter().all(|&b| b == 0));
+
+        // Identical consecutive power samples are both recorded.
+        log.note(1_000, 75_000);
+        log.note(2_000, 75_000);
+        assert!(!log.is_empty());
+
+        let mut buf = [0xbbu8; REPLY_BYTES];
+        put_u32(&mut buf, 0, 0x1122_3344);
+        assert_eq!(log.reply(&mut buf), status::OK);
+        assert_eq!(get_u32(&buf, 0), 0x1122_3344);
+        assert_eq!(get_u32(&buf, 4), (2 * RECORD_BYTES) as u32);
+        for (i, (t, mw)) in [(1_000u64, 75_000u32), (2_000, 75_000)].iter().enumerate() {
+            let at = HEADER_BYTES + i * RECORD_BYTES;
+            assert_eq!(get_u64(&buf, at), *t);
+            assert_eq!(get_u32(&buf, at + 8), 1);
+            assert_eq!(get_u32(&buf, at + 12), *mw);
+        }
+        assert!(buf[HEADER_BYTES + 2 * RECORD_BYTES..]
+            .iter()
+            .all(|&b| b == 0));
+
+        log.clear();
+        assert!(log.is_empty());
+        assert_eq!(log.reply(&mut buf), status::OK);
+        assert_eq!(get_u32(&buf, 4), 0);
+        assert!(buf[HEADER_BYTES..].iter().all(|&b| b == 0));
+    }
+
+    #[test]
+    fn reply_rejects_wrong_buffer_size_and_wraps_ring_past_capacity() {
+        let mut log = PowerLog::EMPTY;
+        let mut short = [0x33u8; REPLY_BYTES - 1];
+        assert_eq!(log.reply(&mut short), status::INVALID_PARAM_STRUCT);
+        assert!(short.iter().all(|&b| b == 0x33));
+
+        let mut long = [0x44u8; REPLY_BYTES + 1];
+        assert_eq!(log.reply(&mut long), status::INVALID_PARAM_STRUCT);
+        assert!(long.iter().all(|&b| b == 0x44));
+
+        for i in 0..123u32 {
+            log.note(u64::from(i) * 100 + 5, 40_000 + i * 10);
+        }
+        let mut buf = [0u8; REPLY_BYTES];
+        assert_eq!(log.reply(&mut buf), status::OK);
+        assert_eq!(get_u32(&buf, 4), (3 * RECORD_BYTES) as u32);
+
+        // Slots 0..3 hold wrapped samples 120..123; slots 3..120 retain samples 3..120.
+        for slot in 0..RECORDS {
+            let expected_idx = if slot < 3 {
+                (RECORDS + slot) as u32
+            } else {
+                slot as u32
+            };
+            let at = HEADER_BYTES + slot * RECORD_BYTES;
+            assert_eq!(get_u64(&buf, at), u64::from(expected_idx) * 100 + 5);
+            assert_eq!(get_u32(&buf, at + 8), 1);
+            assert_eq!(get_u32(&buf, at + 12), 40_000 + expected_idx * 10);
+        }
     }
 }

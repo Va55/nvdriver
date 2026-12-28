@@ -3000,6 +3000,50 @@ fn volt_rail_equations_follow_the_stock_parser() {
 }
 
 #[test]
+fn rollback_pwm_authority_checks_the_selected_logical_devices_raw_stride() {
+    let mut dev = VoltDevSpec::DEFAULT;
+    (dev.min_uv, dev.max_uv) = (650_000, 1_300_000);
+    let bounds = (650_000, 1_050_000);
+    let mut devices = [dev; 2];
+    devices[0].raw_op = 1;
+    for (other_stride, default_stride, expected) in
+        [(1, 159, false), (159, 1, true), (159, 0, true)]
+    {
+        (devices[0].stride, devices[1].stride) = (other_stride, default_stride);
+        let rom = volt_rom(
+            0xa0,
+            [0x10, 5, 12, 1, 0],
+            &[750_000],
+            [0x10, 4, 24, 2],
+            &devices,
+            true,
+        );
+        let vb = Vbios::new(&rom, 0, rom.len() as u32, 0).unwrap();
+        assert_eq!(parse_volt_config(&vb).unwrap().volt_step_uv, 6250);
+        assert_eq!(vbios_volt_authority(&vb), Some((bounds, expected)));
+    }
+    for (freq_hz, base_raw24, scale_raw24) in [
+        (1_350_000, 300_000, 1_000_000),
+        (675_000, 312_500, 1_000_000),
+        (675_000, 300_000, 1_000_100),
+    ] {
+        let mut profile = dev;
+        (profile.freq_hz, profile.base_raw24, profile.scale_raw24) =
+            (freq_hz, base_raw24, scale_raw24);
+        let rom = volt_rom_one(profile);
+        let vb = Vbios::new(&rom, 0, rom.len() as u32, 0).unwrap();
+        assert_eq!(vbios_volt_authority(&vb), Some((bounds, false)));
+    }
+    // A valid absent device is the explicit generic-policy case, unlike a failed table parse.
+    for (ptr, expected) in [(0u32, Some((bounds, true))), (u32::MAX, None)] {
+        let mut rom = volt_rom_one(VoltDevSpec::DEFAULT);
+        rom[0x40 + 0x6c..0x40 + 0x70].copy_from_slice(&ptr.to_le_bytes());
+        let vb = Vbios::new(&rom, 0, rom.len() as u32, 0).unwrap();
+        assert_eq!(vbios_volt_authority(&vb), expected);
+    }
+}
+
+#[test]
 fn parse_volt_config_decodes_v1_v2_hal_slopes_stride_and_extended_rom() {
     // Real GV100 v1.x SINGLE_RAIL shape (`10 05 0c 01 00` / `10 04 18 08`, 1 PWM + 7 disabled).
     let mut devs_v100 = [VoltDevSpec {
@@ -3023,6 +3067,7 @@ fn parse_volt_config_decodes_v1_v2_hal_slopes_stride_and_extended_rom() {
             logic_rail_idx: 0,
             default_pwm_dev_idx: 0,
             raw_period: 160,
+            duty_stride: 0,
             volt_base_uv: 300_000,
             volt_offset_scale_uv: 1_000_000,
             volt_min_uv: 500_000,
@@ -3761,4 +3806,16 @@ fn read_prom_chip_sku_uses_last_bit_i_token() {
     rom[12..18].copy_from_slice(&[b'i', 2, 0x60, 0, 0x00, 0x00]);
     rom[18..24].copy_from_slice(&[b'i', 2, 0x60, 0, 0x00, 0x02]);
     assert_eq!(read(&rom), Some(*b"892\0"));
+}
+
+#[test]
+fn volt_pwm_step_uv_allow_zero_step_edges() {
+    for (per, base, sc, min, max) in [
+        (40, 300_000, 100_000, 500_000, 600_000),
+        (40, 500_000, 100_000, 500_000, 500_000),
+        (40, 500_000, 1, 500_000, 600_000),
+    ] {
+        assert_eq!(volt_pwm_step_uv(per, base, sc, min, max, 1, true), Some(0));
+        assert_eq!(volt_pwm_step_uv(per, base, sc, min, max, 1, false), None);
+    }
 }

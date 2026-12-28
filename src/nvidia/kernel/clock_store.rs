@@ -571,3 +571,644 @@ unsafe fn initialize_scratch_pool(pool: *mut clock_pool::Pool) {
         ptr::write(ptr::addr_of_mut!((*pool).word_828), 0);
     }
 }
+
+#[cfg(test)]
+#[cfg(feature = "host")]
+mod tests {
+    use super::*;
+    use crate::gpu::{self, KernelGpu, LockedGpuRegisters, ProbeInfo};
+    use core::mem::MaybeUninit;
+    use core::sync::atomic::{AtomicUsize, Ordering};
+    use nv_rs_core::gpu::{
+        clock_assemble, clock_factory::RegistryValue, clock_inputs::ObjectOwner,
+        gv100::power::FusePolicy,
+    };
+    use std::boxed::Box;
+    use std::sync::Arc;
+    use std::vec;
+
+    unsafe extern "C" {
+        fn fixture_pci_create() -> *mut c_void;
+        fn fixture_pci_remove(pci: *mut c_void);
+        fn fixture_pci_close(pci: *mut c_void) -> i32;
+        fn fixture_mmio_enable();
+        fn fixture_mmio_disable();
+        fn fixture_mmio_set(offset: u64, value: u32);
+        fn fixture_event_process(value: bool);
+        fn fixture_fault_cpu_fail_alloc(value: bool);
+        fn fixture_fault_cpu_fail_free(count: u32);
+        fn fixture_fault_cpu_live() -> u32;
+    }
+
+    unsafe extern "C" fn fixture_gpu_owner_destroy(_owner: *mut c_void) {}
+    unsafe extern "C" fn fixture_gpu_owner_retry(_owner: *mut c_void) {}
+    unsafe extern "C" fn fixture_gpu_owner_lock(_owner: *mut c_void) -> i32 {
+        0
+    }
+    unsafe extern "C" fn fixture_gpu_owner_unlock(_owner: *mut c_void) {}
+
+    struct FixtureReset;
+
+    impl FixtureReset {
+        fn new() -> Self {
+            Self::reset();
+            Self
+        }
+
+        fn reset() {
+            // SAFETY: Resets process-global host mock toggles between serialized kernel-unit tests.
+            unsafe {
+                fixture_event_process(true);
+                fixture_fault_cpu_fail_alloc(false);
+                fixture_fault_cpu_fail_free(0);
+                fixture_mmio_disable();
+            }
+        }
+    }
+
+    impl Drop for FixtureReset {
+        fn drop(&mut self) {
+            Self::reset();
+        }
+    }
+
+    struct GpuFixture {
+        pci: *mut c_void,
+        raw: *mut KernelGpu,
+    }
+
+    impl GpuFixture {
+        fn new() -> Self {
+            // SAFETY: Allocates a mock PCI handle and owned GV100 `KernelGpu` storage.
+            unsafe {
+                let boot0 = 0x1400_00a1;
+                fixture_mmio_set(0, boot0);
+                let pci = fixture_pci_create();
+                assert!(!pci.is_null());
+                let storage = Box::into_raw(Box::new(MaybeUninit::<KernelGpu>::uninit()));
+                let info = ProbeInfo {
+                    vendor: 0x10de,
+                    device: 0x1db5,
+                    subvendor: 0x10de,
+                    subdevice: 0,
+                    boot0,
+                    boot1: 0,
+                    boot42: 0x1400_0000,
+                };
+                assert_eq!(
+                    gpu::nv_rs_gpu_prepare_owned(
+                        pci,
+                        &info,
+                        storage.cast(),
+                        storage.cast(),
+                        Some(fixture_gpu_owner_destroy),
+                        Some(fixture_gpu_owner_retry),
+                        Some(fixture_gpu_owner_lock),
+                        Some(fixture_gpu_owner_unlock),
+                    ),
+                    0
+                );
+                assert_eq!(
+                    gpu::nv_rs_gpu_set_probe_identity(storage.cast(), 0, 1, 0, 0, 0),
+                    0
+                );
+                Self {
+                    pci,
+                    raw: storage.cast(),
+                }
+            }
+        }
+
+        fn lease(&self) -> GpuLease {
+            // SAFETY: `self.raw` remains prepared and pinned for the lifetime of `GpuFixture`.
+            unsafe { GpuLease::acquire_pinned(self.raw) }.expect("acquire_pinned should succeed")
+        }
+
+        fn mark_removed(&self) {
+            // SAFETY: Marks the fixture's `KernelGpu` removed via lock-free atomic flag.
+            unsafe { gpu::nv_rs_gpu_mark_removed(self.raw) };
+        }
+    }
+
+    impl Drop for GpuFixture {
+        fn drop(&mut self) {
+            // SAFETY: Releases mock GPU and PCI storage once all leases are dropped; skips
+            // double-panic during unwinding.
+            unsafe {
+                gpu::nv_rs_gpu_mark_removed(self.raw);
+                fixture_pci_remove(self.pci);
+                gpu::nv_rs_gpu_release_driver(self.raw);
+                let rc = fixture_pci_close(self.pci);
+                if rc == 0 {
+                    drop(Box::from_raw(self.raw.cast::<MaybeUninit<KernelGpu>>()));
+                } else if !std::thread::panicking() {
+                    panic!("fixture_pci_close failed with {rc}");
+                }
+            }
+        }
+    }
+
+    struct MockProviders {
+        owner: NonZeroU32,
+        expected_gpu: Option<GpuLease>,
+        drops: Arc<AtomicUsize>,
+    }
+
+    impl Drop for MockProviders {
+        fn drop(&mut self) {
+            self.drops.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+
+    // SAFETY: Test-only mock provider; never acquires GPU mutexes, escapes borrows, or unwinds.
+    unsafe impl Providers for MockProviders {
+        fn owner_key(&self) -> NonZeroU32 {
+            self.owner
+        }
+
+        fn matches_gpu(&self, gpu: &GpuLease) -> bool {
+            self.expected_gpu
+                .as_ref()
+                .is_some_and(|expected| expected.same_owner(gpu))
+        }
+
+        fn fuse_query_118(
+            &mut self,
+            _: &mut Memory<'_, '_>,
+            _: &mut LockedGpuRegisters,
+            _: u64,
+            _: ObjectOwner,
+            _: u64,
+            _: u32,
+        ) -> Result<FusePolicy, NvStatus> {
+            Err(NvStatus::NOT_SUPPORTED)
+        }
+
+        fn memory_engine_mask_8c0(
+            &mut self,
+            _: &mut Memory<'_, '_>,
+            _: &mut LockedGpuRegisters,
+            _: u64,
+            _: ObjectOwner,
+            _: u64,
+        ) -> Result<u64, NvStatus> {
+            Err(NvStatus::NOT_SUPPORTED)
+        }
+
+        fn rm_clk2_enable(
+            &mut self,
+            _: &mut Memory<'_, '_>,
+            _: u64,
+        ) -> Result<RegistryValue, NvStatus> {
+            Err(NvStatus::NOT_SUPPORTED)
+        }
+
+        fn log_047868(&mut self, _: &mut Memory<'_, '_>, _: &[u64]) -> Result<(), NvStatus> {
+            Ok(())
+        }
+
+        fn log_047869(&mut self, _: &mut Memory<'_, '_>, _: &[u64]) -> Result<(), NvStatus> {
+            Ok(())
+        }
+
+        fn diagnostic_046745(&mut self, _: &mut Memory<'_, '_>, _: u32) -> Result<(), NvStatus> {
+            Ok(())
+        }
+
+        fn diagnostic_046747(
+            &mut self,
+            _: &mut Memory<'_, '_>,
+            _: NvStatus,
+            _: u32,
+        ) -> Result<(), NvStatus> {
+            Ok(())
+        }
+
+        fn clock_assert_020158(&mut self, _: &mut Memory<'_, '_>) -> Result<(), NvStatus> {
+            Ok(())
+        }
+    }
+
+    fn small_capacity() -> Capacity {
+        Capacity {
+            objects: NonZeroU32::new(4).unwrap(),
+            nodes: NonZeroU32::new(4).unwrap(),
+            frames: NonZeroU32::new(4).unwrap(),
+        }
+    }
+
+    fn default_args() -> Arguments {
+        Arguments {
+            gpu: NonZeroU64::new(0x10_0000).unwrap(),
+            clock: NonZeroU64::new(0x20_0000).unwrap(),
+            resource_walk_limit: NonZeroU32::new(8).unwrap(),
+            callback_step_limit: NonZeroU32::new(8).unwrap(),
+        }
+    }
+
+    fn make_provider(expected_gpu: Option<GpuLease>, drops: &Arc<AtomicUsize>) -> MockProviders {
+        MockProviders {
+            owner: NonZeroU32::new(7).unwrap(),
+            expected_gpu,
+            drops: Arc::clone(drops),
+        }
+    }
+
+    #[test]
+    fn adopt_rejects_foreign_context_invalid_inputs_oom_and_overlapping_regions() {
+        let _reset = FixtureReset::new();
+        // SAFETY: Enables mock BAR0 MMIO backing.
+        unsafe { fixture_mmio_enable() };
+        let gv100 = GpuFixture::new();
+        let other = GpuFixture::new();
+        let drops = Arc::new(AtomicUsize::new(0));
+        let region_bytes = [0x11u8; 32];
+        let valid_inputs = [InitialRegion {
+            address: NonZeroU64::new(0x10_0000).unwrap(),
+            role: Role::Other,
+            writable: true,
+            bytes: &region_bytes,
+        }];
+
+        // Provider bound to foreign GPU -> -19.
+        // SAFETY: Valid mock GV100 lease; tests foreign provider mismatch rejection.
+        let mut fail = match unsafe {
+            ClockStore::adopt(
+                gv100.lease(),
+                make_provider(Some(other.lease()), &drops),
+                &valid_inputs,
+                small_capacity(),
+                default_args(),
+            )
+        } {
+            Ok(_) => panic!("foreign provider must fail"),
+            Err(f) => f,
+        };
+        assert_eq!(fail.error, -19);
+        assert_eq!(fail.store.close(), Ok(()));
+
+        // Non-process context -> -11.
+        // SAFETY: Simulates non-process context.
+        unsafe { fixture_event_process(false) };
+        // SAFETY: Valid mock GV100 lease; exercises non-process context rejection.
+        let mut fail = match unsafe {
+            ClockStore::adopt(
+                gv100.lease(),
+                make_provider(Some(gv100.lease()), &drops),
+                &valid_inputs,
+                small_capacity(),
+                default_args(),
+            )
+        } {
+            Ok(_) => panic!("non-process context must fail"),
+            Err(f) => f,
+        };
+        assert_eq!(fail.error, -11);
+        // SAFETY: Restores process context before closing retained store.
+        unsafe { fixture_event_process(true) };
+        assert_eq!(fail.store.close(), Ok(()));
+
+        // Empty inputs, empty region bytes, and objects > u16::MAX -> -22.
+        // SAFETY: Valid mock GV100 lease; exercises empty inputs rejection.
+        let mut fail = match unsafe {
+            ClockStore::adopt(
+                gv100.lease(),
+                make_provider(Some(gv100.lease()), &drops),
+                &[],
+                small_capacity(),
+                default_args(),
+            )
+        } {
+            Ok(_) => panic!("empty inputs must fail"),
+            Err(f) => f,
+        };
+        assert_eq!(fail.error, -22);
+        assert_eq!(fail.store.close(), Ok(()));
+
+        let empty_region = [InitialRegion {
+            address: NonZeroU64::new(0x10_0000).unwrap(),
+            role: Role::Other,
+            writable: true,
+            bytes: &[],
+        }];
+        // SAFETY: Valid mock GV100 lease; exercises zero-length region rejection.
+        let mut fail = match unsafe {
+            ClockStore::adopt(
+                gv100.lease(),
+                make_provider(Some(gv100.lease()), &drops),
+                &empty_region,
+                small_capacity(),
+                default_args(),
+            )
+        } {
+            Ok(_) => panic!("empty region bytes must fail"),
+            Err(f) => f,
+        };
+        assert_eq!(fail.error, -22);
+        assert_eq!(fail.store.close(), Ok(()));
+
+        let huge_cap = Capacity {
+            objects: NonZeroU32::new(u32::from(u16::MAX) + 1).unwrap(),
+            ..small_capacity()
+        };
+        // SAFETY: Valid mock GV100 lease; exercises oversized object capacity rejection.
+        let mut fail = match unsafe {
+            ClockStore::adopt(
+                gv100.lease(),
+                make_provider(Some(gv100.lease()), &drops),
+                &valid_inputs,
+                huge_cap,
+                default_args(),
+            )
+        } {
+            Ok(_) => panic!("objects > u16::MAX must fail"),
+            Err(f) => f,
+        };
+        assert_eq!(fail.error, -22);
+        assert_eq!(fail.store.close(), Ok(()));
+
+        // CPU allocator OOM -> -12.
+        // SAFETY: Simulates CPU allocator OOM.
+        unsafe { fixture_fault_cpu_fail_alloc(true) };
+        // SAFETY: Valid mock GV100 lease; exercises allocator OOM rejection.
+        let mut fail = match unsafe {
+            ClockStore::adopt(
+                gv100.lease(),
+                make_provider(Some(gv100.lease()), &drops),
+                &valid_inputs,
+                small_capacity(),
+                default_args(),
+            )
+        } {
+            Ok(_) => panic!("OOM must fail"),
+            Err(f) => f,
+        };
+        assert_eq!(fail.error, -12);
+        // SAFETY: Restores CPU allocator before closing.
+        unsafe { fixture_fault_cpu_fail_alloc(false) };
+        assert_eq!(fail.store.close(), Ok(()));
+
+        // Overlapping input regions rejected by Memory::bind -> -22, and cleaned up with zero leaks.
+        let overlap = [
+            InitialRegion {
+                address: NonZeroU64::new(0x10_0000).unwrap(),
+                role: Role::Other,
+                writable: true,
+                bytes: &region_bytes,
+            },
+            InitialRegion {
+                address: NonZeroU64::new(0x10_0010).unwrap(),
+                role: Role::Other,
+                writable: true,
+                bytes: &region_bytes,
+            },
+        ];
+        // SAFETY: Valid mock GV100 lease; exercises overlapping region rejection.
+        let mut fail = match unsafe {
+            ClockStore::adopt(
+                gv100.lease(),
+                make_provider(Some(gv100.lease()), &drops),
+                &overlap,
+                small_capacity(),
+                default_args(),
+            )
+        } {
+            Ok(_) => panic!("overlapping regions must fail"),
+            Err(f) => f,
+        };
+        assert_eq!(fail.error, -22);
+        assert_eq!(fail.store.close(), Ok(()));
+        // SAFETY: Confirms zero leaked CPU allocations across all rejected adopts.
+        assert_eq!(unsafe { fixture_fault_cpu_live() }, 0);
+    }
+
+    #[test]
+    fn adopt_typed_inspect_guards_and_once_only_provider_drop_on_close_retry() {
+        let _reset = FixtureReset::new();
+        // SAFETY: Enables mock BAR0 MMIO backing.
+        unsafe { fixture_mmio_enable() };
+        let gv100 = GpuFixture::new();
+        let owner = NonZeroU32::new(7).unwrap();
+        let gpu_id = NonZeroU64::new(0x10_0000).unwrap();
+        let clock_id = NonZeroU64::new(0x20_0000).unwrap();
+        let mem_id = NonZeroU64::new(0x30_0000).unwrap();
+        let fuse_id = NonZeroU64::new(0x40_0000).unwrap();
+        let bus_id = NonZeroU64::new(0x50_0000).unwrap();
+        let head_id = NonZeroU64::new(0x60_0000).unwrap();
+
+        let gpu_buf = vec![0u8; 0x2070];
+        let clock_buf = vec![0u8; 0x14a8];
+        let mem_buf = vec![0u8; 0x4388];
+        let fuse_buf = vec![0u8; 0x120];
+        let bus_buf = vec![0u8; 0x668];
+        let head_buf = vec![0u8; 0x18];
+        let regions = [
+            InitialRegion {
+                address: gpu_id,
+                role: Role::GpuClockFacts,
+                writable: true,
+                bytes: &gpu_buf,
+            },
+            InitialRegion {
+                address: clock_id,
+                role: Role::ClockManagerFacts,
+                writable: true,
+                bytes: &clock_buf,
+            },
+            InitialRegion {
+                address: mem_id,
+                role: Role::MemorySystemClockFacts,
+                writable: true,
+                bytes: &mem_buf,
+            },
+            InitialRegion {
+                address: fuse_id,
+                role: Role::FuseClockFacts,
+                writable: true,
+                bytes: &fuse_buf,
+            },
+            InitialRegion {
+                address: bus_id,
+                role: Role::BusClockFacts,
+                writable: true,
+                bytes: &bus_buf,
+            },
+            InitialRegion {
+                address: head_id,
+                role: Role::Other,
+                writable: false,
+                bytes: &head_buf,
+            },
+        ];
+
+        let obj = |identity| ObjectOwner {
+            gpu: owner,
+            identity,
+        };
+        let mut facts = clock_assemble::Inputs {
+            gpu: clock_assemble::Gpu {
+                object: obj(gpu_id),
+                memory: obj(mem_id),
+                fuse: obj(fuse_id),
+                bus: obj(bus_id),
+                display: None,
+                notification_owner_2068: 0x77_8899,
+                skip_1078_921: true,
+            },
+            clock: clock_assemble::Clock {
+                object: obj(clock_id),
+                resource_head: head_id,
+                tables: [None; 18],
+                pll_settle_time: NonZeroU32::new(64).unwrap(),
+                protected_slots_1498: 0x1122,
+                diagnostic_field_14a0: 0x3344,
+                mode_7e0: true,
+                field_7d3: 0x0506,
+                flags_1070: 0xdead_beef,
+            },
+            memory: clock_assemble::MemorySystem {
+                object: obj(mem_id),
+                engine_mask_method: NonZeroU64::new(0x1111_2222).unwrap(),
+                kind_4384: 9,
+            },
+            fuse: clock_assemble::Fuse {
+                object: obj(fuse_id),
+                query_118_method: NonZeroU64::new(0x3333_4444).unwrap(),
+            },
+            bus: clock_assemble::Bus {
+                object: obj(bus_id),
+                count_664: 12,
+            },
+            display: None,
+        };
+
+        // Mismatched facts.gpu identity vs arguments.gpu returns -22 and sets failed().
+        let drops = Arc::new(AtomicUsize::new(0));
+        let mut bad_args = default_args();
+        bad_args.gpu = NonZeroU64::new(0x11_0000).unwrap();
+        // SAFETY: Valid mock GV100 lease; exercises adopt_typed identity mismatch.
+        let mut fail = match unsafe {
+            ClockStore::adopt_typed(
+                gv100.lease(),
+                make_provider(Some(gv100.lease()), &drops),
+                &regions,
+                small_capacity(),
+                bad_args,
+                &facts,
+            )
+        } {
+            Ok(_) => panic!("mismatched adopt_typed arguments must fail"),
+            Err(f) => f,
+        };
+        assert_eq!(fail.error, -22);
+        assert_eq!(fail.store.failed(), Some(Error::Binding(NvStatus(0x40))));
+        // Failed store rejects initialize() with Error::Binding(0x40).
+        // SAFETY: Exercises failed-store quarantine guard on initialize().
+        assert_eq!(
+            unsafe { fail.store.initialize() },
+            Err(Error::Binding(NvStatus(0x40)))
+        );
+        assert_eq!(fail.store.close(), Ok(()));
+
+        // Valid adopt_typed encodes every typed field, readable via inspect().
+        facts.gpu.object = obj(gpu_id);
+        let drops_ok = Arc::new(AtomicUsize::new(0));
+        // SAFETY: Valid mock GV100 lease and matching regions/facts.
+        let mut store = match unsafe {
+            ClockStore::adopt_typed(
+                gv100.lease(),
+                make_provider(Some(gv100.lease()), &drops_ok),
+                &regions,
+                small_capacity(),
+                default_args(),
+                &facts,
+            )
+        } {
+            Ok(store) => store,
+            Err(mut f) => {
+                let err = f.error;
+                let _ = f.store.close();
+                panic!("adopt_typed failed: {err}");
+            }
+        };
+        assert_eq!(store.failed(), None);
+        assert_eq!(
+            store.inspect(|m| m.load(gpu_id.get() + 0x1ec0, 64)),
+            Ok(mem_id.get())
+        );
+        assert_eq!(
+            store.inspect(|m| m.load(clock_id.get() + 0x1300, 32)),
+            Ok(64)
+        );
+        assert_eq!(store.inspect(|m| m.load(bus_id.get() + 0x664, 32)), Ok(12));
+
+        // Non-process context rejects initialize(), reset(), and close() with -11.
+        // SAFETY: Simulates non-process context.
+        unsafe { fixture_event_process(false) };
+        // SAFETY: Exercises non-process guard on initialize() and reset().
+        unsafe {
+            assert_eq!(store.initialize(), Err(Error::Transport(-11)));
+            assert_eq!(store.reset(), Err(Error::Transport(-11)));
+        }
+        assert_eq!(store.close(), Err(-11));
+        assert_eq!(drops_ok.load(Ordering::Relaxed), 0);
+        // SAFETY: Restores process context.
+        unsafe { fixture_event_process(true) };
+
+        // Close retry on a live GPU: failing the first buffer free still drops providers
+        // exactly once, rejects further inspect/initialize with -19 (proving the
+        // providers_dropped guard independently of GPU removal), and retry frees all buffers.
+        // SAFETY: Injects one failure in `nv_rs_clock_store_free`.
+        unsafe { fixture_fault_cpu_fail_free(1) };
+        assert!(store.close().is_err());
+        assert_eq!(drops_ok.load(Ordering::Relaxed), 1);
+        // SAFETY: Confirms buffers remain allocated until retry completes.
+        assert!(unsafe { fixture_fault_cpu_live() } > 0);
+        assert_eq!(
+            store.inspect(|m| m.load(bus_id.get() + 0x664, 32)),
+            Err(Error::Transport(-19))
+        );
+        // SAFETY: Exercises providers_dropped guard on initialize() while GPU is still live.
+        assert_eq!(unsafe { store.initialize() }, Err(Error::Transport(-19)));
+        assert_eq!(store.close(), Ok(()));
+        assert_eq!(drops_ok.load(Ordering::Relaxed), 1);
+        assert_eq!(store.close(), Ok(()));
+        // SAFETY: Confirms zero leaked CPU allocations.
+        assert_eq!(unsafe { fixture_fault_cpu_live() }, 0);
+
+        // Removing the GPU independently rejects inspect() and initialize() with Transport(-19).
+        let drops_removed = Arc::new(AtomicUsize::new(0));
+        // SAFETY: Valid mock GV100 lease and matching regions/facts.
+        let mut removed_store = match unsafe {
+            ClockStore::adopt_typed(
+                gv100.lease(),
+                make_provider(Some(gv100.lease()), &drops_removed),
+                &regions,
+                small_capacity(),
+                default_args(),
+                &facts,
+            )
+        } {
+            Ok(store) => store,
+            Err(mut f) => {
+                let err = f.error;
+                let _ = f.store.close();
+                panic!("adopt_typed failed: {err}");
+            }
+        };
+        gv100.mark_removed();
+        assert_eq!(
+            removed_store.inspect(|m| m.load(bus_id.get() + 0x664, 32)),
+            Err(Error::Transport(-19))
+        );
+        // SAFETY: Exercises removed-GPU guard on initialize().
+        assert_eq!(
+            unsafe { removed_store.initialize() },
+            Err(Error::Transport(-19))
+        );
+        assert_eq!(removed_store.close(), Ok(()));
+        assert_eq!(drops_removed.load(Ordering::Relaxed), 1);
+        // SAFETY: Confirms zero leaked CPU allocations.
+        assert_eq!(unsafe { fixture_fault_cpu_live() }, 0);
+    }
+}

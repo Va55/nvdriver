@@ -15,8 +15,13 @@ ASSET = re.compile(r"[A-Za-z0-9._-]+")
 CHECKSUM = re.compile(r"([0-9a-f]{64}) [ *]([A-Za-z0-9._-]+)")
 
 
+GH_TIMEOUT = 120
+
+
 def run(*args):
-    return subprocess.run(args, check=True, text=True, capture_output=True).stdout
+    return subprocess.run(
+        args, check=True, text=True, capture_output=True, timeout=GH_TIMEOUT
+    ).stdout
 
 
 def check(tag):
@@ -66,7 +71,7 @@ def main():
         check(args.tag)
     except subprocess.CalledProcessError as exc:
         parser.exit(1, f"FAIL: {exc}\n{exc.stderr or ''}\n")
-    except (ValueError, KeyError, OSError) as exc:
+    except (subprocess.TimeoutExpired, ValueError, KeyError, OSError) as exc:
         parser.exit(1, f"FAIL: {exc}\n")
 
 

@@ -163,7 +163,7 @@ for base, data, name in sections.values():
             struct.pack_into("<Q", data, offset, value & 0xffffffffffffffff)
 
 cpu = Uc(UC_ARCH_X86, UC_MODE_64)
-for base, data, name in sections.values():
+for base, data, _name in sections.values():
     cpu.mem_map(base, (len(data) + 4095) & ~4095)
     cpu.mem_write(base, bytes(data))
 cpu.mem_map(BSS, (bss_size + 4095) & ~4095)
@@ -440,7 +440,7 @@ cpu.hook_add(UC_HOOK_MEM_WRITE, store, begin=BLOB, end=BLOB + BLOB_BYTES - 1)
 
 
 def call(name, *arguments):
-    for register, argument in zip(ARGUMENTS, arguments):
+    for register, argument in zip(ARGUMENTS, arguments, strict=False):
         cpu.reg_write(register, argument)
     rsp = STACK + 0xfff00
     cpu.reg_write(UC_X86_REG_RSP, rsp)
@@ -492,13 +492,13 @@ for binder, properties, target in (("_nv006000rm", "_nv005835rm", LSFM),
 # The interface constructor _nv003365rm creates the Falcon through
 # _nv028792rm; here that step is the binder and the attach function.
 hooks[text("_nv028792rm")] = ("_nv028792rm", lambda a, low: 0)
-for label, target, vtables, binder, properties in GRAPHICS_FALCONS:
+for _label, target, vtables, binder, properties in GRAPHICS_FALCONS:
     q(target + 0x68, target)
     q(target + 0x58, target + 8)
     q(target + 0x60, target + 0x28)
     call("_nv005720rm", target + 8, CHIP, RM)
     call("_nv005738rm", target + 0x28, CHIP, RM)
-    for offset, table in zip((0, 8, 0x28), vtables):
+    for offset, table in zip((0, 8, 0x28), vtables, strict=True):
         q(target + offset, RODATA + table)
     call(binder, target, CHIP, RM)
     call("_nv003365rm", target + 8, CHIP)
@@ -781,15 +781,15 @@ for line in lines[first:last + 1]:
         else:
             trace_writes.append(["s", offset, 4])
 assert trace_writes == physical["writes"], next(
-    (index, a, e) for index, (a, e) in enumerate(zip(physical["writes"], trace_writes)) if a != e)
+    (index, a, e) for index, (a, e) in enumerate(zip(physical["writes"], trace_writes, strict=False)) if a != e)
 for offset, value in trace_data.items():
     assert struct.unpack_from("<I", blob, offset)[0] == value, hex(offset)
 stored = sum(entry[2] for entry in trace_writes if entry[0] == "s")
 copied = [entry for entry in trace_writes if entry[0] == "c"]
 covered = bytearray(len(blob))
-for kind, offset, length in trace_writes:
+for _kind, offset, length in trace_writes:
     covered[offset:offset + length] = b"\x01" * length
-assert not any(value for value, mark in zip(blob, covered) if not mark)
+assert not any(value for value, mark in zip(blob, covered, strict=True) if not mark)
 # Cross-check 2: the register reads of the image write in the BAR0 transcript.
 transcript = TRANSCRIPT.read_text().split("\n")
 expected_reads = [(int(part[1], 16), int(part[2], 16))
@@ -831,7 +831,7 @@ for index, node in enumerate(physical["nodes"]):
                        **{name: value for name, value in zip(
                            ("ucodeOffset", "ucodeSize", "dataSize", "blCodeSize", "blImemOffset",
                             "blDataOffset", "blDataSize", "appCodeOffset", "appCodeSize",
-                            "appDataOffset", "appDataSize", "flags"), fields)}},
+                            "appDataOffset", "appDataSize", "flags"), fields, strict=True)}},
         "image": {"offset": fields[0], "bytes": word(falcon + 0x400),
                   "sha256": hashlib.sha256(
                       blob[fields[0]:fields[0] + word(falcon + 0x400)]).hexdigest()},
@@ -871,19 +871,19 @@ for value in (0, 0x200, 0x400, 0x3fe00, 0x40000, 0x400e0100, 0x20420100, 0xfffff
     run("A", r10a108=value)
     run("A", r87108=value)
 # Sizes: netlist region lengths, image lengths and descriptor words.
-for index in range(24):
+for _index in range(24):
     lengths = {key: generator.choice((1, 3, 4, 255, 256, 257, generator.randrange(1, limit + 1),
                                       limit - 1, limit))
                for key, limit in (("fc", REGIONS[1][0]), ("fd", REGIONS[0][0]),
                                   ("gc", REGIONS[3][0]), ("gd", REGIONS[2][0]))}
     run("L", **lengths)
-for index in range(24):
+for _index in range(24):
     patches = []
     for name, limit in (("NVDEC", 230144), ("PMU", 288512), ("SEC2", 204544)):
         if generator.random() < 0.7:
             patches.append(f"{name}.len={generator.choice((4, 252, 256, 260, 4096, limit - 4, generator.randrange(1, limit // 4) * 4)):x}")
     run("L", patch=",".join(patches) or "PMU.len=100")
-for index in range(40):
+for _index in range(40):
     patches = []
     for name in ("PMU", "SEC2"):
         for field in (0x58, 0x5c, 0x64, 0x68, 0x70, 0x78, 0x7c, 0x80, 0x84):

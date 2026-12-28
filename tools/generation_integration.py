@@ -6,10 +6,14 @@ import json
 from pathlib import Path
 import re
 import subprocess
+import sys
 import os
 import tempfile
 from collections import Counter
 from evidence_json import loads as load_evidence
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "tests/offline"))
+from _process_group import run_process_group, termination_as_exit  # noqa: E402
 
 ROOT = Path(__file__).resolve().parents[1]
 DOMAINS = ("memory", "scheduler", "compute", "graphics", "media", "display",
@@ -28,8 +32,23 @@ def require(ok, message):
         raise ValueError(message)
 
 
+GIT_TIMEOUT = 60
+CARGO_TIMEOUT = 300
+
+
 def git(root, *args):
-    return subprocess.check_output(["git", "-C", str(root), *args], stderr=subprocess.PIPE)
+    return subprocess.check_output(
+        ["git", "-C", str(root), *args], stderr=subprocess.PIPE, timeout=GIT_TIMEOUT
+    )
+
+
+def run_cargo(cmd, *, cwd, env, capture_stderr=False, timeout=CARGO_TIMEOUT):
+    with termination_as_exit():
+        return run_process_group(
+            cmd, cwd=cwd, env=env, stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE if capture_stderr else None,
+            text=True, timeout=timeout, check=True,
+        )
 
 
 def identity(value):
@@ -290,7 +309,8 @@ def check(root, plan):
 
 
 RUST_KIND = dict(zip(DOMAINS, ("Memory", "Scheduler", "Compute", "Graphics", "Media",
-                 "Display", "Copy", "PowerThermal", "Firmware", "InterruptReset", "Interconnect")))
+                 "Display", "Copy", "PowerThermal", "Firmware", "InterruptReset", "Interconnect"),
+                 strict=True))
 
 
 def rust_id(c):
@@ -390,9 +410,13 @@ def verify(root, plan):
         (path / "src/contracts.rs").write_text(generated)
         (path / "src/main.rs").write_text(VERIFY_RS)
         env = dict(os.environ, CARGO_TARGET_DIR=str(target))
-        run = subprocess.run([os.environ.get("CARGO", "cargo"), "run", "--offline", "--quiet",
-                              "--manifest-path", str(path / "Cargo.toml")], env=env,
-                             cwd=root, check=True, text=True, capture_output=True)
+        run = run_cargo(
+            [os.environ.get("CARGO", "cargo"), "run", "--offline", "--quiet",
+             "--manifest-path", str(path / "Cargo.toml")],
+            env=env,
+            cwd=root,
+            capture_stderr=True,
+        )
     return {"passed": True, "target_chip": plan["target_chip"],
             "contract_source_sha256": hashlib.sha256(generated.encode()).hexdigest(),
             "verification": run.stdout.strip(),
@@ -433,7 +457,7 @@ def main():
         return 1 if args.action == "check" and not result["planning_complete"] else 0
     except subprocess.CalledProcessError as exc:
         p.error(f"{exc}: {exc.stderr or ''}")
-    except (OSError, ValueError, TypeError, KeyError) as exc:
+    except (subprocess.TimeoutExpired, OSError, ValueError, TypeError, KeyError) as exc:
         p.error(str(exc))
 
 

@@ -51,7 +51,7 @@ def main():
     for raw, ltcs, geometry, war, entries, sizes, display, dram in matrix:
         registers = {0x100ce0: raw, 0x12006c: ltcs,
                      0x17e3f4: geometry, 0x2a78: entries}
-        case = dict(registers=registers, registry={}, sizes=dict(zip(o.SIZE_KEYS, sizes)),
+        case = dict(registers=registers, registry={}, sizes=dict(zip(o.SIZE_KEYS, sizes, strict=True)),
                     console_feature=1, console=(o.MASK, 0), display=display)
         if war:
             case["registry"]["RMBug1848110War"] = war
@@ -116,7 +116,7 @@ def main():
     for flags in itertools.product((0, 1), repeat=3):
         for entries in (0, 1, 0x7f, 0x80, 0x1000, 0x7ffffff, 0x8000000, 0xffffffff):
             o.reset(dict(registers={0x2a78: entries}, registry={}, sizes={}))
-            for offset, value in zip((0xe00, 0xe01, 0x4de7), flags):
+            for offset, value in zip((0xe00, 0xe01, 0x4de7), flags, strict=True):
                 o.wb(o.GPU + offset, value)
             result = o.call("_nv039315rm", o.GPU)
             hidden.append(" ".join(f"{v:x}" for v in (*flags, entries, result)) + ";" +

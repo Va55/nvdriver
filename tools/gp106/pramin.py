@@ -19,24 +19,24 @@ def main():
         raw = [0xa0000020]
         events = []
         memory = {}
-        def read(args):
+        def read(args, _raw=raw, _memory=memory, _events=events):
             at = args[3] & 0xffffffff
-            value = raw[0] if at == 0x1700 else memory.get(((raw[0] & 0xffffff) << 16) + at - 0x700000, 0)
-            events.append(['r', at, value])
+            value = _raw[0] if at == 0x1700 else _memory.get(((_raw[0] & 0xffffff) << 16) + at - 0x700000, 0)
+            _events.append(['r', at, value])
             return value
-        def write(args):
+        def write(args, _raw=raw, _memory=memory, _events=events):
             at, value = args[3] & 0xffffffff, args[4] & 0xffffffff
-            events.append(['w', at, value])
+            _events.append(['w', at, value])
             if at == 0x1700:
-                raw[0] = value
+                _raw[0] = value
             else:
                 assert 0x700000 <= at < 0x800000
-                memory[((raw[0] & 0xffffff) << 16) + at - 0x700000] = value
+                _memory[((_raw[0] & 0xffffff) << 16) + at - 0x700000] = value
             return 0
         o.install(o.by_name['_nv053907rm'], read, replace=True)
         o.install(o.by_name['_nv053912rm'], write, replace=True)
         o.install(o.by_name['_nv043705rm'], lambda a: 2, replace=True)
-        o.install(o.by_name['_nv043721rm'], lambda a: address, replace=True)
+        o.install(o.by_name['_nv043721rm'], lambda a, _address=address: _address, replace=True)
         source, desc = o.allocate(36), o.allocate(0x1000)
         data = bytes((i * 13 + 7) & 255 for i in range(36))
         o.cpu.mem_write(source, data)

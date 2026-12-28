@@ -11,6 +11,7 @@ import json
 from evidence_json import loads as load_evidence
 import math
 from pathlib import Path
+import statistics
 
 # Required common metadata; driver implementation/version are recorded separately.
 MATCH = ("gpu_id", "chip", "host_id", "kernel", "firmware", "userspace",
@@ -21,7 +22,15 @@ METRICS = {
     "frame_p99_ms": "lower", "throughput": "higher", "latency_ms": "lower",
     "energy_j": "lower", "peak_vram_bytes": "lower", "cpu_time_s": "lower",
     "transfer_GBps": "higher", "startup_ms": "lower",
+    "latency_p95_ms": "lower", "latency_p99_ms": "lower",
 }
+LATENCY = {"latency_ms", "latency_p95_ms", "latency_p99_ms"}
+# "stock-matched" compares driver overhead with equal unlock state. "unlocked"
+# compares a capability stock does not have, so it says nothing about overhead.
+COMPARISONS = ("stock-matched", "unlocked")
+# Manifest schemas whose artifacts are structured capture records. Schema 3 adds
+# the declared comparison, so a checker that would ignore it refuses the manifest.
+STRUCTURED = (2, 3)
 
 
 def number(value, name, *, positive=True):
@@ -57,6 +66,48 @@ def _exact_float_mean(samples):
     return total / (common * len(samples))
 
 
+def nearest_rank(ordered, fraction):
+    return ordered[math.ceil(fraction * len(ordered)) - 1]
+
+
+def latency_metrics(raw):
+    """Return the gated metrics and the spread of one capture's raw latencies."""
+    if not isinstance(raw, list) or len(raw) < 100:
+        raise ValueError("at least 100 latency samples required")
+    samples = sorted(number(x, "latency sample") for x in raw)
+    try:
+        variance = statistics.variance(samples)
+    except OverflowError as exc:
+        raise ValueError("invalid latency variance") from exc
+    n = len(samples)
+    # statistics.median adds the two middle values first, which can overflow.
+    metrics = {"latency_ms": _exact_float_mean(samples[(n - 1) // 2:n // 2 + 1]),
+               "latency_p95_ms": nearest_rank(samples, .95),
+               "latency_p99_ms": nearest_rank(samples, .99)}
+    spread = {"samples": n, "min_ms": samples[0], "max_ms": samples[-1],
+              "variance_ms2": number(variance, "latency variance", positive=False)}
+    return metrics, spread
+
+
+def check_conditions(capture):
+    """Validate the unlock state and run conditions of a declared comparison."""
+    if not nonempty(capture.get("unlock_state")):
+        raise ValueError("declared comparison requires unlock_state")
+    c = capture.get("conditions")
+    if not isinstance(c, dict) or set(c) != {"workload_size", "cache_state", "concurrent_clients", "warmup_iterations"}:
+        raise ValueError("declared comparison requires exactly workload_size, cache_state, "
+                         "concurrent_clients and warmup_iterations conditions")
+    if not nonempty(c["workload_size"]):
+        raise ValueError("invalid workload_size")
+    if type(c["concurrent_clients"]) is not int or c["concurrent_clients"] < 1:
+        raise ValueError("invalid concurrent_clients")
+    warmup = c["warmup_iterations"]
+    if type(warmup) is not int or warmup < 0:
+        raise ValueError("invalid warmup_iterations")
+    if c["cache_state"] not in ("cold", "warm") or (c["cache_state"] == "warm") != (warmup > 0):
+        raise ValueError("cache_state must be cold without warmup or warm with warmup")
+
+
 def frame_metrics(frames):
     if not isinstance(frames, list) or len(frames) < 100:
         raise ValueError("at least 100 frame intervals required")
@@ -65,8 +116,8 @@ def frame_metrics(frames):
     slow = samples[-math.ceil(n / 100):]
     return {"fps": number(1000 / _exact_float_mean(samples), "fps"),
             "fps_1pct_low": number(1000 / _exact_float_mean(slow), "fps_1pct_low"),
-            "frame_p95_ms": samples[math.ceil(.95 * n) - 1],
-            "frame_p99_ms": samples[math.ceil(.99 * n) - 1]}
+            "frame_p95_ms": nearest_rank(samples, .95),
+            "frame_p99_ms": nearest_rank(samples, .99)}
 
 
 def capture_metrics(capture, required):
@@ -80,13 +131,22 @@ def capture_metrics(capture, required):
         data = {**data, **derived}
     elif set(required) & {"fps", "fps_1pct_low", "frame_p95_ms", "frame_p99_ms"}:
         raise ValueError("gaming metrics require raw frame intervals")
+    if "latency_samples_ms" in capture:
+        derived, _ = latency_metrics(capture["latency_samples_ms"])
+        if LATENCY & set(data):
+            raise ValueError("do not supply precomputed latency metrics with raw samples")
+        if not LATENCY <= set(required):
+            raise ValueError("raw latency samples require median, p95 and p99 together")
+        data = {**data, **derived}
+    elif set(required) & {"latency_p95_ms", "latency_p99_ms"}:
+        raise ValueError("tail latency metrics require raw latency samples")
     if not set(required) <= set(data):
         raise ValueError("required metric missing")
     return {key: number(data[key], key) for key in required}
 
 
 def compare(manifest):
-    if type(manifest.get("schema")) is not int or manifest["schema"] not in (1, 2):
+    if type(manifest.get("schema")) is not int or manifest["schema"] not in (1, 2, 3):
         raise ValueError("unsupported schema")
     required = manifest.get("required_metrics")
     if not isinstance(required, list) or not required or not all(isinstance(k, str) and k in METRICS for k in required) or len(set(required)) != len(required):
@@ -100,6 +160,16 @@ def compare(manifest):
     pairs = manifest.get("pairs")
     if not isinstance(pairs, list) or len(pairs) < 5:
         raise ValueError("at least five paired captures required")
+    comparison = manifest.get("comparison")
+    if manifest["schema"] != 3:
+        if "comparison" in manifest:
+            raise ValueError("a declared comparison requires schema 3")
+    elif comparison not in COMPARISONS:
+        raise ValueError("schema 3 comparison must be stock-matched or unlocked")
+    conditions = None
+    unlock_states = None
+    failures = {role: {"captures": 0, "incomplete": 0, "unverified_output": 0,
+                       "with_errors": 0} for role in ("stock", "candidate")}
     metadata = None
     versions = None
     features_by_driver = {}
@@ -125,6 +195,29 @@ def compare(manifest):
         if not all(nonempty(v) for v in current) or (versions is not None and current != versions):
             raise ValueError("driver revision mismatch")
         versions = current
+        if comparison is None:
+            if any(key in c for c in (stock, cand) for key in ("unlock_state", "conditions")):
+                raise ValueError("unlock_state and conditions require a declared comparison")
+        else:
+            for capture in (stock, cand):
+                check_conditions(capture)
+                if conditions is None:
+                    conditions = capture["conditions"]
+                if capture["conditions"] != conditions:
+                    raise ValueError("unmatched run conditions")
+            states = (stock["unlock_state"], cand["unlock_state"])
+            if unlock_states is not None and states != unlock_states:
+                raise ValueError("unlock state changed across pairs")
+            if (states[0] == states[1]) != (comparison == "stock-matched"):
+                raise ValueError(f"unlock states contradict the {comparison} comparison")
+            unlock_states = states
+        for role, capture in (("stock", stock), ("candidate", cand)):
+            count = failures[role]
+            count["captures"] += 1
+            count["incomplete"] += capture.get("completed") is not True
+            count["unverified_output"] += (capture.get("correctness_verified") is not True
+                                           or capture.get("visual_quality_verified") is not True)
+            count["with_errors"] += type(capture.get("errors")) is not int or capture["errors"] != 0
         for capture in (stock, cand):
             m = capture.get("environment")
             if not isinstance(m, dict) or any(not nonempty(m.get(k)) for k in MATCH):
@@ -164,7 +257,12 @@ def compare(manifest):
         for key in required:
             ratio = b[key] / a[key] if METRICS[key] == "higher" else a[key] / b[key]
             ratios[key].append(number(ratio, "paired ratio"))
-        raw_pairs.append({"id": ident, "order": order, "stock": a, "candidate": b})
+        entry = {"id": ident, "order": order, "stock": a, "candidate": b}
+        spread = {role: latency_metrics(c["latency_samples_ms"])[1]
+                  for role, c in (("stock", stock), ("candidate", cand)) if "latency_samples_ms" in c}
+        if spread:
+            entry["latency_spread"] = spread
+        raw_pairs.append(entry)
     if abs(orders.count("stock-first") - orders.count("candidate-first")) > 1 or any(a == b for a, b in zip(orders, orders[1:])):
         blockers.append("run order not alternating and balanced")
     summaries = {}
@@ -192,6 +290,8 @@ def compare(manifest):
     # No statistical significance or whole-driver claim from a small manifest.
     any_improvement = any(s["median_ratio"] > 1 and s["improved_pairs"] > len(s["pair_ratios"]) / 2 for s in summaries.values())
     return {"schema": manifest["schema"], "capture_contents_checked": False,
+            "comparison": comparison, "unlock_states": unlock_states, "conditions": conditions,
+            "failure_counts": failures,
             "environment": metadata, "driver_versions": versions,
             "pair_count": len(pairs), "tolerance_pct": tolerance,
             "metrics": summaries, "pairs": raw_pairs, "blockers": sorted(set(blockers)),
@@ -213,7 +313,7 @@ def verify_artifacts(manifest, directory):
                 raise ValueError(f"{name}: expected an artifact file inside {root}")
             # For structured evidence, verify and parse the SAME bytes.
             # Legacy raw logs retain streaming hashes and no content claim.
-            if manifest["schema"] == 2:
+            if manifest["schema"] in STRUCTURED:
                 raw = path.read_bytes()
                 digest = hashlib.sha256(raw)
             else:
@@ -223,7 +323,7 @@ def verify_artifacts(manifest, directory):
                         digest.update(chunk)
             if digest.hexdigest() != capture["artifact_sha256"]:
                 raise ValueError(f"{name}: artifact digest differs from the manifest")
-            if manifest["schema"] == 2:
+            if manifest["schema"] in STRUCTURED:
                 actual = load_evidence(raw)
                 expected = {"schema": 1, "pair_id": pair["id"], "order": pair["order"],
                             "role": role, "capture": {k:v for k,v in capture.items()
@@ -247,11 +347,11 @@ def main():
     try:
         manifest = load_evidence(args.manifest.read_text())
         result = compare(manifest)
-        if manifest["schema"] == 2 and args.artifact_dir is None:
-            raise ValueError("schema 2 requires --artifact-dir")
+        if manifest["schema"] in STRUCTURED and args.artifact_dir is None:
+            raise ValueError("schemas 2 and 3 require --artifact-dir")
         if args.artifact_dir is not None:
             result["verified_artifact_count"] = verify_artifacts(manifest, args.artifact_dir)
-            result["capture_contents_checked"] = manifest["schema"] == 2
+            result["capture_contents_checked"] = manifest["schema"] in STRUCTURED
         serialized = json.dumps(result, indent=2, allow_nan=False)
     except (OSError, ValueError, KeyError, TypeError, AttributeError) as exc:
         parser.error(str(exc))

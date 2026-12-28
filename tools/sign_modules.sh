@@ -19,7 +19,7 @@ skip_unsigned() {
     exit 1
 }
 
-ROOT=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)
+ROOT=$(CDPATH='' cd -- "$(dirname -- "$0")/.." && pwd)
 KVER=${KVER:-$(uname -r)}
 if [ -z "${SIGN_FILE:-}" ]; then
     SIGN_FILE="${KERNEL_OUTPUT:-/lib/modules/$KVER/build}/scripts/sign-file"

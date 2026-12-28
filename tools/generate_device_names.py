@@ -127,7 +127,7 @@ def run_original(parsed: dict, base: int, count: int, probes: list[tuple[int, in
     )
     require(not external, f"{NAME} calls out: {sorted(external)}")
     ro = bytearray(ro)
-    for off, sym_idx, kind, addend in parsed["iter_relocations"](".rela.rodata"):
+    for off, sym_idx, _kind, addend in parsed["iter_relocations"](".rela.rodata"):
         if base <= off < base + 16 * count:
             require(symbols[sym_idx]["st_shndx"] == ri, "name pointer outside .rodata")
             struct.pack_into("<Q", ro, off, RO + symbols[sym_idx]["st_value"] + addend)
@@ -175,7 +175,7 @@ def main(argv: list[str] | None = None) -> int:
     probes += [(d, *NO_MATCH) for d in devices] + [(d, 0, 0) for d in devices]
     probes += [(d, 0x10DE, 0) for d in UNLISTED]
     original = run_original(parsed, base, len(rows), probes)
-    for probe, got in zip(probes, original):
+    for probe, got in zip(probes, original, strict=True):
         want = model(rows, *probe)
         require(got == want, f"{probe}: original {got!r}, model {want!r}")
 
@@ -204,7 +204,7 @@ def main(argv: list[str] | None = None) -> int:
     # Devices with a row that has only one subsystem ID zero: such a row is an exact row,
     # not a subsystem-0 row, which only these probes tell apart.
     half = {d for d, v, s, _ in rows if (v == 0) != (s == 0)}
-    for i, (probe, got) in enumerate(zip(probes, original)):
+    for i, (probe, got) in enumerate(zip(probes, original, strict=True)):
         d, v, s = probe
         legacy = d < 0x1340
         row_probe = i < len(rows)

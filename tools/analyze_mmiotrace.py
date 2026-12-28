@@ -215,7 +215,7 @@ def find(path, pci, pattern, *, resource_file=None):
             window.pop(0)
         if len(window) == len(wanted) and all(
                 kind == want[0] and offset == want[1] and (want[2] is None or value == want[2])
-                for (kind, offset, value, _phase, _index), want in zip(window, wanted)):
+                for (kind, offset, value, _phase, _index), want in zip(window, wanted, strict=True)):
             hits.append({"bar0_access_index": window[0][4], "phase": window[0][3],
                          "values": [f"{entry[2]:08x}" for entry in window]})
     return hits

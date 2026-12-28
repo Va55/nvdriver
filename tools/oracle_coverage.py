@@ -138,7 +138,7 @@ def disassemble_binary(obj_path: Path, symbols: list[str] | None = None) -> dict
     """Disassemble `.text` of `obj_path` with `objdump -d` relocated by `BASES['.text']`."""
     from rmapi_binary_emulator import BASES  # noqa: E402
 
-    out = subprocess.check_output(["objdump", "-dw", str(obj_path)], text=True)
+    out = subprocess.check_output(["objdump", "-dw", str(obj_path)], text=True, timeout=120)
     all_fns = parse_objdump_functions(out, base_addr=BASES[".text"])
     if symbols:
         wanted = set(symbols)

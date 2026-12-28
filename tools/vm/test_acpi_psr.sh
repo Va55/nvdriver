@@ -2,7 +2,7 @@
 # SPDX-License-Identifier: MIT
 # Requires QEMU/KVM, ACPICA iasl, a static BusyBox and matching x86-64 kernel headers/image.
 set -eu
-ROOT=$(CDPATH= cd -- "$(dirname -- "$0")/../.." && pwd)
+ROOT=$(CDPATH='' cd -- "$(dirname -- "$0")/../.." && pwd)
 KERNEL_BUILD=${KERNEL_OUTPUT:-${SYSOUT:-${SYSSRC:-/lib/modules/$(uname -r)/build}}}
 VMLINUX=${NV_RS_VMLINUZ:-/usr/lib/modules/$(uname -r)/vmlinuz}
 BUSYBOX=${BUSYBOX:-$(command -v busybox.static || command -v busybox)}

@@ -18,7 +18,7 @@ def syms(path, kind):
     if not path.is_file():
         raise SystemExit(f"module not found: {path}")
     out = set()
-    for line in subprocess.check_output(["nm", str(path)], text=True).splitlines():
+    for line in subprocess.check_output(["nm", str(path)], text=True, timeout=60).splitlines():
         p = line.split()
         if not p:
             continue

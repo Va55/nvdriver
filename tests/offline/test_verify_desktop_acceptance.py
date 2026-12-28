@@ -61,7 +61,7 @@ dmesg() { return 0; }
 ps() { return 0; }
 """ + desktop + '\nexit "$FAIL"', str(SCRIPT), str(ROOT), session, str(expected), json.dumps(reply),
                      str(status), missing],
-                    text=True, capture_output=True, timeout=10,
+                    check=False, text=True, capture_output=True, timeout=10,
                 )
                 return proc.returncode, proc.stdout + proc.stderr
 

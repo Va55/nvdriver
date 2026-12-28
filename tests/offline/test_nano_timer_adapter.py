@@ -1,10 +1,15 @@
 """Exercise kernel-open/nvidia/nano_timer_adapter.c across legacy and 6.15+ timer APIs."""
 
-import os
 import subprocess
+import sys
 import tempfile
 import unittest
 from pathlib import Path
+
+_VM_TESTS = str(Path(__file__).resolve().parents[2] / "tests/vm")
+if _VM_TESTS not in sys.path:
+    sys.path.insert(0, _VM_TESTS)
+from cc_helper import cc_cmd  # noqa: E402
 
 ROOT = Path(__file__).resolve().parents[2]
 
@@ -366,7 +371,7 @@ class NanoTimerAdapterTests(unittest.TestCase):
         source_path = ROOT / "kernel-open/nvidia/nano_timer_adapter.c"
         source = source_path.read_text(encoding="utf-8")
         source = source[source.index("struct nv_rs_nano_timer {"):]
-        cc = os.environ.get("CC", "cc")
+        cc = cc_cmd()
         # Exercise both legacy (< 6.2: del_timer_sync + hrtimer_init) and
         # modern (>= 6.15: timer_delete_sync + hrtimer_setup) kernel compat paths.
         versions = (
@@ -381,7 +386,8 @@ class NanoTimerAdapterTests(unittest.TestCase):
                     exe = p / f"fixture_{label}"
                     subprocess.run(
                         [
-                            cc,
+                            *cc,
+"-UNDEBUG",
                             "-std=c11",
                             "-O2",
                             "-UNDEBUG",

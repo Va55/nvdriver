@@ -24,6 +24,8 @@ pub mod xid {
     pub const GR_CLASS_ERROR: u32 = 69;
     pub const NVLINK_ERROR: u32 = 74;
     pub const GPU_FALLEN_OFF_BUS: u32 = 79;
+    /// Stock 580.178.04 GM107/Pascal/Volta PBDMA pushbuffer CRC mismatch (`PPBDMA_INTR_0` bit 19).
+    pub const PBDMA_PUSHBUFFER_CRC_MISMATCH: u32 = 80;
     pub const HIGH_SINGLE_BIT_ECC: u32 = 92;
     /// `_nv041422rm`: `0x5e` (Contained ECC / GSP-RISCV fatal containment error).
     pub const CONTAINED_ERROR: u32 = 94;
@@ -161,6 +163,7 @@ pub const fn recovery_scope(xid_code: u32) -> RecoveryScope {
         | xid::GR_EXCEPTION
         | xid::FIFO_MMU_FAULT
         | xid::PBDMA_ERROR
+        | xid::PBDMA_PUSHBUFFER_CRC_MISMATCH
         | xid::RESET_CHANNEL_VERIF_ERROR
         | xid::PREEMPTIVE_REMOVAL
         | xid::GR_CLASS_ERROR
