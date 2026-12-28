@@ -1107,9 +1107,11 @@ pub fn apply_pcie_gen_override_with_upstream_checked_state<R: RegisterIo>(
                     // A still-busy PEX command must not write restored targets;
                     // retain the endpoint/upstream obligation for a later retry.
                     if let Err(status) = confirm_pex_idle(io) {
-                        let mut state = make_pending(outcome.saved_lcs2, pex_hold_pending);
-                        state.hold_only = outcome.saved_lcs2.is_none();
-                        *pending = Some(state);
+                        // The PEX attempt may have moved the link even when the
+                        // mirror helper wrote no endpoint target (`saved_lcs2`
+                        // is None), so keep baseline recovery enabled for the
+                        // deferred retry instead of marking it cleanup-only.
+                        *pending = Some(make_pending(outcome.saved_lcs2, pex_hold_pending));
                         return Err(PcieOverrideError::PexTrainingUnconfirmed(status));
                     }
                     let upstream = restore_upstream();
@@ -16011,5 +16013,146 @@ mod pex_tests {
         assert_eq!(regs.strobes, 1, "no rollback retrain strobe while PEX busy");
         assert_eq!(regs.control_reads, 0, "no hold access while PEX busy");
         assert_eq!(regs.control_writes, 0);
+    }
+
+    #[test]
+    fn pex_error_arm_after_no_op_mirror_keeps_baseline_recovery() {
+        // The mirror helper sampled the link at target (writes no endpoint
+        // target, `saved_lcs2=None`), then the PEX fallback runs, changes the
+        // link and stays busy. The retained obligation must still verify and
+        // recover the Gen1 baseline once PEX becomes idle.
+        struct NoOpMirrorBusyPexRegs {
+            armed: bool,
+            lcs_reads: u32,
+            lcs: u32,
+            lcs2: u32,
+            link_control: u32,
+            pex: u32,
+            pex_reads: u32,
+            trigger_writes: u32,
+        }
+        impl RegisterIo for NoOpMirrorBusyPexRegs {
+            fn read32(&mut self, offset: u32) -> Result<u32, NvStatus> {
+                match offset {
+                    NV_XVE_LINK_CONTROL_STATUS => {
+                        self.lcs_reads += 1;
+                        if self.armed {
+                            match self.lcs_reads {
+                                1 | 2 => Ok((16 << 20) | (1 << 16)),
+                                3 => Ok((16 << 20) | (3 << 16)),
+                                4 => Ok((16 << 20) | (2 << 16)),
+                                _ => Ok(self.lcs),
+                            }
+                        } else {
+                            Ok(self.lcs)
+                        }
+                    }
+                    NV_XVE_LINK_CONTROL_STATUS_2 => Ok(self.lcs2),
+                    NV_XVE_LINK_SPEED_CONTROL => Ok(self.link_control),
+                    NV_XVE_PEX_LINK_CONTROL => {
+                        self.pex_reads += 1;
+                        if self.armed && self.lcs_reads >= 4 {
+                            Ok(self.pex | 1)
+                        } else {
+                            Ok(self.pex)
+                        }
+                    }
+                    _ => Ok(0),
+                }
+            }
+            fn write32(&mut self, offset: u32, value: u32) -> Result<(), NvStatus> {
+                match offset {
+                    NV_XVE_LINK_CONTROL_STATUS_2 => self.lcs2 = value,
+                    NV_XVE_LINK_SPEED_CONTROL => self.link_control = value,
+                    NV_XVE_PEX_LINK_CONTROL => {
+                        self.pex = value;
+                        if value & 15 == 1 {
+                            self.trigger_writes += 1;
+                            let generation = 3 - ((value >> PEX_SPEED_SHIFT) & 0x3);
+                            self.lcs = (self.lcs & !(0xf << 16)) | (generation << 16);
+                            self.pex = value & !PEX_COMMAND_MASK;
+                        }
+                    }
+                    _ => {}
+                }
+                Ok(())
+            }
+        }
+        let bridge_tls = core::cell::Cell::new(3u32);
+        let mut regs = NoOpMirrorBusyPexRegs {
+            armed: true,
+            lcs_reads: 0,
+            lcs: (16 << 20) | (1 << 16),
+            lcs2: 1,
+            link_control: 0x0064_0003,
+            pex: 0x8008_5800,
+            pex_reads: 0,
+            trigger_writes: 0,
+        };
+        let mut pending = None;
+        let res = apply_pcie_gen_override_with_upstream_checked_state(
+            3,
+            PcieSpeed::Gen3,
+            3,
+            || bridge_tls.get() as i32,
+            |v| {
+                bridge_tls.set(v);
+                0
+            },
+            true,
+            &mut pending,
+            &mut regs,
+            |_| {},
+        );
+        assert_eq!(
+            res,
+            Err(PcieOverrideError::PexTrainingUnconfirmed(
+                PEX_LINK_TRAIN_TIMEOUT
+            ))
+        );
+        let state = pending.expect("busy PEX error retains pending obligation");
+        assert_eq!(
+            state.saved_endpoint_lcs2, None,
+            "mirror helper wrote no endpoint target"
+        );
+        assert_eq!(state.baseline, PcieSpeed::Gen1);
+        assert!(
+            !state.hold_only,
+            "PEX may have moved the link, so baseline recovery is still owed"
+        );
+
+        // PEX becomes idle and the link settled at Gen2: the disabled retry
+        // must recover the Gen1 baseline rather than complete as cleanup-only.
+        regs.armed = false;
+        regs.lcs = (16 << 20) | (2 << 16);
+        let res = apply_pcie_gen_override_with_upstream_checked_state(
+            0,
+            PcieSpeed::Gen3,
+            3,
+            || bridge_tls.get() as i32,
+            |v| {
+                bridge_tls.set(v);
+                0
+            },
+            true,
+            &mut pending,
+            &mut regs,
+            |_| {},
+        );
+        assert_eq!(res, Ok(None));
+        assert!(
+            pending.is_none(),
+            "baseline recovery completes the obligation"
+        );
+        assert_eq!(
+            (regs.lcs >> 16) & 0xf,
+            1,
+            "disabled retry recovered the retained Gen1 baseline"
+        );
+        assert!(
+            regs.trigger_writes >= 1,
+            "baseline recovery trained the link"
+        );
+        assert_eq!(regs.link_control, 0x0064_0003, "hold word restored");
     }
 }
