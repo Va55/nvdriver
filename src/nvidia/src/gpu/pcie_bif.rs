@@ -117,8 +117,21 @@ fn clear_link_speed_control_hold(io: &mut impl RegisterIo, current: u32) -> Resu
 /// pending bit-2 hold left by an earlier failed control-word restore. Returns
 /// the restored word with bit 2 clear.
 fn restore_link_speed_control_hold(io: &mut impl RegisterIo) -> Result<u32, NvStatus> {
-    let current = read_link_speed_control(io)?;
-    clear_link_speed_control_hold(io, current)
+    restore_link_speed_control_hold_observed(io).0
+}
+
+/// Restores the link-speed control hold and reports whether the read observed
+/// the hold bit set, so a failed clear can retain the obligation even when the
+/// PEX helper never read the control register.
+fn restore_link_speed_control_hold_observed(
+    io: &mut impl RegisterIo,
+) -> (Result<u32, NvStatus>, bool) {
+    let current = match read_link_speed_control(io) {
+        Ok(current) => current,
+        Err(error) => return (Err(error), false),
+    };
+    let observed = current & 4 != 0;
+    (clear_link_speed_control_hold(io, current), observed)
 }
 
 /// Clears a readable pending link-speed control hold, retrying a failed restore
@@ -1090,8 +1103,8 @@ pub fn apply_pcie_gen_override_with_upstream_checked_state<R: RegisterIo>(
                         Some(saved) => write_endpoint_target(io, saved),
                         None => Ok(()),
                     };
-                    let hold = restore_link_speed_control_hold(io);
-                    let hold_written = pex_hold_pending && hold.is_err();
+                    let (hold, hold_observed) = restore_link_speed_control_hold_observed(io);
+                    let hold_written = (pex_hold_pending || hold_observed) && hold.is_err();
                     match upstream {
                         Err(status) => {
                             *pending = Some(make_pending(outcome.saved_lcs2, hold_written));
@@ -15463,5 +15476,116 @@ mod pex_tests {
             "busy completion reports timeout, not invalid-speed 0x56"
         );
         assert_eq!(regs.link_control, 0x0064_0003, "hold restored on timeout");
+    }
+
+    #[test]
+    fn fallback_outer_cleanup_records_observed_hold_when_helper_read_fails() {
+        struct OuterHoldFailRegs {
+            lcs: u32,
+            lcs2: u32,
+            link_control: u32,
+            control_reads: u32,
+            control_writes: u32,
+            fail_control_read: bool,
+            fail_control_write: bool,
+        }
+        impl RegisterIo for OuterHoldFailRegs {
+            fn read32(&mut self, offset: u32) -> Result<u32, NvStatus> {
+                match offset {
+                    NV_XVE_LINK_CONTROL_STATUS => Ok(self.lcs),
+                    NV_XVE_LINK_CONTROL_STATUS_2 => Ok(self.lcs2),
+                    NV_XVE_LINK_SPEED_CONTROL => {
+                        self.control_reads += 1;
+                        if self.fail_control_read {
+                            Err(NvStatus(0x21))
+                        } else if self.control_reads == 1 {
+                            Err(NvStatus(0x20))
+                        } else {
+                            Ok(self.link_control)
+                        }
+                    }
+                    NV_XVE_PEX_LINK_CONTROL => Ok(0),
+                    _ => Ok(0),
+                }
+            }
+            fn write32(&mut self, offset: u32, value: u32) -> Result<(), NvStatus> {
+                match offset {
+                    NV_XVE_LINK_CONTROL_STATUS_2 => self.lcs2 = value,
+                    NV_XVE_LINK_SPEED_CONTROL => {
+                        self.control_writes += 1;
+                        if self.fail_control_write {
+                            return Err(NvStatus(0x20));
+                        }
+                        self.link_control = value;
+                    }
+                    NV_XVE_LINK_CONTROL_STATUS if value & LINK_CTRL_RETRAIN_BIT == 0 => {
+                        self.lcs = value;
+                    }
+                    _ => {}
+                }
+                Ok(())
+            }
+        }
+        let bridge_tls = core::cell::Cell::new(1u32);
+        let mut regs = OuterHoldFailRegs {
+            lcs: (16 << 20) | (1 << 16),
+            lcs2: 1,
+            link_control: 0x0064_0003 | 4,
+            control_reads: 0,
+            control_writes: 0,
+            fail_control_read: false,
+            fail_control_write: true,
+        };
+        let mut pending = None;
+        let res = apply_pcie_gen_override_with_upstream_checked_state(
+            3,
+            PcieSpeed::Gen3,
+            3,
+            || bridge_tls.get() as i32,
+            |v| {
+                bridge_tls.set(v);
+                0
+            },
+            true,
+            &mut pending,
+            &mut regs,
+            |_| {},
+        );
+        assert_eq!(
+            res,
+            Err(PcieOverrideError::LinkSpeedControl(NvStatus(0x20)))
+        );
+        let state = pending.expect("observed hold failure must retain pending state");
+        assert!(
+            state.hold_written,
+            "outer cleanup recorded the hold even though the PEX helper read failed"
+        );
+        assert_eq!(regs.control_reads, 2);
+        assert_eq!(regs.control_writes, 1);
+
+        regs.fail_control_read = true;
+        let res = apply_pcie_gen_override_with_upstream_checked_state(
+            0,
+            PcieSpeed::Gen3,
+            3,
+            || bridge_tls.get() as i32,
+            |v| {
+                bridge_tls.set(v);
+                0
+            },
+            true,
+            &mut pending,
+            &mut regs,
+            |_| {},
+        );
+        assert_eq!(
+            res,
+            Err(PcieOverrideError::LinkSpeedControl(NvStatus(0x21)))
+        );
+        assert!(
+            pending.is_some(),
+            "strict retry must retain the observed pending hold"
+        );
+        assert!(pending.unwrap().hold_written);
     }
 }
