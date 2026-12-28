@@ -16015,80 +16015,98 @@ mod pex_tests {
         assert_eq!(regs.control_writes, 0);
     }
 
-    #[test]
-    fn pex_error_arm_after_no_op_mirror_keeps_baseline_recovery() {
-        // The mirror helper sampled the link at target (writes no endpoint
-        // target, `saved_lcs2=None`), then the PEX fallback runs, changes the
-        // link and stays busy. The retained obligation must still verify and
-        // recover the Gen1 baseline once PEX becomes idle.
-        struct NoOpMirrorBusyPexRegs {
-            armed: bool,
-            lcs_reads: u32,
-            lcs: u32,
-            lcs2: u32,
-            link_control: u32,
-            pex: u32,
-            pex_reads: u32,
-            trigger_writes: u32,
+    /// Mock where the mirror helper samples the link at target (no endpoint
+    /// target write, `saved_lcs2=None`), the post-idle resample reports a
+    /// lower speed, and the PEX fallback then finds the command register busy.
+    /// Busy can be armed either from the trigger write (a real PEX retrain
+    /// that moved the link and stayed busy) or from the resample read (the
+    /// command was already busy before any trigger).
+    struct NoOpMirrorBusyPexRegs {
+        armed: bool,
+        lcs_reads: u32,
+        lcs: u32,
+        lcs2: u32,
+        link_control: u32,
+        pex: u32,
+        pex_busy: bool,
+        busy_on_trigger: bool,
+        busy_after_resample: bool,
+        trigger_writes: u32,
+    }
+
+    impl NoOpMirrorBusyPexRegs {
+        fn new(busy_on_trigger: bool) -> Self {
+            Self {
+                armed: true,
+                lcs_reads: 0,
+                lcs: (16 << 20) | (1 << 16),
+                lcs2: 1,
+                link_control: 0x0064_0003,
+                pex: 0x8008_5800,
+                pex_busy: false,
+                busy_on_trigger,
+                busy_after_resample: !busy_on_trigger,
+                trigger_writes: 0,
+            }
         }
-        impl RegisterIo for NoOpMirrorBusyPexRegs {
-            fn read32(&mut self, offset: u32) -> Result<u32, NvStatus> {
-                match offset {
-                    NV_XVE_LINK_CONTROL_STATUS => {
-                        self.lcs_reads += 1;
-                        if self.armed {
-                            match self.lcs_reads {
-                                1 | 2 => Ok((16 << 20) | (1 << 16)),
-                                3 => Ok((16 << 20) | (3 << 16)),
-                                4 => Ok((16 << 20) | (2 << 16)),
-                                _ => Ok(self.lcs),
+    }
+
+    impl RegisterIo for NoOpMirrorBusyPexRegs {
+        fn read32(&mut self, offset: u32) -> Result<u32, NvStatus> {
+            match offset {
+                NV_XVE_LINK_CONTROL_STATUS => {
+                    self.lcs_reads += 1;
+                    if self.armed {
+                        match self.lcs_reads {
+                            1 | 2 => Ok((16 << 20) | (1 << 16)),
+                            3 => Ok((16 << 20) | (3 << 16)),
+                            4 => {
+                                if self.busy_after_resample {
+                                    self.pex_busy = true;
+                                }
+                                Ok((16 << 20) | (2 << 16))
                             }
-                        } else {
-                            Ok(self.lcs)
+                            _ => Ok(self.lcs),
                         }
+                    } else {
+                        Ok(self.lcs)
                     }
-                    NV_XVE_LINK_CONTROL_STATUS_2 => Ok(self.lcs2),
-                    NV_XVE_LINK_SPEED_CONTROL => Ok(self.link_control),
-                    NV_XVE_PEX_LINK_CONTROL => {
-                        self.pex_reads += 1;
-                        if self.armed && self.lcs_reads >= 4 {
-                            Ok(self.pex | 1)
-                        } else {
-                            Ok(self.pex)
-                        }
-                    }
-                    _ => Ok(0),
                 }
-            }
-            fn write32(&mut self, offset: u32, value: u32) -> Result<(), NvStatus> {
-                match offset {
-                    NV_XVE_LINK_CONTROL_STATUS_2 => self.lcs2 = value,
-                    NV_XVE_LINK_SPEED_CONTROL => self.link_control = value,
-                    NV_XVE_PEX_LINK_CONTROL => {
-                        self.pex = value;
-                        if value & 15 == 1 {
-                            self.trigger_writes += 1;
-                            let generation = 3 - ((value >> PEX_SPEED_SHIFT) & 0x3);
-                            self.lcs = (self.lcs & !(0xf << 16)) | (generation << 16);
-                            self.pex = value & !PEX_COMMAND_MASK;
-                        }
-                    }
-                    _ => {}
-                }
-                Ok(())
+                NV_XVE_LINK_CONTROL_STATUS_2 => Ok(self.lcs2),
+                NV_XVE_LINK_SPEED_CONTROL => Ok(self.link_control),
+                NV_XVE_PEX_LINK_CONTROL => Ok(if self.pex_busy {
+                    self.pex | 1
+                } else {
+                    self.pex
+                }),
+                _ => Ok(0),
             }
         }
+        fn write32(&mut self, offset: u32, value: u32) -> Result<(), NvStatus> {
+            match offset {
+                NV_XVE_LINK_CONTROL_STATUS_2 => self.lcs2 = value,
+                NV_XVE_LINK_SPEED_CONTROL => self.link_control = value,
+                NV_XVE_PEX_LINK_CONTROL => {
+                    self.pex = value;
+                    if value & 15 == 1 {
+                        self.trigger_writes += 1;
+                        let generation = 3 - ((value >> PEX_SPEED_SHIFT) & 0x3);
+                        self.lcs = (self.lcs & !(0xf << 16)) | (generation << 16);
+                        self.pex = value & !PEX_COMMAND_MASK;
+                        if self.busy_on_trigger {
+                            self.pex_busy = true;
+                        }
+                    }
+                }
+                _ => {}
+            }
+            Ok(())
+        }
+    }
+
+    fn no_op_mirror_busy_pex_keeps_baseline_recovery(busy_on_trigger: bool) {
         let bridge_tls = core::cell::Cell::new(3u32);
-        let mut regs = NoOpMirrorBusyPexRegs {
-            armed: true,
-            lcs_reads: 0,
-            lcs: (16 << 20) | (1 << 16),
-            lcs2: 1,
-            link_control: 0x0064_0003,
-            pex: 0x8008_5800,
-            pex_reads: 0,
-            trigger_writes: 0,
-        };
+        let mut regs = NoOpMirrorBusyPexRegs::new(busy_on_trigger);
         let mut pending = None;
         let res = apply_pcie_gen_override_with_upstream_checked_state(
             3,
@@ -16120,11 +16138,29 @@ mod pex_tests {
             !state.hold_only,
             "PEX may have moved the link, so baseline recovery is still owed"
         );
+        if busy_on_trigger {
+            assert_eq!(regs.trigger_writes, 1, "PEX fallback issued its trigger");
+            assert_eq!(
+                (regs.lcs >> 16) & 0xf,
+                3,
+                "the PEX trigger moved the link off the Gen1 baseline"
+            );
+        } else {
+            assert_eq!(
+                regs.trigger_writes, 0,
+                "busy command blocked the trigger before any retrain"
+            );
+        }
 
         // PEX becomes idle and the link settled at Gen2: the disabled retry
         // must recover the Gen1 baseline rather than complete as cleanup-only.
         regs.armed = false;
+        regs.pex_busy = false;
+        regs.busy_on_trigger = false;
+        regs.busy_after_resample = false;
+        regs.pex = 0x8008_5800;
         regs.lcs = (16 << 20) | (2 << 16);
+        let triggers_before = regs.trigger_writes;
         let res = apply_pcie_gen_override_with_upstream_checked_state(
             0,
             PcieSpeed::Gen3,
@@ -16149,10 +16185,21 @@ mod pex_tests {
             1,
             "disabled retry recovered the retained Gen1 baseline"
         );
-        assert!(
-            regs.trigger_writes >= 1,
+        assert_eq!(
+            regs.trigger_writes,
+            triggers_before + 1,
             "baseline recovery trained the link"
         );
         assert_eq!(regs.link_control, 0x0064_0003, "hold word restored");
+    }
+
+    #[test]
+    fn pex_error_arm_after_no_op_mirror_trigger_keeps_baseline_recovery() {
+        no_op_mirror_busy_pex_keeps_baseline_recovery(true);
+    }
+
+    #[test]
+    fn pex_error_arm_before_trigger_keeps_baseline_recovery() {
+        no_op_mirror_busy_pex_keeps_baseline_recovery(false);
     }
 }
