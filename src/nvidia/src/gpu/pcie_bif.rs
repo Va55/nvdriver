@@ -1171,7 +1171,9 @@ pub fn apply_pcie_gen_override_with_upstream_checked_state<R: RegisterIo>(
                     return Err(PcieOverrideError::UpstreamTarget(errno));
                 }
                 if let Err(error) = clear_pending_link_speed_control_hold(io) {
-                    *pending = Some(make_pending(None, true));
+                    let mut hold_only_pending = make_pending(None, true);
+                    hold_only_pending.hold_only = true;
+                    *pending = Some(hold_only_pending);
                     return Err(error);
                 }
                 if pex_fallback {
@@ -15587,5 +15589,116 @@ mod pex_tests {
             "strict retry must retain the observed pending hold"
         );
         assert!(pending.unwrap().hold_written);
+    }
+
+    #[test]
+    fn clean_arm_hold_clear_failure_is_hold_only_and_completes_after_cleanup() {
+        struct CleanHoldFailRegs {
+            lcs: u32,
+            lcs2: u32,
+            link_control: u32,
+            strobes: u32,
+            control_writes: u32,
+            fail_control_write: bool,
+        }
+        impl RegisterIo for CleanHoldFailRegs {
+            fn read32(&mut self, offset: u32) -> Result<u32, NvStatus> {
+                match offset {
+                    NV_XVE_LINK_CONTROL_STATUS => Ok(self.lcs),
+                    NV_XVE_LINK_CONTROL_STATUS_2 => Ok(self.lcs2),
+                    NV_XVE_LINK_SPEED_CONTROL => Ok(self.link_control),
+                    _ => Ok(0),
+                }
+            }
+            fn write32(&mut self, offset: u32, value: u32) -> Result<(), NvStatus> {
+                match offset {
+                    NV_XVE_LINK_CONTROL_STATUS_2 => self.lcs2 = value,
+                    NV_XVE_LINK_SPEED_CONTROL => {
+                        self.control_writes += 1;
+                        if self.fail_control_write {
+                            return Err(NvStatus(0x20));
+                        }
+                        self.link_control = value;
+                    }
+                    NV_XVE_LINK_CONTROL_STATUS if value & LINK_CTRL_RETRAIN_BIT != 0 => {
+                        self.strobes += 1;
+                        if self.strobes == 1 {
+                            // Invalid settled speed triggers rollback; rollback restores Gen1.
+                            self.lcs = 16 << 20;
+                        } else {
+                            self.lcs = (16 << 20) | (1 << 16);
+                        }
+                    }
+                    NV_XVE_LINK_CONTROL_STATUS => self.lcs = value,
+                    _ => {}
+                }
+                Ok(())
+            }
+        }
+        let bridge_tls = core::cell::Cell::new(1u32);
+        let mut regs = CleanHoldFailRegs {
+            lcs: (16 << 20) | (1 << 16),
+            lcs2: 1,
+            link_control: 0x0064_0003 | 4,
+            strobes: 0,
+            control_writes: 0,
+            fail_control_write: true,
+        };
+        let mut pending = None;
+        let res = apply_pcie_gen_override_with_upstream_checked_state(
+            3,
+            PcieSpeed::Gen3,
+            3,
+            || bridge_tls.get() as i32,
+            |v| {
+                bridge_tls.set(v);
+                0
+            },
+            false,
+            &mut pending,
+            &mut regs,
+            |_| {},
+        );
+        assert_eq!(
+            res,
+            Err(PcieOverrideError::LinkSpeedControl(NvStatus(0x20)))
+        );
+        let state = pending.expect("clean-arm hold failure retains pending");
+        assert_eq!(state.saved_endpoint_lcs2, None);
+        assert_eq!(state.saved_upstream_tls, None);
+        assert!(state.hold_written);
+        assert!(
+            state.hold_only,
+            "clean-arm hold failure owes only hold cleanup"
+        );
+        assert_eq!(regs.strobes, 2);
+        assert_eq!(regs.lcs2 & 0xf, 1, "rollback restored endpoint target");
+
+        // The link settles below baseline before the disabled retry; hold-only
+        // completion must not retry baseline recovery.
+        regs.fail_control_write = false;
+        regs.lcs = (16 << 20) | (2 << 16);
+        let res = apply_pcie_gen_override_with_upstream_checked_state(
+            0,
+            PcieSpeed::Gen3,
+            3,
+            || bridge_tls.get() as i32,
+            |v| {
+                bridge_tls.set(v);
+                0
+            },
+            false,
+            &mut pending,
+            &mut regs,
+            |_| {},
+        );
+        assert_eq!(res, Ok(None));
+        assert!(pending.is_none());
+        assert_eq!(regs.link_control, 0x0064_0003);
+        assert_eq!(
+            (regs.lcs >> 16) & 0xf,
+            2,
+            "no baseline retrain is attempted"
+        );
     }
 }
