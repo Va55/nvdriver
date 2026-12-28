@@ -624,6 +624,9 @@ pub struct PcieOverridePending {
     pub pex_fallback: bool,
     /// True only when a link-speed control hold write was actually left pending.
     pub hold_written: bool,
+    /// True when the only outstanding obligation is clearing an observed
+    /// link-speed hold; no target or baseline recovery is owed.
+    pub hold_only: bool,
 }
 
 /// Recovers the retained negotiated baseline before restoring the saved
@@ -768,6 +771,9 @@ fn finish_pending_pcie_override_restore<R: RegisterIo>(
         pending.hold_written = true;
         return Err(error);
     }
+    if pending.hold_only {
+        return Ok(());
+    }
     let bif = PcieBifState::new(PcieSpeed::Gen3);
     let status = bif
         .read_settled_link_status_pex(io, delay_us)
@@ -872,6 +878,7 @@ pub fn apply_pcie_gen_override_with_upstream_checked_state<R: RegisterIo>(
                 baseline: before,
                 pex_fallback,
                 hold_written: true,
+                hold_only: true,
             });
             return Err(error);
         }
@@ -904,6 +911,7 @@ pub fn apply_pcie_gen_override_with_upstream_checked_state<R: RegisterIo>(
                     baseline: settled,
                     pex_fallback,
                     hold_written: true,
+                    hold_only: true,
                 });
                 return Err(error);
             }
@@ -960,6 +968,7 @@ pub fn apply_pcie_gen_override_with_upstream_checked_state<R: RegisterIo>(
         baseline: before,
         pex_fallback,
         hold_written,
+        hold_only: false,
     };
     match bif.force_link_speed_with_retrain_checked_with_upstream(
         io,
@@ -3074,6 +3083,16 @@ impl PcieBifState {
         Ok(Self::decode_link_status_pex(reg))
     }
 
+    /// Reads the settled link speed with strict speed decoding for completed
+    /// PEX commands, rejecting invalid speed encoding 0 as `0x56`.
+    fn read_completed_speed_pex(&self, io: &mut impl RegisterIo) -> Result<PcieSpeed, NvStatus> {
+        let reg = io.read32(NV_XVE_LINK_CONTROL_STATUS)?;
+        if super::bar0_poll::is_pri_fault_word(reg) {
+            return Err(super::stage::GPU_IS_LOST);
+        }
+        Self::decode_settled_speed_pex(reg)
+    }
+
     fn read_settled_link_status_pex(
         &self,
         io: &mut impl RegisterIo,
@@ -3172,7 +3191,7 @@ impl PcieBifState {
             }
             // Stock clears bits[3:0] only before setting the trigger bit (gv100_link.rs).
             let trigger = (command & !15) | 1;
-            let mut observed = self.read_link_status_pex(io)?.speed;
+            let mut observed = self.read_completed_speed_pex(io)?;
             let mut budget = PEX_TRAIN_POLL_BUDGET;
             let mut expired = false;
             for _ in 0..11 {
@@ -3194,7 +3213,7 @@ impl PcieBifState {
                     }
                     delay_us(PEX_POLL_DELAY_US);
                 }
-                observed = self.read_link_status_pex(io)?.speed;
+                observed = self.read_completed_speed_pex(io)?;
                 if observed == target || expired {
                     break;
                 }
@@ -9040,6 +9059,7 @@ mod pex_tests {
             baseline: PcieSpeed::Gen1,
             pex_fallback,
             hold_written,
+            hold_only: false,
         })
     }
 
@@ -13819,6 +13839,7 @@ mod pex_tests {
             baseline: PcieSpeed::Gen1,
             pex_fallback: true,
             hold_written: true,
+            hold_only: false,
         });
         let res = apply_pcie_gen_override_with_upstream_checked_state(
             0,
@@ -14117,6 +14138,7 @@ mod pex_tests {
             baseline: PcieSpeed::Gen1,
             pex_fallback: true,
             hold_written: false,
+            hold_only: false,
         });
         let res = apply_pcie_gen_override_with_upstream_checked_state(
             0,
@@ -14183,6 +14205,7 @@ mod pex_tests {
             baseline: PcieSpeed::Gen1,
             pex_fallback: false,
             hold_written: false,
+            hold_only: false,
         });
         let res = apply_pcie_gen_override_with_upstream_checked_state(
             0,
@@ -14458,12 +14481,16 @@ mod pex_tests {
                     baseline: PcieSpeed::Gen3,
                     pex_fallback,
                     hold_written: true,
+                    hold_only: true,
                 }),
                 "matching-speed hold cleanup failure keeps the obligation"
             );
             assert_eq!(regs.speed_control_writes, 2, "failed cleanup retried once");
             assert_eq!(regs.link_control & 4, 4, "hold bit remains pending");
 
+            // A hold-only obligation must complete after hold cleanup even if
+            // the link has settled at a different speed in the meantime.
+            regs.lcs = (16 << 20) | (2 << 16);
             regs.fail_control_write = false;
             regs.speed_control_writes = 0;
             let res = apply_pcie_gen_override_with_upstream_checked_state(
@@ -14486,6 +14513,11 @@ mod pex_tests {
             assert_eq!(
                 regs.speed_control_writes, 1,
                 "disabled retry cleared the pending hold"
+            );
+            assert_eq!(
+                (regs.lcs >> 16) & 0xf,
+                2,
+                "hold-only completion does not retrain to the old baseline"
             );
         }
 
@@ -14565,6 +14597,7 @@ mod pex_tests {
                 baseline: PcieSpeed::Gen3,
                 pex_fallback: true,
                 hold_written: true,
+                hold_only: true,
             }),
             "settled below-target completion records a hold-only obligation"
         );
@@ -14757,5 +14790,79 @@ mod pex_tests {
             "valid Gen1 settled encoding is still accepted as a shortfall"
         );
         assert_eq!(regs.strobes, 1);
+    }
+
+    #[test]
+    fn pex_completion_rejects_invalid_settled_speed_and_accepts_gen1() {
+        struct CompletedSpeedRegs {
+            lcs: u32,
+            link_control: u32,
+            pex_command: u32,
+            triggered: bool,
+            completion_word: u32,
+        }
+        impl RegisterIo for CompletedSpeedRegs {
+            fn read32(&mut self, offset: u32) -> Result<u32, NvStatus> {
+                match offset {
+                    NV_XVE_LINK_CONTROL_STATUS => {
+                        if self.triggered {
+                            Ok(self.completion_word)
+                        } else {
+                            Ok(self.lcs)
+                        }
+                    }
+                    NV_XVE_LINK_SPEED_CONTROL => Ok(self.link_control),
+                    NV_XVE_PEX_LINK_CONTROL => Ok(self.pex_command),
+                    _ => Ok(0),
+                }
+            }
+            fn write32(&mut self, offset: u32, value: u32) -> Result<(), NvStatus> {
+                match offset {
+                    NV_XVE_LINK_SPEED_CONTROL => self.link_control = value,
+                    NV_XVE_PEX_LINK_CONTROL => {
+                        if value & 15 == 1 {
+                            self.triggered = true;
+                            self.pex_command = value & !PEX_COMMAND_MASK;
+                        } else {
+                            self.pex_command = value;
+                        }
+                    }
+                    _ => {}
+                }
+                Ok(())
+            }
+        }
+
+        let bif = PcieBifState::new(PcieSpeed::Gen3);
+        let mut regs = CompletedSpeedRegs {
+            lcs: (16 << 20) | (1 << 16),
+            link_control: 0x0064_0003,
+            pex_command: 0,
+            triggered: false,
+            completion_word: 16 << 20,
+        };
+        assert_eq!(
+            bif.force_link_speed_with_pex(&mut regs, PcieSpeed::Gen3, |_| {}),
+            Err(NvStatus(0x56)),
+            "invalid completed speed encoding 0 is rejected"
+        );
+        assert_eq!(
+            regs.link_control, 0x0064_0003,
+            "link-speed control restored after invalid completion"
+        );
+
+        let mut gen1 = CompletedSpeedRegs {
+            lcs: (16 << 20) | (1 << 16),
+            link_control: 0x0064_0003,
+            pex_command: 0,
+            triggered: false,
+            completion_word: (16 << 20) | (1 << 16),
+        };
+        assert_eq!(
+            bif.force_link_speed_with_pex(&mut gen1, PcieSpeed::Gen3, |_| {}),
+            Ok(PcieSpeed::Gen1),
+            "valid Gen1 completion remains an accepted shortfall"
+        );
+        assert_eq!(gen1.link_control, 0x0064_0003);
     }
 }
