@@ -3212,23 +3212,32 @@ impl PcieBifState {
             Ok(current) => current,
             Err(error) => return (Err(error), false),
         };
+        // Confirm any previous PEX command is idle before clearing an inherited
+        // link-speed control hold: a busy command must leave the inherited hold
+        // untouched for a later retry.
+        let mut initial = match read_pex_link_control(io) {
+            Ok(value) => value,
+            Err(error) => return (Err(error), false),
+        };
+        for _ in 0..200 {
+            if initial & PEX_COMMAND_MASK == 0 {
+                break;
+            }
+            delay_us(PEX_POLL_DELAY_US);
+            initial = match read_pex_link_control(io) {
+                Ok(value) => value,
+                Err(error) => return (Err(error), false),
+            };
+        }
+        if initial & PEX_COMMAND_MASK != 0 {
+            return (Err(PEX_LINK_TRAIN_TIMEOUT), false); // NV_ERR_TIMEOUT
+        }
         let saved = match clear_link_speed_control_hold(io, current) {
             Ok(saved) => saved,
             Err(error) => return (Err(error), (current & 4) != 0),
         };
         let result = (|| -> Result<PcieSpeed, NvStatus> {
             io.write32(NV_XVE_LINK_SPEED_CONTROL, saved | 4)?;
-            let mut initial = read_pex_link_control(io)?;
-            for _ in 0..200 {
-                if initial & PEX_COMMAND_MASK == 0 {
-                    break;
-                }
-                delay_us(PEX_POLL_DELAY_US);
-                initial = read_pex_link_control(io)?;
-            }
-            if initial & PEX_COMMAND_MASK != 0 {
-                return Err(PEX_LINK_TRAIN_TIMEOUT); // NV_ERR_TIMEOUT
-            }
             let width = match self.read_link_status_pex(io)?.width {
                 1 => 7,
                 2 => 6,
@@ -10075,7 +10084,7 @@ mod pex_tests {
             fail_writes: &[2],
             speed_writes: 0,
             fail_pex_read: true,
-            allowed_pex_reads: 1,
+            allowed_pex_reads: 2,
         };
         let mut bridge_tls = 1u32;
         let res = apply_pcie_gen_override_with_upstream_checked(
@@ -10117,7 +10126,7 @@ mod pex_tests {
             fail_writes: &[2, 3],
             speed_writes: 0,
             fail_pex_read: true,
-            allowed_pex_reads: 1,
+            allowed_pex_reads: 2,
         };
         let mut bridge_tls = 1u32;
         let res = apply_pcie_gen_override_with_upstream_checked(
@@ -12662,7 +12671,7 @@ mod pex_tests {
             fail_writes: &[2],
             speed_writes: 0,
             fail_pex_read: true,
-            allowed_pex_reads: 0,
+            allowed_pex_reads: 1,
         };
         assert_eq!(
             bif.force_link_speed_with_pex(&mut regs, PcieSpeed::Gen1, |_| {}),
@@ -14367,7 +14376,60 @@ mod pex_tests {
             "observed set hold with failed clear must remain a known obligation"
         );
         assert_eq!(regs.control_writes, 1);
-        assert_eq!(regs.pex_reads, 0, "no PEX command issued before hold clear");
+        assert_eq!(
+            regs.pex_reads, 1,
+            "PEX idle is confirmed before the inherited hold is cleared"
+        );
+    }
+
+    #[test]
+    fn force_pex_leaves_an_inherited_hold_untouched_while_pex_is_busy() {
+        struct BusyInheritedHoldRegs {
+            link_control: u32,
+            pex_reads: u32,
+            control_writes: u32,
+        }
+        impl RegisterIo for BusyInheritedHoldRegs {
+            fn read32(&mut self, offset: u32) -> Result<u32, NvStatus> {
+                match offset {
+                    NV_XVE_LINK_SPEED_CONTROL => Ok(self.link_control),
+                    NV_XVE_PEX_LINK_CONTROL => {
+                        self.pex_reads += 1;
+                        Ok(1)
+                    }
+                    _ => Ok(0),
+                }
+            }
+            fn write32(&mut self, offset: u32, value: u32) -> Result<(), NvStatus> {
+                if offset == NV_XVE_LINK_SPEED_CONTROL {
+                    self.control_writes += 1;
+                    self.link_control = value;
+                }
+                Ok(())
+            }
+        }
+        let mut regs = BusyInheritedHoldRegs {
+            // Inherited hold bit set plus the low control bits.
+            link_control: 0x0064_0003 | 4,
+            pex_reads: 0,
+            control_writes: 0,
+        };
+        let bif = PcieBifState::new(PcieSpeed::Gen3);
+        let mut delays = 0u32;
+        let (result, hold_pending) =
+            bif.force_link_speed_with_pex_tracked(&mut regs, PcieSpeed::Gen3, |_| delays += 1);
+        assert_eq!(result, Err(PEX_LINK_TRAIN_TIMEOUT));
+        assert!(
+            !hold_pending,
+            "an untouched inherited hold is not tracked as a failed restore"
+        );
+        assert_eq!(delays, 200, "bounded idle polling before giving up");
+        assert_eq!(regs.pex_reads, 201, "initial sample plus bounded polls");
+        assert_eq!(
+            regs.control_writes, 0,
+            "busy PEX leaves the inherited hold untouched"
+        );
+        assert_eq!(regs.link_control, 0x0064_0003 | 4);
     }
 
     #[test]
@@ -16254,8 +16316,10 @@ mod pex_tests {
                 NV_XVE_LINK_CONTROL_STATUS => {
                     if self.strobe_written {
                         self.post_strobe_reads += 1;
-                        if self.post_strobe_reads == 1 {
-                            // First sample after the strobe still reports Gen2.
+                        if self.post_strobe_reads <= 2 {
+                            // The retrain wait and the mirror's post-retrain
+                            // sample still report Gen2; the final recovery
+                            // sample is the first one that can report baseline.
                             return Ok((16 << 20) | (2 << 16));
                         }
                         return Ok((16 << 20) | (self.final_generation << 16));
@@ -16312,8 +16376,8 @@ mod pex_tests {
             "temporary Gen1 target, then the saved Gen3 target restored"
         );
         assert_eq!(
-            regs.post_strobe_reads, 2,
-            "Gen2 sample then the baseline-confirming final sample"
+            regs.post_strobe_reads, 3,
+            "retrain wait and mirror sample Gen2, then the baseline-confirming final sample"
         );
     }
 
