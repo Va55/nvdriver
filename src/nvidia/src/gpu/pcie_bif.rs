@@ -3150,6 +3150,20 @@ impl PcieBifState {
 
     /// Reads the settled link speed with strict speed decoding for completed
     /// PEX commands, rejecting invalid speed encoding 0 as `0x56`.
+    ///
+    /// Deliberately does not wait for `LINK_STATUS_TRAINING_BIT` to clear:
+    /// this mirrors the stock `_nv017105` phase-3 sequence (`gv100_link.rs`),
+    /// which samples the link speed immediately after PEX command-idle and
+    /// never checks the training bit. PEX command-idle is the completion
+    /// barrier on this path. Callers (`recover_pending_pcie_baseline`,
+    /// `apply_pcie_gen_override_with_upstream_checked_state`) re-read the link
+    /// with `read_settled_link_status_pex` — which does wait for training to
+    /// clear — before accepting an override or recovering a baseline, so a
+    /// transient sample cannot be the final word. No hardware evidence exists
+    /// that Pascal reports PEX command-idle while training is still set;
+    /// adding a training-clear wait here would be a new stock divergence and
+    /// risks a false `PEX_LINK_TRAIN_TIMEOUT` on cards with a slow-clearing
+    /// training bit.
     fn read_completed_speed_pex(&self, io: &mut impl RegisterIo) -> Result<PcieSpeed, NvStatus> {
         let reg = io.read32(NV_XVE_LINK_CONTROL_STATUS)?;
         if super::bar0_poll::is_pri_fault_word(reg) {
