@@ -693,9 +693,11 @@ fn recover_pending_pcie_baseline<R: RegisterIo>(
             bif.force_link_speed_with_pex_tracked(io, pending.baseline, delay_us);
         if hold_pending {
             pending.hold_written = true;
-            match restore_link_speed_control_hold(io) {
-                Ok(_) => pending.hold_written = false,
-                Err(error) => return Err(PcieOverrideError::LinkSpeedControl(error)),
+            if confirm_pex_idle(io).is_ok() {
+                match restore_link_speed_control_hold(io) {
+                    Ok(_) => pending.hold_written = false,
+                    Err(error) => return Err(PcieOverrideError::LinkSpeedControl(error)),
+                }
             }
         } else {
             pending.hold_written = false;
@@ -3214,10 +3216,13 @@ impl PcieBifState {
         };
         // Confirm any previous PEX command is idle before clearing an inherited
         // link-speed control hold: a busy command must leave the inherited hold
-        // untouched for a later retry.
+        // untouched for a later retry. Any early error still reports the
+        // inherited hold observation separately from a failed restore owned by
+        // this attempt, so later idle-confirmed cleanup stays strict.
+        let inherited_hold = (current & 4) != 0;
         let mut initial = match read_pex_link_control(io) {
             Ok(value) => value,
-            Err(error) => return (Err(error), false),
+            Err(error) => return (Err(error), inherited_hold),
         };
         for _ in 0..200 {
             if initial & PEX_COMMAND_MASK == 0 {
@@ -3226,11 +3231,11 @@ impl PcieBifState {
             delay_us(PEX_POLL_DELAY_US);
             initial = match read_pex_link_control(io) {
                 Ok(value) => value,
-                Err(error) => return (Err(error), false),
+                Err(error) => return (Err(error), inherited_hold),
             };
         }
         if initial & PEX_COMMAND_MASK != 0 {
-            return (Err(PEX_LINK_TRAIN_TIMEOUT), false); // NV_ERR_TIMEOUT
+            return (Err(PEX_LINK_TRAIN_TIMEOUT), inherited_hold); // NV_ERR_TIMEOUT
         }
         let saved = match clear_link_speed_control_hold(io, current) {
             Ok(saved) => saved,
@@ -14420,8 +14425,8 @@ mod pex_tests {
             bif.force_link_speed_with_pex_tracked(&mut regs, PcieSpeed::Gen3, |_| delays += 1);
         assert_eq!(result, Err(PEX_LINK_TRAIN_TIMEOUT));
         assert!(
-            !hold_pending,
-            "an untouched inherited hold is not tracked as a failed restore"
+            hold_pending,
+            "the observed inherited hold stays a pending obligation"
         );
         assert_eq!(delays, 200, "bounded idle polling before giving up");
         assert_eq!(regs.pex_reads, 201, "initial sample plus bounded polls");
@@ -15716,6 +15721,118 @@ mod pex_tests {
         assert!(
             pending.is_some(),
             "strict retry must retain the observed pending hold"
+        );
+        assert!(pending.unwrap().hold_written);
+    }
+
+    #[test]
+    fn inherited_hold_survives_helper_early_pex_error_and_strict_retry() {
+        struct HelperPexReadFailRegs {
+            lcs: u32,
+            lcs2: u32,
+            link_control: u32,
+            control_reads: u32,
+            control_writes: u32,
+            pex_reads: u32,
+        }
+        impl RegisterIo for HelperPexReadFailRegs {
+            fn read32(&mut self, offset: u32) -> Result<u32, NvStatus> {
+                match offset {
+                    NV_XVE_LINK_CONTROL_STATUS => Ok(self.lcs),
+                    NV_XVE_LINK_CONTROL_STATUS_2 => Ok(self.lcs2),
+                    NV_XVE_LINK_SPEED_CONTROL => {
+                        self.control_reads += 1;
+                        if self.control_reads == 1 {
+                            Ok(self.link_control)
+                        } else {
+                            Err(NvStatus(0x21))
+                        }
+                    }
+                    NV_XVE_PEX_LINK_CONTROL => {
+                        self.pex_reads += 1;
+                        if self.pex_reads == 2 {
+                            Err(PEX_LINK_TRAIN_TIMEOUT)
+                        } else {
+                            Ok(0)
+                        }
+                    }
+                    _ => Ok(0),
+                }
+            }
+            fn write32(&mut self, offset: u32, value: u32) -> Result<(), NvStatus> {
+                match offset {
+                    NV_XVE_LINK_CONTROL_STATUS_2 => self.lcs2 = value,
+                    NV_XVE_LINK_SPEED_CONTROL => {
+                        self.control_writes += 1;
+                        self.link_control = value;
+                    }
+                    _ => {}
+                }
+                Ok(())
+            }
+        }
+        let bridge_tls = core::cell::Cell::new(1u32);
+        let mut regs = HelperPexReadFailRegs {
+            lcs: (16 << 20) | (1 << 16),
+            lcs2: 1,
+            link_control: 0x0064_0003 | 4,
+            control_reads: 0,
+            control_writes: 0,
+            pex_reads: 0,
+        };
+        let mut pending = None;
+        let res = apply_pcie_gen_override_with_upstream_checked_state(
+            3,
+            PcieSpeed::Gen3,
+            3,
+            || bridge_tls.get() as i32,
+            |v| {
+                bridge_tls.set(v);
+                0
+            },
+            true,
+            &mut pending,
+            &mut regs,
+            |_| {},
+        );
+        assert_eq!(
+            res,
+            Err(PcieOverrideError::LinkSpeedControl(NvStatus(0x21)))
+        );
+        let state = pending.expect("observed inherited hold must retain pending state");
+        assert!(
+            state.hold_written,
+            "inherited hold observation preserved across the helper early error"
+        );
+        assert_eq!(
+            regs.control_writes, 0,
+            "hold register untouched while PEX remains busy"
+        );
+        assert_eq!(regs.link_control & 4, 4);
+
+        // A later idle-confirmed unreadable cleanup must stay strict, not drop
+        // the pending hold record and complete as if cleanup succeeded.
+        let res = apply_pcie_gen_override_with_upstream_checked_state(
+            0,
+            PcieSpeed::Gen3,
+            3,
+            || bridge_tls.get() as i32,
+            |v| {
+                bridge_tls.set(v);
+                0
+            },
+            true,
+            &mut pending,
+            &mut regs,
+            |_| {},
+        );
+        assert_eq!(
+            res,
+            Err(PcieOverrideError::LinkSpeedControl(NvStatus(0x21)))
+        );
+        assert!(
+            pending.is_some(),
+            "strict retry must retain the unreadable pending hold"
         );
         assert!(pending.unwrap().hold_written);
     }
