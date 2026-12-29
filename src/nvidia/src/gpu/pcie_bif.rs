@@ -3155,14 +3155,14 @@ impl PcieBifState {
     /// this mirrors the stock `_nv017105` phase-3 sequence (`gv100_link.rs`),
     /// which samples the link speed immediately after PEX command-idle and
     /// never checks the training bit. PEX command-idle is the completion
-    /// barrier on this path. Callers (`recover_pending_pcie_baseline`,
-    /// `apply_pcie_gen_override_with_upstream_checked_state`) re-read the link
-    /// with `read_settled_link_status_pex` — which does wait for training to
-    /// clear — before accepting an override or recovering a baseline, so a
-    /// transient sample cannot be the final word. No hardware evidence exists
-    /// that Pascal reports PEX command-idle while training is still set;
-    /// adding a training-clear wait here would be a new stock divergence and
-    /// risks a false `PEX_LINK_TRAIN_TIMEOUT` on cards with a slow-clearing
+    /// barrier on this path: callers take the returned observed speed as the
+    /// completion sample (comparing it with the retained baseline in
+    /// `recover_pending_pcie_baseline` or returning it as the override result
+    /// in `apply_pcie_gen_override_with_upstream_checked_state`) and do not
+    /// re-sample the link with a training-clear wait. No hardware evidence
+    /// exists that Pascal reports PEX command-idle while training is still
+    /// set; adding a training-clear wait here would be a new stock divergence
+    /// and risks a false `PEX_LINK_TRAIN_TIMEOUT` on cards with a slow-clearing
     /// training bit.
     fn read_completed_speed_pex(&self, io: &mut impl RegisterIo) -> Result<PcieSpeed, NvStatus> {
         let reg = io.read32(NV_XVE_LINK_CONTROL_STATUS)?;
