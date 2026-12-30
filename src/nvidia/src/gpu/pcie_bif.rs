@@ -3483,6 +3483,13 @@ impl PcieBifState {
             };
             let endpoint = write_xve_link_ctrl2(io, recovery_target);
             if let Err(errno) = restore_upstream() {
+                // Upstream restore failure keeps its error precedence, but do
+                // not leave the temporary baseline target installed: restore
+                // the saved endpoint target without another strobe. A failed
+                // restore keeps the saved target in the retained obligation.
+                if endpoint.is_ok() && recovery_target != saved_lcs2 {
+                    let _ = write_endpoint_target(io, saved_lcs2);
+                }
                 return Err(RetrainFailure::UpstreamRestore {
                     retrain,
                     errno,
@@ -17029,5 +17036,174 @@ mod pex_tests {
             "link recovered to the Gen1 baseline"
         );
         assert_eq!(regs.lcs2 & 0xf, 3, "saved Gen3 target restored");
+    }
+
+    #[test]
+    fn upstream_restore_failure_after_temp_baseline_restores_saved_endpoint_target() {
+        struct UpstreamFailTempRegs {
+            lcs: u32,
+            lcs2: u32,
+            link_control: u32,
+            pex: u32,
+            strobes: u32,
+            lcs2_writes: [u32; 4],
+            lcs2_write_count: u32,
+            fail_saved_restore: bool,
+            fault_seen: bool,
+        }
+        impl RegisterIo for UpstreamFailTempRegs {
+            fn read32(&mut self, offset: u32) -> Result<u32, NvStatus> {
+                match offset {
+                    NV_XVE_LINK_CONTROL_STATUS => {
+                        if self.strobes == 1 && !self.fault_seen {
+                            self.fault_seen = true;
+                            return Err(NvStatus(0x65));
+                        }
+                        Ok(self.lcs)
+                    }
+                    NV_XVE_LINK_CONTROL_STATUS_2 => Ok(self.lcs2),
+                    NV_XVE_LINK_SPEED_CONTROL => Ok(self.link_control),
+                    NV_XVE_PEX_LINK_CONTROL => Ok(self.pex),
+                    _ => Ok(0),
+                }
+            }
+            fn write32(&mut self, offset: u32, value: u32) -> Result<(), NvStatus> {
+                match offset {
+                    NV_XVE_LINK_CONTROL_STATUS_2 => {
+                        if (self.lcs2_write_count as usize) < self.lcs2_writes.len() {
+                            self.lcs2_writes[self.lcs2_write_count as usize] = value & 0xf;
+                        }
+                        self.lcs2_write_count += 1;
+                        if self.fail_saved_restore && self.lcs2_write_count > 2 && value & 0xf == 3
+                        {
+                            return Err(NvStatus(0x1f));
+                        }
+                        self.lcs2 = value;
+                    }
+                    NV_XVE_LINK_CONTROL_STATUS if value & LINK_CTRL_RETRAIN_BIT != 0 => {
+                        self.strobes += 1;
+                        self.lcs = (self.lcs & !(0xf << 16)) | ((self.lcs2 & 0xf) << 16);
+                    }
+                    NV_XVE_LINK_CONTROL_STATUS => self.lcs = value,
+                    NV_XVE_LINK_SPEED_CONTROL => self.link_control = value,
+                    NV_XVE_PEX_LINK_CONTROL => self.pex = value,
+                    _ => {}
+                }
+                Ok(())
+            }
+        }
+        let new_regs = |fail_saved_restore: bool| UpstreamFailTempRegs {
+            lcs: (16 << 20) | (1 << 16),
+            lcs2: 3,
+            link_control: 0x0064_0003,
+            pex: 0,
+            strobes: 0,
+            lcs2_writes: [0; 4],
+            lcs2_write_count: 0,
+            fail_saved_restore,
+            fault_seen: false,
+        };
+
+        // Subcase 1: upstream restore fails after the temporary baseline target
+        // was installed; the saved endpoint target is restored before the
+        // upstream error is returned.
+        let mut regs = new_regs(false);
+        let bridge_tls = core::cell::Cell::new(1u32);
+        let fail_restore = core::cell::Cell::new(true);
+        let mut pending = None;
+        let res = apply_pcie_gen_override_with_upstream_checked_state(
+            3,
+            PcieSpeed::Gen3,
+            3,
+            || bridge_tls.get() as i32,
+            |v| {
+                if v == 1 && fail_restore.get() {
+                    return -22;
+                }
+                bridge_tls.set(v);
+                0
+            },
+            true,
+            &mut pending,
+            &mut regs,
+            |_| {},
+        );
+        assert_eq!(res, Err(PcieOverrideError::UpstreamTarget(-22)));
+        assert_eq!(
+            regs.lcs2_write_count, 3,
+            "forward target, temporary baseline, saved-target restore"
+        );
+        assert_eq!(regs.lcs2_writes[..3], [3, 1, 3]);
+        assert_eq!(
+            regs.lcs2 & 0xf,
+            3,
+            "saved endpoint target restored despite the upstream error"
+        );
+        let state = pending.expect("upstream obligation retained");
+        assert_eq!(state.saved_endpoint_lcs2, Some(3));
+
+        // Subcase 2: restoring the saved target also fails; upstream error
+        // precedence is kept, the temporary target remains installed, and the
+        // retained obligation recovers saved target and baseline on retry.
+        let mut regs = new_regs(true);
+        let bridge_tls = core::cell::Cell::new(1u32);
+        let fail_restore = core::cell::Cell::new(true);
+        let mut pending = None;
+        let res = apply_pcie_gen_override_with_upstream_checked_state(
+            3,
+            PcieSpeed::Gen3,
+            3,
+            || bridge_tls.get() as i32,
+            |v| {
+                if v == 1 && fail_restore.get() {
+                    return -22;
+                }
+                bridge_tls.set(v);
+                0
+            },
+            true,
+            &mut pending,
+            &mut regs,
+            |_| {},
+        );
+        assert_eq!(res, Err(PcieOverrideError::UpstreamTarget(-22)));
+        assert_eq!(
+            regs.lcs2 & 0xf,
+            1,
+            "failed saved-target restore leaves the temporary baseline target"
+        );
+        let state = pending.expect("pending obligation retained");
+        assert_eq!(state.saved_endpoint_lcs2, Some(3));
+        assert_eq!(state.saved_upstream_tls, Some(1));
+
+        fail_restore.set(false);
+        regs.fail_saved_restore = false;
+        let res = apply_pcie_gen_override_with_upstream_checked_state(
+            0,
+            PcieSpeed::Gen3,
+            3,
+            || bridge_tls.get() as i32,
+            |v| {
+                bridge_tls.set(v);
+                0
+            },
+            true,
+            &mut pending,
+            &mut regs,
+            |_| {},
+        );
+        assert_eq!(res, Ok(None));
+        assert!(pending.is_none());
+        assert_eq!(bridge_tls.get(), 1, "upstream target restored on retry");
+        assert_eq!(
+            regs.lcs2 & 0xf,
+            3,
+            "saved endpoint target restored on retry"
+        );
+        assert_eq!(
+            (regs.lcs >> 16) & 0xf,
+            1,
+            "link recovered to the Gen1 baseline"
+        );
     }
 }
