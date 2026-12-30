@@ -14,7 +14,7 @@ import sys
 import tarfile
 import tempfile
 import unittest
-from unittest.mock import Mock, patch
+from unittest.mock import Mock, call, patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "tools"))
 
@@ -42,6 +42,52 @@ def failed(code, count):
 
 
 class DriverBenchTest(unittest.TestCase):
+    def test_managed_untouched_times_allocation_and_free_separately(self):
+        probe, size, metrics = bench.CASES["managed_untouched"]
+        self.assertEqual(size, 64 * cuda.MIB)
+        cu = Mock()
+        cu.context.return_value = nullcontext()
+        cu.get.return_value = 123
+        samples = Mock()
+        trial = Mock(side_effect=lambda **_: nullcontext(samples))
+
+        with patch.object(cuda.time, "perf_counter_ns",
+                          side_effect=[0, 20_000, 30_000, 45_000] * 2) as clock:
+            cu.attach_mock(clock, "clock")
+            probe(cu, 1, trial, size)
+
+        self.assertEqual(trial.call_args_list, [call(warmup=True), call(warmup=False)])
+        operations = [
+            call.clock(),
+            call.get(cuda.DEVICE_PTR, "cuMemAllocManaged", size, cuda.MEM_ATTACH_GLOBAL),
+            call.clock(),
+            call.clock(),
+            call("cuMemFree_v2", 123),
+            call.clock(),
+        ]
+        self.assertEqual(cu.mock_calls, [call.context()] + operations * 2)
+        self.assertEqual(samples.call_args_list,
+                         [call(metrics[0], 20, size), call(metrics[1], 15, size)] * 2)
+
+    def test_managed_untouched_worker_keeps_allocation_on_free_failure(self):
+        _, size, (alloc, free) = bench.CASES["managed_untouched"]
+        cu = Mock()
+        cu.context.return_value = nullcontext()
+        cu.get.return_value = 123
+        failure = cuda.ProbeError("free_failed", "cuMemFree_v2")
+        cu.side_effect = [None, failure]
+        output = io.StringIO()
+
+        with patch.object(cuda, "Cuda", return_value=cu), patch.object(
+                cuda.time, "perf_counter_ns", side_effect=[0, 20_000, 30_000, 45_000,
+                                                           50_000, 70_000, 80_000]):
+            bench.worker("managed_untouched", 0, None, 1, output)
+
+        self.assertEqual(json.loads(output.getvalue())["trial"], {
+            alloc: {"value": 20, "bytes": size},
+            free: {"error": cuda.error_record(failure)},
+        })
+
     def setUp(self):
         patcher = patch.object(bench, "command_output", return_value=None)
         patcher.start()
@@ -299,6 +345,24 @@ class DriverBenchTest(unittest.TestCase):
         args = bench.parse_args(["run", "--llm", "--only", "llm", "--skip", "llm"])
         for case in ("llm_cuda", "llm_vulkan"):
             self.assertEqual(bench.selection_reason(args, case), "disabled by --skip")
+
+    def test_run_without_a_home_directory(self):
+        with (patch.dict(os.environ, {}, clear=True),
+              patch.object(Path, "home", side_effect=RuntimeError("no home"))):
+            for options in ([], ["--only", "smi"], ["--llm", "--skip", "llm"],
+                            ["--llm", "--only", "cold"]):
+                with self.subTest(options=options):
+                    bench.parse_args(["run", *options])
+            args = bench.parse_args(["run", "--only", "llm", "--cache-dir", "cache"])
+            self.assertEqual(args.cache_dir, Path("cache").absolute())
+            xdg = Path("xdg").absolute()
+            with patch.dict(os.environ, {"XDG_CACHE_HOME": str(xdg)}):
+                args = bench.parse_args(["run", "--llm"])
+                self.assertEqual(args.cache_dir, xdg / "nvdriver-bench")
+            with redirect_stderr(io.StringIO()) as stderr, self.assertRaises(SystemExit) as exc:
+                bench.parse_args(["run", "--llm"])
+            self.assertEqual(exc.exception.code, 2)
+            self.assertIn("use --cache-dir", stderr.getvalue())
 
     def test_json_test_catalogue(self):
         keys = {"name", "group", "description", "default", "needs_root", "unloads_driver",
@@ -899,6 +963,50 @@ class DriverBenchTest(unittest.TestCase):
         self.assertEqual(bench.metric_comparison(left, right, 5)[name][1], "worse")
         self.assertEqual(bench.metric_comparison(left, right, 99)[name][1], "within noise")
 
+    def test_effect_floor_is_inclusive_in_both_directions(self):
+        name = "warm_context_cycle_us"
+        left = capture("nvidia", {name: samples([98, 99, 100, 101, 102])})
+        for limit, median, expected in ((15, 114, "within noise"), (15, 115, "within noise"),
+                                        (15, 116, "worse"), (41, 58, "better"),
+                                        (41, 59, "within noise"), (41, 60, "within noise")):
+            with self.subTest(limit=limit, median=median):
+                right = capture("nvidia_rs", {name: samples(range(median - 2, median + 3))})
+                self.assertEqual(bench.metric_comparison(left, right, limit)[name][1], expected)
+
+    def test_p95_gap_includes_decimal_ties_at_the_ratio_limit(self):
+        name = "warm_context_cycle_us"
+        left = capture("nvidia", {name: samples([0.1] * 5)})
+        for median, p95, expected in ((0.2, 0.3, "within noise"), (0.2, 0.299, "worse"),
+                                      (0.201, 0.31, "worse")):
+            with self.subTest(median=median, p95=p95):
+                right = capture("nvidia_rs", {name: samples([median] * 4 + [p95])})
+                self.assertEqual(bench.metric_comparison(left, right, 0)[name][1], expected)
+
+    def test_compare_orders_mixed_samples_by_decimal_value(self):
+        name = "warm_context_cycle_us"
+        k = 10**18
+        # The float is stored as k+128 but its decimal representation is k+100.
+        middle = 1.0000000000000001e18
+        for rank, baseline, values in (
+            ("median", 110, [k + 110, middle, k + 120]),
+            ("p95", 75, [k + 80, k + 85, k + 90, k + 110, middle]),
+        ):
+            with self.subTest(rank=rank):
+                n = len(values)
+                left = capture("nvidia", {name: samples([k + baseline] * n)}, reps=n)
+                right = capture("nvidia_rs", {name: samples(values)}, reps=n)
+                bench.validate(left)
+                bench.validate(right)
+                self.assertEqual(bench.metric_comparison(left, right, 0)[name][1], "within noise")
+
+    def test_compare_even_samples_keeps_the_exact_midpoint(self):
+        name = "warm_context_cycle_us"
+        left = capture("nvidia", {name: samples([102.4] * 4)}, reps=4)
+        for upper, expected in ((110.64, "within noise"), (110.641, "worse")):
+            with self.subTest(upper=upper):
+                right = capture("nvidia_rs", {name: samples([102.4, 104.4, upper, upper])}, reps=4)
+                self.assertEqual(bench.metric_comparison(left, right, 5)[name][1], expected)
+
     def test_group_order_and_ranked_summary(self):
         names = [bench.metric_names(cases[0])[0] for cases in bench.GROUPS.values()]
         extra = list(bench.metric_names("vram_3072_mib"))
@@ -1057,6 +1165,24 @@ class DriverBenchTest(unittest.TestCase):
             self.assertIn("| 0 | 1 | 0 | [B](ada/paired.json) |", summary)
             self.assertIn("| [single](ada/single.json) |", summary)
             self.assertFalse((destination.parent / "COMBINED.md").exists())
+
+    def test_report_checks_all_output_paths_before_replacing_existing_report(self):
+        run = capture("nvidia_rs", {"init_us": samples([40] * 5)})
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            source = root / "capture.json"
+            source.write_text(json.dumps(run))
+            report = root / "report.md"
+            report.write_text("previous report\n")
+            blocked = root / "result.json"
+            blocked.mkdir()
+            with redirect_stdout(io.StringIO()) as stdout, redirect_stderr(io.StringIO()) as stderr:
+                status = bench.main(["report", str(source), "--out-dir", directory])
+            self.assertEqual(status, 1)
+            self.assertEqual(stdout.getvalue(), "")
+            self.assertIn("report output is a directory", stderr.getvalue())
+            self.assertEqual(report.read_text(), "previous report\n")
+            self.assertTrue(blocked.is_dir())
 
     def test_sharing_report_replaces_links_without_truncating_their_targets(self):
         with tempfile.TemporaryDirectory() as tmp, redirect_stdout(io.StringIO()):

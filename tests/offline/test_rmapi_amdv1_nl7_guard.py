@@ -280,9 +280,13 @@ static u64 nv_rs_rmapi_total_pool_pages(void) { return 0; }
 static u64 nv_rs_rmapi_total_max_pages(void) { return g_budget_limit; }
 static u64 nv_rs_rmapi_memory_max_pages(void) { return g_budget_limit; }
 
+static int *g_ledger_lock; /* set: the ledger and the registry must be used with this lock held */
+static void (*g_on_dma)(void); /* at every map and unmap of a scatterlist */
+
 static bool nv_rs_alloc_reg_charge_extra(u64 pages, bool user_pinned,
                                          u64 pool_pages, u64 total_max, u64 mem_max)
 {
+    assert(!g_ledger_lock || *g_ledger_lock);
     (void)user_pinned;
     (void)pool_pages;
     (void)total_max;
@@ -296,6 +300,7 @@ static bool nv_rs_alloc_reg_charge_extra(u64 pages, bool user_pinned,
 
 static void nv_rs_alloc_reg_uncharge_extra(u64 pages, bool user_pinned)
 {
+    assert(!g_ledger_lock || *g_ledger_lock);
     (void)user_pinned;
     assert(pages <= g_extra_charged);
     /* Storage-before-refund invariant: remaining admitted charge must always cover
@@ -305,13 +310,25 @@ static void nv_rs_alloc_reg_uncharge_extra(u64 pages, bool user_pinned)
     g_extra_charged -= pages;
 }
 
+/* The driver's two wrappers take the lock themselves. */
+static void set_ledger_lock(int locked)
+{
+    if (g_ledger_lock) {
+        assert(*g_ledger_lock != locked);
+        *g_ledger_lock = locked;
+    }
+}
+
 static void nv_rs_rmapi_uncharge_extra(u64 pages, bool user_pinned)
 {
+    set_ledger_lock(1);
     nv_rs_alloc_reg_uncharge_extra(pages, user_pinned);
+    set_ledger_lock(0);
 }
 
 static void nv_rs_alloc_reg_return_map_charge(u64 token, u64 pages, bool user_pinned)
 {
+    assert(!g_ledger_lock || *g_ledger_lock);
     (void)token;
     (void)user_pinned;
     g_returned_reserved += pages;
@@ -319,7 +336,9 @@ static void nv_rs_alloc_reg_return_map_charge(u64 token, u64 pages, bool user_pi
 
 static void nv_rs_rmapi_return_map_charge(u64 token, u64 pages, bool user_pinned)
 {
+    set_ledger_lock(1);
     nv_rs_alloc_reg_return_map_charge(token, pages, user_pinned);
+    set_ledger_lock(0);
 }
 
 static void put_device(struct device *dev) { dev->refs--; }
@@ -448,6 +467,8 @@ static int dma_map_sgtable(struct device *dev, struct sg_table *sgt,
     (void)dir;
     (void)attrs;
     g_dma_map_calls++;
+    if (g_on_dma)
+        g_on_dma();
     if (g_fail_dma_map)
         return -5;
     for_each_sgtable_sg(sgt, sg, i)
@@ -499,6 +520,8 @@ static void dma_unmap_sgtable(struct device *dev, struct sg_table *sgt,
     (void)attrs;
     /* The table is unmapped once, while it still exists. */
     assert(sgt->sgl != NULL && g_live_dma_maps > 0);
+    if (g_on_dma)
+        g_on_dma();
     g_live_dma_maps--;
     g_dma_unmap_calls++;
 }
@@ -625,11 +648,19 @@ static struct nv_rs_rmapi_alloc *g_alloc;
 static struct device *g_gpu;
 static struct nv_rs_rmapi_dma_map *g_registered;
 static u64 g_record_reserved; /* map pages the record was admitted with and has not handed to a map */
-static bool g_fail_map_alloc, g_fail_insert;
+static bool g_fail_map_alloc, g_fail_insert, g_gpu_gone, g_fail_retain;
+static int g_alloc_refs, g_wakes;
 static u32 g_whole_sync_rc; /* why a synced map of the whole allocation is refused; 0: it is not */
 
 static void mutex_lock(struct mutex *m) { assert(!m->locked); m->locked = 1; }
-static void mutex_unlock(struct mutex *m) { assert(m->locked); m->locked = 0; }
+static void (*g_on_unlock)(void); /* while the lock is still held */
+static void mutex_unlock(struct mutex *m)
+{
+    assert(m->locked);
+    if (g_on_unlock)
+        g_on_unlock();
+    m->locked = 0;
+}
 static void INIT_LIST_HEAD(struct list_head *list) { list->next = list; list->prev = list; }
 static void list_add(struct list_head *entry, struct list_head *head)
 {
@@ -667,7 +698,11 @@ static void dma_unmap_page_attrs(struct device *dev, dma_addr_t addr, size_t siz
 }
 static struct device *nv_rs_rmapi_gpu_device_get(u32 gpu_id) { (void)gpu_id; g_gpu->refs++; return g_gpu; }
 static void nv_rs_rmapi_gpu_ensure_default_dma(u32 gpu_id) { (void)gpu_id; }
-static bool nv_rs_rmapi_gpu_device_live(u32 gpu_id, struct device *dev) { (void)gpu_id; return dev == g_gpu; }
+static bool nv_rs_rmapi_gpu_device_live(u32 gpu_id, struct device *dev)
+{
+    (void)gpu_id;
+    return dev == g_gpu && !g_gpu_gone;
+}
 static struct nv_rs_rmapi_alloc *nv_rs_rmapi_alloc_find(u64 token) { return token == g_alloc->token ? g_alloc : NULL; }
 static enum dma_data_direction nv_rs_rmapi_alloc_dma_dir(const struct nv_rs_rmapi_alloc *alloc)
 {
@@ -688,6 +723,7 @@ static u32 nv_rs_dma_reg_insert(const struct nv_rs_rmapi_alloc *alloc, u32 gpu_i
                                 struct nv_rs_rmapi_dma_map *dm, bool needs_sync)
 {
     (void)alloc; (void)gpu_id; (void)dev; (void)needs_sync;
+    assert(nv_rs_rmapi_alloc_lock.locked);
     if (g_fail_insert)
         return NV_RS_STATUS_NO_MEMORY;
     g_registered = dm;
@@ -783,10 +819,19 @@ static u32 nv_rs_rmapi_os_page_dma_batch_per_page_locked(const struct nv_rs_rmap
     }
     return 0;
 }
-static bool nv_rs_alloc_reg_retain_ptr(struct nv_rs_rmapi_alloc *alloc) { return alloc == g_alloc; }
+static bool nv_rs_alloc_reg_retain_ptr(struct nv_rs_rmapi_alloc *alloc)
+{
+    assert(alloc == g_alloc && nv_rs_rmapi_alloc_lock.locked);
+    if (g_fail_retain)
+        return false;
+    g_alloc_refs++;
+    return true;
+}
 static bool nv_rs_alloc_reg_put_ptr(struct nv_rs_rmapi_alloc *alloc, u64 *charge)
 {
-    (void)alloc; (void)charge;
+    (void)charge;
+    assert(alloc == g_alloc && nv_rs_rmapi_alloc_lock.locked && g_alloc_refs > 0);
+    g_alloc_refs--;
     return false;
 }
 static void nv_rs_rmapi_alloc_destroy(struct nv_rs_rmapi_alloc *alloc, u64 charge)
@@ -794,7 +839,13 @@ static void nv_rs_rmapi_alloc_destroy(struct nv_rs_rmapi_alloc *alloc, u64 charg
     (void)alloc; (void)charge;
     assert(!"the registry still holds the allocation");
 }
-static void nv_rs_rmapi_pending_unmap_wake(bool kick_events) { assert(!kick_events); }
+static void nv_rs_rmapi_pending_unmap_wake(bool kick_events) { assert(!kick_events); g_wakes++; }
+#define LIST_HEAD(name) struct list_head name = { &(name), &(name) }
+#define list_del list_del_init
+#define list_for_each_entry(pos, head, member)                                                   \
+    for (pos = (void *)((char *)(head)->next - offsetof(__typeof__(*pos), member));              \
+         &pos->member != (head);                                                                 \
+         pos = (void *)((char *)pos->member.next - offsetof(__typeof__(*pos), member)))
 """
 
 HARNESS_MAIN = r"""
@@ -1019,6 +1070,88 @@ static void check_refused_sync(struct device *dev, struct page **pages, u64 coun
     }
     g_bounced_addr = 0;
     g_whole_sync_rc = 0;
+    g_budget_limit = 100000;
+}
+
+static bool g_gone_in_map; /* the GPU is removed while its map is being made */
+
+/* A map or unmap without the lock: removal of this GPU waits for it, removal of another one does not. */
+static void check_unlocked_dma(void)
+{
+    static struct device other;
+
+    assert(!nv_rs_rmapi_alloc_lock.locked && g_alloc_refs > 0);
+    mutex_lock(&nv_rs_rmapi_alloc_lock);
+    assert(nv_rs_rmapi_has_pending_unmap_for_dev_locked(g_gpu));
+    assert(!nv_rs_rmapi_has_pending_unmap_for_dev_locked(&other));
+    mutex_unlock(&nv_rs_rmapi_alloc_lock);
+    if (g_gone_in_map)
+        g_gpu_gone = true;
+}
+
+/* Removal of the GPU can look whenever the lock is free: it has to find every live map. */
+static void check_map_is_known(void)
+{
+    assert(g_live_dma_maps == 0 || g_registered || nv_rs_rmapi_has_pending_unmap_for_dev_locked(g_gpu));
+}
+
+/* The map of a new allocation: made without the lock, and after every outcome nothing is left but the map. */
+static void check_gtt_map(struct device *dev, struct page **pages, u64 count, bool pads)
+{
+    enum { MAPPED, ONE_PAGE, GONE, NO_REFERENCE, NO_BUDGET, NO_RECORD, NO_DMA_MAP, NEEDS_SYNC, GONE_IN_MAP, NO_INSERT,
+           OUTCOMES };
+    static struct nv_rs_rmapi_alloc alloc;
+    const u64 array = nv_rs_rmapi_dma_array_pages(count);
+    const u64 owns[] = { 0, 1, array, nv_rs_rmapi_dma_map_pages(count) };
+
+    use_alloc(&alloc, dev, pages, count);
+    g_ledger_lock = &nv_rs_rmapi_alloc_lock.locked;
+    g_on_dma = check_unlocked_dma;
+    for (int outcome = 0; outcome < OUTCOMES; outcome++) {
+        for (size_t o = 0; o < ARRAY_SIZE(owns); o++) {
+            const bool tried = outcome == MAPPED || outcome > NO_RECORD;
+
+            if (outcome == NO_BUDGET && owns[o] >= array)
+                continue;
+            alloc.count = outcome == ONE_PAGE ? 1 : count;
+            g_gpu_gone = outcome == GONE;
+            g_fail_retain = outcome == NO_REFERENCE;
+            g_fail_map_alloc = outcome == NO_RECORD;
+            g_fail_dma_map = outcome == NO_DMA_MAP;
+            g_bounced_addr = outcome == NEEDS_SYNC ? g_dma_iova_base + (pads ? PAGE_SIZE : 0) : 0;
+            g_gone_in_map = outcome == GONE_IN_MAP;
+            g_fail_insert = outcome == NO_INSERT;
+            g_record_reserved = owns[o];
+            g_returned_reserved = 0;
+            g_budget_limit = outcome == NO_BUDGET ? 0 : 100000;
+            g_wakes = 0;
+            g_dma_map_calls = 0;
+            g_on_unlock = check_map_is_known;
+            nv_rs_rmapi_gtt_map_unlocked(7, alloc.token);
+            g_on_unlock = NULL;
+            g_fail_retain = false;
+            assert((g_registered != NULL) == (outcome == MAPPED) && (g_dma_map_calls != 0) == tried);
+            assert((g_wakes != 0) == (tried || outcome == NO_RECORD) && g_alloc_refs == 0);
+            check_ledger(owns[o]);
+            g_gpu_gone = false;
+            mutex_lock(&nv_rs_rmapi_alloc_lock);
+            assert(!nv_rs_rmapi_has_pending_unmap_for_dev_locked(dev));
+            mutex_unlock(&nv_rs_rmapi_alloc_lock);
+            if (outcome == MAPPED) {
+                u64 dmas[4];
+
+                assert(!g_registered->unlocked && g_registered->sg_mapped);
+                assert((g_registered->sg_pad_page != NULL) == pads && g_dma_map_calls == 1);
+                assert(nv_rs_rmapi_os_page_dma_batch(7, alloc.token, 0, 4, dmas) == 0 && g_dma_map_calls == 1);
+                for (u64 i = 0; i < 4; i++)
+                    assert(dmas[i] == g_dma_iova_base + (((pads ? 1 : 0) + i) << PAGE_SHIFT));
+                drop_registered(owns[o]);
+            }
+        }
+    }
+    g_fail_insert = g_gone_in_map = false;
+    g_ledger_lock = NULL;
+    g_on_dma = NULL;
     g_budget_limit = 100000;
 }
 
@@ -1889,8 +2022,10 @@ int main(void)
     check_array_only_headroom(&dev_virtio, ptrs, N_32M);
     check_array_only_headroom(&dev_amd, ptrs, N_32M);
     check_refused_sync(&dev_vtd, ptrs, N_32M, false);
+    check_gtt_map(&dev_vtd, ptrs, N_32M, false);
 #ifdef CONFIG_IOMMU_API
     check_refused_sync(&dev_amd, ptrs, N_32M, true);
+    check_gtt_map(&dev_amd, ptrs, N_32M, true);
 
     /* 14. The single-segment lookup and the remembered sync verdict with a guard page. */
     check_single_seg(&dev_amd, ptrs, N_32M);
@@ -1927,8 +2062,10 @@ class TestRmapiAmdv1Nl7Guard(unittest.TestCase):
                 "nv_rs_dev_has_amdv1_8k_iommu",
                 "nv_rs_sg_amdv1_nl7_bytes",
                 "nv_rs_rmapi_dma_sg_table_pages",
+                "nv_rs_rmapi_dma_sg_charge",
             ])
         fns.extend([
+            "nv_rs_rmapi_dma_sg_uncharge",
             "nv_rs_rmapi_dma_try_pad_amdv1_sgt",
             "nv_rs_rmapi_dma_drop_sgt_locked",
             "nv_rs_rmapi_dma_span_base",
@@ -1954,12 +2091,19 @@ class TestRmapiAmdv1Nl7Guard(unittest.TestCase):
             "nv_rs_rmapi_os_page_dma_batch",
             "nv_rs_rmapi_os_dma_single_seg",
         ])
+        gtt_fns = [
+            "nv_rs_rmapi_has_pending_unmap_for_dev_locked",
+            "nv_rs_rmapi_alloc_put",
+            "nv_rs_rmapi_gtt_map_unlocked",
+        ]
         def struct(name: str) -> str:
             match = re.search(rf"(?ms)^struct {name} \{{.*?^\}};", source)
             self.assertIsNotNone(match, name)
             return match.group(0)
 
-        extracted = "\n\n".join([struct("nv_rs_dma_sg_walk"), *(extract_c_function(source, fn) for fn in fns)])
+        extracted = "\n\n".join([struct("nv_rs_dma_sg_walk"), *(extract_c_function(source, fn) for fn in fns),
+                                 struct("nv_rs_rmapi_gtt_mapping"), "static LIST_HEAD(nv_rs_rmapi_gtt_mappings);",
+                                 *(extract_c_function(source, fn) for fn in gtt_fns)])
         # the record's header size decides how many pages its addresses take: use the production declaration
         self.assertEqual(HARNESS_PREFIX.count("@DMA_MAP_STRUCT@"), 1)
         prefix = HARNESS_PREFIX.replace("@DMA_MAP_STRUCT@", struct("nv_rs_rmapi_dma_map"))

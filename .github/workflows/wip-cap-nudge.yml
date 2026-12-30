@@ -1,0 +1,45 @@
+name: WIP cap nudge
+
+# Daily: if an author has more than 20 open non-draft PRs and has no existing
+# advisory comment (`<!-- wip-cap-nudge -->`) on their open non-draft PRs, post
+# one friendly non-blocking reminder on their newest open non-draft PR (#4365).
+# Nothing is ever closed or blocked. Runs from the default branch using only the
+# GitHub API and never checks out or runs PR code.
+on:
+  schedule:
+    - cron: "23 7 * * *"
+  workflow_dispatch:
+    inputs:
+      dry:
+        description: "Only print, change nothing"
+        type: boolean
+        default: true
+
+permissions:
+  contents: read
+
+concurrency:
+  group: wip-cap-nudge
+  cancel-in-progress: false
+
+jobs:
+  nudge:
+    name: nudge over-cap PR queues
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      issues: write
+      pull-requests: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          sparse-checkout: tools/wip_cap_nudge.py
+          sparse-checkout-cone-mode: false
+      - name: Nudge
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          DRY: ${{ github.event_name == 'workflow_dispatch' && inputs.dry && '1' || '0' }}
+        run: python3 tools/wip_cap_nudge.py

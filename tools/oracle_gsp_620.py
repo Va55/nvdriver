@@ -1,13 +1,159 @@
 #!/usr/bin/env python3
 """Compare the selected NVIDIA open-module headers with nvdriver's 620 constants."""
 import hashlib
+import io
 import json
 import os
 from pathlib import Path
 import re
+import selectors
+import signal
 import subprocess
 import sys
 import tempfile
+import time
+
+COMPILE_TIMEOUT = 120
+PROBE_TIMEOUT = 30
+TERM_GRACE = 2.0
+
+
+def _wait_leader_unreaped(pid: int, grace: float) -> bool:
+    deadline = time.monotonic() + grace
+    while True:
+        try:
+            res = os.waitid(os.P_PID, pid, os.WEXITED | os.WNOHANG | os.WNOWAIT)
+        except ChildProcessError:
+            return True
+        if res is not None:
+            return True
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            return False
+        time.sleep(min(0.02, remaining))
+
+
+def _collect_unreaped(
+    proc: subprocess.Popen[bytes], cmd: list[str], timeout: float
+) -> tuple[str, str]:
+    """Read stdout/stderr and wait for leader exit without reaping the leader PID."""
+    deadline = time.monotonic() + timeout
+    chunks: dict[str, list[bytes]] = {"stdout": [], "stderr": []}
+    with selectors.DefaultSelector() as sel:
+        if proc.stdout is not None:
+            sel.register(proc.stdout, selectors.EVENT_READ, "stdout")
+        if proc.stderr is not None:
+            sel.register(proc.stderr, selectors.EVENT_READ, "stderr")
+        while sel.get_map():
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                break
+            events = sel.select(timeout=remaining)
+            if not events:
+                break
+            for key, _ in events:
+                data = os.read(key.fd, 65536)
+                if not data:
+                    sel.unregister(key.fileobj)
+                else:
+                    chunks[key.data].append(data)
+
+        pending = bool(sel.get_map())
+
+    remaining = max(0.0, deadline - time.monotonic())
+    if pending or not _wait_leader_unreaped(proc.pid, remaining):
+        raise subprocess.TimeoutExpired(
+            cmd,
+            timeout,
+            output=b"".join(chunks["stdout"]),
+            stderr=b"".join(chunks["stderr"]),
+        )
+    stdout = io.TextIOWrapper(io.BytesIO(b"".join(chunks["stdout"]))).read()
+    stderr = io.TextIOWrapper(io.BytesIO(b"".join(chunks["stderr"]))).read()
+    return stdout, stderr
+
+
+def _run_isolated(
+    cmd: list[str], *, timeout: float, grace: float = TERM_GRACE, capture_stderr: bool = True
+) -> subprocess.CompletedProcess[str]:
+    cancelled_signal: int | None = None
+    collecting = False
+
+    def raise_cancelled(signum: int) -> None:
+        if signum == signal.SIGINT:
+            raise KeyboardInterrupt
+        raise SystemExit(128 + signum)
+
+    def terminate(signum, frame):
+        nonlocal cancelled_signal
+        if cancelled_signal is None:
+            cancelled_signal = signum
+        if collecting:
+            raise_cancelled(signum)
+
+    previous_handlers: list[tuple[int, object]] = []
+    try:
+        for signum in (signal.SIGTERM, signal.SIGINT):
+            if signal.getsignal(signum) != signal.SIG_IGN:
+                previous_handlers.append((signum, signal.signal(signum, terminate)))
+        if cancelled_signal is not None:
+            raise_cancelled(cancelled_signal)
+        # Defer cancellation during spawn until we own the process group.
+        proc = subprocess.Popen(
+            cmd,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE if capture_stderr else None,
+            start_new_session=True,
+        )
+        try:
+            collecting = True
+            if cancelled_signal is not None:
+                raise_cancelled(cancelled_signal)
+            stdout, stderr = _collect_unreaped(proc, cmd, timeout)
+            collecting = False
+            if cancelled_signal is not None:
+                raise_cancelled(cancelled_signal)
+        except BaseException as exc:
+            collecting = False
+            try:
+                try:
+                    os.killpg(proc.pid, signal.SIGTERM)
+                except ProcessLookupError:
+                    pass
+                _wait_leader_unreaped(proc.pid, grace)
+            finally:
+                try:
+                    os.killpg(proc.pid, signal.SIGKILL)
+                except ProcessLookupError:
+                    pass
+                for stream in (proc.stdout, proc.stderr):
+                    if stream is not None:
+                        stream.close()
+                try:
+                    proc.wait(timeout=5)
+                except subprocess.TimeoutExpired:
+                    pass
+            if cancelled_signal is not None:
+                is_same_cancellation = (
+                    cancelled_signal == signal.SIGINT and isinstance(exc, KeyboardInterrupt)
+                ) or (
+                    cancelled_signal != signal.SIGINT
+                    and isinstance(exc, SystemExit)
+                    and exc.code == 128 + cancelled_signal
+                )
+                if not is_same_cancellation:
+                    raise_cancelled(cancelled_signal)
+            raise
+        for stream in (proc.stdout, proc.stderr):
+            if stream is not None:
+                stream.close()
+        proc.wait()
+    finally:
+        for signum, previous in reversed(previous_handlers):
+            signal.signal(signum, previous)
+    if cancelled_signal is not None:
+        raise_cancelled(cancelled_signal)
+    return subprocess.CompletedProcess(cmd, proc.returncode, stdout, stderr)
 
 # Prefer the in-repo reference tree when it is checked out, so the parity check actually runs on a
 # machine that has it instead of silently skipping; OPEN_GPU_ROOT still overrides.
@@ -418,14 +564,19 @@ def main(report_path: str | os.PathLike[str] | None = None) -> int:
             exe,
         ]
         try:
-            res = subprocess.run(cmd, capture_output=True, text=True)
-        except (OSError, UnicodeError) as exc:
+            res = _run_isolated(cmd, timeout=COMPILE_TIMEOUT)
+        except (OSError, UnicodeError, subprocess.TimeoutExpired) as exc:
             return failed(f"cannot run C compiler: {exc}")
         if res.returncode != 0:
             return failed("C probe failed to compile", gcc_stderr=res.stderr)
         try:
-            c_vals = json.loads(subprocess.check_output([exe], text=True))
-        except (OSError, ValueError, subprocess.CalledProcessError) as exc:
+            probe_res = _run_isolated([exe], timeout=PROBE_TIMEOUT, capture_stderr=False)
+            if probe_res.returncode != 0:
+                raise subprocess.CalledProcessError(
+                    probe_res.returncode, [exe], probe_res.stdout, probe_res.stderr
+                )
+            c_vals = json.loads(probe_res.stdout)
+        except (OSError, ValueError, subprocess.CalledProcessError, subprocess.TimeoutExpired) as exc:
             return failed(f"cannot read C probe result: {exc}")
         if not isinstance(c_vals, dict):
             return failed("C probe result is not a JSON object")

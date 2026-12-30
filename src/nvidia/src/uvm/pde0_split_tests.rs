@@ -52,6 +52,13 @@ struct Model {
     /// Every page's translation before the write and the one expected after it.
     before: Vec<Option<u64>>,
     after: Vec<Option<u64>>,
+    /// Simulate an unreadable PDE0 low half (`low() == None`) immediately or after `begin_split`.
+    low_unreadable: bool,
+    low_unreadable_after_begin: bool,
+    /// Fail `stores_ok()` starting at this 1-based store operation count.
+    fail_store_on: Option<usize>,
+    store_count: usize,
+    stores_ok: bool,
     ops: Vec<Op>,
 }
 
@@ -74,8 +81,22 @@ impl Model {
             unmapped_lost: false,
             before: std::vec![None; 512],
             after: std::vec![None; 512],
+            low_unreadable: false,
+            low_unreadable_after_begin: false,
+            fail_store_on: None,
+            store_count: 0,
+            stores_ok: true,
             ops: Vec::new(),
         }
+    }
+
+    fn try_store(&mut self) -> bool {
+        self.store_count += 1;
+        if self.fail_store_on == Some(self.store_count) {
+            self.stores_ok = false;
+            return false;
+        }
+        true
     }
 
     fn with_2m(pte_2m: u64) -> Self {
@@ -159,7 +180,11 @@ impl Pde0Entry for Model {
     }
 
     fn low(&self) -> Option<u64> {
-        Some(self.low)
+        if self.low_unreadable || (self.low_unreadable_after_begin && self.in_split) {
+            None
+        } else {
+            Some(self.low)
+        }
     }
 
     fn unmapped(&self) -> [u64; 8] {
@@ -206,8 +231,11 @@ impl Pde0Entry for Model {
     }
 
     fn write_pte(&mut self, table: usize, index: u16, pte: u64) {
-        self.tables[table][usize::from(index)] = pte;
         self.ops.push(Op::Pte(table, index));
+        if !self.try_store() {
+            return;
+        }
+        self.tables[table][usize::from(index)] = pte;
         self.check_walk();
     }
 
@@ -220,9 +248,12 @@ impl Pde0Entry for Model {
     }
 
     fn clear(&mut self) {
+        self.ops.push(Op::Clear);
+        if !self.try_store() {
+            return;
+        }
         self.low = 0;
         self.pde = None;
-        self.ops.push(Op::Clear);
         self.check_walk();
     }
 
@@ -232,9 +263,12 @@ impl Pde0Entry for Model {
             !self.tlb_2m,
             "PDE written while the TLB may hold the 2 MiB PTE"
         );
+        self.ops.push(Op::Pde(table));
+        if !self.try_store() {
+            return;
+        }
         self.low = 0;
         self.pde = Some(table);
-        self.ops.push(Op::Pde(table));
         self.check_walk();
     }
 
@@ -271,6 +305,10 @@ impl Pde0Entry for Model {
         assert!(self.in_split);
         self.in_split = false;
         self.ops.push(Op::End);
+    }
+
+    fn stores_ok(&self) -> bool {
+        self.stores_ok
     }
 }
 
@@ -980,4 +1018,129 @@ fn split_2m_failures_leave_the_window_as_it_was() {
     assert_eq!(split_2m(&mut s.m), Split2m::UnmappedUnknown);
     assert!(s.m.ops.is_empty());
     assert_eq!(s.m.low, pte_2m);
+}
+
+/// An unreadable PDE0 low half (`low() == None`) is never treated as an empty entry by `unmap_4k`,
+/// `unmap_4k_now` (both before and after `begin_split`), `write_4k`, or `split_2m`.
+#[test]
+fn unreadable_low_half_rejects_write_unmap_and_split() {
+    let pte_2m = sys(0x4000_0000);
+
+    let mut m = Model::with_2m(pte_2m);
+    m.low_unreadable = true;
+    assert_eq!(unmap_4k(&mut m, 5), Unmap4k::Unreadable);
+    assert_eq!(unmap_4k_now(&mut m, 5), Unmap4k::Unreadable);
+    assert_eq!(write_4k(&mut m, 5, sys(0x9000)), Write4k::Unreadable);
+    assert_eq!(split_2m(&mut m), Split2m::UnmappedUnknown);
+    assert!(m.ops.is_empty());
+    assert_eq!((m.low, m.pde), (pte_2m, None));
+
+    // `unmap_4k_now` re-reads `low()` inside `begin_split`; if that read fails it must call `end_split`.
+    let mut m = Model::with_2m(pte_2m);
+    m.low_unreadable_after_begin = true;
+    assert_eq!(unmap_4k_now(&mut m, 5), Unmap4k::Unreadable);
+    assert_eq!(m.ops, [Op::Mark(5), Op::Begin, Op::End]);
+    assert!(!m.in_split);
+    assert_eq!((m.low, m.pde), (pte_2m, None));
+}
+
+/// Failed page-table stores (`stores_ok() == false`) report `Write4k::StoreFailed` (or `Split2m::NoMemory`
+/// in `split_2m`) across empty-entry, existing-table, and 2 MiB split rollback paths without leaking tables
+/// or leaving `in_split` set.
+#[test]
+fn store_failures_roll_back_cleanly_across_empty_table_and_split_paths() {
+    let pte_2m = sys(0x4000_0000);
+    let new_pte = sys(0x7_1234_5000);
+
+    // Empty entry: store failure on `write_pde` (1st store) aborts before `write_pte`.
+    let mut m = Model::empty();
+    m.fail_store_on = Some(1);
+    assert_eq!(write_4k(&mut m, 3, new_pte), Write4k::StoreFailed);
+    assert_eq!(m.ops, [Op::Alloc(0), Op::Pde(0)]);
+    assert_eq!(m.pde, None);
+
+    // Empty entry: store failure on `write_pte` (2nd store).
+    let mut m = Model::empty();
+    m.fail_store_on = Some(2);
+    assert_eq!(write_4k(&mut m, 3, new_pte), Write4k::StoreFailed);
+    assert_eq!(m.ops, [Op::Alloc(0), Op::Pde(0), Op::Pte(0, 3)]);
+    assert_eq!(m.pde, Some(0));
+
+    // Existing 4 KiB table: store failure on `write_pte`.
+    let mut m = Model::empty();
+    m.expect(1, sys(0x1000));
+    assert_eq!(write_4k(&mut m, 1, sys(0x1000)), Write4k::Written);
+    m.before = m.view();
+    m.after = m.before.clone();
+    m.ops.clear();
+    m.store_count = 0;
+    m.fail_store_on = Some(1);
+    assert_eq!(write_4k(&mut m, 2, new_pte), Write4k::StoreFailed);
+    assert_eq!(m.ops, [Op::Pte(0, 2)]);
+    assert_eq!(m.translate(2), None);
+
+    // 2 MiB split: child-table `write_pte` fails before `clear` -> frees table, keeps 2 MiB PTE.
+    let mut m = Model::with_2m(pte_2m);
+    m.fail_store_on = Some(5);
+    assert_eq!(write_4k(&mut m, 7, new_pte), Write4k::StoreFailed);
+    assert_eq!((m.low, m.pde), (pte_2m, None));
+    assert!(m.tables.is_empty() && m.memory == 4);
+    assert_eq!(m.ops.last(), Some(&Op::End));
+    m.check_done();
+
+    // 2 MiB split: `clear` fails (513th store) -> restores 2 MiB PTE, frees table, ends split.
+    let mut m = Model::with_2m(pte_2m);
+    m.fail_store_on = Some(513);
+    assert_eq!(write_4k(&mut m, 7, new_pte), Write4k::StoreFailed);
+    assert_eq!((m.low, m.pde), (pte_2m, None));
+    assert!(m.tables.is_empty() && m.memory == 4);
+    assert_eq!(
+        &m.ops[m.ops.len() - 4..],
+        &[Op::Clear, Op::Pte2m, Op::Free(0), Op::End]
+    );
+    m.check_done();
+
+    // 2 MiB split: `write_pde` fails (514th store) -> restores 2 MiB PTE, frees table, ends split.
+    let mut m = Model::with_2m(pte_2m);
+    m.fail_store_on = Some(514);
+    assert_eq!(write_4k(&mut m, 7, new_pte), Write4k::StoreFailed);
+    assert_eq!((m.low, m.pde), (pte_2m, None));
+    assert!(m.tables.is_empty() && m.memory == 4);
+    assert_eq!(
+        &m.ops[m.ops.len() - 4..],
+        &[Op::Pde(0), Op::Pte2m, Op::Free(0), Op::End]
+    );
+    m.check_done();
+
+    // 2 MiB split: final `write_pte` fails (515th store) -> ends split and reports `StoreFailed`.
+    let mut m = Model::with_2m(pte_2m);
+    m.fail_store_on = Some(515);
+    assert_eq!(write_4k(&mut m, 7, new_pte), Write4k::StoreFailed);
+    assert_eq!((m.low, m.pde), (0, Some(0)));
+    assert!(!m.in_split);
+    assert_eq!(&m.ops[m.ops.len() - 2..], &[Op::Pte(0, 7), Op::End]);
+    m.check_done();
+
+    // `split_2m` maps `Write4k::StoreFailed` to `Split2m::NoMemory` and rolls back cleanly.
+    let mut m = Model::with_2m(pte_2m);
+    m.fail_store_on = Some(514);
+    assert_eq!(split_2m(&mut m), Split2m::NoMemory);
+    assert_eq!((m.low, m.pde), (pte_2m, None));
+    assert!(m.tables.is_empty() && m.memory == 4);
+    m.check_done();
+}
+
+/// `write_2m` refuses to overwrite an entry that already points at a 4 KiB table and preserves its state.
+#[test]
+fn write_2m_into_existing_table_returns_has_table_and_preserves_table() {
+    let pte = sys(0x1000);
+    let mut m = Model::empty();
+    m.expect(4, pte);
+    assert_eq!(write_4k(&mut m, 4, pte), Write4k::Written);
+    m.ops.clear();
+
+    assert_eq!(write_2m(&mut m, sys(0x4000_0000)), Write2m::HasTable);
+    assert!(m.ops.is_empty());
+    assert_eq!(m.pde, Some(0));
+    assert_eq!(m.translate(4), Some(pte));
 }

@@ -138,6 +138,43 @@ __file__ = str(FBQ)
 exec(compile(_text[:_text.index(_end)], str(FBQ), "exec"), globals())  # noqa: S102
 __file__ = str(SELF)
 
+# Bind the exports of the fixture executed in this module.
+CHIP = globals()["CHIP"]
+DIGEST = globals()["DIGEST"]
+F_PMU = globals()["F_PMU"]
+GPU = globals()["GPU"]
+LSFM = globals()["LSFM"]
+MEMSYS = globals()["MEMSYS"]
+PMU = globals()["PMU"]
+RM = globals()["RM"]
+RODATA = globals()["RODATA"]
+ROOT = globals()["ROOT"]
+STACK = globals()["STACK"]
+STARTED = globals()["STARTED"]
+TEXT = globals()["TEXT"]
+TRANSCRIPT_LINES = globals()["TRANSCRIPT_LINES"]
+TRANSPORT = globals()["TRANSPORT"]
+b = globals()["b"]
+byte = globals()["byte"]
+call = globals()["call"]
+cpu = globals()["cpu"]
+d = globals()["d"]
+emit = globals()["emit"]
+entries = globals()["entries"]
+fixture = globals()["fixture"]
+hooks = globals()["hooks"]
+irq = globals()["irq"]
+pmu_restore = globals()["pmu_restore"]
+pmu_snapshot = globals()["pmu_snapshot"]
+pointer = globals()["pointer"]
+q = globals()["q"]
+ready = globals()["ready"]
+service = globals()["service"]
+state = globals()["state"]
+text = globals()["text"]
+trace = globals()["trace"]
+word = globals()["word"]
+
 rows, counts = [], {}
 STARTED_STATE = pmu_snapshot()
 

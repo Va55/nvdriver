@@ -67,6 +67,8 @@ pub struct GpuTable {
     /// Per-GPU flag set when the device sits behind a translating IOMMU (non-identity domain),
     /// where raw physical BAR0/BAR1 PCIe P2P DMA would trigger IOMMU faults.
     translating_iommu: [bool; MAX_GPUS],
+    /// Board id per slot (`pGpu->boardId`): the GPU id until [`Self::set_board_id`].
+    board_ids: [u32; MAX_GPUS],
     /// Monotonic non-zero GPU instance generation assigned on each [`add`], so deferred
     /// releases (e.g. modeset VRAM tokens) cannot act on a reprobed GPU instance that
     /// reused the same `gpu_id`.
@@ -112,6 +114,7 @@ impl GpuTable {
             short_names: [[0; 64]; MAX_GPUS],
             rusd_poll_dirty: [false; MAX_GPUS],
             translating_iommu: [false; MAX_GPUS],
+            board_ids: [0; MAX_GPUS],
             instance_gens: [0; MAX_GPUS],
             next_instance_gen: 1,
             kernel_clients: [0; MAX_GPUS],
@@ -134,6 +137,7 @@ impl GpuTable {
         }
         let slot = self.gpus.iter().position(Option::is_none).ok_or(ENOSPC)?;
         let position = self.len();
+        self.board_ids[slot] = gpu.card.gpu_id;
         self.gpus[slot] = Some(gpu);
         self.order[position] = slot as u8;
         let mut i = 0usize;
@@ -238,6 +242,12 @@ impl GpuTable {
         gpu.attached = attached;
         Ok(())
     }
+    /// Records the board id that the next attach of `gpu_id` reports.
+    pub fn set_board_id(&mut self, gpu_id: u32, board_id: u32) {
+        if let Some(slot) = self.slot_of_gpu(gpu_id) {
+            self.board_ids[slot] = board_id;
+        }
+    }
     pub fn set_translating_iommu(&mut self, gpu_id: u32, flag: bool) {
         if let Some(slot) = self
             .gpus
@@ -326,7 +336,7 @@ impl GpuTable {
     /// A file of the GPU's device node was opened. The first one attaches the GPU: it gets
     /// the lowest free GPU instance and device instance (`_nv031359rm`, `_nv031377rm`) and
     /// the identity the original's attach gives a single GPU that no state stage has
-    /// touched (board id equal to the GPU id, no NUMA node, flag word 0).
+    /// touched (no NUMA node, flag word 0), with the board id of [`Self::set_board_id`].
     ///
     /// This is where this driver departs from the original, whose device-node open runs
     /// the whole adapter initialization and fails without it: here the GPU becomes visible
@@ -351,6 +361,7 @@ impl GpuTable {
             .filter(|gpu| gpu.attached.is_some() && gpu.card.minor_number != minor)
             .count();
         let slot = self.slot_of_minor(minor).ok_or(ENOENT)?;
+        let board_id = self.board_ids[slot];
         let gpu = self.gpus[slot].as_mut().ok_or(ENOENT)?;
         let next_opens = gpu.opens.checked_add(1).ok_or(EBUSY)?;
         let attach = gpu.attached.is_none();
@@ -383,7 +394,7 @@ impl GpuTable {
                 gpu_instance: free_instance.ok_or(ENOSPC)?,
                 device_instance: free_device.ok_or(ENOSPC)?,
                 subdevice_instance: 0,
-                board_id: gpu.card.gpu_id,
+                board_id,
                 numa_id: INVALID_ID,
                 sli_status,
                 flags,
@@ -506,6 +517,8 @@ impl GpuTable {
         };
         let dst = &mut self.pbl_entries[slot];
         dst.status = entries.status;
+        dst.confirmed_absent = entries.confirmed_absent;
+        dst.carve_unverified = entries.carve_unverified;
         dst.count = entries.count;
         let mut i = 0usize;
         while i < INFOROM_PBL_MAX_ENTRIES {
@@ -527,6 +540,32 @@ impl GpuTable {
     pub fn pbl_status(&self, gpu_id: u32) -> NvStatus {
         self.slot_of_gpu(gpu_id)
             .map_or(PblEntries::NOT_READ, |slot| self.pbl_entries[slot].status)
+    }
+    /// True when `gpu_id`'s retired-page state is verified safe for VRAM carving: either a valid
+    /// `PBL` object was applied (`status == OK`) or the activation scan cleanly confirmed no `PBL`
+    /// exists on this board.
+    pub fn pbl_carve_verified(&self, gpu_id: u32) -> bool {
+        self.slot_of_gpu(gpu_id)
+            .is_some_and(|slot| self.pbl_entries[slot].is_carve_verified())
+    }
+    /// Reconciles `carve_unverified` on a retained `OK` `PBL` list on reactivation without
+    /// dropping or altering retired pages (`SD-111`):
+    /// - a clean `OK` scan verifying the exact same retired-page exclusions clears
+    ///   `carve_unverified`;
+    /// - a failed reactivation scan (`latest.status != NvStatus::OK`), a fallback `OK` scan
+    ///   (`latest.carve_unverified`), or a conflicting `OK` retired-page list sets
+    ///   `carve_unverified = true` (revoking carve eligibility).
+    pub fn reconcile_retained_pbl_carve(&mut self, gpu_id: u32, latest: &PblEntries) {
+        let Some(slot) = self.slot_of_gpu(gpu_id) else {
+            return;
+        };
+        let dst = &mut self.pbl_entries[slot];
+        if dst.status != NvStatus::OK {
+            return;
+        }
+        dst.carve_unverified = latest.status != NvStatus::OK
+            || latest.carve_unverified
+            || !dst.same_retired_pages(latest);
     }
     pub fn clock_log(&self, gpu_id: u32) -> Option<&ClockLog> {
         Some(&self.clock_logs[self.slot_of_gpu(gpu_id)?])
@@ -564,8 +603,9 @@ impl GpuTable {
         gpu.facts = Some(facts);
         Ok(())
     }
-    /// Attempts to refresh every GPU currently in `CeState::Invalidated` via `read_words`,
-    /// returning `true` if any registered GPU (active or parked) still remains invalidated.
+    /// Attempts to refresh every GPU currently needing a CE refresh (`CeState::Invalidated`, or
+    /// `CeState::Unknown` on GV100) via `read_words`, returning `true` if any registered GPU
+    /// (active or parked) still needs a refresh.
     pub fn refresh_invalidated_ce(
         &mut self,
         mut read_words: impl FnMut(u32) -> Option<[u32; 11]>,
@@ -576,7 +616,7 @@ impl GpuTable {
             let Some(facts) = gpu.facts.as_mut() else {
                 continue;
             };
-            if facts.ce != super::gpu::CeState::Invalidated {
+            if !facts.ce_needs_refresh() {
                 continue;
             }
             if let Some((mapping, words)) = read_words(gpu_id).and_then(|words| {
@@ -604,9 +644,9 @@ impl GpuTable {
     /// belongs to the runtime that read it, and this start's bring-up may have installed a
     /// different one (record 0, or the 1:1 fallback when MINION is not ready). A `Loaded` map
     /// is marked `Invalidated` so the caller's [`Self::refresh_invalidated_ce`] re-reads it
-    /// from the live registers; if that read fails it stays `Invalidated`, which blocks the CE
-    /// queries and copy-class admission instead of serving the earlier runtime's map. Other
-    /// chips keep their board map, and a map not loaded yet is left to the attach read.
+    /// from the live registers; an `Unknown` GV100 map is also reported as needing refresh so a
+    /// failed initial read recovers once the runtime is active (#735). Other chips keep their
+    /// board map, and a map not loaded yet is left to the attach read.
     /// Returns whether the GPU's CE map now needs that refresh.
     pub fn invalidate_gv100_ce_from_earlier_runtime(&mut self, gpu_id: u32) -> bool {
         let Some(facts) = self.facts_mut(gpu_id) else {
@@ -615,7 +655,7 @@ impl GpuTable {
         if facts.arch()[0] == 0x140 && matches!(facts.ce, super::gpu::CeState::Loaded(_)) {
             facts.ce = super::gpu::CeState::Invalidated;
         }
-        facts.ce == super::gpu::CeState::Invalidated
+        facts.ce_needs_refresh()
     }
     /// The runtime of `gpu_id` has ended, or the GPU was removed: its NVLinks are down, and so is
     /// the other end of each on the GPUs that were linked to it. A link between two other GPUs
@@ -642,14 +682,14 @@ impl GpuTable {
             }
         }
     }
-    /// Returns `true` if any registered GPU (active or parked) currently has
-    /// `CeState::Invalidated`.
+    /// Returns `true` if any registered GPU (active or parked) currently needs a CE refresh
+    /// (`CeState::Invalidated`, or `CeState::Unknown` on GV100).
     pub fn any_ce_invalidated(&self) -> bool {
         self.gpus
             .iter()
             .flatten()
             .filter_map(|gpu| gpu.facts.as_ref())
-            .any(|f| f.ce == super::gpu::CeState::Invalidated)
+            .any(super::gpu::GpuFacts::ce_needs_refresh)
     }
     /// GPU ID of an attached GPU instance (`device_id` in class `0x80` alloc params).
     pub fn gpu_id_of_instance(&self, instance: u32) -> Option<u32> {
@@ -985,6 +1025,34 @@ pub fn numa_info(memblock_size: u64, bytes: &mut [u8]) -> i32 {
 mod tests {
     use super::*;
     use nv_rs_abi::PciInfo;
+    #[test]
+    fn id_info_reports_the_recorded_board_id() {
+        use crate::rmapi::client::id_info_v2;
+        use crate::rmapi::status;
+        let mut table = GpuTable::new();
+        table
+            .add(Gpu {
+                card: card(1, 0),
+                extra: 0,
+                excluded: false,
+                attached: None,
+                opens: 0,
+                facts: None,
+            })
+            .unwrap();
+        let board = |table: &GpuTable| {
+            let mut v2 = [0u8; 32];
+            v2[..4].copy_from_slice(&0x100u32.to_le_bytes());
+            assert_eq!(id_info_v2(table, &mut v2), status::OK);
+            u32::from_le_bytes(v2[20..24].try_into().unwrap())
+        };
+        table.open(0).unwrap();
+        assert_eq!(board(&table), 0x100);
+        table.release(0);
+        table.set_board_id(0x100, 0x3700);
+        table.open(0).unwrap();
+        assert_eq!(board(&table), 0x3700);
+    }
     #[test]
     fn gb20b_id_info_reports_integrated_memory_across_open() {
         use crate::rmapi::client::{id_info, id_info_v2};
@@ -1421,6 +1489,48 @@ mod tests {
         assert!(!table.invalidate_gv100_ce_from_earlier_runtime(0x0400));
         assert_eq!(table.facts(0x0400).unwrap().ce, CeState::NotLoaded);
         assert!(!table.invalidate_gv100_ce_from_earlier_runtime(0x9900));
+    }
+
+    #[test]
+    fn unknown_gv100_ce_map_is_retried_and_recovers() {
+        use super::super::gpu::CeState;
+        let mut table = GpuTable::new();
+        for (minor, bus, boot0) in [(0u32, 0x04u8, 0x1400_00a1u32), (1, 0x06, 0x1300_00a1)] {
+            let mut facts = GpuFacts::new(boot0, 0x1db5_10de, 0x1249_10de, 0xa1);
+            facts.ce = CeState::Unknown;
+            let gpu = Gpu {
+                card: card(bus, minor),
+                extra: 0,
+                excluded: false,
+                attached: None,
+                facts: Some(facts),
+                opens: 0,
+            };
+            assert_eq!(table.add(gpu), Ok(minor as usize));
+        }
+        // Only GV100 needs refresh when Unknown; Pascal has an arch default and stays untouched.
+        assert!(table.any_ce_invalidated());
+        assert!(table.invalidate_gv100_ce_from_earlier_runtime(0x0400));
+        assert!(!table.invalidate_gv100_ce_from_earlier_runtime(0x0600));
+        assert!(table.refresh_invalidated_ce(|_| None));
+        assert_eq!(table.facts(0x0400).unwrap().ce, CeState::Unknown);
+
+        let one_to_one = [0u32, 1, 2, 3, 4, 5, 6, 7, 8, 0, 0];
+        let mut queried = [0u32; 2];
+        let mut qn = 0usize;
+        let remaining = table.refresh_invalidated_ce(|gid| {
+            queried[qn] = gid;
+            qn += 1;
+            Some(one_to_one)
+        });
+        assert!(!remaining);
+        assert!(!table.any_ce_invalidated());
+        assert_eq!(&queried[..qn], &[0x0400]);
+        assert!(matches!(
+            table.facts(0x0400).unwrap().ce,
+            CeState::Loaded(_)
+        ));
+        assert_eq!(table.facts(0x0600).unwrap().ce, CeState::Unknown);
     }
 
     /// Four GPUs, A to D: A is linked to B and C, B also to C, and D is a GP100 on its own.

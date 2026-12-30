@@ -58,7 +58,7 @@ impl<A: RmAlloc> ObjectIdentities<A> {
 pub struct MemMapperNode {
     pub used: bool,
     pub op_type: u8,
-    pub next: u16,
+    pub next: u32,
     pub h_virt: u32,
     pub h_phys: u32,
     pub dma_flags: u32,
@@ -100,7 +100,7 @@ impl MemMapperNode {
     };
 }
 
-/// The shared node pool's bookkeeping: the nodes in use, and where a search for a free one starts.
+/// A ring's bookkeeping: the nodes in use, and where a search for a free one starts.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct MemMapperPoolState {
     pub pending: u32,
@@ -118,10 +118,14 @@ pub struct MemMapperQueue {
     /// Latched asynchronous failure status from a queued operation (0 = ok).
     pub failed_status: u32,
     /// Pending FIFO queue head/tail (`0` = empty, else `pool_index + 1`).
-    pub q_head: u16,
-    pub q_tail: u16,
+    pub q_head: u32,
+    pub q_tail: u32,
     /// Number of consecutive `Ok(false)` deferrals observed for the current head `MAP` op.
     pub head_retries: u16,
+    /// Set when the head `MAP` op returned `Ok(false)` (`BUSY_RETRY`); intended for follow-up
+    /// scheduler wiring so rapid burst drain passes can skip already-deferred mappers without
+    /// exhausting this mapper's retry budget (not yet read by `gsp_route` in this slice).
+    pub retry_deferred: bool,
 }
 
 impl MemMapperQueue {
@@ -132,6 +136,7 @@ impl MemMapperQueue {
         q_head: 0,
         q_tail: 0,
         head_retries: 0,
+        retry_deferred: false,
     };
 
     pub const fn with_max_size(max_queue_size: u32) -> Self {
@@ -156,10 +161,10 @@ impl MemMapperQueue {
         let Some(pi) = (start..len).find(|&i| !pool[i].used) else {
             return false;
         };
-        let Ok(handle) = u16::try_from(pi + 1) else {
+        let Ok(handle) = u32::try_from(pi + 1) else {
             return false;
         };
-        state.first_free = u32::from(handle);
+        state.first_free = handle;
         pool[pi] = MemMapperNode {
             used: true,
             next: 0,
@@ -202,6 +207,7 @@ impl MemMapperQueue {
         }
         self.q_len = self.q_len.saturating_sub(1);
         self.head_retries = 0;
+        self.retry_deferred = false;
         pool[pi] = MemMapperNode::EMPTY;
         state.pending = state.pending.saturating_sub(1);
         state.first_free = state.first_free.min(pi as u32);
@@ -212,6 +218,7 @@ impl MemMapperQueue {
     pub fn clear(&mut self, pool: &mut [MemMapperNode], state: &mut MemMapperPoolState) {
         while self.pop(pool, state).is_some() {}
         self.head_retries = 0;
+        self.retry_deferred = false;
     }
 
     /// Applies one `exec_mm_op` outcome to this queue. Returns `true` to continue pumping.
@@ -222,6 +229,22 @@ impl MemMapperQueue {
         state: &mut MemMapperPoolState,
         outcome: Result<bool, u32>,
     ) -> bool {
+        self.apply_op_outcome_with_budget(pool, state, outcome, true)
+    }
+
+    /// Applies one `exec_mm_op` outcome to this queue. When `consume_retry_budget` is `false`
+    /// (for follow-up DMA-unmap wake probes before a scheduled retry deadline), a `MAP` op that
+    /// still returns `Ok(false)` (`BUSY_RETRY`) sets `retry_deferred` without spending one of
+    /// its [`MAX_BLOCKED_MAP_RETRIES`] scheduled attempts. Returns `true` to continue pumping.
+    /// Scheduler integration in `gsp_route` is deferred to the follow-up slice.
+    #[inline]
+    pub fn apply_op_outcome_with_budget(
+        &mut self,
+        pool: &mut [MemMapperNode],
+        state: &mut MemMapperPoolState,
+        outcome: Result<bool, u32>,
+        consume_retry_budget: bool,
+    ) -> bool {
         match outcome {
             Ok(true) => {
                 let _ = self.pop(pool, state);
@@ -229,10 +252,16 @@ impl MemMapperQueue {
             }
             Ok(false) => {
                 if self.peek(pool).is_some_and(|op| op.op_type == 1) {
-                    self.head_retries = self.head_retries.saturating_add(1);
-                    if self.head_retries >= MAX_BLOCKED_MAP_RETRIES {
-                        self.failed_status = status::INVALID_STATE.0;
-                        self.clear(pool, state);
+                    if consume_retry_budget {
+                        self.head_retries = self.head_retries.saturating_add(1);
+                        if self.head_retries >= MAX_BLOCKED_MAP_RETRIES {
+                            self.failed_status = status::INVALID_STATE.0;
+                            self.clear(pool, state);
+                        } else {
+                            self.retry_deferred = true;
+                        }
+                    } else {
+                        self.retry_deferred = true;
                     }
                 }
                 false
@@ -391,7 +420,7 @@ mod tests {
         assert_eq!(state.first_free, 0);
 
         // Each push takes the lowest free slot and leaves the search past it.
-        for (slot, first_free) in [(1u16, 1u32), (2, 2), (6, 6), (7, 7)] {
+        for (slot, first_free) in [(1u32, 1u32), (2, 2), (6, 6), (7, 7)] {
             assert!(high.push(&mut pool, &mut state, MemMapperNode::EMPTY));
             assert_eq!((high.q_tail, state.first_free), (slot, first_free));
         }
@@ -408,7 +437,8 @@ mod tests {
     }
 
     #[test]
-    fn queue_rejects_unrepresentable_pool_index() {
+    fn queue_links_pool_slots_past_u16() {
+        // Sparse binds queue tens of thousands of ops behind one semaphore wait.
         let limit = usize::from(u16::MAX);
         extern crate alloc;
         let mut pool = alloc::vec![
@@ -424,12 +454,10 @@ mod tests {
         let mut pending = MemMapperPoolState::default();
 
         assert!(queue.push(&mut pool, &mut pending, MemMapperNode::EMPTY));
-        assert_eq!(queue.q_tail, u16::MAX);
-        let before = queue;
-        assert!(!queue.push(&mut pool, &mut pending, MemMapperNode::EMPTY));
-        assert_eq!(queue, before);
-        assert_eq!(pending.pending, 1);
-        assert_eq!(pool[limit], MemMapperNode::EMPTY);
+        assert!(queue.push(&mut pool, &mut pending, MemMapperNode::EMPTY));
+        assert_eq!(queue.q_tail, u32::from(u16::MAX) + 1);
+        assert_eq!(pending.pending, 2);
+        assert!(queue.pop(&mut pool, &mut pending).is_some());
         assert!(queue.pop(&mut pool, &mut pending).is_some());
         assert_eq!(pending.pending, 0);
     }
@@ -854,5 +882,53 @@ mod tests {
                 Err(status::OBJECT_NOT_FOUND.0)
             );
         }
+    }
+
+    #[test]
+    fn unmap_probe_redefers_without_consuming_retry_budget() {
+        let mut pool = [MemMapperNode::EMPTY; 4];
+        let mut pending = MemMapperPoolState::default();
+        let mut q = MemMapperQueue::with_max_size(4);
+        assert!(q.push(
+            &mut pool,
+            &mut pending,
+            MemMapperNode {
+                op_type: 1,
+                ..MemMapperNode::EMPTY
+            }
+        ));
+        assert!(q.push(
+            &mut pool,
+            &mut pending,
+            MemMapperNode {
+                op_type: 4,
+                ..MemMapperNode::EMPTY
+            }
+        ));
+
+        // >16 unrelated DMA-unmap probes returning BUSY_RETRY must neither spend head_retries
+        // nor abort the FIFO.
+        for _ in 0..32 {
+            q.retry_deferred = false;
+            assert!(!q.apply_op_outcome_with_budget(&mut pool, &mut pending, Ok(false), false));
+            assert_eq!(q.head_retries, 0);
+            assert!(q.retry_deferred);
+            assert_eq!(q.failed_status, 0);
+            assert_eq!(q.q_len, 2);
+        }
+
+        // Scheduled backoff tick consumes budget normally.
+        q.retry_deferred = false;
+        assert!(!q.apply_op_outcome_with_budget(&mut pool, &mut pending, Ok(false), true));
+        assert_eq!(q.head_retries, 1);
+        assert!(q.retry_deferred);
+        assert_eq!(q.failed_status, 0);
+
+        // Clearing the real blocker succeeds immediately on an unmap probe.
+        q.retry_deferred = false;
+        assert!(q.apply_op_outcome_with_budget(&mut pool, &mut pending, Ok(true), false));
+        assert_eq!(q.head_retries, 0);
+        assert!(!q.retry_deferred);
+        assert_eq!(q.q_len, 1);
     }
 }

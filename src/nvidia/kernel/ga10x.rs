@@ -89,6 +89,10 @@ unsafe extern "C" {
     fn nv_rs_rm_api_unlock();
     fn nv_rs_rmapi_node_lock();
     fn nv_rs_rmapi_node_unlock();
+    #[cfg(all(test, feature = "host"))]
+    fn fixture_hwmon_stored_limits(max_mc: *mut i32, crit_mc: *mut i32);
+    #[cfg(all(test, feature = "host"))]
+    fn fixture_hwmon_sample_limits(max_mc: *mut i32, crit_mc: *mut i32) -> u32;
     fn nv_rs_acpi_sync_initial(pci: *mut c_void);
     fn nv_rs_acpi_invalidate_gpu(gpu_id: u32);
     /// Retires the UVM page tables in the GPU's kernel-side video memory (uvm_node.c); before `mem.fini`.
@@ -190,6 +194,12 @@ fn acpi_is_ac_online() -> bool {
     }
 }
 
+#[cfg(test)]
+std::thread_local! {
+    pub(crate) static TEST_HWMON_PINS_MODE: core::cell::Cell<u32> =
+        const { core::cell::Cell::new(0) };
+}
+
 #[inline]
 fn hwmon_12vhpwr_pins_mode() -> u32 {
     #[cfg(not(any(test, feature = "host")))]
@@ -198,7 +208,11 @@ fn hwmon_12vhpwr_pins_mode() -> u32 {
         // takes no pointers.
         unsafe { nv_rs_hwmon_12vhpwr_pins() }
     }
-    #[cfg(any(test, feature = "host"))]
+    #[cfg(test)]
+    {
+        TEST_HWMON_PINS_MODE.get()
+    }
+    #[cfg(all(not(test), feature = "host"))]
     {
         0
     }
@@ -347,6 +361,7 @@ struct Slot {
     pci_token: AtomicUsize,
     dsn: AtomicU64,
     dma_leaked: AtomicBool,
+    retirement_pending: AtomicBool,
     pending_hbm_baseline: AtomicU32,
     /// The GPU's RUSD session ([`rusd_session_begin`]): 0 without a linked buffer. Read without the RM API lock by
     /// the hwmon adapter, so it lives in the slot, which is never freed.
@@ -355,6 +370,8 @@ struct Slot {
     vid_pte_clears: AtomicU64,
     /// Active lockless IRQ/modeset readers accessing `Events` via `with_active_events_irq`.
     irq_readers: AtomicU32,
+    /// Active out-of-lock KCB/modeset dispatch and deferred join pins keeping `Slot::gpu` alive.
+    dispatch_refs: AtomicU32,
 }
 
 #[allow(clippy::declare_interior_mutable_const)]
@@ -366,12 +383,38 @@ const EMPTY: Slot = Slot {
     pci_token: AtomicUsize::new(0),
     dsn: AtomicU64::new(0),
     dma_leaked: AtomicBool::new(false),
+    retirement_pending: AtomicBool::new(false),
     pending_hbm_baseline: AtomicU32::new(0),
     rusd_session: AtomicU32::new(0),
     vid_pte_clears: AtomicU64::new(0),
     irq_readers: AtomicU32::new(0),
+    dispatch_refs: AtomicU32::new(0),
 };
 static SLOTS: [Slot; MAX_GPUS] = [EMPTY; MAX_GPUS];
+
+/// Deferred `0x78`/`0x7e` kernel-callback join batch collected while holding
+/// `nv_rs_rmapi_node_lock` and drained strictly outside that lock so an in-flight
+/// callback re-entering RMAPI cannot deadlock.
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+pub struct NvRsKcbJoinBatch {
+    pub mask: u32,
+    pub seq: [u32; MAX_GPUS],
+}
+
+static PENDING_KCB_JOIN_MASK: AtomicU32 = AtomicU32::new(0);
+static PENDING_KCB_JOIN_SEQ: [AtomicU32; MAX_GPUS] = [const { AtomicU32::new(0) }; MAX_GPUS];
+#[cfg(test)]
+static TEST_WAIT_ENDING_ENTERED: AtomicU32 = AtomicU32::new(0);
+
+#[cfg_attr(not(test), allow(dead_code))]
+struct DispatchRefGuard(&'static Slot);
+
+impl Drop for DispatchRefGuard {
+    fn drop(&mut self) {
+        self.0.dispatch_refs.fetch_sub(1, Ordering::SeqCst);
+    }
+}
 
 /// Counts the PTEs in video memory of `gpu_id` that `nv_rs_uvm_hmm_clear_pte` clears; odd while a clear is under way.
 /// When it changes between the save and the restore of a sleep, the saved tables may still map a page that the kernel
@@ -854,9 +897,153 @@ fn cleanup_pending_tgp_restores_for_test() {
     }
 }
 impl Slot {
+    #[cfg_attr(not(test), allow(dead_code))]
+    fn try_pin_active_dispatch(&'static self, gpu_id: u32) -> Option<DispatchRefGuard> {
+        if self.state.load(Ordering::Acquire) != ACTIVE
+            || self.gpu_id.load(Ordering::Relaxed) != gpu_id
+        {
+            return None;
+        }
+        if self
+            .dispatch_refs
+            .try_update(Ordering::SeqCst, Ordering::Acquire, |c| c.checked_add(1))
+            .is_err()
+        {
+            return None;
+        }
+        let guard = DispatchRefGuard(self);
+        // Re-check `state` and `gpu_id` with SeqCst ordering after incrementing `dispatch_refs`
+        // so teardown (which moves `ACTIVE -> ENDING` with SeqCst before loading `dispatch_refs`
+        // with SeqCst) cannot observe 0 while a new modeset dispatch starts, and a recycled slot
+        // belonging to another GPU is never dispatched.
+        if self.state.load(Ordering::SeqCst) != ACTIVE
+            || self.gpu_id.load(Ordering::Acquire) != gpu_id
+        {
+            return None;
+        }
+        Some(guard)
+    }
+
     fn same_device(&self, pci: usize, dsn: u64) -> bool {
         let token = self.pci_token.load(Ordering::Relaxed);
         (token != 0 && token == pci) || (dsn != 0 && self.dsn.load(Ordering::Relaxed) == dsn)
+    }
+
+    fn wait_dispatch_refs_drain_with(
+        &self,
+        holds_node_lock: bool,
+        mut unlock: impl FnMut(),
+        mut relock: impl FnMut(),
+    ) {
+        let p = self.gpu.load(Ordering::Acquire);
+        if !p.is_null() {
+            // SAFETY: `p` is non-null and owned by this `ENDING` slot until `self.gpu` is
+            // swapped to null after `dispatch_refs` drains; reading `(*p).ev` by raw pointer
+            // avoids creating `&Ga10xGpu`.
+            let ev = unsafe { ptr::addr_of!((*p).ev).read() };
+            if !ev.is_null() {
+                // SAFETY: `ev` is valid for the lifetime of `Ga10xGpu` until `Drop`.
+                unsafe { (&*ev).cancel_pending_kcbs() };
+            }
+        }
+        loop {
+            // Take any deferred KCB joins recorded under `nv_rs_rmapi_node_lock` before
+            // releasing the lock so a caller entering teardown with an unfinished join batch
+            // does not wait on its own `dispatch_refs` pin (and no other node-lock holder
+            // observes an unfinished `PENDING_KCB_JOIN_MASK`).
+            let pending_joins = if holds_node_lock {
+                take_pending_kcb_joins()
+            } else {
+                NvRsKcbJoinBatch::default()
+            };
+            if pending_joins.mask == 0 && self.dispatch_refs.load(Ordering::SeqCst) == 0 {
+                return;
+            }
+            // Release `nv_rs_rmapi_node_lock` before waiting for an external KCB dispatcher or
+            // deferred cancellation join waiter to drop its slot reference, then re-check
+            // `dispatch_refs == 0` under the lock so no live `NvRsKcbJoinBatch` remains.
+            unlock();
+            if pending_joins.mask != 0 {
+                finish_pending_kcb_joins(&pending_joins);
+            }
+            while self.dispatch_refs.load(Ordering::SeqCst) != 0 {
+                #[cfg(not(any(test, feature = "host")))]
+                ga10x_gsp::sleep_us(50);
+                #[cfg(any(test, feature = "host"))]
+                core::hint::spin_loop();
+            }
+            relock();
+        }
+    }
+
+    fn rmapi_node_unlock_if(holds_node_lock: bool) {
+        #[cfg(not(any(test, feature = "host")))]
+        if holds_node_lock {
+            // SAFETY: Caller holds `nv_rs_rmapi_node_lock` when `holds_node_lock` is true.
+            unsafe { nv_rs_rmapi_node_unlock() };
+        }
+        #[cfg(any(test, feature = "host"))]
+        let _ = holds_node_lock;
+    }
+
+    fn rmapi_node_lock_if(holds_node_lock: bool) {
+        #[cfg(not(any(test, feature = "host")))]
+        if holds_node_lock {
+            // SAFETY: Re-acquires `nv_rs_rmapi_node_lock` previously released by `rmapi_node_unlock_if`.
+            unsafe { nv_rs_rmapi_node_lock() };
+        }
+        #[cfg(any(test, feature = "host"))]
+        let _ = holds_node_lock;
+    }
+
+    fn wait_dispatch_refs_drain(&self, holds_node_lock: bool) {
+        self.wait_dispatch_refs_drain_with(
+            holds_node_lock,
+            || Self::rmapi_node_unlock_if(holds_node_lock),
+            || Self::rmapi_node_lock_if(holds_node_lock),
+        );
+    }
+
+    fn wait_ending_complete_with(
+        &self,
+        holds_node_lock: bool,
+        unlock: impl FnOnce(),
+        relock: impl FnOnce(),
+    ) {
+        if self.state.load(Ordering::Acquire) != ENDING {
+            return;
+        }
+        // Take any deferred KCB joins recorded by this caller while holding
+        // `nv_rs_rmapi_node_lock` before releasing the node lock so a pending join pin
+        // (`dispatch_refs += 1`) on this slot cannot deadlock with `ENDING` teardown.
+        let pending_joins = if holds_node_lock {
+            take_pending_kcb_joins()
+        } else {
+            NvRsKcbJoinBatch::default()
+        };
+        // Release the node lock while waiting so the `ENDING` owner can finish teardown and
+        // publish the terminal DMA/quarantine disposition.
+        unlock();
+        #[cfg(test)]
+        TEST_WAIT_ENDING_ENTERED.fetch_add(1, Ordering::Release);
+        if pending_joins.mask != 0 {
+            finish_pending_kcb_joins(&pending_joins);
+        }
+        while self.state.load(Ordering::Acquire) == ENDING {
+            #[cfg(not(any(test, feature = "host")))]
+            ga10x_gsp::sleep_us(50);
+            #[cfg(any(test, feature = "host"))]
+            core::hint::spin_loop();
+        }
+        relock();
+    }
+
+    fn wait_ending_complete(&self, holds_node_lock: bool) {
+        self.wait_ending_complete_with(
+            holds_node_lock,
+            || Self::rmapi_node_unlock_if(holds_node_lock),
+            || Self::rmapi_node_lock_if(holds_node_lock),
+        );
     }
 
     fn finish_teardown(&self, pci: usize, dsn: u64, dma_leaked: bool, pending_hbm: u32) {
@@ -867,12 +1054,14 @@ impl Slot {
         self.dsn
             .store(if quarantine { dsn } else { 0 }, Ordering::Relaxed);
         self.dma_leaked.store(dma_leaked, Ordering::Relaxed);
+        self.retirement_pending.store(false, Ordering::Release);
         self.pending_hbm_baseline
             .store(pending_hbm, Ordering::Relaxed);
         let state = if quarantine { QUARANTINED } else { FREE };
         let previous = self.state.swap(state, Ordering::Release);
         #[cfg(not(any(test, feature = "host")))]
-        if previous == BOOTING_SUSPEND_LOST {
+        if previous == BOOTING_SUSPEND_LOST || previous == ENDING {
+            // SAFETY: Notifies PCI waitqueues that the boot/teardown transition completed.
             unsafe { nv_rs_pci_notify_boot_ended() };
         }
         #[cfg(any(test, feature = "host"))]
@@ -921,7 +1110,7 @@ impl Slot {
     fn retire_with(&self, gpu: *mut Ga10xGpu, abandon: impl FnOnce(*mut Ga10xGpu) -> bool) {
         if !gpu.is_null() {
             let retained = if abandon(gpu) { ptr::null_mut() } else { gpu };
-            self.gpu.store(retained, Ordering::Relaxed);
+            self.gpu.store(retained, Ordering::Release);
         }
     }
 
@@ -1135,8 +1324,7 @@ pub(crate) struct Ga10xGpu {
     hwmon_pwr_policy_idx: u8,
     hwmon_temp_max_mc: i32,
     hwmon_temp_crit_mc: i32,
-    hwmon_volt_rail_mask: u32,
-    hwmon_volt_rail_idx: u8,
+    hwmon_volt_rails: nv_rs_core::gpu::hwmon_telemetry::VoltRailMap,
     hwmon_pwr_rails: nv_rs_core::gpu::hwmon_12vhpwr::PwrRailChannelMap,
     hwmon_i2c_state: u8,
     hwmon_i2c_port: u8,
@@ -1155,8 +1343,8 @@ pub(crate) struct Ga10xGpu {
     pub pwr_tgp_policy_idx: u8,
     pub pwr_tgp_valid: bool,
     /// Boot-discovered thermal limits (`0x2080_8546`: slowdown `0x0d`, shutdown `0x16`).
-    pub hwmon_temp_max_c: u32,
-    pub hwmon_temp_crit_c: u32,
+    hwmon_boot_max_mc: i32,
+    hwmon_boot_crit_mc: i32,
     /// GSP-RM 615 accepted the RUSD buffer (`NV2080_CTRL_CMD_INTERNAL_INIT_USER_SHARED_DATA`, `gsp_route::rusd_link`):
     /// unlinked again before GSP-RM unloads.
     pub rusd_linked: bool,
@@ -2411,6 +2599,12 @@ impl Ga10xGpu {
         }
     }
 
+    /// [`crate::ga10x_gsp::Ga10xGsp::take_timeout_event`]; none without a GSP-RM.
+    pub(crate) fn take_gsp_timeout_event(&mut self) -> Option<u64> {
+        // SAFETY: as in `peek_rc_notify`; `&mut self` holds the GPU exclusively for the call.
+        (!self.gsp.is_null()).then(|| unsafe { (*self.gsp).take_timeout_event() }).flatten()
+    }
+
     /// Drops the record [`Self::peek_rc_notify`] returned.
     pub(crate) fn pop_rc_notify(&mut self) {
         if !self.gsp.is_null() {
@@ -2465,15 +2659,15 @@ impl Ga10xGpu {
         !self.gsp.is_null() && unsafe { (*self.gsp).ecc_ack_owed() }
     }
 
-    /// Sends the owed `ECC_NOTIFIER_WRITE_ACK`s now (`Ga10xGsp::flush_async`, with its retry limit and fatal guard): the
+    /// Sends the owed `ECC_NOTIFIER_WRITE_ACK`s now (`Ga10xGsp::flush_async_deferred`, with its retry limit and fatal guard): the
     /// deferred pass of a GPU whose events are off, where no GSP slot is posted to send them.
     pub(crate) fn flush_ecc_ack(&self) {
         if !self.gsp.is_null() {
             // SAFETY: a non-null `self.gsp` is this GPU's `Ga10xGsp`, freed by teardown only after it set the pointer
             // to null. It is a separate allocation, not borrowed through `&self`, and the one caller
             // (`ga10x_events::retry`, under `nv_rs_rmapi_node_lock`) holds no other reference to it, so the unique
-            // borrow `flush_async` takes lasts only for the call.
-            unsafe { (*self.gsp).flush_async() };
+            // borrow `flush_async_deferred` takes lasts only for the call.
+            unsafe { (*self.gsp).flush_async_deferred() };
         }
     }
 
@@ -2500,6 +2694,12 @@ impl Ga10xGpu {
     #[cfg(test)]
     pub(crate) fn test_swap_gsp(&mut self, gsp: *mut Ga10xGsp) -> *mut Ga10xGsp {
         core::mem::replace(&mut self.gsp, gsp)
+    }
+
+    /// Start with only thermal limit discovery pending.
+    #[cfg(test)]
+    pub(crate) fn test_pending_thermal_limits(&mut self) {
+        self.hwmon_disc = tests::pending_thermal_limits();
     }
 
     /// Reports a runlist for `NV2080_ENGINE_TYPE_*` `engine`.
@@ -2758,15 +2958,8 @@ impl Ga10xGpu {
             .map_err(|(e, _)| e)
     }
 
-    #[inline(never)]
-    fn rm_control_with_reply(
-        &mut self,
-        client: u32,
-        object: u32,
-        cmd: u32,
-        params: &mut [u8],
-        header: ControlHeader,
-    ) -> Result<(u32, bool), (i32, bool)> {
+    /// Writes a `GSP_RM_CONTROL` request to `scratch`; its length.
+    fn rm_control_request(&mut self, client: u32, object: u32, cmd: u32, params: &[u8]) -> Result<usize, (i32, bool)> {
         let h = RM_CONTROL_HEADER_BYTES;
         let len = params.len();
         let b = self.scratch(h + len).map_err(|e| (e, false))?;
@@ -2776,7 +2969,95 @@ impl Ga10xGpu {
         w(b, 8, cmd)?;
         w(b, 16, len as u32)?;
         fw::copy(&mut b[h..], params);
-        let (res, n) = self.rpc_scratch_staged(function::GSP_RM_CONTROL, h + len)?;
+        Ok(h + len)
+    }
+
+    /// [`Self::rm_control_with_copyback_staged`] up to its wait ([`Ga10xGsp::park_send`]).
+    #[inline(never)]
+    pub fn rm_control_park(&mut self, client: u32, object: u32, cmd: u32, params: &[u8]) -> Result<u32, (i32, bool)> {
+        let len = self.rm_control_request(client, object, cmd, params)?;
+        // SAFETY: `scratch` is `SCRATCH_BYTES` long, checked by `rm_control_request`, and apart from the transport.
+        let tx = unsafe { core::slice::from_raw_parts(self.scratch, len) };
+        // SAFETY: this GPU owns its transport, and the caller holds the node's lock.
+        unsafe { &mut *self.gsp }.park_send(function::GSP_RM_CONTROL, tx)
+    }
+
+    #[cfg(test)]
+    pub fn test_gsp(&mut self) -> &mut Ga10xGsp {
+        // SAFETY: the test's transport outlives the GPU's slot.
+        unsafe { &mut *self.gsp }
+    }
+
+    /// [`Ga10xGsp::park_over`].
+    pub fn rm_control_over(&mut self, ticket: u32) -> bool {
+        // SAFETY: as in [`Self::rm_control_park`].
+        unsafe { &mut *self.gsp }.park_over(ticket)
+    }
+
+    /// [`Self::rm_control_with_copyback_staged`] after its wait ([`Ga10xGsp::park_collect`]).
+    #[inline(never)]
+    pub fn rm_control_collect(
+        &mut self,
+        ticket: u32,
+        cmd: u32,
+        params: &mut [u8],
+    ) -> Option<Result<(u32, bool), (i32, bool)>> {
+        // SAFETY: `scratch` is `SCRATCH_BYTES` long and apart from the transport; `&mut self` excludes other users.
+        let b = unsafe { core::slice::from_raw_parts_mut(self.scratch, SCRATCH_BYTES) };
+        // SAFETY: as in [`Self::rm_control_park`].
+        let reply = unsafe { &mut *self.gsp }.park_collect(ticket, b)?;
+        Some(reply.map_err(|e| (e, true)).and_then(|(res, n)| {
+            rm_control_reply(res, &b[..n.min(b.len())], cmd, params, ControlHeader::Required)
+        }))
+    }
+
+    /// [`Ga10xGsp::start_owed_rm_control`].
+    pub fn start_owed_rm_control(
+        &mut self,
+        client: u32,
+        object: u32,
+        cmd: u32,
+        payload: &[u8],
+    ) -> Result<(u64, u64), (i32, bool)> {
+        // SAFETY: this GPU owns its transport, and the caller holds the node's lock.
+        unsafe { &mut *self.gsp }.start_owed_rm_control(client, object, cmd, payload)
+    }
+
+    /// [`Ga10xGsp::poll_owed_ctrl`].
+    pub fn poll_owed_ctrl(&mut self, ticket: u64) -> Option<Result<u32, i32>> {
+        // SAFETY: as in [`Self::start_owed_rm_control`].
+        unsafe { &mut *self.gsp }.poll_owed_ctrl(ticket)
+    }
+
+    /// [`Ga10xGsp::wait_owed_ctrl_ready`].
+    pub fn wait_owed_ctrl_ready(&mut self, ticket: u64) -> Result<u32, i32> {
+        // SAFETY: as in [`Self::start_owed_rm_control`].
+        unsafe { &mut *self.gsp }.wait_owed_ctrl_ready(ticket)
+    }
+
+    /// [`Ga10xGsp::timeout_owed_ctrl`].
+    pub fn timeout_owed_ctrl(&mut self, ticket: u64) -> Result<u32, i32> {
+        // SAFETY: as in [`Self::start_owed_rm_control`].
+        unsafe { &mut *self.gsp }.timeout_owed_ctrl(ticket)
+    }
+
+    /// [`Ga10xGsp::override_owed_ctrl_done`].
+    pub fn override_owed_ctrl_done(&mut self, ticket: u64, res: Result<u32, i32>) {
+        // SAFETY: as in [`Self::start_owed_rm_control`].
+        unsafe { &mut *self.gsp }.override_owed_ctrl_done(ticket, res);
+    }
+
+    #[inline(never)]
+    fn rm_control_with_reply(
+        &mut self,
+        client: u32,
+        object: u32,
+        cmd: u32,
+        params: &mut [u8],
+        header: ControlHeader,
+    ) -> Result<(u32, bool), (i32, bool)> {
+        let len = self.rm_control_request(client, object, cmd, params)?;
+        let (res, n) = self.rpc_scratch_staged(function::GSP_RM_CONTROL, len)?;
         let b = unsafe { core::slice::from_raw_parts(self.scratch, SCRATCH_BYTES) };
         rm_control_reply(res, &b[..n.min(b.len())], cmd, params, header)
     }
@@ -3389,22 +3670,17 @@ impl Ga10xGpu {
             }
         }
         if self.hwmon_disc.pwr_mon_state == ht::PROBE_PENDING {
+            let bindings = self.hwmon_pwr_rails;
             match self.scratch_subdev_control_status(
                 ht::CMD_PMGR_PWR_MONITOR_GET_INFO,
                 ht::LEN_PMGR_PWR_MONITOR_GET_INFO,
                 |_| {},
             ) {
                 Ok(rsp) => {
-                    let rails = nv_rs_core::gpu::hwmon_12vhpwr::parse_pwr_monitor_rail_channels(rsp);
-                    let mask = ht::parse_pwr_monitor_info(rsp);
-                    self.record_hwmon_pwr_rails(rails);
-                    if let Some(mask) = mask {
-                        self.hwmon_pwr_mask = mask;
-                        self.hwmon_disc.pwr_mon_state = ht::PROBE_READY;
-                    } else {
-                        self.hwmon_disc.pwr_mon_state = ht::PROBE_UNSUPPORTED;
+                    if let Some((mask, rails)) = bindings.rediscovered(rsp) {
+                        self.record_hwmon_pwr_rails(mask, rails);
+                        progress = true;
                     }
-                    progress = true;
                 }
                 Err(SubdevCtrlErr::RmPermanent) => {
                     self.hwmon_disc.pwr_mon_state = ht::PROBE_UNSUPPORTED;
@@ -3510,10 +3786,8 @@ impl Ga10xGpu {
                 |_| {},
             ) {
                 Ok(rsp) => {
-                    if let Some((mask, idx)) = ht::parse_volt_rails_info(rsp) {
-                        self.hwmon_volt_rail_mask = mask;
-                        self.hwmon_volt_rail_idx = idx;
-                        self.hwmon_disc.volt_rail_state = ht::PROBE_READY;
+                    if let Some(rails) = ht::VoltRailMap::from_info(rsp) {
+                        self.record_hwmon_volt_rail(rails);
                     } else {
                         self.hwmon_disc.volt_rail_state = ht::PROBE_UNSUPPORTED;
                     }
@@ -3586,16 +3860,11 @@ impl Ga10xGpu {
         include_slowdown: bool,
     ) {
         use nv_rs_core::gpu::hwmon_telemetry as ht;
-        if include_slowdown
-            && self.hwmon_disc.temp_max_state == ht::PROBE_READY
-            && self.hwmon_temp_max_mc > 0
-        {
-            sample.temp_max_mc = self.hwmon_temp_max_mc;
-            sample.valid_mask |= ht::VALID_TEMP_MAX;
+        if include_slowdown && self.hwmon_disc.temp_max_state == ht::PROBE_READY {
+            sample.set_thermal_limit_mc(ht::THERMAL_EVENT_SLOWDOWN, self.hwmon_temp_max_mc);
         }
-        if self.hwmon_disc.temp_crit_state == ht::PROBE_READY && self.hwmon_temp_crit_mc > 0 {
-            sample.temp_crit_mc = self.hwmon_temp_crit_mc;
-            sample.valid_mask |= ht::VALID_TEMP_CRIT;
+        if self.hwmon_disc.temp_crit_state == ht::PROBE_READY {
+            sample.set_thermal_limit_mc(ht::THERMAL_EVENT_SHUTDOWN, self.hwmon_temp_crit_mc);
         }
     }
 
@@ -3634,30 +3903,48 @@ impl Ga10xGpu {
         }
     }
 
-    /// Records the primary GPU voltage rail mask and logic rail index discovered from `0x2080_b201`.
-    pub(crate) fn record_hwmon_volt_rail(&mut self, mask: u32, idx: u8) {
-        if mask != 0 && idx < 32 {
-            self.hwmon_volt_rail_mask = mask;
-            self.hwmon_volt_rail_idx = idx;
-            self.hwmon_disc.volt_rail_state = nv_rs_core::gpu::hwmon_telemetry::PROBE_READY;
+    /// Keep the confirmed LOGIC rail and its poll mask together when a
+    /// subsequent GET_INFO supplies only a fallback for `in0_input`.
+    pub(crate) fn record_hwmon_volt_rail(&mut self, rails: nv_rs_core::gpu::hwmon_telemetry::VoltRailMap) {
+        if !nv_rs_core::gpu::gv100_pmu_tables::e32_contains(rails.mask, rails.primary)
+            || (self.hwmon_volt_rails.is_logic && !rails.is_logic)
+        {
+            return;
         }
+        self.hwmon_volt_rails = rails;
+        self.hwmon_disc.volt_rail_state = nv_rs_core::gpu::hwmon_telemetry::PROBE_READY;
     }
 
-    /// Returns the discovered primary GPU logic voltage rail index, if known.
-    pub(crate) fn primary_hwmon_volt_rail(&self) -> Option<u8> {
+    /// The poll mask and primary index come from the same discovery reply.
+    pub(crate) fn hwmon_volt_rails(&self) -> Option<nv_rs_core::gpu::hwmon_telemetry::VoltRailMap> {
         (self.hwmon_disc.volt_rail_state == nv_rs_core::gpu::hwmon_telemetry::PROBE_READY)
-            .then_some(self.hwmon_volt_rail_idx)
+            .then_some(self.hwmon_volt_rails)
     }
 
-    /// Records PMGR electrical rail channel indices discovered from `0x2080_a612`.
-    /// Immutable once populated for this runtime so partial NVML queries cannot shift slot semantics.
+    pub(crate) fn primary_hwmon_volt_rail(&self) -> Option<u8> {
+        self.hwmon_volt_rails().map(|rails| rails.primary)
+    }
+
+    /// The original bindings are needed even while I2C or module settings suppress publication.
+    pub(crate) fn hwmon_pwr_bindings(&self) -> nv_rs_core::gpu::hwmon_12vhpwr::PwrRailChannelMap {
+        self.hwmon_pwr_rails
+    }
+
+    /// Keep the board poll mask and the confirmed shunts from the same GET_INFO.
+    /// Summation-only boards still supply total power.
     pub(crate) fn record_hwmon_pwr_rails(
         &mut self,
+        mask: u32,
         map: nv_rs_core::gpu::hwmon_12vhpwr::PwrRailChannelMap,
     ) {
-        if self.hwmon_pwr_rails.is_empty() && !map.is_empty() {
-            self.hwmon_pwr_rails = map;
-        }
+        use nv_rs_core::gpu::hwmon_telemetry as ht;
+        self.hwmon_pwr_rails = map;
+        self.hwmon_pwr_mask = mask;
+        self.hwmon_disc.pwr_mon_state = if mask == 0 {
+            ht::PROBE_UNSUPPORTED
+        } else {
+            ht::PROBE_READY
+        };
     }
 
     /// True when this board is eligible for dedicated `NV40_I2C` 12V-2x6 pin probing under `mode`.
@@ -4016,8 +4303,8 @@ impl Ga10xGpu {
     }
 
     /// Queries live temperature, power, power cap, clocks, utilization, and P-state from GSP-RM.
-    /// Stops the batch immediately if any RPC hits a GSP transport timeout so already-decoded
-    /// fields are still published without serializing further 10-second timeouts under the RM lock.
+    /// Stops on a transport error to avoid further 10-second waits under the RM lock.
+    /// Already-decoded live fields keep their original age bound across that wait.
     #[inline(never)]
     pub(crate) fn poll_hwmon(&mut self) -> nv_rs_core::gpu::hwmon_telemetry::HwmonSample {
         use nv_rs_core::gpu::hwmon_telemetry as ht;
@@ -4036,6 +4323,34 @@ impl Ga10xGpu {
         if !transport_ok {
             return s;
         }
+        // R580 returns one channel group per RPC. A later timeout can
+        // outlast the adapter's entire served-age window. Date the batch
+        // conservatively from the first live request, after static discovery.
+        let started_ns = ga10x_gsp::now_ns();
+        self.poll_hwmon_live(&mut s);
+        // Static limits persist and pins carry their own acquisition age.
+        let independent = ht::VALID_TEMP_MAX
+            | ht::VALID_TEMP_CRIT
+            | ht::VALID_POWER_CAP
+            | ht::VALID_PIN_TELEMETRY;
+        if s.valid_mask & !independent != 0 {
+            // Match NV_RS_HWMON_ACTIVE_MAX_AGE_MS in hwmon_adapter.c.
+            s.set_source_age(started_ns, 2_000_000_000);
+        }
+        s
+    }
+
+    fn poll_hwmon_live(&mut self, s: &mut nv_rs_core::gpu::hwmon_telemetry::HwmonSample) {
+        self.poll_hwmon_live_with(s, hwmon_12vhpwr_pins_mode(), ga10x_gsp::now_ns);
+    }
+
+    fn poll_hwmon_live_with(
+        &mut self,
+        s: &mut nv_rs_core::gpu::hwmon_telemetry::HwmonSample,
+        pin_mode: u32,
+        pin_now_ns: impl Fn() -> u64,
+    ) {
+        use nv_rs_core::gpu::hwmon_telemetry as ht;
         let therm_map = self.hwmon_therm_map();
         let therm_mask = therm_map.poll_mask();
         if therm_mask != 0 {
@@ -4047,18 +4362,23 @@ impl Ga10xGpu {
                 },
             ) {
                 Ok(rsp) => {
-                    let _ = ht::decode_thermal_channels_status(rsp, therm_map, &mut s);
+                    let _ = ht::decode_thermal_channels_status(rsp, therm_map, s);
                 }
-                Err(SubdevCtrlErr::Transport) => return s,
+                Err(SubdevCtrlErr::Transport) => return,
                 Err(_) => {}
             }
         }
-        let pin_mode = hwmon_12vhpwr_pins_mode();
         let mut pmgr_pin_snap = nv_rs_core::gpu::hwmon_12vhpwr::PinTelemetrySnapshot::default();
         let mut pmgr_pin_acq_ns = 0u64;
         if self.hwmon_disc.pwr_mon_state == ht::PROBE_READY && self.hwmon_pwr_mask != 0 {
             let mask = self.hwmon_pwr_mask;
             let pwr_rails = self.hwmon_pwr_rails;
+            let poll_shunts = pin_mode != 0 && !pwr_rails.is_empty();
+            if poll_shunts {
+                // Bound shunt age from the status request. A slow reply can
+                // consume the entire pin lifetime before we decode it.
+                pmgr_pin_acq_ns = pin_now_ns();
+            }
             match self.scratch_subdev_control_status(
                 ht::CMD_PMGR_PWR_MONITOR_GET_STATUS,
                 ht::LEN_PMGR_PWR_MONITOR_GET_STATUS,
@@ -4071,18 +4391,15 @@ impl Ga10xGpu {
                         s.power_uw = uw;
                         s.valid_mask |= ht::VALID_POWER;
                     }
-                    if pin_mode != 0 && !pwr_rails.is_empty() {
+                    if poll_shunts {
                         pmgr_pin_snap =
                             nv_rs_core::gpu::hwmon_12vhpwr::decode_pwr_monitor_rail_status(
                                 rsp,
                                 &pwr_rails,
                             );
-                        if pmgr_pin_snap.valid_mask != 0 {
-                            pmgr_pin_acq_ns = ga10x_gsp::now_ns();
-                        }
                     }
                 }
-                Err(SubdevCtrlErr::Transport) => return s,
+                Err(SubdevCtrlErr::Transport) => return,
                 Err(_) => {}
             }
         }
@@ -4163,19 +4480,16 @@ impl Ga10xGpu {
                 Err(SubdevCtrlErr::Transport) => break 'post_pmgr,
                 Err(_) => {}
             }
-            if self.hwmon_disc.volt_rail_state == ht::PROBE_READY && self.hwmon_volt_rail_mask != 0
-            {
-                let mask = self.hwmon_volt_rail_mask;
-                let idx = self.hwmon_volt_rail_idx;
+            if let Some(rails) = self.hwmon_volt_rails() {
                 match self.scratch_subdev_control_status(
                     ht::CMD_VOLT_RAILS_GET_STATUS,
                     ht::LEN_VOLT_RAILS_GET_STATUS,
                     |buf| {
-                        let _ = ht::encode_volt_rails_status_req(buf, mask);
+                        let _ = ht::encode_volt_rails_status_req(buf, rails.mask);
                     },
                 ) {
                     Ok(rsp) => {
-                        if let Some(mv) = ht::decode_volt_rails_status_mv(rsp, Some(idx)) {
+                        if let Some(mv) = ht::decode_volt_rails_status_mv(rsp, Some(rails.primary)) {
                             s.volt_mv = mv;
                             s.valid_mask |= ht::VALID_VOLT;
                         }
@@ -4215,14 +4529,13 @@ impl Ga10xGpu {
             && !self.hwmon_pin_channels_reserved_for_i2c(pin_mode)
             && pmgr_pin_snap.valid_mask != 0
         {
-            let age_ms = ga10x_gsp::now_ns()
+            let age_ms = pin_now_ns()
                 .saturating_sub(pmgr_pin_acq_ns)
                 .div_ceil(1_000_000);
             if age_ms < HWMON_PIN_ACQ_MAX_AGE_MS && s.apply_pin_telemetry(&pmgr_pin_snap) {
                 s.pin_acq_age_ms = age_ms as u32;
             }
         }
-        s
     }
 
     // ---- facts from GSP-RM at boot ----
@@ -5147,6 +5460,8 @@ impl Ga10xGpu {
                 self.mem.cap_client_to_stock_total();
             }
         }
+        self.mem
+            .record_ad102_580_total(pci.device, self.gmc(), early_access_map);
         self.mem.flush_mode = fw::SysmembarFlush::for_boot(self.boot_id());
         if r580_pma {
             self.mem.access_map = r580_access_map;
@@ -5306,7 +5621,10 @@ impl Ga10xGpu {
     /// limits on GSP-RM's internal subdevice so hwmon has accurate hardware limits right at boot.
     #[inline(never)]
     fn init_telemetry(&mut self) {
+        use nv_rs_core::gpu::hwmon_telemetry as ht;
         use nv_rs_core::rmapi::nvml_ctrl;
+        self.hwmon_boot_max_mc = 0;
+        self.hwmon_boot_crit_mc = 0;
         let Ok(mut p) = crate::ga10x_mem::params(16916) else {
             return;
         };
@@ -5338,18 +5656,19 @@ impl Ga10xGpu {
                 Err(_) => return,
             }
         }
-        // 0x2080_8546 thermal slowdown (0x0d) and shutdown (0x16) limits (24 bytes).
-        for ev in [0x0du8, 0x16u8] {
-            let b = &mut p.get()[..24];
+        // Keep the same S24.8 precision as the lazy probe. The whole-degree
+        // NVML parser discards half-degree thresholds before hwmon sees them.
+        for ev in [ht::THERMAL_EVENT_SLOWDOWN, ht::THERMAL_EVENT_SHUTDOWN] {
+            let b = &mut p.get()[..ht::LEN_THERMAL_EVENT_TEMP];
             fw::zero(b);
-            b[0] = ev;
-            match self.rm_control(c, s, 0x2080_8546, b) {
-                Ok(0) => {
-                    if let Some((id, temp_c)) = nvml_ctrl::parse_thermal_event_temp_c(b) {
-                        if id == 0x0d {
-                            self.hwmon_temp_max_c = temp_c;
-                        } else if id == 0x16 {
-                            self.hwmon_temp_crit_c = temp_c;
+            let _ = ht::encode_thermal_event_temp_req(b, ev);
+            match self.rm_control_with_copyback(c, s, ht::CMD_THERMAL_EVENT_TEMP, b) {
+                Ok((0, true)) if b[0] == ev => {
+                    if let Some(mc) = ht::decode_boot_thermal_event_temp(b) {
+                        if ev == ht::THERMAL_EVENT_SLOWDOWN {
+                            self.hwmon_boot_max_mc = mc;
+                        } else {
+                            self.hwmon_boot_crit_mc = mc;
                         }
                     }
                 }
@@ -5466,12 +5785,13 @@ impl Ga10xGpu {
             }
         }
 
-        let (temp_max_c, temp_crit_c) = if include_thermal_limits {
-            (self.hwmon_temp_max_c, self.hwmon_temp_crit_c)
+        let (temp_max_mc, temp_crit_mc) = if include_thermal_limits {
+            (self.hwmon_boot_max_mc, self.hwmon_boot_crit_mc)
         } else {
             (0, 0)
         };
 
+        // SAFETY: poll_telemetry_locked requires the caller to hold the RM API node lock.
         unsafe {
             crate::rmapi_node::ga10x_publish_telemetry(
                 self.gpu_id,
@@ -5482,8 +5802,8 @@ impl Ga10xGpu {
                 gpu_util,
                 mem_util,
                 power_cap_mw,
-                temp_max_c,
-                temp_crit_c,
+                temp_max_mc,
+                temp_crit_mc,
             );
         }
     }
@@ -6978,6 +7298,10 @@ fn run_sleep_restore(gpu_id: u32, wake_fn: impl FnOnce(&mut Ga10xGpu) -> i32) ->
         let rc = wake_fn(g);
         if rc != 0 {
             g.events().set_sleep_quiesced(true);
+        } else if !g.gsp.is_null() {
+            // An event pass that ran while the slot slept skipped this GPU.
+            // SAFETY: as in `peek_rc_notify`; the slot is still `SLEEPING`, so `g` is the only reference.
+            unsafe { (*g.gsp).ask_timeout_events() };
         }
         s.state.store(ACTIVE, Ordering::SeqCst);
         return rc;
@@ -7219,6 +7543,111 @@ pub(crate) fn each_active(mut f: impl FnMut(&mut Ga10xGpu)) {
             }
         }
     }
+}
+
+#[cfg_attr(not(test), allow(dead_code))]
+fn record_pending_kcb_join(slot_idx: usize, seq: u32) {
+    let bit = 1u32 << slot_idx;
+    PENDING_KCB_JOIN_SEQ[slot_idx].store(seq, Ordering::Release);
+    let prev = PENDING_KCB_JOIN_MASK.fetch_or(bit, Ordering::AcqRel);
+    if (prev & bit) == 0 {
+        SLOTS[slot_idx].dispatch_refs.fetch_add(1, Ordering::SeqCst);
+    }
+}
+
+/// Takes any deferred `0x78`/`0x7e` callback joins recorded under `nv_rs_rmapi_node_lock`.
+/// Must be called while still holding `nv_rs_rmapi_node_lock`; pass the returned batch to
+/// [`finish_pending_kcb_joins`] immediately after releasing `nv_rs_rmapi_node_lock`.
+#[inline(never)]
+pub(crate) fn take_pending_kcb_joins() -> NvRsKcbJoinBatch {
+    let mask = PENDING_KCB_JOIN_MASK.swap(0, Ordering::AcqRel);
+    let mut batch = NvRsKcbJoinBatch {
+        mask,
+        seq: [0; MAX_GPUS],
+    };
+    if mask != 0 {
+        for (i, slot_seq) in batch.seq.iter_mut().enumerate() {
+            if (mask & (1u32 << i)) != 0 {
+                *slot_seq = PENDING_KCB_JOIN_SEQ[i].load(Ordering::Acquire);
+            }
+        }
+    }
+    batch
+}
+
+/// Joins any currently executing `0x78`/`0x7e` callbacks recorded by [`take_pending_kcb_joins`]
+/// and releases the slot `dispatch_refs` pins that kept `s.gpu` alive across the wait.
+///
+/// Caller must NOT hold `nv_rs_rmapi_node_lock` (or `nv_rs_rm_api_lock`) so a running callback
+/// that re-enters RMAPI can finish without deadlocking.
+#[inline(never)]
+pub(crate) fn finish_pending_kcb_joins(batch: &NvRsKcbJoinBatch) {
+    if batch.mask == 0 {
+        return;
+    }
+    for (i, s) in SLOTS.iter().enumerate() {
+        if (batch.mask & (1u32 << i)) == 0 {
+            continue;
+        }
+        let p = s.gpu.load(Ordering::Acquire);
+        if !p.is_null() {
+            // SAFETY: `dispatch_refs > 0` pins `p` until the `fetch_sub(1)` below; reading
+            // `(*p).ev` by raw pointer avoids creating `&Ga10xGpu`.
+            let ev = unsafe { ptr::addr_of!((*p).ev).read() };
+            if !ev.is_null() {
+                // SAFETY: `ev` remains valid while `p` is pinned by `dispatch_refs`.
+                unsafe { (&*ev).wait_kernel_cb_exec(batch.seq[i]) };
+            }
+        }
+        s.dispatch_refs.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
+#[unsafe(no_mangle)]
+#[inline(never)]
+pub unsafe extern "C" fn nv_rs_ga10x_take_pending_kcb_joins(out: *mut NvRsKcbJoinBatch) {
+    if out.is_null() {
+        return;
+    }
+    // SAFETY: Caller passes a valid writable `NvRsKcbJoinBatch` pointer while holding
+    // `nv_rs_rmapi_node_lock`.
+    unsafe { *out = take_pending_kcb_joins() };
+}
+
+#[unsafe(no_mangle)]
+#[inline(never)]
+pub unsafe extern "C" fn nv_rs_ga10x_finish_pending_kcb_joins(batch: *const NvRsKcbJoinBatch) {
+    if batch.is_null() {
+        return;
+    }
+    // SAFETY: Caller passes a valid readable `NvRsKcbJoinBatch` pointer outside
+    // `nv_rs_rmapi_node_lock`.
+    finish_pending_kcb_joins(unsafe { &*batch });
+}
+
+/// Returns whether `gpu_id` currently has a GA10x slot in `ENDING`.
+#[allow(dead_code)]
+pub(crate) fn is_ending(gpu_id: u32) -> bool {
+    for s in SLOTS.iter() {
+        if s.state.load(Ordering::Acquire) == ENDING && s.gpu_id.load(Ordering::Acquire) == gpu_id {
+            return true;
+        }
+    }
+    false
+}
+
+/// Waits for any `ENDING` GA10x slot belonging to `gpu_id` to finish teardown and publish its
+/// terminal state. Returns `true` if a wait occurred. Caller must hold `nv_rs_rmapi_node_lock`.
+#[allow(dead_code)]
+pub(crate) fn wait_ending_complete(gpu_id: u32) -> bool {
+    let mut waited = false;
+    for s in SLOTS.iter() {
+        if s.gpu_id.load(Ordering::Acquire) == gpu_id && s.state.load(Ordering::Acquire) == ENDING {
+            s.wait_ending_complete(true);
+            waited = true;
+        }
+    }
+    waited
 }
 
 /// Polls live hwmon telemetry for an active GA10x+ GSP-RM GPU. Caller must hold `nv_rs_rmapi_node_lock`.
@@ -7482,6 +7911,7 @@ fn boot(
         .ok_or(-28)?;
     slot.gpu_id.store(gpu_id, Ordering::Relaxed);
     slot.dma_leaked.store(false, Ordering::Relaxed);
+    slot.retirement_pending.store(false, Ordering::Release);
     slot.state.store(BOOTING, Ordering::Release);
     // recorded only here, once every check that refuses without touching the GPU has passed: an open refused
     // above (quarantine, no slot, a racing boot) does not use up the GPU's one GMCAPI boot
@@ -7944,7 +8374,7 @@ pub(crate) fn open(pci: *mut c_void, level: u32) -> Result<(), i32> {
         let pm_lost = matches!(park_err, EIO | ENODEV)
             || unsafe { crate::ga10x_mem::pci_gone(pci) };
         // SAFETY: Called with `nv_rs_rmapi_node_lock` and `nv_rs_rm_api_lock` unlocked, matching C lock order.
-        unsafe { crate::rmapi_node::revoke_runtime_bar1(gpu_id, pm_lost) };
+        let bar1_revoke_err = unsafe { crate::rmapi_node::revoke_runtime_bar1(gpu_id, pm_lost) };
         unsafe { nv_rs_rmapi_node_lock() };
         let end_res = if pm_lost {
             // Quarantine the slot BEFORE releasing dynamic BAR1 mappings so `unmap` issues
@@ -7953,13 +8383,22 @@ pub(crate) fn open(pci: *mut c_void, level: u32) -> Result<(), i32> {
             mark_suspend_teardown_skipped(gpu_id);
             // SAFETY: `nv_rs_rmapi_node_lock` is held above and the GPU slot is quarantined.
             unsafe { crate::rmapi_node::release_bar1_mappings_locked(gpu_id) };
+            crate::gsp_route::forget_gpu(gpu_id, None);
             Err(EIO)
+        } else if bar1_revoke_err != 0 {
+            // Reversible peer BAR1 drain failure on a live GPU: `revoke_runtime_bar1()`
+            // already rolled back readiness, cancelled quiesce, and marked retirement
+            // pending. Keep the slot ACTIVE (`dma_leaked = false`), preserve BAR1 mappings
+            // and the GSP route under live importers, and let a later stop/recovery retry
+            // cleanly once importers release their mappings.
+            Err(bar1_revoke_err)
         } else {
             // SAFETY: `nv_rs_rmapi_node_lock` is held above and GSP-RM is still live prior to `end()`.
             unsafe { crate::rmapi_node::release_bar1_mappings_locked(gpu_id) };
-            end(gpu_id, false)
+            let r = end(gpu_id, false);
+            crate::gsp_route::forget_gpu(gpu_id, None);
+            r
         };
-        crate::gsp_route::forget_gpu(gpu_id, None);
         unsafe { nv_rs_rmapi_node_unlock() };
         if park_err < 0 {
             return Err(park_err);
@@ -7977,6 +8416,7 @@ pub(crate) fn end(gpu_id: u32, removing: bool) -> Result<(), i32> {
     end_with_restore(
         gpu_id,
         removing,
+        true,
         ga10x_gsp::retry_ga100_hbm_baseline_restore,
     )
 }
@@ -7984,6 +8424,7 @@ pub(crate) fn end(gpu_id: u32, removing: bool) -> Result<(), i32> {
 fn end_with_restore(
     gpu_id: u32,
     removing: bool,
+    holds_node_lock: bool,
     restore: impl Fn(*mut c_void, u32) -> bool,
 ) -> Result<(), i32> {
     let mut result = Ok(());
@@ -7991,23 +8432,33 @@ fn end_with_restore(
         if s.gpu_id.load(Ordering::Acquire) != gpu_id {
             continue;
         }
+        while s.gpu_id.load(Ordering::Acquire) == gpu_id
+            && s.state.load(Ordering::Acquire) == ENDING
+        {
+            s.wait_ending_complete(holds_node_lock);
+        }
+        if s.gpu_id.load(Ordering::Acquire) != gpu_id {
+            continue;
+        }
         hmm_end_begins(gpu_id);
         if s.state
-            .compare_exchange(ACTIVE, ENDING, Ordering::SeqCst, Ordering::Relaxed)
+            .compare_exchange(ACTIVE, ENDING, Ordering::SeqCst, Ordering::Acquire)
             .is_ok()
         {
             // no fault service pass from the ENDING mark on, before HMM retires the GPU's pages
             crate::uvm_r620::close(gpu_id);
             vid_area_ending(gpu_id);
             s.ev.store(ptr::null_mut(), Ordering::SeqCst);
-            let p = s.gpu.swap(ptr::null_mut(), Ordering::SeqCst);
             s.drain_irq_readers();
-            // an HMM invalidation that got `p` before is done with it before it goes
-            unsafe { nv_rs_uvm_gpu_unpublished(gpu_id) };
             // `ga10x::get(gpu_id)` can no longer return `p`. Drain every in-flight
-            // lock-decoupled fast semsurf pin on `gpu_id` BEFORE `Heap::from_raw(p)`
-            // tears down or frees `Ga10xGpu`.
+            // lock-decoupled fast semsurf pin on `gpu_id` and every `dispatch_refs` pin
+            // BEFORE `s.gpu` is unpublished and `Heap::from_raw(p)` tears down or frees `Ga10xGpu`.
             crate::gsp_route::unpublish_fast_semsurf_gpu(gpu_id);
+            s.wait_dispatch_refs_drain(holds_node_lock);
+            let p = s.gpu.swap(ptr::null_mut(), Ordering::SeqCst);
+            // an HMM invalidation that got `p` before is done with it before it goes
+            // SAFETY: `s.gpu` is now null; wait for any in-flight HMM invalidation using `p`.
+            unsafe { nv_rs_uvm_gpu_unpublished(gpu_id) };
             let mut dma_leaked = false;
             let mut pending_hbm = 0u32;
             let mut pci_raw = ptr::null_mut();
@@ -8086,6 +8537,12 @@ fn end_with_restore(
             continue;
         }
         hmm_end_abandoned();
+        if s.state.load(Ordering::Acquire) == ENDING {
+            s.wait_ending_complete(holds_node_lock);
+        }
+        if s.gpu_id.load(Ordering::Acquire) != gpu_id {
+            continue;
+        }
         if s.state.load(Ordering::Acquire) == QUARANTINED
             && s.pending_hbm_baseline.load(Ordering::Acquire) != 0
             && !s.dma_leaked.load(Ordering::Acquire)
@@ -8154,6 +8611,28 @@ pub(crate) fn mark_suspend_teardown_skipped(gpu_id: u32) {
     }
 }
 
+pub(crate) fn mark_retirement_pending(gpu_id: u32) {
+    if gpu_id == 0 {
+        return;
+    }
+    for s in SLOTS.iter() {
+        if s.gpu_id.load(Ordering::Acquire) == gpu_id && s.state.load(Ordering::Acquire) != FREE {
+            s.retirement_pending.store(true, Ordering::Release);
+        }
+    }
+}
+
+pub(crate) fn retirement_pending(gpu_id: u32) -> bool {
+    if gpu_id == 0 {
+        return false;
+    }
+    SLOTS.iter().any(|s| {
+        s.gpu_id.load(Ordering::Acquire) == gpu_id
+            && s.state.load(Ordering::Acquire) != FREE
+            && s.retirement_pending.load(Ordering::Acquire)
+    })
+}
+
 /// Whether `gpu_id`'s GSP-RM ended without a confirmed stop (`teardown` kept its system memory)
 /// or had suspend teardown skipped while active/booting: system memory it was given may still be
 /// written.
@@ -8189,7 +8668,7 @@ pub(crate) fn quarantine_state(gpu_id: u32) -> u32 {
                 return None;
             }
             match state {
-                BOOTING_SUSPEND_LOST => Some(PM_QUARANTINE_BOOT_IN_PROGRESS),
+                BOOTING_SUSPEND_LOST | ENDING => Some(PM_QUARANTINE_BOOT_IN_PROGRESS),
                 _ if s.dma_leaked.load(Ordering::Relaxed) => Some(PM_QUARANTINE_PERMANENT),
                 _ => None,
             }
@@ -8206,9 +8685,22 @@ pub(crate) fn any_quarantined_gpu(matches: impl Fn(u32) -> bool) -> bool {
 
 /// Every GA10x GPU ends (module unload).
 pub(crate) fn end_all() {
+    let pending_joins = take_pending_kcb_joins();
+    if pending_joins.mask != 0 {
+        finish_pending_kcb_joins(&pending_joins);
+    }
     for s in SLOTS.iter() {
-        if s.state.load(Ordering::Acquire) == ACTIVE {
-            let _ = end(s.gpu_id.load(Ordering::Relaxed), true);
+        match s.state.load(Ordering::Acquire) {
+            ACTIVE => {
+                let _ = end_with_restore(
+                    s.gpu_id.load(Ordering::Relaxed),
+                    true,
+                    false,
+                    ga10x_gsp::retry_ga100_hbm_baseline_restore,
+                );
+            }
+            ENDING => s.wait_ending_complete(false),
+            _ => {}
         }
     }
 }
@@ -8238,7 +8730,7 @@ pub(crate) fn is_ga10x_ambiguous_staged(r: Result<u32, (i32, bool)>) -> bool {
     matches!(r, Ok(TIMEOUT) | Err((_, true)))
 }
 
-fn rm_control_status(res: u32, reply: &[u8]) -> Option<u32> {
+pub(crate) fn rm_control_status(res: u32, reply: &[u8]) -> Option<u32> {
     if res != 0 {
         return Some(res);
     }
@@ -8271,11 +8763,16 @@ fn rm_control_reply(
     Ok((status, copied_back))
 }
 
+/// Installs a test [`Ga10xGpu`] backed by raw transport pointer `gsp` into `SLOTS[slot_idx]`.
+///
+/// # Safety
+/// `gsp` must point to a valid, live [`Ga10xGsp`] for the entire duration of `run`, and callers
+/// must not hold overlapping `&mut Ga10xGsp` borrows while `run` executes.
 #[cfg(test)]
-fn with_test_control_gpu_in_slot<T>(
+unsafe fn with_test_control_gpu_in_slot_raw<T>(
     slot_idx: usize,
     gpu_id: u32,
-    gsp: &mut Ga10xGsp,
+    gsp: *mut Ga10xGsp,
     run: impl FnOnce() -> T,
 ) -> T {
     // SAFETY: `Ga10xGpu` and `Events` are valid all-zero.
@@ -8334,9 +8831,36 @@ pub(crate) fn set_leaked_slot_for_test(gpu_id: u32) {
 }
 
 #[cfg(test)]
+fn with_test_control_gpu_in_slot<T>(
+    slot_idx: usize,
+    gpu_id: u32,
+    gsp: &mut Ga10xGsp,
+    run: impl FnOnce() -> T,
+) -> T {
+    let gsp_ptr: *mut Ga10xGsp = gsp;
+    // SAFETY: `gsp_ptr` derives once from the owning `&mut Ga10xGsp`, which stays live through
+    // `run`, and single-threaded test operations create short non-overlapping exclusive accesses.
+    unsafe { with_test_control_gpu_in_slot_raw(slot_idx, gpu_id, gsp_ptr, run) }
+}
+
+#[cfg(test)]
 pub(crate) fn with_test_control_gpu<T>(gpu_id: u32, gsp: &mut Ga10xGsp, run: impl FnOnce() -> T) -> T {
     let _guard = crate::gsp_quarantine::test_quarantine_lock();
     with_test_control_gpu_in_slot(0, gpu_id, gsp, run)
+}
+
+#[cfg(test)]
+pub(crate) fn with_two_test_control_gpus_pair<T>(
+    gpu_a: u32,
+    gsp_a: &mut Ga10xGsp,
+    gpu_b: u32,
+    gsp_b: &mut Ga10xGsp,
+    run: impl FnOnce() -> T,
+) -> T {
+    let _guard = crate::gsp_quarantine::test_quarantine_lock();
+    with_test_control_gpu_in_slot(0, gpu_a, gsp_a, || {
+        with_test_control_gpu_in_slot(1, gpu_b, gsp_b, run)
+    })
 }
 
 #[cfg(test)]
@@ -8347,10 +8871,15 @@ pub(crate) fn with_two_test_control_gpus<T>(
     run: impl FnOnce() -> T,
 ) -> T {
     let _guard = crate::gsp_quarantine::test_quarantine_lock();
-    let gsp_ptr = gsp as *mut Ga10xGsp;
-    with_test_control_gpu_in_slot(0, gpu_a, unsafe { &mut *gsp_ptr }, || {
-        with_test_control_gpu_in_slot(1, gpu_b, unsafe { &mut *gsp_ptr }, run)
-    })
+    let gsp_ptr: *mut Ga10xGsp = gsp;
+    // SAFETY: `gsp_ptr` derives once from the single owning `&mut Ga10xGsp`, which remains live
+    // across both slot guards; no second `&mut Ga10xGsp` is formed simultaneously, and single-
+    // threaded test operations only create short sequential exclusive accesses through `gpu.gsp`.
+    unsafe {
+        with_test_control_gpu_in_slot_raw(0, gpu_a, gsp_ptr, || {
+            with_test_control_gpu_in_slot_raw(1, gpu_b, gsp_ptr, run)
+        })
+    }
 }
 
 #[cfg(test)]
@@ -8364,7 +8893,12 @@ pub(crate) fn reset_slots_for_test() {
         s.dma_leaked.store(false, Ordering::Relaxed);
         s.pending_hbm_baseline.store(0, Ordering::Relaxed);
         s.irq_readers.store(0, Ordering::Relaxed);
+        s.dispatch_refs.store(0, Ordering::Relaxed);
         s.state.store(FREE, Ordering::Release);
+    }
+    PENDING_KCB_JOIN_MASK.store(0, Ordering::Relaxed);
+    for seq in PENDING_KCB_JOIN_SEQ.iter() {
+        seq.store(0, Ordering::Relaxed);
     }
     cleanup_pending_tgp_restores_for_test();
 }
@@ -8381,7 +8915,74 @@ mod tests {
         PM_QUARANTINE_PERMANENT,
     };
 
-    fn pending_thermal_limits() -> nv_rs_core::gpu::hwmon_telemetry::HwmonDiscovery {
+    fn settled_hwmon_discovery() -> nv_rs_core::gpu::hwmon_telemetry::HwmonDiscovery {
+        use nv_rs_core::gpu::hwmon_telemetry as ht;
+        ht::HwmonDiscovery {
+            temp_max_state: ht::PROBE_UNSUPPORTED,
+            temp_crit_state: ht::PROBE_UNSUPPORTED,
+            therm_pol_state: ht::PROBE_UNSUPPORTED,
+            ..pending_thermal_limits()
+        }
+    }
+
+    #[test]
+    fn hwmon_pmgr_rediscovery_keeps_surviving_shunts_in_place() {
+        use nv_rs_core::gpu::{hwmon_12vhpwr as p12, hwmon_telemetry as ht};
+        use nv_rs_core::rmapi::nvml_ctrl;
+
+        let h = RM_CONTROL_HEADER_BYTES;
+        let mut info = std::vec![0; h + ht::LEN_PMGR_PWR_MONITOR_GET_INFO];
+        assert_eq!(nvml_ctrl::pmgr_pwr_monitor_info(&mut info[h..]).0, 0);
+        let mut status = std::vec![0; ht::LEN_PMGR_PWR_MONITOR_GET_STATUS];
+        assert_eq!(
+            nvml_ctrl::pmgr_pwr_monitor_status_with_mw(39_500, &mut status).0,
+            0
+        );
+        // Leave the old status tuples readable. First channel 0 becomes a
+        // summation, then only the original summation (7) is selected.
+        let mut changed = info.clone();
+        changed[h + 0x1c] = 1;
+        let mut total = info.clone();
+        fw::wr32(&mut total, h + 8, 0x80).unwrap();
+        let mut board = std::vec![0; h];
+        board.extend_from_slice(&status);
+        fw::wr32(&mut board, h + 4, 0x80).unwrap();
+        let replies =
+            [&info, &changed, &total, &board].map(|r| (function::GSP_RM_CONTROL, r.as_slice()));
+        // The clock RPC after the board power poll times out in the fixture.
+        let _regs = crate::ga10x_objects::tests::TestGspRegsGuard::enable();
+        ga10x_gsp::with_test_rm_replies(&replies, |gsp| {
+            let id = 0x0007_0a02;
+            with_test_control_gpu(id, gsp, || {
+                let g = get(id).unwrap();
+                g.hwmon_disc = settled_hwmon_discovery();
+                for (mask, slots) in [(0x83, 3), (0x83, 2), (0x80, 0)] {
+                    g.hwmon_disc.pwr_mon_state = ht::PROBE_PENDING;
+                    assert!(g.probe_hwmon_static());
+                    assert_eq!(g.hwmon_pwr_mask, mask);
+                    assert_eq!(g.hwmon_disc.pwr_mon_state, ht::PROBE_READY);
+                    let snap = p12::decode_pwr_monitor_rail_status(&status, &g.hwmon_pwr_rails);
+                    assert_eq!(snap.valid_mask, slots);
+                    if slots != 0 {
+                        assert_eq!(snap.curr_ma[1], 49_096);
+                    }
+                }
+                let mut sample = ht::HwmonSample::default();
+                g.poll_hwmon_live(&mut sample);
+                assert_eq!(sample.valid_mask, ht::VALID_POWER);
+                assert_eq!(sample.power_uw, 39_500_000);
+            });
+            // Three GET_INFO requests each take three command pages.
+            let req = gsp.test_cmdq_payload(9, h + 8);
+            assert_eq!(
+                fw::rd32(&req, 8).unwrap(),
+                ht::CMD_PMGR_PWR_MONITOR_GET_STATUS
+            );
+            assert_eq!(fw::rd32(&req, h + 4).unwrap(), 0x80);
+        });
+    }
+
+    pub(super) fn pending_thermal_limits() -> nv_rs_core::gpu::hwmon_telemetry::HwmonDiscovery {
         use nv_rs_core::gpu::hwmon_telemetry as ht;
         ht::HwmonDiscovery {
             therm_ch_state: ht::PROBE_UNSUPPORTED,
@@ -8436,14 +9037,24 @@ mod tests {
 
     #[test]
     fn shutdown_fallback_mirrors_slowdown_only_when_discovered_together() {
+        check_shutdown_policy_mask(2, true);
+    }
+
+    #[test]
+    fn shutdown_fallback_rejects_unselected_policy() {
+        check_shutdown_policy_mask(1, false);
+    }
+
+    fn check_shutdown_policy_mask(control_mask: u32, selected: bool) {
         use nv_rs_core::gpu::hwmon_telemetry as ht;
         let h = RM_CONTROL_HEADER_BYTES;
-        let mut refused = [0u8; RM_CONTROL_HEADER_BYTES];
-        fw::wr32(&mut refused, 12, 0x56).unwrap();
+        let refused = refused_control_reply();
         let mut info = std::vec![0u8; h + ht::LEN_THERMAL_POLICY_GET_INFO];
         fw::wr32(&mut info, h + 8, 3).unwrap();
         info[h + 0x13] = 1;
         let mut control = std::vec![0u8; h + ht::LEN_THERMAL_POLICY_GET_CONTROL];
+        fw::wr32(&mut control, h + 4, control_mask).unwrap();
+        fw::wr32(&mut control, h + 8, control_mask).unwrap();
         fw::wr32(&mut control, h + 0x24 + 88, 87 << 8).unwrap();
         fw::wr32(&mut control, h + 0x18, (-12i32 * 256) as u32).unwrap();
         fw::wr32(&mut control, h + 0x1c, (-2i32 * 256) as u32).unwrap();
@@ -8460,7 +9071,15 @@ mod tests {
                 let g = get(id).unwrap();
                 g.hwmon_disc = pending_thermal_limits();
                 let mut first = ht::HwmonSample::default();
-                assert_eq!(g.thermal_shutdown_mc(&mut first), Some(99_000));
+                let shutdown = g.thermal_shutdown_mc(&mut first);
+                if !selected {
+                    assert_eq!(shutdown, None);
+                    assert_eq!(first.valid_mask, 0);
+                    assert_eq!(g.hwmon_disc.temp_max_state, ht::PROBE_UNSUPPORTED);
+                    assert_eq!(g.hwmon_disc.temp_crit_state, ht::PROBE_UNSUPPORTED);
+                    return;
+                }
+                assert_eq!(shutdown, Some(99_000));
                 assert_eq!(first.valid_mask, ht::VALID_TEMP_MAX | ht::VALID_TEMP_CRIT);
                 assert_eq!((first.temp_max_mc, first.temp_crit_mc), (89_000, 99_000));
                 // A later shutdown request must leave any newer mirrored slowdown alone.
@@ -8470,6 +9089,120 @@ mod tests {
                 assert_eq!(again.temp_crit_mc, 99_000);
             });
             assert_eq!(gsp.test_cmdq_writes(), 4);
+            let req = gsp.test_cmdq_payload(3, h + 12);
+            assert_eq!(
+                fw::rd32(&req, 8).unwrap(),
+                ht::CMD_THERMAL_POLICY_GET_CONTROL
+            );
+            assert_eq!(fw::rd32(&req, h + 8).unwrap(), 3);
+        });
+    }
+
+    fn refused_control_reply() -> [u8; RM_CONTROL_HEADER_BYTES] {
+        let mut refused = [0u8; RM_CONTROL_HEADER_BYTES];
+        fw::wr32(&mut refused, 12, 0x56).unwrap();
+        refused
+    }
+
+    #[test]
+    fn hwmon_pmgr_shunts_age_during_status_request() {
+        use nv_rs_core::gpu::{hwmon_12vhpwr as p12, hwmon_telemetry as ht};
+        use nv_rs_core::rmapi::nvml_ctrl;
+
+        let h = RM_CONTROL_HEADER_BYTES;
+        let mut info = std::vec![0; ht::LEN_PMGR_PWR_MONITOR_GET_INFO];
+        assert_eq!(nvml_ctrl::pmgr_pwr_monitor_info(&mut info).0, 0);
+        let rails = p12::parse_pwr_monitor_rail_channels(&info);
+        let mask = ht::parse_pwr_monitor_info(&info).unwrap();
+        let mut status = std::vec![0; h + ht::LEN_PMGR_PWR_MONITOR_GET_STATUS];
+        assert_eq!(
+            nvml_ctrl::pmgr_pwr_monitor_status_with_mw(39_500, &mut status[h..]).0,
+            0
+        );
+        let refused = refused_control_reply();
+        // Thermal, PMGR, clocks, utilization and P-state. Only PMGR succeeds.
+        let rpc = function::GSP_RM_CONTROL;
+        let mut replies = [(rpc, refused.as_slice()); 5];
+        replies[1] = (rpc, &status);
+        for (status_ns, later_ns, age_ms) in [
+            (1_500_000_001, 0, Some(1501)),
+            (1_999_000_000, 0, Some(1999)),
+            (1_999_000_001, 0, None),
+            (2_000_000_000, 0, None),
+            (1_500_000_000, 500_000_000, None),
+        ] {
+            let _regs = crate::ga10x_objects::tests::TestGspRegsGuard::enable();
+            ga10x_gsp::with_test_rm_replies(&replies, |gsp| {
+                let id = 0x0007_0a02;
+                with_test_control_gpu(id, gsp, || {
+                    let g = get(id).unwrap();
+                    g.hwmon_disc = pending_thermal_limits();
+                    g.hwmon_i2c_state = ht::PROBE_UNSUPPORTED;
+                    g.record_hwmon_therm_map(ht::ThermalChannelMap {
+                        gpu_edge: Some(0),
+                        ..Default::default()
+                    });
+                    g.hwmon_disc.pwr_mon_state = ht::PROBE_READY;
+                    g.hwmon_pwr_mask = mask;
+                    g.hwmon_pwr_rails = rails;
+                    let mut sample = ht::HwmonSample::default();
+                    // Advance on actual mock queue submissions. The first second
+                    // belongs to the earlier thermal request, not the shunts.
+                    g.poll_hwmon_live_with(&mut sample, 1, || {
+                        let requests = crate::ga10x_mem::fixture_log::accesses()
+                            .into_iter()
+                            .filter(|op| *op == (b'w', 0x11_0c00, 0))
+                            .count();
+                        match requests {
+                            0 => 0,
+                            1 => 1_000_000_000,
+                            2 => 1_000_000_000 + status_ns,
+                            _ => 1_000_000_000 + status_ns + later_ns,
+                        }
+                    });
+                    assert_ne!(sample.valid_mask & ht::VALID_POWER, 0);
+                    assert_eq!(sample.power_uw, 39_500_000);
+                    let pins = sample.valid_mask & ht::VALID_PIN_TELEMETRY != 0;
+                    assert_eq!(pins.then_some(sample.pin_acq_age_ms), age_ms);
+                    assert_eq!(sample.pin_valid_mask, if pins { 3 } else { 0 });
+                });
+            });
+        }
+    }
+
+    #[test]
+    fn hwmon_poll_dates_temperature_before_a_later_timeout() {
+        use nv_rs_core::gpu::hwmon_telemetry as ht;
+        let h = RM_CONTROL_HEADER_BYTES;
+        let mut thermal = std::vec![0u8; h + ht::LEN_THERMAL_CHANNEL_GET_STATUS];
+        fw::wr32(&mut thermal, h + 4, 1).unwrap();
+        fw::wr32(&mut thermal, h + 0x2c, 42 << 8).unwrap();
+        // Leave the next RPC (clocks) unanswered. Fixture sleeps advance
+        // the monotonic clock and the timeout dump reads mock registers.
+        let _regs = crate::ga10x_objects::tests::TestGspRegsGuard::enable();
+        ga10x_gsp::with_test_rm_replies(&[(function::GSP_RM_CONTROL, &thermal)], |gsp| {
+            let id = 0x0007_0a02;
+            with_test_control_gpu(id, gsp, || {
+                let g = get(id).unwrap();
+                g.hwmon_disc = settled_hwmon_discovery();
+                g.hwmon_disc.temp_max_state = ht::PROBE_READY;
+                g.hwmon_temp_max_mc = 89_000;
+                g.record_hwmon_therm_map(ht::ThermalChannelMap {
+                    gpu_edge: Some(0),
+                    ..Default::default()
+                });
+                let s = g.poll_hwmon();
+                assert_eq!((s.temp_mc, s.temp_max_mc), (42_000, 89_000));
+                assert_eq!(
+                    s.valid_mask,
+                    ht::VALID_TEMP | ht::VALID_TEMP_MAX | ht::VALID_SOURCE_AGE
+                );
+                assert_eq!(s.source_deadline_ms.wrapping_sub(s.source_time_ms), 2000);
+                let now = ht::monotonic_ms(ga10x_gsp::now_ns());
+                assert!(now.wrapping_sub(s.source_deadline_ms) as i32 >= 0);
+            });
+            assert_eq!(gsp.test_cmdq_writes(), 2);
+            assert_eq!(gsp.rpc_timeouts(), 1);
         });
     }
 
@@ -8508,6 +9241,80 @@ mod tests {
                         confirmed,
                         "boot42 {boot42:#x}, bIsMigSupported {mig_supported}"
                     );
+                });
+            });
+        }
+    }
+
+    #[cfg(feature = "host")]
+    #[test]
+    fn boot_hwmon_preserves_fractional_thermal_limits() {
+        use nv_rs_core::gpu::hwmon_telemetry as ht;
+        let h = RM_CONTROL_HEADER_BYTES;
+        let mut policy = [0; RM_CONTROL_HEADER_BYTES + 8];
+        fw::wr32(&mut policy, h + 4, 260_000).unwrap();
+        let mut refused = [0; RM_CONTROL_HEADER_BYTES];
+        fw::wr32(&mut refused, 12, 0x56).unwrap();
+        let mut power = std::vec![0; h + ht::LEN_PMGR_PWR_MONITOR_GET_STATUS];
+        fw::wr32(&mut power, h + 8, 8_000).unwrap();
+        let event = |id, raw| {
+            let mut reply = [0; RM_CONTROL_HEADER_BYTES + ht::LEN_THERMAL_EVENT_TEMP];
+            reply[h] = id;
+            fw::wr32(&mut reply, h + 4, raw).unwrap();
+            reply
+        };
+        // R580 TU102 replies carry a half degree in both thresholds.
+        let slow = event(ht::THERMAL_EVENT_SLOWDOWN, 0x5b80);
+        let stop = event(ht::THERMAL_EVENT_SHUTDOWN, 0x5e80);
+        let invalid = event(ht::THERMAL_EVENT_SHUTDOWN, u32::MAX);
+        let whole = event(ht::THERMAL_EVENT_SLOWDOWN, 99 << 8);
+        let read_limits = || {
+            let (mut max, mut crit) = (0, 0);
+            // SAFETY: the fixture stores two integers through live, distinct pointers.
+            let valid = unsafe { fixture_hwmon_sample_limits(&mut max, &mut crit) };
+            (valid, max, crit)
+        };
+        let _lock = crate::rmapi_node::lock_test_engine_pool();
+        let _node = crate::rmapi_node::test_rmapi_node();
+        for (a, b, bits, max, crit) in [
+            (&slow[..], &stop[..], ht::VALID_TEMP_MAX | ht::VALID_TEMP_CRIT, 91_500, 94_500),
+            (&event(ht::THERMAL_EVENT_SLOWDOWN, 29 << 8)[..],
+             &event(ht::THERMAL_EVENT_SHUTDOWN, 0x9680)[..],
+             ht::VALID_TEMP_MAX | ht::VALID_TEMP_CRIT, 29_000, 150_500),
+            (&refused[..], &stop[..], ht::VALID_TEMP_CRIT, 0, 94_500),
+            (&whole[..], &invalid[..], ht::VALID_TEMP_MAX, 99_000, 0),
+            (&slow[..h + 8], &slow[..], 0, 0, 0), // short reply and wrong event
+        ] {
+            // One successful TGP index and no PMGR mask. Only board power
+            // answers in the first live poll and the following refresh.
+            let poll: [&[u8]; 5] = [&refused, &refused, &refused, &power, &refused];
+            let replies: std::vec::Vec<_> = [&policy[..], &refused[..], a, b]
+                .into_iter()
+                .chain(poll)
+                .chain(poll)
+                .map(|r| (function::GSP_RM_CONTROL, r))
+                .collect();
+            ga10x_gsp::with_test_rm_replies(&replies, |gsp| {
+                let gpu = 0x0007_0a02;
+                with_test_control_gpu(gpu, gsp, || {
+                    let g = get(gpu).unwrap();
+                    g.init_telemetry();
+                    // SAFETY: this serial host test holds no node lock and can sleep.
+                    let _guard = unsafe { crate::rmapi_node::RmapiNodeLockGuard::acquire() };
+                    g.poll_telemetry_locked(true);
+                    assert_eq!(read_limits(), (ht::VALID_POWER | bits, max, crit));
+                    // SAFETY: the guard holds the RM API node lock for publication.
+                    unsafe {
+                        crate::rmapi_node::ga10x_publish_telemetry(
+                            gpu, None, None, None, None, None, None, 0, 92_250, 96_750,
+                        );
+                    }
+                    g.poll_telemetry_locked(false);
+                    assert_eq!(read_limits(), (ht::VALID_POWER, 0, 0));
+                    let (mut stored_max, mut stored_crit) = (0, 0);
+                    // SAFETY: both output pointers are live and distinct.
+                    unsafe { fixture_hwmon_stored_limits(&mut stored_max, &mut stored_crit) };
+                    assert_eq!((stored_max, stored_crit), (92_250, 96_750));
                 });
             });
         }
@@ -8723,7 +9530,7 @@ mod tests {
         slot.finish_teardown(token, 0, false, baseline);
 
         assert_eq!(
-            end_with_restore(gpu_id, false, |pci, value| {
+            end_with_restore(gpu_id, false, false, |pci, value| {
                 assert_eq!((pci as usize, value), (token, baseline));
                 false
             }),
@@ -8731,7 +9538,7 @@ mod tests {
         );
         assert_eq!(slot.state.load(Ordering::Acquire), QUARANTINED);
         assert_eq!(
-            end_with_restore(gpu_id, false, |pci, value| (pci as usize, value)
+            end_with_restore(gpu_id, false, false, |pci, value| (pci as usize, value)
                 == (token, baseline)),
             Ok(())
         );
@@ -8739,7 +9546,7 @@ mod tests {
 
         slot.finish_teardown(token, 0, false, baseline);
         assert_eq!(
-            end_with_restore(gpu_id, true, |pci, value| {
+            end_with_restore(gpu_id, true, false, |pci, value| {
                 assert_eq!(pci as usize, token);
                 assert_eq!(value, baseline);
                 false
@@ -9293,6 +10100,31 @@ mod tests {
                 assert!(!nv_rs_ga10x_asleep(gpu_id));
                 assert_eq!(with_active_events_irq(gpu_id, |_| 9u32), Some(9));
 
+                // A timeout whose event pass found the slot asleep asks for another one at the restore.
+                let asked = crate::ga10x_gsp::test_event_passes_asked;
+                assert_eq!(run_sleep_save(gpu_id, |_| 0), 0);
+                let before = asked();
+                assert_eq!(run_sleep_restore(gpu_id, |_| 0), 0);
+                assert_eq!(asked(), before);
+                let timed_out = |g: &mut Ga10xGpu| {
+                    g.test_gsp().rpc_timed_out();
+                    0
+                };
+                assert_eq!(run_sleep_save(gpu_id, timed_out), 0);
+                let before = asked();
+                // not by a restore that failed: that GPU is torn down
+                assert_eq!(run_sleep_restore(gpu_id, |_| EIO), EIO);
+                assert_eq!(asked(), before);
+                get(gpu_id).unwrap().events().set_sleep_quiesced(false);
+                assert_eq!(run_sleep_save(gpu_id, |_| 0), 0);
+                assert_eq!(run_sleep_restore(gpu_id, |_| 0), 0);
+                assert_eq!(asked(), before + 1);
+                // oldest first, each once
+                let g = get(gpu_id).unwrap();
+                (0..2).for_each(|_| g.test_gsp().rpc_timed_out());
+                let owed = [(); 4].map(|()| g.take_gsp_timeout_event());
+                assert!(matches!(owed, [Some(a), Some(b), Some(c), None] if a < b && b < c), "{owed:?}");
+
                 // Save again, then fail restore (e.g. powered == false on remove):
                 // slot transitions to ACTIVE for ga10x::end(), while ev.sleep_quiesced stays true
                 // so lockless BAR0 re-arm returns ENODEV without touching hardware.
@@ -9374,7 +10206,7 @@ mod tests {
                 std::thread::yield_now();
             }
             let ender = scope.spawn(|| {
-                let rc = end_with_restore(gpu_id, false, |_, _| true);
+                let rc = end_with_restore(gpu_id, false, false, |_, _| true);
                 end_finished.store(true, Ordering::Release);
                 rc
             });
@@ -9394,6 +10226,133 @@ mod tests {
         assert_eq!(SLOTS[0].irq_readers.load(Ordering::SeqCst), 0);
         assert_eq!(SLOTS[0].state.load(Ordering::Acquire), FREE);
         reset_slots_for_test();
+    }
+
+    #[test]
+    fn ga10x_kcb_dispatch_refs_and_pending_join_handoff() {
+        let _guard = test_quarantine_lock();
+        reset_slots_for_test();
+
+        let gpu_id = 0x0007_0010u32;
+        let slot = &SLOTS[0];
+        slot.gpu_id.store(gpu_id, Ordering::Release);
+        slot.state.store(ACTIVE, Ordering::Release);
+
+        // `try_pin_active_dispatch` pins `dispatch_refs` only for matching ACTIVE GPU.
+        assert!(slot.try_pin_active_dispatch(gpu_id + 1).is_none());
+        let pin = slot.try_pin_active_dispatch(gpu_id).expect("pin active");
+        assert_eq!(slot.dispatch_refs.load(Ordering::Acquire), 1);
+        drop(pin);
+        assert_eq!(slot.dispatch_refs.load(Ordering::Acquire), 0);
+
+        // Deferred KCB join batch pins `dispatch_refs` once per slot bit and releases on finish.
+        record_pending_kcb_join(0, 41);
+        record_pending_kcb_join(0, 42);
+        assert_eq!(slot.dispatch_refs.load(Ordering::Acquire), 1);
+        let mut batch = NvRsKcbJoinBatch::default();
+        // SAFETY: `batch` is a valid stack local.
+        unsafe { nv_rs_ga10x_take_pending_kcb_joins(&mut batch) };
+        assert_eq!(batch.mask, 1u32 << 0);
+        assert_eq!(batch.seq[0], 42);
+        assert_eq!(take_pending_kcb_joins().mask, 0);
+        // SAFETY: `batch` is a valid stack local.
+        unsafe { nv_rs_ga10x_finish_pending_kcb_joins(&batch) };
+        assert_eq!(slot.dispatch_refs.load(Ordering::Acquire), 0);
+
+        // `wait_dispatch_refs_drain_with` drops the node lock until active dispatch drops.
+        let pin = slot.try_pin_active_dispatch(gpu_id).expect("pin active");
+        let lock_held = std::sync::Arc::new(AtomicBool::new(true));
+        let lock_bg = std::sync::Arc::clone(&lock_held);
+        let (tx, rx) = std::sync::mpsc::channel();
+        let waiter = std::thread::spawn(move || {
+            let l1 = std::sync::Arc::clone(&lock_bg);
+            let l2 = std::sync::Arc::clone(&lock_bg);
+            SLOTS[0].wait_dispatch_refs_drain_with(
+                true,
+                move || {
+                    l1.store(false, Ordering::Release);
+                    let _ = tx.send(());
+                },
+                move || l2.store(true, Ordering::Release),
+            );
+        });
+        rx.recv_timeout(std::time::Duration::from_secs(5))
+            .expect("teardown waiter did not release node lock");
+        assert!(!lock_held.load(Ordering::Acquire));
+        drop(pin);
+        waiter.join().unwrap();
+        assert!(lock_held.load(Ordering::Acquire));
+        assert_eq!(slot.dispatch_refs.load(Ordering::Acquire), 0);
+
+        reset_slots_for_test();
+    }
+
+    #[test]
+    fn ga10x_ending_slot_blocks_concurrent_end_and_drains_pending_kcb_joins() {
+        let _guard = test_quarantine_lock();
+        reset_slots_for_test();
+        reset_native_quarantine_for_test();
+
+        let gpu_id = 0x0007_0020u32;
+        let slot = &SLOTS[0];
+        slot.gpu_id.store(gpu_id, Ordering::Release);
+        slot.state.store(ENDING, Ordering::Release);
+        assert!(is_ending(gpu_id));
+        assert_eq!(quarantine_state(gpu_id), PM_QUARANTINE_BOOT_IN_PROGRESS);
+        assert!(dma_quarantined(gpu_id));
+
+        // Record a pending KCB join before entering `wait_ending_complete_with`: it must be
+        // taken and drained outside the lock so it cannot deadlock `ENDING` teardown.
+        record_pending_kcb_join(0, 7);
+        assert_eq!(slot.dispatch_refs.load(Ordering::Acquire), 1);
+
+        let lock_held = std::sync::Arc::new(AtomicBool::new(true));
+        let lock_bg = std::sync::Arc::clone(&lock_held);
+        let (tx, rx) = std::sync::mpsc::channel();
+        let waiter = std::thread::spawn(move || {
+            let l1 = std::sync::Arc::clone(&lock_bg);
+            let l2 = std::sync::Arc::clone(&lock_bg);
+            SLOTS[0].wait_ending_complete_with(
+                true,
+                move || {
+                    l1.store(false, Ordering::Release);
+                    let _ = tx.send(());
+                },
+                move || l2.store(true, Ordering::Release),
+            );
+        });
+        rx.recv_timeout(std::time::Duration::from_secs(5))
+            .expect("ending waiter did not release node lock");
+        while slot.dispatch_refs.load(Ordering::Acquire) != 0 {
+            std::thread::yield_now();
+        }
+        assert!(!lock_held.load(Ordering::Acquire));
+
+        slot.finish_teardown(0, 0xdead_beef, true, 0);
+        waiter.join().unwrap();
+        assert!(lock_held.load(Ordering::Acquire));
+        assert!(!is_ending(gpu_id));
+        assert_eq!(quarantine_state(gpu_id), PM_QUARANTINE_PERMANENT);
+        assert_eq!(end_with_restore(gpu_id, true, true, |_, _| false), Err(EIO));
+
+        // `end_all()` must also wait for slots already in `ENDING` instead of skipping them.
+        reset_slots_for_test();
+        reset_native_quarantine_for_test();
+        slot.gpu_id.store(gpu_id, Ordering::Release);
+        slot.state.store(ENDING, Ordering::Release);
+        record_pending_kcb_join(0, 9);
+        let before = TEST_WAIT_ENDING_ENTERED.load(Ordering::Acquire);
+        let ender = std::thread::spawn(end_all);
+        while TEST_WAIT_ENDING_ENTERED.load(Ordering::Acquire) == before {
+            std::thread::yield_now();
+        }
+        assert_eq!(slot.dispatch_refs.load(Ordering::Acquire), 0);
+        slot.finish_teardown(0, 0xdead_beef, true, 0);
+        ender.join().unwrap();
+        assert_eq!(quarantine_state(gpu_id), PM_QUARANTINE_PERMANENT);
+
+        reset_slots_for_test();
+        reset_native_quarantine_for_test();
     }
 
 }

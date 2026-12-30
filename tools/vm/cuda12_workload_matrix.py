@@ -198,21 +198,24 @@ def _ipc_child(mbytes, ebytes, q):
 
 
 def main():
-    cu = _find_lib(("libcuda.so.1", "libcuda.so"))
-    rt = _find_lib(("libcudart.so.12", "libcudart.so"))
-    blas = _find_lib(("libcublas.so.12", "libcublas.so"))
-    lt = _find_lib(("libcublasLt.so.12", "libcublasLt.so"))
+    unavailable = {}
 
-    _checked_call(rt.cudaSetDevice, 0)
-    failures = []
-
-    def run_case(name, fn):
+    def load(group, *names):
         try:
-            detail = fn()
-            print(f"WORKLOAD_PASS {name} {detail or ''}", flush=True)
-        except Exception as exc:
-            print(f"WORKLOAD_FAIL {name} {exc}", flush=True)
-            failures.append((name, str(exc)))
+            return _find_lib(names)
+        except RuntimeError as exc:
+            unavailable[group] = str(exc)
+            return None
+
+    cu = load("driver", "libcuda.so.1", "libcuda.so")
+    rt = load("runtime", "libcudart.so.12", "libcudart.so")
+    blas = load("cublas", "libcublas.so.12", "libcublas.so")
+    lt = load("cublaslt", "libcublasLt.so.12", "libcublasLt.so")
+    if rt is not None:
+        try:
+            _checked_call(rt.cudaSetDevice, 0)
+        except (AssertionError, AttributeError) as exc:
+            unavailable["runtime"] = str(exc)
 
     def test_cublas_gemms():
         with ExitStack() as resources:
@@ -580,22 +583,35 @@ def main():
             notes.append("nvml=skipped")
         return " ".join(notes)
 
-    run_case("cublas_f32_fp16_bf16_tc", test_cublas_gemms)
-    run_case("cublaslt_matmul", test_cublaslt)
-    run_case("streams_events_pinned", test_streams_events_pinned)
-    run_case("cuda_graphs_5x", test_cuda_graphs)
-    run_case("cuda_malloc_async", test_malloc_async)
-    run_case("cuda_vmm", test_vmm)
-    run_case("managed_attach_policy_kernel", test_managed_memory_attach_and_kernel)
-    run_case("memcpy2d_and_host_register", test_memcpy2d_and_host_register)
-    run_case("multiprocess_4x_cublas", test_multiprocess_cublas)
-    run_case("cuda_ipc_mem_and_event", test_cuda_ipc)
-    run_case("ggml_cuda_and_nvml", test_optional_ggml_and_nvml)
-
+    # Driver API cases use the context initialized by cudaSetDevice above.
+    cases = (
+        ("cublas_f32_fp16_bf16_tc", test_cublas_gemms, ("runtime", "cublas")),
+        ("cublaslt_matmul", test_cublaslt, ("runtime", "cublaslt")),
+        ("streams_events_pinned", test_streams_events_pinned, ("runtime",)),
+        ("cuda_graphs_5x", test_cuda_graphs, ("runtime", "cublas")),
+        ("cuda_malloc_async", test_malloc_async, ("runtime",)),
+        ("cuda_vmm", test_vmm, ("runtime", "driver")),
+        ("managed_attach_policy_kernel", test_managed_memory_attach_and_kernel, ("runtime", "cublas")),
+        ("memcpy2d_and_host_register", test_memcpy2d_and_host_register, ("runtime",)),
+        ("multiprocess_4x_cublas", test_multiprocess_cublas, ("runtime", "cublas")),
+        ("cuda_ipc_mem_and_event", test_cuda_ipc, ("runtime", "driver")),
+        ("ggml_cuda_and_nvml", test_optional_ggml_and_nvml, ()),
+    )
+    failures = 0
+    for name, run, groups in cases:
+        missing = [f"{group}: {unavailable[group]}" for group in groups if group in unavailable]
+        try:
+            if missing:
+                raise RuntimeError("; ".join(missing))
+            detail = run()
+            print(f"WORKLOAD_PASS {name} {detail or ''}", flush=True)
+        except Exception as exc:
+            print(f"WORKLOAD_FAIL {name} {exc}", flush=True)
+            failures += 1
     if failures:
-        print(f"CUDA12_MATRIX_FAIL count={len(failures)}", flush=True)
+        print(f"CUDA12_MATRIX_FAIL count={failures}", flush=True)
         return 1
-    print("CUDA12_MATRIX_PASS all=11", flush=True)
+    print(f"CUDA12_MATRIX_PASS all={len(cases)}", flush=True)
     return 0
 
 

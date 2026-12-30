@@ -65,9 +65,9 @@ run_skip77_step() {
     esac
     return 0
 }
-# A heuristic check: PASS when its last output line contains CLEAN, WARN otherwise, both with that line. Never fails the run.
+# A heuristic check: PASS on successful exit with CLEAN in the last line, WARN otherwise. Never fails the run.
 run_warn_step() {
-    local n=$1 clean=$2 last
+    local n=$1 clean=$2 last status
     shift 2
     # the log of an earlier run must not stand in for this one's; `true`, because a failed redirection of `:` ends dash
     if ! true 2>/dev/null >"$LOGS/$n.log"; then
@@ -75,7 +75,12 @@ run_warn_step() {
         return 0
     fi
     "$@" >"$LOGS/$n.log" 2>&1
+    status=$?
     last=$(tail -n 1 "$LOGS/$n.log")
+    if [ "$status" -ne 0 ]; then
+        echo "WARN $n: exited with status $status (see $LOGS/$n.log)"
+        return 0
+    fi
     case $last in
         *"$clean"*) echo "PASS $n: $last" ;;
         *) echo "WARN $n: ${last:-no output} (see $LOGS/$n.log)" ;;

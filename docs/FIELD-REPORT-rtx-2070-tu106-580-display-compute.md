@@ -2,7 +2,7 @@
 
 Status: **observed on physical silicon, 2026-12-12.** This is field evidence measured on a stacked Turing integration branch (`fc485e85`), **not** on bare `origin/master` alone (bare `master` does not yet reproduce these results until the upstream PR stack below lands).
 
-- **Core, Compute, VMM & Media (`fc485e85`):** Single-GPU bare-metal Debian 13 host (`Linux 6.12.121+deb13-amd64`) running an NVIDIA GeForce RTX 2070 (`TU106`, `10de:1f02`, 8 GiB GDDR6, 256 MiB BAR1, PCIe Gen3 x8) with `580.178.04` GSP-RM (`gsp_tu10x.bin`, `1,450 ms` boot) and active `COPY2` (`0xc5b5`) async CE VRAM scrubber (`0` leaked/non-zero words across `1 GiB` + 2× `7.65 GiB` `SIGKILL` tests and 3× `8.12 GB` sweeps). Across 25 paired compute/API/VMM/production metrics compared against the same card on installed Stock `550.163.01`, the stacked `nvidia_rs` build matches or beats Stock on **`20 / 25` (`80.0%`)** and lands within `>= 98%` on **`21 / 25` (`84.0%`)**, including `8,606.7 GFLOP/s` FP32 FMA (`+35.6%`), `61.30–62.83 tok/s` warm `Ollama qwen3:8b` (`+13%..+27%`), `422.94 GB/s` VMM STREAM Triad, and `301–317 fps` (`10.0–10.5×` RT) 4K HDR10 `tonemap_cuda -> h264_nvenc` transcoding (`0` Xids, `0` kernel oops/warnings).
+- **Core, Compute, VMM & Media (`fc485e85`):** Single-GPU bare-metal Debian 13 host (`Linux 6.12.121+deb13-amd64`) running an NVIDIA GeForce RTX 2070 (`TU106`, `10de:1f02`, 8 GiB GDDR6, 256 MiB BAR1, PCIe Gen3 x8) with `580.178.04` GSP-RM (`gsp_tu10x.bin`, `1,450 ms` boot) and active `COPY2` (`0xc5b5`) async CE VRAM scrubber (`0` leaked/non-zero words across `1 GiB` + 2× `7.65 GiB` `SIGKILL` tests and 3× `8.12 GB` sweeps). Across 25 paired compute/API/VMM/production metrics compared against the same card on installed Stock `550.163.01`, the stacked `nvidia_rs` build matches or beats Stock on **`20 / 25` (`80.0%`)** and lands within `>= 98%` on **`21 / 25` (`84.0%`)**, including `8,606.7 GFLOP/s` FP32 FMA (`+35.6%`), `62.07 tok/s` warm `Ollama qwen3:8b` (`+18.34%` vs. Stock `52.45 tok/s`; observed candidate range `61.30–62.83 tok/s`), `422.94 GB/s` VMM STREAM Triad, and `301–317 fps` (`10.0–10.5×` RT) 4K HDR10 `tonemap_cuda -> h264_nvenc` transcoding (`0` Xids, `0` kernel oops/warnings).
 - **Standalone Turing Display (`C570`/`C57D`/`C57E`) & 3D Graphics:** Standalone `nvidia_rs_modeset.ko` + `nvidia_rs_drm.ko` (`modeset=1 fbdev=0`) driving a physical DisplayPort monitor (`DP-4`, LG `27GL850`, 256-byte EDID v1.3, 40 modes) across both Head 0 (`1920x1080@120Hz`, `2560x1440@100Hz`) and Head 1 (`1920x1080@120Hz`) with exact vblank cadence, `64x64`/`256x256` HW cursor sweeps, dynamic VRR toggle (`0 -> 1 -> 0`), `CTM`/`GAMMA_LUT`/`DEGAMMA_LUT` color management, isolated `Xorg :2` (`modesetting` DDX), bit-exact Vulkan 1.4.312 3D renderpass + X11 WSI (`vkcube` 60 FIFO + 120 IMMEDIATE frames), and bit-exact OpenGL 4.6.0 / EGL 1.5 GBM 3D renderpass + PRIME `dma-buf` exports.
 - **Open / Caveats:**
   - Stock reference numbers on this card were collected against the host's installed Stock **`550.163.01`** driver (whereas `nvidia_rs` ran with **`580.178.04`** GSP-RM and userspace).
@@ -75,6 +75,12 @@ Note: `v3` (`b5f61368`, compute-only with `580.178.04` userspace) is included to
 | 23 | Managed | `Managed CPU Full Write (256 MiB)` | `15.14` | — | `25.00` | `GB/s` | ↑ | **165.13%** |
 | 24 | Production | `Ollama qwen3:8b Q4_K_M` (warm, 37/37 GPU) | `52.45` (`49.5–55.4`) | `62.72` | `62.07` (`61.30–62.83`) | `tok/s` | ↑ | **118.34%** |
 | 25 | Production | `Jellyfin 4K HDR10 tonemap_cuda -> h264_nvenc` (150f) | `0.73` | `0.715` | `0.75` (`0.72–0.78`) | `s` | ↓ | 97.33% (below) |
+
+The earlier Ollama summary's `+13% to +27%` can be reproduced by comparing
+the `v3` rate of `62.72 tok/s` with the ends of the Stock range (`55.4` and
+`49.5 tok/s`). The report does not identify matched individual trials, so
+this is a comparison against Stock endpoints, not a paired improvement
+range for `v4`.
 
 ### Additional `v4` (`fc485e85`) Compute, VMM, Media & Stress Observations `[O]`
 

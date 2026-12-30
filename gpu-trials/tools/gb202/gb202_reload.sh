@@ -118,6 +118,7 @@ step() {
         done
         if [ -s "$TMP/$name.rc" ]; then
             LAST=$(cat "$TMP/$name.rc")
+            [ "$LAST" = 124 ] && STOP=1
         else
             kill -KILL -- "-$pid" 2>/dev/null || kill -KILL "$pid" 2>/dev/null
             LAST=124

@@ -8,42 +8,24 @@ use nv_rs_abi::NvStatus;
 
 pub(super) const MESSAGE_HEAD: u32 = 0x10a4c8;
 pub(super) const MESSAGE_TAIL: u32 = 0x10a4cc;
-const DMEM_BOUNDARY: u32 = 0x10a268;
-const DMEM_CONTROL: u32 = 0x10a1c0;
-const DMEM_DATA: u32 = 0x10a1c4;
-const AUTO_WRITE: u32 = 1 << 24;
-const AUTO_READ: u32 = 1 << 25;
-const PROTECTED: u32 = 1 << 28;
-const PORT_ERROR: u32 = 0xe000_0000;
 const INVALID_ARGUMENT: NvStatus = NvStatus(0x1f);
-const TRANSFER_ERROR: NvStatus = NvStatus(0x3f);
 
-fn open_port(
-    registers: &mut impl RegisterIo,
-    offset: u32,
-    length: usize,
-    increment: u32,
-) -> Result<bool, NvStatus> {
-    let length = u32::try_from(length).map_err(|_| INVALID_ARGUMENT)?;
-    let end = offset.checked_add(length).ok_or(INVALID_ARGUMENT)?;
-    if offset & 3 != 0 || length == 0 || end > 0x10000 {
-        return Err(INVALID_ARGUMENT);
-    }
-    let boundary = registers.read32(DMEM_BOUNDARY)? << 8;
-    if offset < boundary && boundary < end {
-        return Err(INVALID_ARGUMENT);
-    }
-    let protected = offset >= boundary;
-    let mode = if protected { PROTECTED } else { 0 };
-    registers.write32(DMEM_CONTROL, offset | increment | mode)?;
-    Ok(protected)
+fn valid_dmem_range(offset: u32, length: usize) -> bool {
+    let Ok(length) = u32::try_from(length) else {
+        return false;
+    };
+    offset & 3 == 0
+        && length != 0
+        && offset
+            .checked_add(length)
+            .is_some_and(|end| end <= 0x1_0000)
 }
 
-fn check_port(registers: &mut impl RegisterIo, protected: bool) -> Result<(), NvStatus> {
-    if protected && registers.read32(DMEM_CONTROL)? & PORT_ERROR != 0 {
-        return Err(TRANSFER_ERROR);
+fn transfer_status(result: Result<NvStatus, NvStatus>) -> Result<(), NvStatus> {
+    match result? {
+        NvStatus::OK => Ok(()),
+        status => Err(status),
     }
-    Ok(())
 }
 
 /// Stage a command in its retained DMEM allocation. This does not publish a
@@ -66,24 +48,15 @@ pub(super) fn write_dmem(
     offset: u32,
     bytes: &[u8],
 ) -> Result<(), NvStatus> {
-    let protected = open_port(registers, offset, bytes.len(), AUTO_WRITE)?;
-    let (words, tail) = bytes.as_chunks::<4>();
-    for word in words {
-        registers.write32(DMEM_DATA, crate::le::idx::u32(word, 0))?;
-        check_port(registers, protected)?;
+    if !valid_dmem_range(offset, bytes.len()) {
+        return Err(INVALID_ARGUMENT);
     }
-    if !tail.is_empty() {
-        // The data read in auto-write mode leaves the address positioned at
-        // this same word. Preserve the unrelated upper bytes of that word.
-        let mut word = [0u8; 4];
-        crate::le::idx::put_u32(&mut word, 0, registers.read32(DMEM_DATA)?);
-        check_port(registers, protected)?;
-        // Bytewise: a kernel build cannot call the compiler's copy routine.
-        crate::le::idx::copy(&mut word, tail);
-        registers.write32(DMEM_DATA, crate::le::idx::u32(&word, 0))?;
-        check_port(registers, protected)?;
-    }
-    Ok(())
+    transfer_status(super::falcon_dmem::write(
+        registers,
+        super::falcon_dmem::Port::extended(0x10a000),
+        offset,
+        bytes,
+    ))
 }
 
 struct BootstrapPort<'a, R>(&'a mut R);
@@ -93,19 +66,15 @@ pub(super) fn read_dmem(
     offset: u32,
     bytes: &mut [u8],
 ) -> Result<(), NvStatus> {
-    let protected = open_port(registers, offset, bytes.len(), AUTO_READ)?;
-    for chunk in bytes.chunks_mut(4) {
-        let mut word = [0u8; 4];
-        crate::le::idx::put_u32(&mut word, 0, registers.read32(DMEM_DATA)?);
-        if let Ok(full_word) = <&mut [u8; 4]>::try_from(&mut *chunk) {
-            *full_word = word;
-        }
-        check_port(registers, protected)?;
-        if chunk.len() != 4 {
-            crate::le::idx::copy(chunk, &word);
-        }
+    if !valid_dmem_range(offset, bytes.len()) {
+        return Err(INVALID_ARGUMENT);
     }
-    Ok(())
+    transfer_status(super::falcon_dmem::read(
+        registers,
+        super::falcon_dmem::Port::extended(0x10a000),
+        offset,
+        bytes,
+    ))
 }
 
 pub(super) fn read_command(

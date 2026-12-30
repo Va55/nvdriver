@@ -23,6 +23,17 @@ body:
         - Bare metal (multi-GPU server)
     validations:
       required: true
+  - type: textarea
+    id: vfio_context
+    attributes:
+      label: VFIO passthrough context (VM only)
+      description: |
+        For a VFIO guest, give the host and guest PCI addresses, the VM firmware and machine type,
+        and whether the GPU was POSTed by the host and by the guest firmware. List the two POST
+        states separately, and say whether a GPU option ROM was supplied to the guest. Use "unknown"
+        for anything you did not observe. Leave this blank for bare metal.
+    validations:
+      required: false
   - type: input
     id: software
     attributes:

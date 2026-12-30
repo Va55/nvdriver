@@ -1,7 +1,8 @@
 """Check VRAM runner failures without probing a GPU or building the helper."""
 
-from contextlib import redirect_stderr
+from contextlib import redirect_stderr, redirect_stdout
 from io import StringIO
+import json
 import os
 from pathlib import Path
 import shlex
@@ -11,7 +12,7 @@ import sys
 import tempfile
 import time
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "tools"))
 import vram_overcommit as runner  # noqa: E402
@@ -19,6 +20,28 @@ import vram_overcommit as runner  # noqa: E402
 
 class VramOvercommit(unittest.TestCase):
     gpu = "GPU-12345678-9abc-4def-8123-456789abcdef"
+
+    def test_requires_successful_data_check_even_with_zero_helper_exit(self):
+        cases = (
+            ({"event": "checked", "bad_chunks": 0}, False),
+            ({"event": "filled", "bad_chunks": 0}, True),
+            ({"event": "checked"}, True),
+            ({"event": "checked", "bad_chunks": False}, True),
+            ({"event": "checked", "bad_chunks": 1}, True),
+        )
+        for checked, failed in cases:
+            with (
+                self.subTest(checked=checked),
+                patch.object(sys, "argv", ["runner", "--only", "cuda"]),
+                patch.object(runner, "environment", return_value={"memory.total": "8000", "uuid": self.gpu}),
+                patch.object(runner, "run_process_group"),
+                patch.object(subprocess, "Popen") as start,
+                patch.object(runner.Program, "line", side_effect=[{"event": "filled", "held_mib": 64}, checked]),
+                redirect_stdout(StringIO()),
+            ):
+                start.return_value.wait.return_value = 0
+                start.return_value.poll.return_value = None
+                self.assertEqual(runner.main(), failed)
 
     def test_environment_pins_one_gpu(self):
         listing = f"GPU 0: Example (UUID: {self.gpu})\n"
@@ -31,6 +54,26 @@ class VramOvercommit(unittest.TestCase):
             self.assertEqual(runner.environment()["uuid"], self.gpu)
             for call in smi.call_args_list[1:]:
                 self.assertEqual(call.args[1:3], ("-i", self.gpu))
+
+    def test_invalid_check_preserves_all_known_helper_exits(self):
+        for invalid, statuses in ((0, (0, 7)), (1, (7, 0)), (1, (None, 7))):
+            codes = dict(zip(("cuda", "vk"), statuses))
+            filled = [{"event": "filled", "api": api, "held_mib": 64} for api in codes]
+            checks = [{"event": "checked", "bad_chunks": 0} for _ in range(invalid)]
+            helpers = [Mock() for _ in codes]
+            for helper, status in zip(helpers, statuses):
+                helper.poll.return_value = status
+            with (
+                self.subTest(invalid=invalid, statuses=statuses),
+                patch.object(subprocess, "Popen", side_effect=helpers),
+                patch.object(runner.Program, "line", side_effect=[*filled, *checks, {"event": "checked"}]),
+            ):
+                result = runner.together("helper", list(codes), gpu=self.gpu)
+                self.assertEqual(result["error"], "helper did not report a valid data check")
+                self.assertEqual(
+                    [(p["api"], p.get("exit")) for p in result["programs"]],
+                    list(codes.items()),
+                )
 
     def test_helpers_get_the_same_uuid(self):
         with patch.object(subprocess, "Popen") as start, patch.object(runner.Program, "line", return_value={}):
@@ -70,6 +113,23 @@ class VramOvercommit(unittest.TestCase):
             self.assertEqual(result["programs"], [{"held_mib": 2}])
             self.assertEqual(result["error"], "helper exited")
             helper.stop.assert_called_once_with()
+
+    def test_second_launch_failure_reports_first_helper(self):
+        helper = Mock(result={"held_mib": 2, "refused": 1})
+        helper.process.poll.return_value = None
+        stdout = StringIO()
+        env = {"memory.total": "8000", "uuid": self.gpu}
+        argv = ["runner", "--only", "cuda+vk", "--out", "report.json"]
+        with patch.object(sys, "argv", argv), \
+                patch.object(runner, "environment", return_value=env), \
+                patch.object(runner, "run_process_group"), \
+                patch.object(runner, "Program", side_effect=[helper, OSError("launch failed")]), \
+                patch.object(Path, "write_text") as write, redirect_stdout(stdout):
+            self.assertTrue(runner.main())
+        expected = {"error": "launch failed", "programs": [{"held_mib": 2, "refused": 1}]}
+        self.assertEqual(json.loads(stdout.getvalue().split("cuda+vk ", 1)[1]), expected)
+        self.assertEqual(json.loads(write.call_args.args[0])["cuda+vk"], expected)
+        helper.stop.assert_called_once_with()
 
     def test_beside_timeout_kills_sigterm_ignoring_descendant(self):
         with tempfile.TemporaryDirectory() as tmp:

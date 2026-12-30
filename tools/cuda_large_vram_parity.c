@@ -96,6 +96,13 @@ static void *must_sym(void *lib, const char *name) {
         }                                                                  \
     } while (0)
 
+static void record_first_rc(int *dst, int rc, const char *what) {
+    if (rc != 0) {
+        fprintf(stderr, "Teardown error %d in %s\n", rc, what);
+        if (*dst == 0) *dst = rc;
+    }
+}
+
 static uint32_t fnv1a_update_u32(uint32_t h, uint32_t v) {
     h ^= v;
     h *= 16777619u;
@@ -104,6 +111,14 @@ static uint32_t fnv1a_update_u32(uint32_t h, uint32_t v) {
 
 static uint32_t expected_vram_word(uint32_t buf_id, uint32_t idx) {
     return (buf_id << 28) ^ (idx * 2654435761u) ^ 0xA5A55A5Au;
+}
+
+static size_t gemm_a_index(size_t i) {
+    return (i * 7 + (i >> 11)) & 7;
+}
+
+static size_t gemm_b_index(size_t i) {
+    return (i * 5 + (i >> 9) + 3) & 7;
 }
 
 /* SM70 PTX kernels:
@@ -196,11 +211,14 @@ int main(int argc, char **argv) {
     void *cublas = open_parity_cublas();
     if (!cublas) {
         fprintf(stderr, "dlopen cuBLAS failed: %s\n", dlerror());
+        dlclose(libcuda);
         return 2;
     }
     void *cufft = open_toolkit_library("libcufft.so.10", "libcufft.so.11", "libcufft.so.12", NULL);
     if (!cufft) {
         fprintf(stderr, "dlopen cuFFT failed: %s\n", dlerror());
+        dlclose(cublas);
+        dlclose(libcuda);
         return 2;
     }
 
@@ -263,6 +281,8 @@ int main(int argc, char **argv) {
     size_t free_before = 0, total_vram = 0;
     CHECK_CU(cuMemGetInfo(&free_before, &total_vram));
 
+    int rc_teardown = 0;
+
     /* Cards that cannot hold the 4.5 GiB skip Test 1 and still run Tests 2..4. */
     const int vram_4g_skipped = free_before < 3ULL * BUF_BYTES + 64ULL * 1024ULL * 1024ULL;
     size_t free_after = free_before;
@@ -307,6 +327,12 @@ int main(int argc, char **argv) {
         uint32_t *h_win = malloc(WIN_BYTES);
         if (!h_win) {
             fprintf(stderr, "malloc(WIN_BYTES) failed\n");
+            for (int i = 0; i < 3; i++) (void)cuMemFree(bufs[i]);
+            (void)cuModuleUnload(mod);
+            (void)cuCtxDestroy(ctx);
+            dlclose(cufft);
+            dlclose(cublas);
+            dlclose(libcuda);
             return 2;
         }
 
@@ -331,7 +357,7 @@ int main(int argc, char **argv) {
         free(h_win);
 
         for (int i = 0; i < 3; i++) {
-            CHECK_CU(cuMemFree(bufs[i]));
+            record_first_rc(&rc_teardown, cuMemFree(bufs[i]), "cuMemFree(vram_4g)");
         }
         vram_4g_ok = vram_drop_ok && vram_pattern_ok;
     }
@@ -378,11 +404,17 @@ int main(int argc, char **argv) {
         free(hGA);
         free(hGB);
         free(hGC);
+        (void)cublasDestroy(bh);
+        (void)cuModuleUnload(mod);
+        (void)cuCtxDestroy(ctx);
+        dlclose(cufft);
+        dlclose(cublas);
+        dlclose(libcuda);
         return 2;
     }
     for (size_t i = 0; i < G_ELEMS; i++) {
-        hGA[i] = f16_lut[(i * 7 + (i >> 11)) & 7];
-        hGB[i] = f16_lut[(i * 5 + (i >> 9) + 3) & 7];
+        hGA[i] = f16_lut[gemm_a_index(i)];
+        hGB[i] = f16_lut[gemm_b_index(i)];
     }
 
     CUdeviceptr dGA = 0, dGB = 0, dGC = 0;
@@ -403,45 +435,53 @@ int main(int argc, char **argv) {
                            CUDA_R_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP));
     CHECK_CU(cuMemcpyDtoH(hGC, dGC, G_F32_BYTES));
 
-    int gemm2048_ok = 1;
-    /* Spot-check 8 elements (row, col) against exact CPU reference (column-major) */
-    const int check_coords[8][2] = {
-        {0, 0}, {0, 2047}, {2047, 0}, {2047, 2047},
-        {513, 1029}, {1024, 512}, {1777, 333}, {999, 1999}
-    };
-    for (int c = 0; c < 8; c++) {
-        int r = check_coords[c][0];
-        int col = check_coords[c][1];
-        double ref = 0.0;
-        for (int k = 0; k < GM; k++) {
-            size_t ia = (size_t)k * GM + (size_t)r;
-            size_t ib = (size_t)col * GM + (size_t)k;
-            float va = f32_lut[(ia * 7 + (ia >> 11)) & 7];
-            float vb = f32_lut[(ib * 5 + (ib >> 9) + 3) & 7];
-            ref += (double)va * (double)vb;
-        }
-        float got = hGC[(size_t)col * GM + (size_t)r];
-        if (got != (float)ref) {
-            fprintf(stderr, "GEMM mismatch at (%d,%d): got=%f ref=%f\n", r, col, got, (float)ref);
-            gemm2048_ok = 0;
+    /* With leading dimension 2048, the LUT indices modulo 8 reduce to
+     * 7*row + k for A and 5*k + (k >> 9) + 4*col + 3 for B. Thus one
+     * 8-row by 2-column tile covers every output of this column-major GEMM. */
+    enum { ROW_PERIOD = 8, COL_PERIOD = 2 };
+    float tile[COL_PERIOD][ROW_PERIOD] = {{0}};
+    for (int col = 0; col < COL_PERIOD; col++) {
+        for (int row = 0; row < ROW_PERIOD; row++) {
+            for (int k = 0; k < GM; k++) {
+                float a = f32_lut[gemm_a_index((size_t)k * GM + row)];
+                float b = f32_lut[gemm_b_index((size_t)col * GM + k)];
+                tile[col][row] += a * b;
+            }
         }
     }
 
+    int gemm2048_ok = 1;
     uint32_t gemm2048_digest = 2166136261u;
     for (size_t i = 0; i < G_ELEMS; i++) {
+        size_t row = i % GM, col = i / GM;
+        float ref = tile[col % COL_PERIOD][row % ROW_PERIOD];
+        if (gemm2048_ok && hGC[i] != ref) {
+            fprintf(stderr, "GEMM mismatch at (%zu,%zu): got=%f ref=%f\n", row, col, hGC[i], ref);
+            gemm2048_ok = 0;
+        }
         uint32_t bits = 0;
         memcpy(&bits, &hGC[i], 4);
         gemm2048_digest = fnv1a_update_u32(gemm2048_digest, bits);
     }
 
-    CHECK_CU(cuMemFree(dGC));
-    CHECK_CU(cuMemFree(dGB));
-    CHECK_CU(cuMemFree(dGA));
+    record_first_rc(&rc_teardown, cuMemFree(dGC), "cuMemFree(dGC)");
+    record_first_rc(&rc_teardown, cuMemFree(dGB), "cuMemFree(dGB)");
+    record_first_rc(&rc_teardown, cuMemFree(dGA), "cuMemFree(dGA)");
     free(hGC);
     free(hGB);
     free(hGA);
-    CHECK_LIB(cublasDestroy(bh));
-    CHECK_CU(cuCtxSetCurrent(ctx));
+    record_first_rc(&rc_teardown, cublasDestroy(bh), "cublasDestroy");
+    int cufft3d_ok = 0;
+    uint32_t cufft3d_digest = 0;
+    int graph512_ok = 0;
+    uint32_t graph512_digest = 0;
+    {
+        CUresult rc_ctx_restore = cuCtxSetCurrent(ctx);
+        if (rc_ctx_restore != 0) {
+            record_first_rc(&rc_teardown, rc_ctx_restore, "cuCtxSetCurrent");
+            goto teardown_and_report;
+        }
+    }
 
     /* =========================================================================
      * Test 3: 64x64x64 3D C2C cufftPlan3d Forward + Inverse Round-Trip
@@ -462,6 +502,11 @@ int main(int argc, char **argv) {
         free(h3_in);
         free(h3_fwd);
         free(h3_inv);
+        (void)cuModuleUnload(mod);
+        (void)cuCtxDestroy(ctx);
+        dlclose(cufft);
+        dlclose(cublas);
+        dlclose(libcuda);
         return 2;
     }
     for (size_t i = 0; i < N3; i++) {
@@ -478,7 +523,7 @@ int main(int argc, char **argv) {
     CHECK_LIB(cufftExecC2C(plan3, (void *)(uintptr_t)d_fft3, (void *)(uintptr_t)d_fft3, CUFFT_FORWARD));
     CHECK_CU(cuMemcpyDtoH(h3_fwd, d_fft3, F3_BYTES));
 
-    uint32_t cufft3d_digest = 2166136261u;
+    cufft3d_digest = 2166136261u;
     for (size_t i = 0; i < N3 * 2; i++) {
         uint32_t bits = 0;
         memcpy(&bits, &h3_fwd[i], 4);
@@ -488,9 +533,15 @@ int main(int argc, char **argv) {
     CHECK_LIB(cufftExecC2C(plan3, (void *)(uintptr_t)d_fft3, (void *)(uintptr_t)d_fft3, CUFFT_INVERSE));
     CHECK_CU(cuMemcpyDtoH(h3_inv, d_fft3, F3_BYTES));
 
-    int cufft3d_ok = 1;
+    cufft3d_ok = 1;
+    /* With zero frequency on the first two axes the forward factors at
+     * +/- NZ/4 are powers of -i and i. The imaginary sums are 0.25 and
+     * -2.75 for this input. Swapping both directions reverses their order. */
+    const int q3 = NZ / 4;
+    int fwd3_ok = h3_fwd[2 * q3 + 1] > h3_fwd[2 * (NZ - q3) + 1];
     const float inv_scale = 1.0f / (float)N3;
     for (size_t i = 0; i < N3 * 2; i++) {
+        if (!isfinite(h3_fwd[i])) fwd3_ok = 0;
         float diff = fabsf(h3_inv[i] * inv_scale - h3_in[i]);
         if (!(diff < 1e-3f)) {
             if (cufft3d_ok) {
@@ -501,9 +552,14 @@ int main(int argc, char **argv) {
         }
     }
 
-    CHECK_LIB(cufftDestroy(plan3));
+    if (!fwd3_ok) {
+        fprintf(stderr, "cuFFT forward mismatch: nonfinite output or wrong quarter-frequency order\n");
+        cufft3d_ok = 0;
+    }
+
+    record_first_rc(&rc_teardown, cufftDestroy(plan3), "cufftDestroy");
     CHECK_CU(cuCtxSetCurrent(ctx));
-    CHECK_CU(cuMemFree(d_fft3));
+    record_first_rc(&rc_teardown, cuMemFree(d_fft3), "cuMemFree(d_fft3)");
     free(h3_inv);
     free(h3_fwd);
     free(h3_in);
@@ -519,6 +575,11 @@ int main(int argc, char **argv) {
         fprintf(stderr, "malloc for Graph512 failed\n");
         free(h_g0);
         free(h_g_out);
+        (void)cuModuleUnload(mod);
+        (void)cuCtxDestroy(ctx);
+        dlclose(cufft);
+        dlclose(cublas);
+        dlclose(libcuda);
         return 2;
     }
     for (uint32_t i = 0; i < G_WORDS; i++) {
@@ -579,8 +640,8 @@ int main(int argc, char **argv) {
     CHECK_CU(cuStreamSynchronize(stream));
     CHECK_CU(cuMemcpyDtoH(h_g_out, d_g0, G_BYTES));
 
-    int graph512_ok = 1;
-    uint32_t graph512_digest = 2166136261u;
+    graph512_ok = 1;
+    graph512_digest = 2166136261u;
     for (uint32_t i = 0; i < G_WORDS; i++) {
         uint32_t v = h_g0[i];
         for (uint32_t k = 0; k < 256; k++) {
@@ -596,30 +657,37 @@ int main(int argc, char **argv) {
         graph512_digest = fnv1a_update_u32(graph512_digest, h_g_out[i]);
     }
 
-    CHECK_CU(cuStreamDestroy(stream));
-    CHECK_CU(cuGraphExecDestroy(gexec));
-    CHECK_CU(cuGraphDestroy(graph));
-    CHECK_CU(cuMemFree(d_g1));
-    CHECK_CU(cuMemFree(d_g0));
+    record_first_rc(&rc_teardown, cuStreamDestroy(stream), "cuStreamDestroy");
+    record_first_rc(&rc_teardown, cuGraphExecDestroy(gexec), "cuGraphExecDestroy");
+    record_first_rc(&rc_teardown, cuGraphDestroy(graph), "cuGraphDestroy");
+    record_first_rc(&rc_teardown, cuMemFree(d_g1), "cuMemFree(d_g1)");
+    record_first_rc(&rc_teardown, cuMemFree(d_g0), "cuMemFree(d_g0)");
     free(h_g_out);
     free(h_g0);
 
-    CHECK_CU(cuModuleUnload(mod));
-    CHECK_CU(cuCtxDestroy(ctx));
+teardown_and_report:
+    record_first_rc(&rc_teardown, cuModuleUnload(mod), "cuModuleUnload");
+    record_first_rc(&rc_teardown, cuCtxDestroy(ctx), "cuCtxDestroy");
+    dlclose(cufft);
+    dlclose(cublas);
+    dlclose(libcuda);
 
-    int passed = (vram_4g_skipped || vram_4g_ok) && gemm2048_ok && cufft3d_ok && graph512_ok;
+    int passed = (vram_4g_skipped || vram_4g_ok) && gemm2048_ok && cufft3d_ok &&
+                 graph512_ok && rc_teardown == 0;
     printf("{\"passed\":%s,"
            "%s\"vram_total_bytes\":%zu,\"vram_free_before\":%zu,\"vram_free_after\":%zu,"
            "\"vram_4g_ok\":%s,\"vram_4g_digest\":\"0x%08x\","
            "\"gemm2048_ok\":%s,\"gemm2048_digest\":\"0x%08x\","
            "\"cufft3d_ok\":%s,\"cufft3d_digest\":\"0x%08x\","
-           "\"graph512_ok\":%s,\"graph512_digest\":\"0x%08x\"}\n",
+           "\"graph512_ok\":%s,\"graph512_digest\":\"0x%08x\","
+           "\"rc_teardown\":%d}\n",
            passed ? "true" : "false",
            vram_4g_skipped ? "\"vram_4g_skipped\":true," : "",
            total_vram, free_before, free_after,
            vram_4g_ok ? "true" : "false", vram_4g_digest,
            gemm2048_ok ? "true" : "false", gemm2048_digest,
            cufft3d_ok ? "true" : "false", cufft3d_digest,
-           graph512_ok ? "true" : "false", graph512_digest);
+           graph512_ok ? "true" : "false", graph512_digest,
+           rc_teardown);
     return passed ? 0 : 1;
 }

@@ -7,7 +7,7 @@ nv_rs_resolve_clippy_driver
 work=$(mktemp -d)
 trap 'rm -rf "$work"' EXIT
 "$RUSTC" --edition=2024 --test --crate-name owner \
-    --check-cfg 'cfg(docsrs,test)' --check-cfg 'cfg(feature, values())' \
+    --check-cfg 'cfg(docsrs,test)' --check-cfg 'cfg(feature, values("host"))' \
     tests/firmware-unpack/owner.rs \
     --extern nv_rs_core="$HOST_RLIB_DIR/libnv_rs_core.rlib" \
     -L dependency="$HOST_RLIB_DIR" \
@@ -15,7 +15,7 @@ trap 'rm -rf "$work"' EXIT
 "$work/owner"
 "$CLIPPY_DRIVER" --sysroot "$NV_RS_RUSTC_SYSROOT" \
     --edition=2024 --test --crate-name owner --emit=metadata -D warnings \
-    --check-cfg 'cfg(docsrs,test)' --check-cfg 'cfg(feature, values())' \
+    --check-cfg 'cfg(docsrs,test)' --check-cfg 'cfg(feature, values("host"))' \
     tests/firmware-unpack/owner.rs \
     --extern nv_rs_core="$HOST_RLIB_DIR/libnv_rs_core.rlib" \
     -L dependency="$HOST_RLIB_DIR" \

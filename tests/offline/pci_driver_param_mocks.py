@@ -1,4 +1,90 @@
-"""Kernel module-parameter and string helpers that both pci_driver.c host tests mock."""
+"""Kernel helpers shared by the pci_driver.c host tests."""
+
+MOCK_SYSFS_H = r"""
+#ifndef _MOCK_LINUX_SYSFS_H
+#define _MOCK_LINUX_SYSFS_H
+#include <linux/types.h>
+#include <stdio.h>
+
+struct attribute { const char *name; unsigned int mode; };
+struct attribute_group { const char *name; struct attribute **attrs; };
+struct device;
+struct device_driver;
+struct device_attribute {
+    struct attribute attr;
+    ssize_t (*show)(struct device *dev, struct device_attribute *attr, char *buf);
+    ssize_t (*store)(struct device *dev, struct device_attribute *attr, const char *buf, size_t count);
+};
+struct driver_attribute {
+    struct attribute attr;
+    ssize_t (*show)(struct device_driver *drv, char *buf);
+    ssize_t (*store)(struct device_driver *drv, const char *buf, size_t count);
+};
+#define DRIVER_ATTR_RO(_name) \
+    struct driver_attribute driver_attr_##_name = { .attr = { .name = #_name, .mode = 0444 }, .show = _name##_show }
+#define DRIVER_ATTR_WO(_name) \
+    struct driver_attribute driver_attr_##_name = { .attr = { .name = #_name, .mode = 0200 }, .store = _name##_store }
+#define DEVICE_ATTR_RO(_name) \
+    struct device_attribute dev_attr_##_name = { .attr = { .name = #_name, .mode = 0444 }, .show = _name##_show }
+#define ATTRIBUTE_GROUPS(_name) \
+    static const struct attribute_group _name##_group = { .attrs = _name##_attrs }; \
+    static const struct attribute_group *_name##_groups[] = { &_name##_group, NULL }
+#define sysfs_emit(buf, ...) snprintf(buf, 4096, __VA_ARGS__)
+#endif
+"""
+
+MOCK_BINDING_STATUS_H = r"""
+static _Thread_local bool mock_reading_status;
+
+int pm_runtime_resume_and_get(struct device *dev)
+{
+    (void)dev;
+    assert(!mock_reading_status);
+    return 0;
+}
+
+void nv_rs_gpu_owner_set_aer_recovering(struct nv_rs_gpu_owner *owner, bool recovering) {
+    owner->aer_recovering = recovering;
+}
+bool nv_rs_gpu_owner_aer_recovering(const struct nv_rs_gpu_owner *owner) { return owner->aer_recovering; }
+
+const char *nv_rs_gpu_owner_worker_state(const struct nv_rs_gpu_owner *owner)
+{
+    assert(mock_reading_status);
+    return owner->worker_state;
+}
+
+static void assert_binding_attr_result(struct pci_dev *pdev, const struct pci_driver *drv,
+                                       const char *name, const char *value, ssize_t expected)
+{
+    const struct attribute_group **groups = drv->driver.dev_groups;
+    char buf[4096];
+
+    assert(groups && groups[0] && !groups[1]);
+    assert(strcmp(groups[0]->name, "nvdriver") == 0);
+    for (struct attribute **entry = groups[0]->attrs; *entry; entry++) {
+        if (strcmp((*entry)->name, name) != 0)
+            continue;
+        struct device_attribute *attr = container_of(*entry, struct device_attribute, attr);
+
+        assert(attr->attr.mode == 0444 && attr->show && !attr->store);
+        mock_reading_status = true;
+        ssize_t ret = attr->show(&pdev->dev, attr, buf);
+        mock_reading_status = false;
+        assert(ret == expected);
+        if (value)
+            assert(strcmp(buf, value) == 0);
+        return;
+    }
+    assert(false);
+}
+
+static void assert_binding_attr(struct pci_dev *pdev, const struct pci_driver *drv,
+                                const char *name, const char *value)
+{
+    assert_binding_attr_result(pdev, drv, name, value, value ? (ssize_t)strlen(value) : -ENODEV);
+}
+"""
 
 MOCK_CTYPE_H = """\
 #ifndef _MOCK_LINUX_CTYPE_H

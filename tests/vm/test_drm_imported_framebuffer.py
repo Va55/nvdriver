@@ -6,23 +6,26 @@ import tempfile
 import unittest
 
 if __package__:
-    from .cc_helper import cc_cmd, run_probe
+    from .cc_helper import cc_cmd, extract_block, run_probe
 else:
-    from cc_helper import cc_cmd, run_probe
+    from cc_helper import cc_cmd, extract_block, run_probe
 
 
 DRIVER = Path(__file__).resolve().parents[2] / "kernel-open/nvidia-drm/nvidia_rs_drm.c"
+MODESET_INCLUDE = Path(__file__).resolve().parents[2] / "kernel-open/nvidia-modeset"
+VM_TEST_INCLUDE = Path(__file__).resolve().parent
 MOCK = r'''
 #include <assert.h>
 #include <errno.h>
 #include <stdbool.h>
 #include <stdint.h>
 #include <stdlib.h>
+#include <string.h>
+typedef uint8_t u8;
 typedef uint32_t u32;
 typedef uint64_t u64;
 #define NV_RS_HAVE_DRM_FB_CREATE_FORMAT_INFO 1
 #define DRM_MODE_FB_MODIFIERS 2
-#define DRM_FORMAT_MOD_INVALID UINT64_MAX
 #define ARRAY_SIZE(array) (sizeof(array) / sizeof((array)[0]))
 #define ERR_PTR(error) ((void *)(intptr_t)(error))
 #define check_mul_overflow __builtin_mul_overflow
@@ -38,16 +41,36 @@ typedef uint64_t u64;
 struct drm_format_info { unsigned int num_planes, hsub, vsub; };
 struct drm_mode_fb_cmd2 { u32 width, height, flags, handles[4], pitches[4], offsets[4]; u64 modifier[4]; };
 struct drm_gem_object { u64 size; int refs; };
-struct drm_framebuffer { u32 width, height, pitches[4]; struct drm_gem_object *obj[4]; };
+struct drm_framebuffer {
+    u32 width, height, pitches[4], offsets[4];
+    u64 modifier;
+    const struct drm_format_info *format;
+    struct drm_gem_object *obj[4];
+};
 struct scatterlist { u64 len; };
 struct sg_table { unsigned int nents; struct scatterlist *sgl; };
 struct nv_rs_kms_device { int dummy; };
-struct nv_rs_kms_memory { int prepared; };
+struct nv_rs_kms_memory {
+    int prepared;
+    u8 block_linear;
+    u8 has_surface_params;
+    u32 surface_layout;
+    u32 log2_gobs_per_block_y;
+    u32 pitch_in_blocks;
+};
+#include "nv_rs_surface_valid.h"
+#define DRM_FORMAT_MOD_INVALID NV_RS_DRM_MOD_INVALID
 struct nv_rs_gem_object { struct drm_gem_object base; int kind; struct nv_rs_kms_memory *kms_mem; struct sg_table *import_sgt; };
 struct nv_rs_drm_device {
     struct nv_rs_kms_device *kms_dev;
     u64 modifiers[8];
-    struct { uint8_t display_present; u32 window_channel_class; } caps;
+    struct {
+        uint8_t display_present;
+        u32 window_channel_class;
+        u8 generic_page_kind;
+        u8 page_kind_generation;
+        u8 sector_layout;
+    } caps;
 };
 struct drm_device { struct nv_rs_drm_device nv; };
 struct drm_file { struct nv_rs_gem_object *objects[2]; };
@@ -69,18 +92,17 @@ static struct {
     int (*prepare_scanout)(struct nv_rs_kms_device *dev, struct nv_rs_kms_memory *mem);
 } nv_kms = { .prepare_scanout = mock_prepare_scanout };
 #define to_nv_drm_dev(dev) (&(dev)->nv)
-static struct nv_rs_kms_device *nv_rs_kms_enter(struct nv_rs_drm_device *nv_dev, int *idx) {
-    *idx = 0;
-    return nv_dev->kms_dev;
-}
-static void nv_rs_kms_exit(int idx) { (void)idx; }
+#include "drm_kms_srcu_test.h"
 #define to_nv_gem(obj) ((struct nv_rs_gem_object *)(obj))
 #define to_nv_fb(fb) ((struct nv_rs_drm_fb *)(fb))
 #define sg_dma_len(sg) ((sg)->len)
 #define drm_format_info_min_pitch(format, plane, width) (4U * (width))
 #define drm_helper_mode_fill_fb_struct(dev, fb, fmt, cmd) do { \
     (fb)->width = (cmd)->width; (fb)->height = (cmd)->height; \
+    (fb)->format = (fmt); \
+    (fb)->modifier = ((cmd)->flags & DRM_MODE_FB_MODIFIERS) ? (cmd)->modifier[0] : 0ULL; \
     (fb)->pitches[0] = (cmd)->pitches[0]; \
+    (fb)->offsets[0] = (cmd)->offsets[0]; \
 } while (0)
 #define drm_framebuffer_init(dev, fb, funcs) 0
 #define drm_atomic_get_new_plane_state(s, p) (&(s)->plane)
@@ -126,8 +148,9 @@ static void check(unsigned int planes, unsigned int segments, u64 first_len, u64
 }
 static void check_window(int kind, unsigned int segments, uint8_t display_present, u32 window_class,
                          int primary_error, int cursor_error) {
-    struct drm_device dev = { .nv = { .modifiers = {0, DRM_FORMAT_MOD_INVALID},
-                                      .caps = {display_present, window_class} } };
+    struct nv_rs_kms_device kms_dev = { 0 };
+    struct drm_device dev = { .nv = { .kms_dev = &kms_dev, .modifiers = {0, DRM_FORMAT_MOD_INVALID},
+                                      .caps = {display_present, window_class, 0x06U, 2U, 1U} } };
     struct drm_format_info format = { .num_planes = 1, .hsub = 1, .vsub = 1 };
     struct scatterlist sg = {.len = 8192};
     struct sg_table sgt = {.nents = segments, .sgl = &sg};
@@ -147,11 +170,11 @@ static void check_window(int kind, unsigned int segments, uint8_t display_presen
     free(fb);
     assert(!buf.base.refs);
 }
-static void check_unscannable_bl_dmabuf(u32 width, u32 height, u32 pitch) {
+static void check_unscannable_bl_dmabuf(u32 width, u32 height, u32 pitch, u32 offset) {
     struct drm_device dev = {
         .nv = {
             .modifiers = { 0, 0x0300000000606014ULL, DRM_FORMAT_MOD_INVALID },
-            .caps = { 1, 0xc97eU },
+            .caps = { 1, 0xc97eU, 0x06U, 2U, 1U },
         },
     };
     struct drm_format_info format = { .num_planes = 1, .hsub = 1, .vsub = 1 };
@@ -169,6 +192,7 @@ static void check_unscannable_bl_dmabuf(u32 width, u32 height, u32 pitch) {
         .flags = DRM_MODE_FB_MODIFIERS,
         .handles = { 1U },
         .pitches = { pitch },
+        .offsets = { offset },
         .modifier = { 0x0300000000606014ULL },
     };
     struct drm_framebuffer *fb = nv_rs_fb_create(&dev, &file, &format, &cmd);
@@ -190,10 +214,65 @@ static void check_unscannable_bl_dmabuf(u32 width, u32 height, u32 pitch) {
     free(fb);
     assert(!buf.base.refs);
 }
-static int cursor_check(u32 w, u32 h, u64 size, u32 cursor_w, u32 cursor_h, bool window) {
-    struct drm_device dev = { .nv.caps = {window, 0xc67e} };
+static void check_scannable_dmabuf_bounds(u32 width, u32 height, u32 pitch, u32 offset,
+                                          u64 obj_size, u64 sg_len, int expect_fb_err) {
+    struct drm_device dev = {
+        .nv = {
+            .modifiers = { 0, 0x0300000000606014ULL, DRM_FORMAT_MOD_INVALID },
+            .caps = { 1, 0xc97eU, 0x06U, 2U, 1U },
+        },
+    };
+    struct drm_format_info format = { .num_planes = 1, .hsub = 1, .vsub = 1 };
+    struct scatterlist sg = { .len = sg_len };
+    struct sg_table sgt = { .nents = 1U, .sgl = &sg };
+    struct nv_rs_gem_object buf = {
+        .base.size = obj_size,
+        .kind = NV_RS_GEM_DMABUF,
+        .import_sgt = &sgt,
+    };
+    struct drm_file file = { .objects = { &buf } };
+    struct drm_mode_fb_cmd2 cmd = {
+        .width = width,
+        .height = height,
+        .flags = DRM_MODE_FB_MODIFIERS,
+        .handles = { 1U },
+        .pitches = { pitch },
+        .offsets = { offset },
+        .modifier = { 0ULL },
+    };
+    struct drm_framebuffer *fb = nv_rs_fb_create(&dev, &file, &format, &cmd);
+    if (expect_fb_err != 0) {
+        assert(fb == ERR_PTR(expect_fb_err));
+        assert(!buf.base.refs);
+        return;
+    }
+    assert((intptr_t)fb > 0);
+    struct drm_plane plane = { .type = DRM_PLANE_TYPE_PRIMARY, .dev = &dev };
+    nv_rs_drm_atomic_state_t state = {
+        .plane = {
+            .crtc = &state.crtc, .fb = fb,
+            .src_w = width << 16, .src_h = height << 16,
+            .crtc_w = width, .crtc_h = height,
+        },
+    };
+    assert(nv_rs_plane_atomic_check(&plane, &state) == 0);
+    drm_gem_object_put(fb->obj[0]);
+    free(fb);
+    assert(!buf.base.refs);
+}
+static int cursor_check(u32 w, u32 h, u64 size, u32 offset, u32 cursor_w, u32 cursor_h, bool window) {
+    struct nv_rs_kms_device kms_dev = { 0 };
+    struct drm_device dev = {
+        .nv = {
+            .kms_dev = &kms_dev,
+            .caps = {window, 0xc67e, 0x06U, 2U, 1U},
+        },
+    };
     struct nv_rs_gem_object buf = { .base.size = size, .kind = NV_RS_GEM_NVKMS };
-    struct nv_rs_drm_fb fb = { .base = {.width = w, .height = h}, .nv_gem = &buf };
+    struct nv_rs_drm_fb fb = {
+        .base = {.width = w, .height = h, .pitches = {w == 32 ? 128U : w * 4U}, .offsets = {offset}},
+        .nv_gem = &buf,
+    };
     struct drm_plane plane = { .type = DRM_PLANE_TYPE_CURSOR, .dev = &dev };
     nv_rs_drm_atomic_state_t state = {
         .plane = { .crtc = &state.crtc, .fb = &fb.base, .crtc_w = cursor_w, .crtc_h = cursor_h,
@@ -204,13 +283,15 @@ static int cursor_check(u32 w, u32 h, u64 size, u32 cursor_w, u32 cursor_h, bool
 int main(void) {
     for (u32 w = 32; w <= 256; w *= 2) {
         u64 size = w == 32 ? 8192 : w * w * 4;
-        assert(!cursor_check(w, w, size, w, w, true));
-        assert(cursor_check(w, w, size - 1, w, w, true) == -EINVAL);
+        assert(!cursor_check(w, w, size, 0U, w, w, true));
+        assert(cursor_check(w, w, size - 1, 0U, w, w, true) == -EINVAL);
+        /* Nonzero offset is rejected on hardware cursor (SD-4866c). */
+        assert(cursor_check(w, w, size + 1024U, 1024U, w, w, true) == -EINVAL);
     }
-    assert(cursor_check(48, 48, 16384, 48, 48, true) == -EINVAL);
-    assert(cursor_check(64, 32, 16384, 64, 32, true) == -EINVAL);
-    assert(cursor_check(128, 128, 65536, 64, 64, true) == -EINVAL);
-    assert(!cursor_check(48, 48, 16384, 48, 48, false));
+    assert(cursor_check(48, 48, 16384, 0U, 48, 48, true) == -EINVAL);
+    assert(cursor_check(64, 32, 16384, 0U, 64, 32, true) == -EINVAL);
+    assert(cursor_check(128, 128, 65536, 0U, 64, 64, true) == -EINVAL);
+    assert(!cursor_check(48, 48, 16384, 1024U, 48, 48, false));
     /* A window before C97E reads through a context DMA, which an import does not have. */
     check_window(NV_RS_GEM_DMABUF, 1, 1, 0x917c, -EINVAL, -EINVAL);
     check_window(NV_RS_GEM_DMABUF, 1, 1, 0x927c, -EINVAL, -EINVAL);
@@ -222,9 +303,18 @@ int main(void) {
     check_window(NV_RS_GEM_DMABUF, 1, 1, 0xca7e, 0, -EINVAL);
     check_window(NV_RS_GEM_DMABUF, 2, 1, 0xc97e, -EINVAL, -EINVAL);
     /* Explicit BL modifier on unscannable multi-segment dma-buf still registers
-     * cleanly even with non-64B-aligned or <64B pitch, and is rejected on atomic check. */
-    check_unscannable_bl_dmabuf(64U, 32U, 260U);
-    check_unscannable_bl_dmabuf(8U, 8U, 32U);
+     * cleanly even with non-64B pitch or misaligned offset, and fails on atomic check. */
+    check_unscannable_bl_dmabuf(64U, 32U, 260U, 0U);
+    check_unscannable_bl_dmabuf(8U, 8U, 32U, 0U);
+    check_unscannable_bl_dmabuf(32U, 16U, 256U, 512U);
+    /* Scannable C97E+ single-segment dma-buf (SD-88) enforces 1 KiB offset alignment
+     * and full pitched extent against both obj->size and sg_dma_len at fb_create. */
+    check_scannable_dmabuf_bounds(64U, 16U, 4352U, 512U, 131072ULL, 131072ULL, -EINVAL);
+    check_scannable_dmabuf_bounds(64U, 16U, 4352U, 0U, 65536ULL, 65536ULL, -EINVAL);
+    check_scannable_dmabuf_bounds(64U, 16U, 4352U, 0U, 69632ULL, 65536ULL, -EINVAL);
+    check_scannable_dmabuf_bounds(64U, 16U, 4352U, 0U, 69632ULL, 69632ULL, 0);
+    check_scannable_dmabuf_bounds(64U, 16U, 4352U, 1024U, 69632ULL + 1023ULL, 69632ULL + 1023ULL, -EINVAL);
+    check_scannable_dmabuf_bounds(64U, 16U, 4352U, 1024U, 69632ULL + 1024ULL, 69632ULL + 1024ULL, 0);
     check_window(NV_RS_GEM_USERMEMORY, 0, 1, 0xc67e, -EINVAL, -EINVAL);
     check_window(NV_RS_GEM_USERMEMORY, 0, 1, 0xc97e, -EINVAL, -EINVAL);
     check_window(NV_RS_GEM_NVKMS, 0, 1, 0xc67e, 0, 0);
@@ -265,27 +355,25 @@ int main(void) {
         free(fb);
         assert(nvkms.base.refs == 0);
     }
+    assert(kms_depth == 0 && kms_enter_calls == kms_exit_calls);
 }
 '''
-
-
-def definition(source, start, end):
-    first = source.index(start)
-    return source[first:source.index(end, first) + len(end)]
 
 
 class ImportedFramebufferTest(unittest.TestCase):
     def test_registration_and_plane_eligibility(self):
         source = DRIVER.read_text()
-        callbacks = [definition(source, "struct nv_rs_drm_fb {", "\n};"),
-                     definition(source, "static bool nv_rs_has_window(", "\n}"),
-                     definition(source, "static bool nv_rs_import_scannable(", "\n}"),
-                     definition(source, "static bool nv_rs_pitch_aligned_64b(", "\n}"),
-                     definition(source, "static struct drm_framebuffer *nv_rs_fb_create(", "\n}"),
-                     definition(source, "static int nv_rs_plane_atomic_check(", "\n}")]
+        callbacks = [extract_block(source, "struct nv_rs_drm_fb {", "\n};"),
+                     extract_block(source, "static bool nv_rs_has_window(", "\n}"),
+                     extract_block(source, "static bool nv_rs_import_scannable(", "\n}"),
+                     extract_block(source, "static int nv_rs_drm_resolve_fb_layout(", "\n}"),
+                     extract_block(source, "static struct drm_framebuffer *nv_rs_fb_create(", "\n}"),
+                     extract_block(source, "static int nv_rs_plane_atomic_check(", "\n}")]
         with tempfile.TemporaryDirectory() as directory:
             probe = Path(directory) / "probe"
-            subprocess.run([*cc_cmd(), "-std=gnu11", "-Wall", "-Werror", "-x", "c", "-", "-o", str(probe)],
+            subprocess.run([*cc_cmd(), "-std=gnu11", "-Wall", "-Werror",
+                            f"-I{MODESET_INCLUDE}", f"-I{VM_TEST_INCLUDE}",
+                            "-x", "c", "-", "-o", str(probe)],
                            input="\n".join([MOCK, *callbacks, CASES]), text=True, check=True)
             run_probe(probe, "drm_imported_framebuffer", cwd=directory)
 

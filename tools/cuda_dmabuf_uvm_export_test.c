@@ -152,6 +152,11 @@ static int lost_reply_leaves_no_fd(uint64_t va, uint64_t size, char *msg, size_t
     long page = sysconf(_SC_PAGESIZE);
     int i, j;
 
+    if (page <= 0) {
+        snprintf(msg, len, "sysconf(_SC_PAGESIZE) failed");
+        return 0;
+    }
+
     for (i = 0; i < n_uvm; i++) {
         for (j = 0; j < n_rm; j++) {
             struct nv_rs_uvm_export_dmabuf_params p = { .va = va, .size = size, .fd = -1, .rm_fd = rm[j] };
@@ -163,19 +168,24 @@ static int lost_reply_leaves_no_fd(uint64_t va, uint64_t size, char *msg, size_t
             if (p.status != 0 || p.fd < 0)
                 continue;
             close(p.fd);
-            ro = mmap(NULL, page, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+            ro = mmap(NULL, (size_t)page, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
             if (ro == MAP_FAILED) {
                 snprintf(msg, len, "mmap: %s", strerror(errno));
                 return 0;
             }
             p.fd = -1;
             *ro = p;
-            mprotect(ro, page, PROT_READ);
+            if (mprotect(ro, (size_t)page, PROT_READ) != 0) {
+                err = errno;
+                munmap(ro, (size_t)page);
+                snprintf(msg, len, "mprotect: %s", strerror(err));
+                return 0;
+            }
             before = count_fds();
             rc = ioctl(uvm[i], NV_RS_UVM_EXPORT_DMABUF, ro);
             err = errno;
             after = count_fds();
-            munmap(ro, page);
+            munmap(ro, (size_t)page);
             snprintf(msg, len, "ioctl %d (%s), fds %d -> %d", rc, rc ? strerror(err) : "ok", before, after);
             return rc == -1 && err == EFAULT && before == after;
         }
@@ -204,10 +214,22 @@ int main(int argc, char **argv)
     char msg[256];
     int fd, fd2;
 
-    signal(SIGALRM, on_alarm);
+    struct sigaction alarm_sa;
+    memset(&alarm_sa, 0, sizeof(alarm_sa));
+    alarm_sa.sa_handler = on_alarm;
+    sigemptyset(&alarm_sa.sa_mask);
+    sigaction(SIGALRM, &alarm_sa, NULL);
     alarm(WATCHDOG_SECS);
-    if (!lib) { fprintf(stderr, "dlopen %s: %s\n", libpath, dlerror()); return 1; }
-    if (!a || !b || !back) return 1;
+    if (!lib) {
+        fprintf(stderr, "dlopen %s: %s\n", libpath, dlerror());
+        free(a); free(b); free(back);
+        return 1;
+    }
+    if (!a || !b || !back) {
+        free(a); free(b); free(back);
+        dlclose(lib);
+        return 1;
+    }
     LOAD(lib, cuInit); LOAD(lib, cuDeviceGet); LOAD(lib, cuCtxCreate_v2); LOAD(lib, cuCtxSynchronize);
     LOAD(lib, cuMemAlloc_v2); LOAD(lib, cuMemFree_v2); LOAD(lib, cuMemcpyHtoD_v2); LOAD(lib, cuMemcpyDtoH_v2);
     LOAD(lib, cuCtxDestroy_v2);
@@ -231,7 +253,14 @@ int main(int argc, char **argv)
     fd = nv_rs_export_dmabuf(d, SZ, NV_RS_DMABUF_ALLOW_MMAP, &st);
     snprintf(msg, sizeof(msg), "fd=%d status=0x%x errno=%d", fd, st, fd < 0 ? errno : 0);
     result("export whole allocation", fd >= 0, msg);
-    if (fd < 0) { printf("RESULT: FAIL (%d)\n", fails); return 1; }
+    if (fd < 0) {
+        (void)p_cuMemFree_v2(d);
+        (void)p_cuCtxDestroy_v2(ctx);
+        free(a); free(b); free(back);
+        dlclose(lib);
+        printf("RESULT: FAIL (%d)\n", fails);
+        return 1;
+    }
     {
         off_t end = lseek(fd, 0, SEEK_END);
         snprintf(msg, sizeof(msg), "lseek(SEEK_END)=%lld", (long long)end);
@@ -317,62 +346,87 @@ int main(int argc, char **argv)
         int vfd;
 
         CK(p_cuMemGetAllocationGranularity(&gran, &prop, 0));
-        vsz = (SUB_SZ + gran - 1) / gran * gran;
-        CK(p_cuMemCreate(&h, vsz, &prop, 0));
-        CK(p_cuMemAddressReserve(&va, vsz, 0, 0, 0));
-        CK(p_cuMemMap(va, vsz, 0, h, 0));
-        CK(p_cuMemSetAccess(va, vsz, &acc, 1));
-        vfd = nv_rs_export_dmabuf(va, vsz, NV_RS_DMABUF_ALLOW_MMAP, &st);
-        m = vfd >= 0 ? mmap(NULL, vsz, PROT_READ | PROT_WRITE, MAP_SHARED, vfd, 0) : MAP_FAILED;
-        fresh = malloc(vsz);
-        if (m == MAP_FAILED || !fresh) {
-            snprintf(msg, sizeof(msg), "export fd=%d status=0x%x, mmap %s", vfd, st, strerror(errno));
-            result("mmap of a cuMemMap export", 0, msg);
+        if (gran == 0) {
+            result("cuMemGetAllocationGranularity non-zero", 0, "granularity=0");
         } else {
-            int before, after, untouched = 1;
-
-            m[0] = 0x3c;
-            __sync_synchronize();
-            before = readable(m, &v) && v == 0x3c;
-            CK(p_cuMemUnmap(va, vsz));
-            CK(p_cuMemRelease(h));
-            CK(p_cuMemAddressFree(va, vsz));
-            after = readable(m, &v) && v == 0x3c;
-            /* a new allocation of the same size, filled with 0x5a; then 0x77 through the old mapping */
-            CK(p_cuMemCreate(&h2, vsz, &prop, 0));
-            CK(p_cuMemAddressReserve(&va2, vsz, 0, 0, 0));
-            CK(p_cuMemMap(va2, vsz, 0, h2, 0));
-            CK(p_cuMemSetAccess(va2, vsz, &acc, 1));
-            memset(fresh, 0x5a, vsz);
-            CK(p_cuMemcpyHtoD_v2(va2, fresh, vsz));
-            if (after)
-                memset(m, 0x77, vsz);
-            __sync_synchronize();
-            CK(p_cuMemcpyDtoH_v2(fresh, va2, vsz));
-            for (i = 0; i < vsz; i++) {
-                if (fresh[i] != 0x5a) {
-                    untouched = 0;
-                    break;
+            vsz = (SUB_SZ + gran - 1) / gran * gran;
+            CK(p_cuMemCreate(&h, vsz, &prop, 0));
+            CK(p_cuMemAddressReserve(&va, vsz, 0, 0, 0));
+            CK(p_cuMemMap(va, vsz, 0, h, 0));
+            CK(p_cuMemSetAccess(va, vsz, &acc, 1));
+            vfd = nv_rs_export_dmabuf(va, vsz, NV_RS_DMABUF_ALLOW_MMAP, &st);
+            m = vfd >= 0 ? mmap(NULL, vsz, PROT_READ | PROT_WRITE, MAP_SHARED, vfd, 0) : MAP_FAILED;
+            fresh = malloc(vsz);
+            if (m == MAP_FAILED || !fresh) {
+                snprintf(msg, sizeof(msg), "export fd=%d status=0x%x, mmap %s", vfd, st, strerror(errno));
+                result("mmap of a cuMemMap export", 0, msg);
+                if (m != MAP_FAILED)
+                    munmap(m, vsz);
+                {
+                    CUresult rc;
+                    if ((rc = p_cuMemUnmap(va, vsz)) != 0) {
+                        snprintf(msg, sizeof(msg), "cuMemUnmap failed: %d", rc);
+                        result("cleanup cuMemUnmap", 0, msg);
+                    }
+                    if ((rc = p_cuMemRelease(h)) != 0) {
+                        snprintf(msg, sizeof(msg), "cuMemRelease failed: %d", rc);
+                        result("cleanup cuMemRelease", 0, msg);
+                    }
+                    if ((rc = p_cuMemAddressFree(va, vsz)) != 0) {
+                        snprintf(msg, sizeof(msg), "cuMemAddressFree failed: %d", rc);
+                        result("cleanup cuMemAddressFree", 0, msg);
+                    }
                 }
+            } else {
+                int before, after, untouched = 1;
+
+                m[0] = 0x3c;
+                __sync_synchronize();
+                before = readable(m, &v) && v == 0x3c;
+                CK(p_cuMemUnmap(va, vsz));
+                CK(p_cuMemRelease(h));
+                CK(p_cuMemAddressFree(va, vsz));
+                after = readable(m, &v) && v == 0x3c;
+                /* a new allocation of the same size, filled with 0x5a; then 0x77 through the old mapping */
+                CK(p_cuMemCreate(&h2, vsz, &prop, 0));
+                CK(p_cuMemAddressReserve(&va2, vsz, 0, 0, 0));
+                CK(p_cuMemMap(va2, vsz, 0, h2, 0));
+                CK(p_cuMemSetAccess(va2, vsz, &acc, 1));
+                memset(fresh, 0x5a, vsz);
+                CK(p_cuMemcpyHtoD_v2(va2, fresh, vsz));
+                if (after)
+                    memset(m, 0x77, vsz);
+                __sync_synchronize();
+                CK(p_cuMemcpyDtoH_v2(fresh, va2, vsz));
+                for (i = 0; i < vsz; i++) {
+                    if (fresh[i] != 0x5a) {
+                        untouched = 0;
+                        break;
+                    }
+                }
+                snprintf(msg, sizeof(msg), "before the free: %s; after: %s; new allocation %s",
+                         before ? "readable" : "NOT readable",
+                         after ? "still holds the data" : "lost the data or faults",
+                         untouched ? "untouched" : "CHANGED by writes to the freed export");
+                result("the dma-buf keeps freed memory", before && after && untouched, msg);
+                munmap(m, vsz);
+                CK(p_cuMemUnmap(va2, vsz));
+                CK(p_cuMemRelease(h2));
+                CK(p_cuMemAddressFree(va2, vsz));
             }
-            snprintf(msg, sizeof(msg), "before the free: %s; after: %s; new allocation %s",
-                     before ? "readable" : "NOT readable",
-                     after ? "still holds the data" : "lost the data or faults",
-                     untouched ? "untouched" : "CHANGED by writes to the freed export");
-            result("the dma-buf keeps freed memory", before && after && untouched, msg);
-            munmap(m, vsz);
-            CK(p_cuMemUnmap(va2, vsz));
-            CK(p_cuMemRelease(h2));
-            CK(p_cuMemAddressFree(va2, vsz));
+            free(fresh);
+            if (vfd >= 0)
+                close(vfd);
         }
-        free(fresh);
-        if (vfd >= 0)
-            close(vfd);
     }
 
     close(fd);
     CK(p_cuMemFree_v2(d));
     CK(p_cuCtxDestroy_v2(ctx));
+    free(a);
+    free(b);
+    free(back);
+    dlclose(lib);
     printf("RESULT: %s (%d failed)\n", fails ? "FAIL" : "PASS", fails);
     return fails ? 1 : 0;
 }

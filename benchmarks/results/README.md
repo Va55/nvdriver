@@ -25,8 +25,14 @@
    For a [field report PR](../../docs/FIELD_REPORTS.md), add `result.json` at
    `benchmarks/results/<arch>/<gpu-slug>-<YYYYMMDD>-<digest>.json`, using the path
    printed by the report command. The digest comes from the scrubbed result, so
-   a different capture on the same day gets a different name. Regenerate the [results summary](SUMMARY.md) from
-   the repository root and include it in the PR.
+   a different capture on the same day gets a different name. The index scans
+   `.json` files recursively under `benchmarks/results/` and expects each to
+   be a scrubbed result bundle containing one or two captures. Keep raw
+   captures and unrelated JSON outside that tree.
+
+   Regenerate the [results summary](SUMMARY.md) locally from the repository
+   root and include it in the PR; the repository's CI workflows do not
+   generate the index.
 
    ```sh
    python3 tools/benchmark_results_table.py

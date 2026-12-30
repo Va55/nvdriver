@@ -15,6 +15,7 @@ resolved as if `param_2` were the stage's own engine object, and a register
 offset computed at run time is not seen.
 """
 import argparse
+from collections import deque
 import json
 import os
 from pathlib import Path
@@ -80,9 +81,10 @@ def main(argv=None) -> None:
 
     def walk(root, slots, depth):
         seen, registers_read, registers_written, unresolved = {}, set(), set(), set()
-        pending = [(root, 0)]
+        # Visit the shortest path first so a shared callee gets its full depth budget.
+        pending = deque([(root, 0)])
         while pending:
-            name, level = pending.pop()
+            name, level = pending.popleft()
             if name in seen or name in SERVICES or name in (READ, WRITE):
                 continue
             seen[name] = exports.get(name, (None, 0))[1]

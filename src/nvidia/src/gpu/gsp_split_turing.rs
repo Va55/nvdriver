@@ -11,6 +11,8 @@ const ENGINE_SEC2: u32 = 0x26;
 /// `NV2080_ENGINE_TYPE_COPY0` and the copy engines of `NV2080_ENGINE_TYPE_COPY_SIZE`.
 const ENGINE_COPY0: u32 = 9;
 const ENGINE_COPIES: u32 = 10;
+/// Copy-engine stub mask matching [`ExposurePolicy::LegacySplit`] (COPY4 = CE index 4).
+pub const LEGACY_SPLIT_STUBBED_CE_MASK: u32 = 1 << (0xd - ENGINE_COPY0);
 
 /// Existing engine advertisement policy, selected by the runtime's
 /// verified class database mode. No inferred engine availability.
@@ -36,7 +38,7 @@ const COPY_MASK: u32 = (1 << ENGINE_COPIES) - 1;
 impl ExposedEngines {
     pub const fn from_report(caps: &[u32; 3], policy: ExposurePolicy) -> Self {
         let (removed, sec2) = match policy {
-            ExposurePolicy::LegacySplit => (1 << 0xd, false),
+            ExposurePolicy::LegacySplit => (LEGACY_SPLIT_STUBBED_CE_MASK << ENGINE_COPY0, false),
             ExposurePolicy::ClassDatabase {
                 stubbed_ce_mask,
                 sec2_class,
@@ -71,6 +73,11 @@ pub const fn engine_exposed(caps: &[u32; 3], stubbed_ce_mask: u32, t: u32) -> bo
 /// unchanged prefix. Preserve firmware order, duplicates, and the unused
 /// tail; truncate an overreported count to the actual available words.
 pub fn filter_engine_list(engines: ExposedEngines, p: &mut [u8]) {
+    filter_counted_list(p, |t| engines.contains(t));
+}
+
+/// Compact a count followed by u32 words, zeroing only the vacated entries.
+pub fn filter_counted_list(p: &mut [u8], keep: impl Fn(u32) -> bool) {
     let Some((header, body)) = p.split_first_chunk_mut::<4>() else {
         return;
     };
@@ -81,7 +88,7 @@ pub fn filter_engine_list(engines: ExposedEngines, p: &mut [u8]) {
     let mut k = 0;
     for i in 0..n {
         let entry = entries[i];
-        if engines.contains(crate::le::idx::u32(&entry, 0)) {
+        if keep(crate::le::idx::u32(&entry, 0)) {
             if k != i {
                 entries[k] = entry;
             }
@@ -154,6 +161,26 @@ pub fn stubbed_without_runlist_flags(
     valid: &[bool; 64],
 ) -> u32 {
     stubbed_with_lookup(stubbed_ce_mask, caps, |t| valid[t])
+}
+
+/// Resolve the copy-engine stub mask after `CE_UPDATE_CLASS_DB` and runlist discovery.
+///
+/// When `ce_class_db` is `false` (conservative non-GA100 Ampere fallback after an unconfirmed
+/// `CE_UPDATE_CLASS_DB` reply), mirror [`ExposurePolicy::LegacySplit`] (`COPY4`) into the stub
+/// mask and still exclude any reported copy engine without a valid runlist so VF advertisement
+/// cannot expose a copy engine that the PF hides or cannot submit work to.
+pub fn resolve_ce_stubbed_mask(
+    ce_class_db: bool,
+    stubbed_ce_mask: u32,
+    caps: &[u32; 3],
+    valid: &[bool; 64],
+) -> u32 {
+    let base = if ce_class_db {
+        stubbed_ce_mask
+    } else {
+        stubbed_ce_mask | LEGACY_SPLIT_STUBBED_CE_MASK
+    };
+    stubbed_without_runlist_flags(base, caps, valid)
 }
 
 #[inline]
@@ -521,6 +548,35 @@ mod tests {
             &mut short,
         );
         assert_eq!(short, [0xa5; 135]);
+    }
+
+    #[test]
+    fn resolve_ce_stubbed_mask_mirrors_legacy_split_and_missing_runlists_when_unconfirmed() {
+        // GR0 + COPY0..COPY4 reported in engineCaps[0].
+        let caps = [0x0000_3e02u32, 0, 0];
+        let mut valid = [false; 64];
+        valid[1] = true; // GR0
+        valid[9] = true; // COPY0
+        valid[10] = true; // COPY1
+        valid[11] = true; // COPY2
+                          // COPY3 (12) and COPY4 (13) have no valid runlist.
+
+        // Unconfirmed non-GA100 Ampere fallback (`ce_class_db = false`):
+        // must hide COPY4 (LegacySplit) AND any CE without a valid runlist (COPY3).
+        let fallback = resolve_ce_stubbed_mask(false, 0, &caps, &valid);
+        assert_eq!(fallback, (1 << 3) | LEGACY_SPLIT_STUBBED_CE_MASK);
+
+        // Even if COPY4 had a valid runlist, `ce_class_db = false` still hides COPY4
+        // so VF advertisement matches PF's `ExposurePolicy::LegacySplit`.
+        valid[12] = true;
+        valid[13] = true;
+        let fallback_all_runlists = resolve_ce_stubbed_mask(false, 0, &caps, &valid);
+        assert_eq!(fallback_all_runlists, LEGACY_SPLIT_STUBBED_CE_MASK);
+
+        // Confirmed class DB (`ce_class_db = true`) preserves firmware mask unchanged
+        // when all reported copy engines have valid runlists.
+        assert_eq!(resolve_ce_stubbed_mask(true, 0, &caps, &valid), 0);
+        assert_eq!(resolve_ce_stubbed_mask(true, 1 << 2, &caps, &valid), 1 << 2);
     }
 
     #[test]

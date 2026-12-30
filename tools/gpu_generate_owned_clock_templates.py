@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Immutable original clock templates and exact native constructor identities."""
 from pathlib import Path
-import argparse, hashlib, json, os, re, shutil, subprocess
+import argparse, hashlib, json, os, re, runpy, shutil, subprocess
 
 
 def find_rm_object():
@@ -41,8 +41,8 @@ def find_rustfmt(repo_root):
     if which:
         return Path(which)
     channel = re.search(r'channel\s*=\s*"([^"]+)"', (repo_root / 'rust-toolchain.toml').read_text())[1]
-    rustup_home = Path(os.environ.get('RUSTUP_HOME', str(Path.home() / '.rustup')))
-    return rustup_home / 'toolchains' / f'{channel}-x86_64-unknown-linux-gnu/bin/rustfmt'
+    paths = runpy.run_path(str(Path(__file__).resolve().with_name('_clock_rustfmt.py')))
+    return paths['pinned_rustfmt'](channel)
 
 
 def main(argv=None):

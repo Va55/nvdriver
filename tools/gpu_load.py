@@ -36,7 +36,8 @@ except OSError as e:
     sys.exit(f"failed to read /proc/self/mounts ({e}): stop")
 for stat_path in glob.glob(f"{PROC}/[0-9]*/stat"):
     try:
-        st = open(stat_path, errors="replace").read()
+        with open(stat_path, errors="replace") as stat_file:
+            st = stat_file.read()
         rp = st.rfind(")")
         if rp == -1:
             continue

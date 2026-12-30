@@ -3,6 +3,7 @@
 import contextlib
 import ctypes
 import io
+import math
 from pathlib import Path
 from queue import Queue
 import types
@@ -97,6 +98,32 @@ def load_matrix(optimization):
     module = types.ModuleType("cuda12_workload_matrix")
     exec(compile(SCRIPT.read_bytes(), str(SCRIPT), "exec", optimize=optimization), module.__dict__)
     return module
+
+
+class CudaResultCheckTests(unittest.TestCase):
+    def test_gemm_strict_tolerance_and_maximum_error(self):
+        tolerance = 0.125
+        inside = math.nextafter(tolerance, 0.0)
+        outside = math.nextafter(tolerance, math.inf)
+        for optimization in (0, 1):
+            check = load_matrix(optimization)._check_gemm
+            expected_at = [2.0, 0.0, 4.0].__getitem__
+            self.assertEqual(check("GEMM", [2.0, -inside, 4.0625], expected_at, tolerance), inside)
+            for value in (tolerance, outside, math.inf, math.nan):
+                with self.subTest(optimization=optimization, value=value):
+                    with self.assertRaisesRegex(AssertionError, r"GEMM C\[1\]"):
+                        check("GEMM", [2.0, value, 4.0], expected_at, tolerance)
+
+    def test_copy_checks_interior_of_ramp_and_fill(self):
+        for optimization in (0, 1):
+            check = load_matrix(optimization)._check_copy
+            for step in (0, 1):
+                with self.subTest(optimization=optimization, step=step):
+                    output = [0xAB, 0xAB + step, 0xAB + 2 * step]
+                    check("copy", output, 0xAB, step=step)
+                    output[1] = 0
+                    with self.assertRaisesRegex(AssertionError, r"copy\[1\]=0x0, expected 0x[a-f0-9]+"):
+                        check("copy", output, 0xAB, step=step)
 
 
 class CudaMatrixTests(unittest.TestCase):

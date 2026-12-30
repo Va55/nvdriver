@@ -11,6 +11,9 @@ Every `CMD_*` declaration must be a one-line `u32` integer literal. Decimal,
 hex, binary and octal literals are accepted (with optional `u32` suffix); any
 other expression is rejected rather than skipped, so a declaration the parser
 does not understand cannot hide a duplicate.
+
+`*_tests.rs` files hold the unit tests of a batch and declare no commands of
+their own, so they are not batches.
 """
 
 from __future__ import annotations
@@ -63,10 +66,19 @@ def line_of(text: str, position: int) -> int:
     return text.count("\n", 0, position) + 1
 
 
+def batch_files(directory: Path) -> list[Path]:
+    """Return the control batches, without the unit-test files beside them."""
+    return sorted(
+        path
+        for path in directory.glob("ctrl_ext*.rs")
+        if not path.name.endswith("_tests.rs")
+    )
+
+
 def main() -> int:
-    files = sorted(RMAPI.glob("ctrl_ext*.rs"))
+    files = batch_files(RMAPI)
     if not files:
-        print(f"no ctrl_ext*.rs under {RMAPI}", file=sys.stderr)
+        print(f"no ctrl_ext*.rs batches under {RMAPI}", file=sys.stderr)
         return 1
 
     by_value: dict[int, list[tuple[str, str]]] = defaultdict(list)

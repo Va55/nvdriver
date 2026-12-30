@@ -33,6 +33,8 @@
 #define GBM_BO_USE_SCANOUT   (1U << 0)
 #define GBM_BO_USE_RENDERING (1U << 2)
 #define GBM_BO_USE_LINEAR    (1U << 4)
+#define DRM_FORMAT_MOD_LINEAR  0ULL
+#define DRM_FORMAT_MOD_INVALID ((1ULL << 56) - 1)
 
 typedef void *(*gbm_create_device_fn)(int fd);
 typedef void (*gbm_device_destroy_fn)(void *gbm);
@@ -110,6 +112,7 @@ typedef int (*eglDupNativeFenceFDANDROID_fn)(EGLDisplay dpy, EGLSync sync);
 typedef void (*glClearColor_fn)(float r, float g, float b, float a);
 typedef void (*glClear_fn)(unsigned int mask);
 typedef void (*glFinish_fn)(void);
+typedef unsigned int (*glGetError_fn)(void);
 typedef void (*glReadPixels_fn)(int x, int y, int w, int h, unsigned int fmt, unsigned int type, void *data);
 typedef const unsigned char *(*glGetString_fn)(unsigned int name);
 
@@ -583,6 +586,16 @@ static int pixel_matches_expected(const uint8_t px[4])
             px[3] >= 250);
 }
 
+/* Continue releasing resources even after a failure. Preserve an earlier error. */
+static void check_egl_cleanup(EGLBoolean ok, const char *operation, int *rc)
+{
+    if (!ok) {
+        fprintf(stderr, "%s failed\n", operation);
+        if (*rc == 0)
+            *rc = 7;
+    }
+}
+
 static int run_egl_gles_on_display(void *libegl, void *libgles, EGLDisplay dpy,
                                    const char *expect_renderer,
                                    char renderer_str[256], int *have_renderer)
@@ -615,6 +628,12 @@ static int run_egl_gles_on_display(void *libegl, void *libgles, EGLDisplay dpy,
         return 4;
     }
 
+    glGetError_fn p_glGetError = dlsym(libgles, "glGetError");
+    if (!p_glGetError) {
+        fprintf(stderr, "dlsym(libGLESv2) missing glGetError\n");
+        return 4;
+    }
+
     EGLint maj = 0, min = 0;
     if (dpy == EGL_NO_DISPLAY || !p_eglInitialize(dpy, &maj, &min)) {
         fprintf(stderr, "eglInitialize failed\n");
@@ -623,7 +642,11 @@ static int run_egl_gles_on_display(void *libegl, void *libgles, EGLDisplay dpy,
     const char *vendor = p_eglQueryString(dpy, EGL_VENDOR);
     printf("egl_version=%d.%d egl_vendor=%s\n", maj, min, vendor ? vendor : "null");
 
-    p_eglBindAPI(EGL_OPENGL_ES_API);
+    if (!p_eglBindAPI(EGL_OPENGL_ES_API)) {
+        fprintf(stderr, "eglBindAPI failed\n");
+        rc = 4;
+        goto out_egl;
+    }
     const EGLint cfg_attrs[] = {
         EGL_SURFACE_TYPE, EGL_PBUFFER_BIT,
         EGL_RENDERABLE_TYPE, EGL_OPENGL_ES2_BIT,
@@ -677,7 +700,7 @@ static int run_egl_gles_on_display(void *libegl, void *libgles, EGLDisplay dpy,
                 fence_fd = p_dup_fence(dpy, sync);
                 printf("egl_native_fence_fd=%d\n", fence_fd);
                 if (fence_fd >= 0) close(fence_fd);
-                p_eglDestroySync(dpy, sync);
+                check_egl_cleanup(p_eglDestroySync(dpy, sync), "eglDestroySync", &rc);
             }
         }
     }
@@ -686,6 +709,9 @@ static int run_egl_gles_on_display(void *libegl, void *libgles, EGLDisplay dpy,
     uint8_t img[64 * 64 * 4];
     memset(img, 0xAA, sizeof(img));
     p_glReadPixels(0, 0, 64, 64, GL_RGBA, GL_UNSIGNED_BYTE, img);
+    unsigned int gl_error = p_glGetError();
+    if (gl_error)
+        fprintf(stderr, "glGetError after readback: 0x%x\n", gl_error);
     const uint8_t *center = &img[(32 * 64 + 32) * 4];
     uint32_t matched_px = 0;
     for (uint32_t i = 0; i < 64 * 64; i++) {
@@ -695,10 +721,6 @@ static int run_egl_gles_on_display(void *libegl, void *libgles, EGLDisplay dpy,
     printf("gl_pixel=%u,%u,%u,%u gl_pixels_matched=%u/4096\n",
            center[0], center[1], center[2], center[3], matched_px);
 
-    p_eglMakeCurrent(dpy, EGL_NO_SURFACE, EGL_NO_SURFACE, EGL_NO_CONTEXT);
-    p_eglDestroyContext(dpy, ctx);
-    p_eglDestroySurface(dpy, surf);
-
     if (matched_px != 4096) {
         fprintf(stderr, "gl pixel mismatch: center=%u,%u,%u,%u matched=%u/4096\n",
                 center[0], center[1], center[2], center[3], matched_px);
@@ -706,12 +728,16 @@ static int run_egl_gles_on_display(void *libegl, void *libgles, EGLDisplay dpy,
     if (expect_renderer &&
         (!*have_renderer || strstr(renderer_str, expect_renderer) == NULL)) {
         rc = 8;
-    } else if (matched_px != 4096) {
+    } else if (gl_error || matched_px != 4096) {
         rc = 7;
     }
 
+    check_egl_cleanup(p_eglMakeCurrent(dpy, EGL_NO_SURFACE, EGL_NO_SURFACE, EGL_NO_CONTEXT),
+                      "eglMakeCurrent (unbind)", &rc);
+    check_egl_cleanup(p_eglDestroyContext(dpy, ctx), "eglDestroyContext", &rc);
+    check_egl_cleanup(p_eglDestroySurface(dpy, surf), "eglDestroySurface", &rc);
 out_egl:
-    p_eglTerminate(dpy);
+    check_egl_cleanup(p_eglTerminate(dpy), "eglTerminate", &rc);
     return rc;
 }
 
@@ -762,14 +788,17 @@ static int test_gbm_egl_gles(const char *drm_path, const char *expect_renderer)
     const char *backend = p_gbm_backend ? p_gbm_backend(gbm) : "unknown";
     printf("gbm_backend=%s\n", backend ? backend : "null");
 
-    void *bo = p_gbm_bo_create(gbm, 256, 256, GBM_FORMAT_XRGB8888,
+    const uint32_t width = 256;
+    const uint32_t row_bytes = width * 4U; /* XRGB8888 */
+    void *bo = p_gbm_bo_create(gbm, width, 256, GBM_FORMAT_XRGB8888,
                                GBM_BO_USE_SCANOUT | GBM_BO_USE_RENDERING);
     int bo_fd = -1;
     uint32_t stride = 0;
-    uint64_t modifier = 0;
+    uint64_t modifier = DRM_FORMAT_MOD_INVALID;
     if (bo) {
         stride = p_gbm_bo_get_stride(bo);
-        modifier = p_gbm_bo_get_modifier ? p_gbm_bo_get_modifier(bo) : 0;
+        if (p_gbm_bo_get_modifier)
+            modifier = p_gbm_bo_get_modifier(bo);
         bo_fd = p_gbm_bo_get_fd(bo);
         printf("gbm_bo_ok=1 stride=%u modifier=0x%llx dmabuf_fd=%d\n",
                stride, (unsigned long long)modifier, bo_fd);
@@ -786,6 +815,9 @@ static int test_gbm_egl_gles(const char *drm_path, const char *expect_renderer)
     close(fd);
     if (rc == 0 && (!bo || bo_fd < 0)) { /* a PASS line must not hide a failed GBM buffer or dma-buf export */
         fprintf(stderr, "GBM buffer or dma-buf export failed\n");
+        rc = 10;
+    } else if (rc == 0 && modifier == DRM_FORMAT_MOD_LINEAR && stride < row_bytes) {
+        fprintf(stderr, "GBM linear XRGB8888 stride %u is smaller than %u bytes\n", stride, row_bytes);
         rc = 10;
     }
 
@@ -872,7 +904,7 @@ static int test_egl_device_gles(const char *expect_renderer)
             rc = 0;
             break;
         }
-        /* wrong pixels on the expected GPU (any GPU when none is expected) are final: a later device must not hide them */
+        /* A later GPU must not hide a render or cleanup failure on the expected device. */
         if (dev_rc == 7 && (!expect_renderer || (have_renderer && strstr(renderer_str, expect_renderer)))) {
             snprintf(best_renderer, sizeof(best_renderer), "%s", renderer_str);
             rc = dev_rc;

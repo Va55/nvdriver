@@ -318,11 +318,6 @@ def _parse_modprobe_logical_lines(data):
     return lines, ambiguous_eof
 
 
-def _iter_modprobe_logical_lines(data):
-    lines, _ = _parse_modprobe_logical_lines(data)
-    yield from lines
-
-
 def _match_kmod_install_pattern(pattern, target="nvidia"):
     """Match an install-directive pattern against `target` using kmod/libc fnmatch semantics.
 
@@ -553,10 +548,6 @@ def _finalize_target_agg(agg):
         and confirmed[2] == "blocking"
     )
     return has_blocking, has_unverified, nvdriver_has_confirmed_blocking
-
-
-def _parse_modprobe_file(path):
-    return _parse_modprobe_file_with_first_install(path)[0]
 
 
 def _parse_modules_load_file(path):

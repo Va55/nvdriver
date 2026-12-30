@@ -1,6 +1,8 @@
 //! GSP-RM saves itself to system memory for a sleep and goes on from there: with the 580 GSP ABI on GPUs that boot
-//! through FSP and on Turing, with the 615 one on GA10x and AD10x. On all but the FSP ones Booter saves WPR2 and loads
-//! it again (`kgspTeardown_TU102`, `kgspBootstrap_TU102`: the HALs of Turing to Ada, 615.71.09 `g_kernel_gsp_nvoc.c`).
+//! through FSP and on Turing, with the 615 one (620 has the same) on Turing, GA10x and AD10x. On Turing, 615 and 620
+//! need #1818, which boots them there; without it this is not reached. On all but the FSP ones Booter saves WPR2 and
+//! loads it again (`kgspTeardown_TU102`, `kgspBootstrap_TU102`: the HALs of Turing to Ada, 615.71.09
+//! `g_kernel_gsp_nvoc.c`).
 //! The formats are in `nv_rs_core::gpu::gsp_sleep`.
 use super::*;
 use nv_rs_core::gpu::gsp_sleep;
@@ -71,7 +73,7 @@ impl Ga10xGsp {
     fn saves_itself(&self) -> bool {
         use nv_rs_core::gpu::gsp_boot::GspFirmwareChipFamily::{Ad10x, Ga10x};
         if self.gmc {
-            return matches!(self.fw_family, Ga10x | Ad10x);
+            return self.turing() || matches!(self.fw_family, Ga10x | Ad10x);
         }
         (self.turing() || fsp::boots_through_cot(self.fw_family)) && !fw::is_zero_fb_family(self.fw_family)
     }
@@ -409,7 +411,8 @@ mod tests {
             (false, Family::Ga10x, false, false),
             (false, Family::Ad10x, false, false),
             (false, Family::Gb20x, true, true),
-            (true, Family::Tu10x, false, false),
+            (true, Family::Tu10x, true, false),
+            (true, Family::Tu11x, true, false),
             (true, Family::Ga10x, true, false),
             (true, Family::Ad10x, true, true),
             (true, Family::Gb20x, false, false),

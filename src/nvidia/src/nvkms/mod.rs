@@ -184,9 +184,9 @@ pub const fn validate_free_device(address: u64, size: u32, device_handle: u32) -
     Ok(())
 }
 
-/// Validates `NVKMS_IOCTL_QUERY_DISP` (`cmd = 2`, 172 bytes): validates buffer
-/// size/alignment and rejects unknown `dispHandle` with `-EINVAL` (matching
-/// stock `nvKmsQueryDisp`).
+/// Validates `NVKMS_IOCTL_QUERY_DISP` (`cmd = 2`, 172 bytes) after client handle
+/// translation. The ioctl adapter turns a lookup failure into a zeroed reply
+/// and `-EPERM` as in stock `nvKmsIoctl` and `nvkms_ioctl_common`.
 pub const fn validate_query_disp(
     address: u64,
     size: u32,

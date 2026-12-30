@@ -67,6 +67,20 @@ class ProvenanceTests(unittest.TestCase):
         self.assertEqual(len(rows), 2)
         self.assertTrue(all(r["capture_complete"] for r in rows))
 
+    def test_interleaved_attempts_on_same_device_keep_missing_markers_separate(self):
+        first = lines()
+        second = [line.replace("attempt=10", "attempt=11").replace(") a ", ") b ")
+                  for line in lines(1)]
+        records = [first[0], second[0], *first[2:], *second[1:]]
+        old, new = parse("\n".join(records))
+        self.assertEqual((old["bdf"], new["bdf"]), ("0000:0d:00.0", "0000:0d:00.0"))
+        self.assertEqual((old["attempt"], new["attempt"]), (10, 11))
+        self.assertFalse(old["capture_complete"])
+        self.assertEqual(old["missing_or_inconsistent"], ["firmware role 0"])
+        self.assertEqual(old["firmware"], {})
+        self.assertTrue(new["capture_complete"])
+        self.assertEqual(set(new["firmware"]), {"0", "1"})
+
     def test_v2_duplicate_and_reverse_order_distinct_ids(self):
         first = lines_v2()
         duplicate = [x.replace("0d:00.0", "0e:00.0") for x in first]
@@ -131,6 +145,15 @@ class ProvenanceTests(unittest.TestCase):
         records[2] = records[2].replace("620.73.04", "620.85.02")
         row, = parse("\n".join(records))
         self.assertFalse(row["capture_complete"])
+
+    def test_digest_error_cannot_be_zero(self):
+        for marker in (" staged ", " auxiliary "):
+            with self.subTest(record=marker.strip()):
+                records = lines_v2()
+                index = next(i for i, record in enumerate(records) if marker in record)
+                records[index] = records[index].replace("sha256=" + D, "digest_error=-0")
+                with self.assertRaisesRegex(ValueError, "unrecognized provenance record"):
+                    parse("\n".join(records))
 
 if __name__ == "__main__":
     unittest.main()

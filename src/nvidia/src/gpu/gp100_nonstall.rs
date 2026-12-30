@@ -89,8 +89,7 @@ const PBDMA_INTR_RMW_OFF: u32 = 0x13c;
 const PBDMA_INTR_EN_0_OFF: u32 = 0x10c;
 /// What the load writes to the PBDMA interrupt enables (`0xffff_f7ff`; bit 11 clear).
 pub const PBDMA_INTR_ENABLE_MASK: u32 = 0xffff_f7ff;
-/// LCEs decoded from PTOP (GP100 has 6; the decoder is the GV100 one).
-pub const MAX_LCE: usize = 9;
+pub use crate::gpu::intr_routing::MAX_LCE;
 
 /// Event slot of GR0 and of LCE `i` (`1 + i`), as `kernel/ga10x_events.rs` numbers them.
 pub const SLOT_GR0: u32 = 0;
@@ -198,12 +197,16 @@ pub mod note {
     pub const PBDMA_DEVICE: u32 = 0x4c47_03ff;
 }
 
-pub mod flags {
-    pub const TRIPPED: u32 = 1;
-    pub const STALL_PARKED: u32 = 2;
-    pub const POST_DEFERRED: u32 = 4;
-    pub const STALL_LOCK_BUSY: u32 = 8;
-    pub const STALL_STORM: u32 = 16;
+pub use crate::gpu::intr_routing::{flags, pack_seen, rate_tick, PtopError, Routing};
+
+impl Routing {
+    /// The PMC stall bits that GP100 services from the IRQ thread: the GR bit decoded from PTOP and the
+    /// fixed PFIFO bit (`NV_PMC_INTR_0_PFIFO`). PFIFO reports PBDMA device-method traps
+    /// (`NV_PPBDMA_INTR_0_DEVICE`), which stall a GL channel until the host clears the
+    /// `NV_PPBDMA_METHOD` slots.
+    pub fn stall_mask(&self) -> u32 {
+        self.gr_stall_mask() | PFIFO_STALL_BIT
+    }
 }
 
 /// BAR0 access usable in hard-IRQ context.
@@ -308,91 +311,6 @@ pub fn pci_present_mask(id: u32) -> u32 {
         GP100_PCIE_PRESENT
     } else {
         u32::MAX
-    }
-}
-
-/// PMC bits of GR and the LCEs. `u32::MAX` = not decoded.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct Routing {
-    pub gr_bit: u32,
-    pub ce_bit: [u32; MAX_LCE],
-}
-
-impl Routing {
-    pub const NONE: Self = Self {
-        gr_bit: u32::MAX,
-        ce_bit: [u32::MAX; MAX_LCE],
-    };
-
-    /// Decodes `NV_PTOP_DEVICE_INFO` (`read(i)` = word `i` of 64), keeping only the LCEs in
-    /// `ce_present` (bit `i` = LCE `i`). Same decoder as `ga10x_events.rs` `Gv100::ptop`.
-    pub fn from_ptop(mut read: impl FnMut(u32) -> u32, ce_present: u32) -> Self {
-        let mut r = Self::NONE;
-        let (mut kind, mut inst, mut intr) = (u32::MAX, 0u32, u32::MAX);
-        for i in 0..64 {
-            let d = read(i);
-            if d == u32::MAX {
-                break;
-            }
-            match d & 3 {
-                0 => continue,
-                1 => inst = (d >> 26) & 0xf,
-                2 => {
-                    if d & 8 != 0 {
-                        intr = (d >> 15) & 0x1f;
-                    }
-                }
-                _ => kind = (d >> 2) & 0x1fff_ffff,
-            }
-            if d & 0x8000_0000 != 0 {
-                continue;
-            }
-            if kind == 0 && intr < 32 {
-                r.gr_bit = intr;
-            } else if kind == 0x13
-                && (inst as usize) < MAX_LCE
-                && intr < 32
-                && ce_present & (1 << inst) != 0
-            {
-                r.ce_bit[inst as usize] = intr;
-            }
-            kind = u32::MAX;
-            inst = 0;
-            intr = u32::MAX;
-        }
-        r
-    }
-
-    /// The PMC non-stall bits to enable.
-    pub fn nonstall_mask(&self) -> u32 {
-        let mut m = if self.gr_bit < 32 {
-            1 << self.gr_bit
-        } else {
-            0
-        };
-        for &b in self.ce_bit.iter() {
-            if b < 32 {
-                m |= 1 << b;
-            }
-        }
-        m
-    }
-
-    /// The PMC stall bit of GR (0 when not decoded).
-    pub fn gr_stall_mask(&self) -> u32 {
-        if self.gr_bit < 32 {
-            1 << self.gr_bit
-        } else {
-            0
-        }
-    }
-
-    /// The PMC stall bits to service from the IRQ thread: the GR bit decoded from PTOP and the
-    /// fixed PFIFO bit (`NV_PMC_INTR_0_PFIFO`). PFIFO reports PBDMA device-method traps
-    /// (`NV_PPBDMA_INTR_0_DEVICE`), which stall a GL channel until the host clears the
-    /// `NV_PPBDMA_METHOD` slots.
-    pub fn stall_mask(&self) -> u32 {
-        self.gr_stall_mask() | PFIFO_STALL_BIT
     }
 }
 
@@ -572,16 +490,6 @@ pub fn note_take(taken: u32) -> Option<u32> {
     (taken < EVERY_NOTE_CAP).then(|| taken + 1)
 }
 
-/// One event counted against a rate window of `window_ns`. Returns the new window start and
-/// count and whether more than `limit` events fell into the window.
-pub fn rate_tick(start: u64, count: u32, now: u64, window_ns: u64, limit: u32) -> (u64, u32, bool) {
-    if count == 0 || now < start || now - start >= window_ns {
-        return (now, 1, false);
-    }
-    let count = count.saturating_add(1);
-    (start, count, count > limit)
-}
-
 /// One interrupt counted against the storm window ([`STORM_LIMIT`] per [`STORM_WINDOW_NS`]).
 pub fn storm_tick(start: u64, count: u32, now: u64) -> (u64, u32, bool) {
     rate_tick(start, count, now, STORM_WINDOW_NS, STORM_LIMIT)
@@ -597,11 +505,6 @@ pub fn stall_tick(start: u64, count: u32, now: u64) -> (u64, u32, bool) {
 /// `note::SOURCE_ENABLES`: GR `0x400124` and LCE0..2 `0x10440c`, low byte each.
 pub fn pack_source_enables(gr: u32, ce: [u32; 3]) -> u32 {
     (gr & 0xff) | (ce[0] & 0xff) << 8 | (ce[1] & 0xff) << 16 | (ce[2] & 0xff) << 24
-}
-
-/// `note::SEEN`.
-pub fn pack_seen(slots: u32, registered: u32) -> u32 {
-    (slots & 0xffff) | registered.min(0xffff) << 16
 }
 
 #[cfg(test)]

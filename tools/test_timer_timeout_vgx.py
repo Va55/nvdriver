@@ -5,15 +5,20 @@ import hashlib
 import importlib.util
 import itertools
 import json
+import locale
 import os
 from pathlib import Path
 import re
+import selectors
 import shutil
+import signal
 import subprocess
 import tempfile
+import time
 
 ROOT = Path(__file__).resolve().parents[1]
 REQUIRED_FILES = ('conftest.sh', 'nvidia/os-interface.c', 'common/inc/nv-linux.h')
+SUBPROCESS_TIMEOUT = 180
 
 
 def _resolve_kernel_artifact() -> Path:
@@ -51,8 +56,157 @@ DEFINES = ('NV_DOM0_KERNEL_PRESENT', 'NV_VGPU_KVM_BUILD', 'NV_DEVICE_VM_BUILD')
 CFG = ('nv_rs_vgx_dom0', 'nv_rs_vgx_kvm', 'nv_rs_vgx_device_vm')
 
 
-def run(argv, **kwargs):
-    return subprocess.check_output(argv, text=True, **kwargs).strip()
+def _wait_leader_unreaped(pid, timeout):
+    deadline = time.monotonic() + timeout
+    while True:
+        try:
+            res = os.waitid(os.P_PID, pid, os.WEXITED | os.WNOHANG | os.WNOWAIT)
+        except ChildProcessError:
+            return True
+        if res is not None:
+            return True
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            return False
+        time.sleep(min(0.02, remaining))
+
+
+def _decode_text(data, encoding, errors):
+    return data.decode(encoding, errors=errors).replace('\r\n', '\n').replace('\r', '\n')
+
+
+def _collect_streams_unreaped(proc, argv, timeout, *, input_data, encoding, errors):
+    deadline = time.monotonic() + timeout
+    chunks = {'stdout': [], 'stderr': []}
+    if input_data is not None and isinstance(input_data, str):
+        input_bytes = input_data.encode(encoding, errors=errors) if input_data else b''
+    else:
+        input_bytes = input_data
+    stdin_offset = 0
+
+    with selectors.DefaultSelector() as sel:
+        if proc.stdin is not None:
+            if not input_bytes:
+                proc.stdin.close()
+            else:
+                os.set_blocking(proc.stdin.fileno(), False)
+                sel.register(proc.stdin, selectors.EVENT_WRITE, 'stdin')
+        if proc.stdout is not None:
+            os.set_blocking(proc.stdout.fileno(), False)
+            sel.register(proc.stdout, selectors.EVENT_READ, 'stdout')
+        if proc.stderr is not None:
+            os.set_blocking(proc.stderr.fileno(), False)
+            sel.register(proc.stderr, selectors.EVENT_READ, 'stderr')
+        while sel.get_map():
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise subprocess.TimeoutExpired(
+                    argv,
+                    timeout,
+                    output=b''.join(chunks['stdout']),
+                    stderr=b''.join(chunks['stderr']) if proc.stderr is not None else None,
+                )
+            events = sel.select(timeout=remaining)
+            if not events:
+                raise subprocess.TimeoutExpired(
+                    argv,
+                    timeout,
+                    output=b''.join(chunks['stdout']),
+                    stderr=b''.join(chunks['stderr']) if proc.stderr is not None else None,
+                )
+            for key, _ in events:
+                if key.data == 'stdin':
+                    try:
+                        written = os.write(key.fd, memoryview(input_bytes)[stdin_offset:])
+                    except BlockingIOError:
+                        continue
+                    except (BrokenPipeError, OSError):
+                        sel.unregister(key.fileobj)
+                        key.fileobj.close()
+                        continue
+                    stdin_offset += written
+                    if stdin_offset >= len(input_bytes):
+                        sel.unregister(key.fileobj)
+                        key.fileobj.close()
+                else:
+                    try:
+                        data = os.read(key.fd, 65536)
+                    except BlockingIOError:
+                        continue
+                    except OSError:
+                        data = b''
+                    if not data:
+                        sel.unregister(key.fileobj)
+                    else:
+                        chunks[key.data].append(data)
+    remaining = max(0.0, deadline - time.monotonic())
+    if not _wait_leader_unreaped(proc.pid, remaining):
+        raise subprocess.TimeoutExpired(
+            argv,
+            timeout,
+            output=b''.join(chunks['stdout']),
+            stderr=b''.join(chunks['stderr']) if proc.stderr is not None else None,
+        )
+    stdout = _decode_text(b''.join(chunks['stdout']), encoding, errors)
+    stderr = (
+        _decode_text(b''.join(chunks['stderr']), encoding, errors)
+        if proc.stderr is not None
+        else None
+    )
+    return stdout, stderr
+
+
+def run(argv, timeout=SUBPROCESS_TIMEOUT, input=None, **kwargs):
+    encoding = kwargs.pop('encoding', None) or locale.getpreferredencoding(False)
+    errors = kwargs.pop('errors', None) or 'strict'
+    kwargs.pop('text', None)
+    kwargs.pop('universal_newlines', None)
+    if input is not None:
+        if 'stdin' in kwargs:
+            raise ValueError('stdin and input arguments may not both be used.')
+        kwargs['stdin'] = subprocess.PIPE
+    proc = subprocess.Popen(
+        argv,
+        stdout=subprocess.PIPE,
+        start_new_session=True,
+        **kwargs,
+    )
+    try:
+        stdout, stderr = _collect_streams_unreaped(
+            proc,
+            argv,
+            timeout,
+            input_data=input,
+            encoding=encoding,
+            errors=errors,
+        )
+    except BaseException:
+        try:
+            try:
+                os.killpg(proc.pid, signal.SIGTERM)
+            except ProcessLookupError:
+                pass
+            _wait_leader_unreaped(proc.pid, 5.0)
+        finally:
+            try:
+                os.killpg(proc.pid, signal.SIGKILL)
+            except ProcessLookupError:
+                pass
+            for stream in (proc.stdin, proc.stdout, proc.stderr):
+                if stream is not None:
+                    stream.close()
+            try:
+                proc.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                pass
+        raise
+    for stream in (proc.stdin, proc.stdout, proc.stderr):
+        if stream is not None:
+            stream.close()
+    proc.wait()
+    if proc.returncode != 0:
+        raise subprocess.CalledProcessError(proc.returncode, argv, output=stdout, stderr=stderr)
+    return stdout.strip()
 
 
 def main():

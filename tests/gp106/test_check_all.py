@@ -33,6 +33,8 @@ class CheckAllPrerequisiteTests(unittest.TestCase):
             env=dict(os.environ, REA_PYTHON=str(interpreter)),
             capture_output=True,
             text=True,
+            check=False,
+            timeout=60,
         )
 
     def test_missing_python_modules_exit_2(self):
@@ -50,7 +52,11 @@ class CheckAllPrerequisiteTests(unittest.TestCase):
 
     def test_usage_lists_all_and_every_area(self):
         result = subprocess.run(
-            ["bash", str(ROOT / "tools/gp106/check.sh"), "no-such-area"], capture_output=True, text=True
+            ["bash", str(ROOT / "tools/gp106/check.sh"), "no-such-area"],
+            capture_output=True,
+            text=True,
+            check=False,
+            timeout=60,
         )
         self.assertEqual(result.returncode, 2)
         self.assertIn("{all|memory|legacy|", result.stderr)

@@ -56,7 +56,7 @@
 //! descriptor is placed or mapped. `acr_load_bar2` implements them on BAR0
 //! and BAR2 for a GV100 as the physical trace shows them.
 use super::{
-    acr_wpr_region, clock_gating, falcon_imem,
+    acr_wpr_region, clock_gating, falcon_dmem, falcon_imem,
     firmware_pack::Pack,
     firmware_signature,
     firmware_unpack::Workspace,
@@ -107,9 +107,6 @@ pub const STORE_GUARD: u64 = 0x200_0000;
 /// Statuses the original returns on the modelled paths.
 pub const NO_MEMORY: NvStatus = NvStatus(0x1a);
 pub const GENERIC: NvStatus = NvStatus(0xffff);
-/// _nv028457rm when the control word reports a fault after a data word.
-pub const DMEM_FAULT: NvStatus = NvStatus(0x3f);
-
 const IRQSCLR: u32 = 0x04;
 const IRQSTAT: u32 = 0x08;
 const MAILBOX1: u32 = 0x44;
@@ -119,7 +116,6 @@ const DEBUG1: u32 = 0x90;
 const REG_A4: u32 = 0xa4;
 const REG_DC: u32 = 0xdc;
 const HWCFG: u32 = 0x108;
-const DMEM_BOUNDARY: u32 = 0x268;
 const ENGINE_RESET: u32 = 0x3c0;
 const PMC_DEVICE: u32 = 0x80;
 const PMC_20C: u32 = 0x20c;
@@ -859,30 +855,13 @@ pub(super) fn dmem<S: Services>(
     destination: u32,
     source: &[u8],
 ) -> Result<NvStatus, Error> {
-    let bytes = source.len() as u32;
-    if bytes == 0 || destination & 3 != 0 {
-        return Ok(flcn::DMEM_ARGUMENT);
-    }
-    let Some(end) = destination.checked_add(bytes) else {
-        return Ok(flcn::DMEM_ARGUMENT);
-    };
-    let boundary = flcn::rd(io, falcon, DMEM_BOUNDARY)? << 8;
-    if destination < boundary && boundary < end {
-        return Ok(flcn::DMEM_ARGUMENT);
-    }
-    let mut control = destination & 0xfffc | 0x0100_0000;
-    let checked = boundary <= destination;
-    if checked {
-        control |= 0x1000_0000;
-    }
-    flcn::wr(io, falcon, flcn::DMEMC, control)?;
-    for word in source.as_chunks::<4>().0 {
-        flcn::wr(io, falcon, flcn::DMEMD, crate::le::idx::u32(word, 0))?;
-        if checked && flcn::rd(io, falcon, flcn::DMEMC)? & 0xe000_0000 != 0 {
-            return Ok(DMEM_FAULT);
-        }
-    }
-    Ok(NvStatus::OK)
+    falcon_dmem::write(
+        io,
+        falcon_dmem::Port::extended(falcon.base),
+        destination,
+        source,
+    )
+    .map_err(Error::Provider)
 }
 
 pub(super) fn put_u64(target: &mut [u8], offset: usize, value: u64) {

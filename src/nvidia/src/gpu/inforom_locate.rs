@@ -83,6 +83,12 @@ pub const PMC_BOOT_0: u32 = 0x0;
 /// `NV_PMC_BOOT_1`, read by `_nv031028rm` (`_nv053907rm` on BAR0 `0x4`).
 pub const PMC_BOOT_1: u32 = 0x4;
 
+/// Whether nvdriver mounts the `RI`-located InfoROM on this architecture (as in `GpuFacts::arch`, for
+/// example `0x110`). Stock has the same locator on GM107 to GV100; GV100 keeps its own scan here.
+pub const fn mounts_ri_inforom(architecture: u32) -> bool {
+    matches!(architecture, 0x110 | 0x120 | 0x130)
+}
+
 /// Stock's lost-GPU signal (`_nv049706rm`, osHandleGpuLost): `NV_PMC_BOOT_0` read now
 /// differs from the value cached at attach (here: read at PCI probe). An all-ones read
 /// always differs. A cached 0 is not a valid identity, so it is treated as unknown, not lost.

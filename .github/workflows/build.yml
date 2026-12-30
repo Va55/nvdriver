@@ -5,15 +5,20 @@ name: Build gate
 # without a GPU and without the proprietary analysis artefacts.
 # The gate runs `make check`, `make modules` and the offline python tests, not tools/validate_all.sh.
 #
-# The gate runs on every pull request (opened, synchronize, reopened), on pushes
-# to master and on manual dispatch; there is no label or other condition on any
-# job. The check meant to be marked "required" in branch protection is
-# `build-gate`: an aggregate job that always runs and fails unless every other
-# job succeeded (a skipped or cancelled job counts as a failure). Require only
-# that name, not the individual jobs, so the matrix and job names can change.
+# The gate runs on non-draft pull requests (opened, synchronize, reopened,
+# ready_for_review), on pushes to master and on manual dispatch. Draft PRs
+# skip all jobs until marked ready_for_review so they do not occupy runners.
+# Non-draft docs-only PRs (Markdown files outside docs/REPLAY_TESTING.md) take
+# a fast path that skips the heavy build/test jobs while still validating
+# docs/STOCK_DIVERGENCES.md when touched and reporting `build-gate` green.
+# The check meant to be marked "required" in branch protection is `build-gate`:
+# an aggregate job that always runs on non-draft PRs and fails unless every
+# required job succeeded. Require only that name, not the individual jobs, so
+# the matrix and job names can change.
 on:
   pull_request:
-    types: [opened, synchronize, reopened]
+    types: [opened, synchronize, reopened, ready_for_review]
+  merge_group:
   push:
     branches: [master]
   workflow_dispatch:
@@ -33,8 +38,44 @@ env:
   CARGO_TERM_COLOR: always
 
 jobs:
+  changes:
+    name: classify changes
+    runs-on: ubuntu-24.04
+    if: ${{ github.event_name != 'pull_request' || !github.event.pull_request.draft }}
+    timeout-minutes: 5
+    outputs:
+      docs_only: ${{ steps.classify.outputs.docs_only }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        if: ${{ github.event_name == 'pull_request' }}
+        with:
+          persist-credentials: false
+          fetch-depth: 2
+      - name: Classify changed files
+        id: classify
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+        run: |
+          set -euo pipefail
+          if [ "$EVENT_NAME" != pull_request ]; then
+            echo "non-PR event: running full gate"
+            echo "docs_only=false" >> "$GITHUB_OUTPUT"
+          else
+            # Run the base branch's classifier: a PR must not decide for itself
+            # whether its own build is skipped. -I keeps the checkout off sys.path.
+            base=HEAD^1:tools/classify_build_changes.py
+            if git cat-file -e "$base" 2>/dev/null; then
+              git show "$base" | python3 -I -
+            else
+              echo "base classifier unavailable: running full gate"
+              echo "docs_only=false" >> "$GITHUB_OUTPUT"
+            fi
+          fi
+
   rust-and-fixtures:
     name: cargo fmt/clippy/lib tests + fixture gates
+    needs: [changes]
+    if: ${{ needs.changes.outputs.docs_only != 'true' }}
     runs-on: ubuntu-24.04
     timeout-minutes: 45
     steps:
@@ -56,7 +97,11 @@ jobs:
           test -n "$pin"
           rustup toolchain install "$pin" --profile minimal \
             --component rustfmt --component clippy --target x86_64-unknown-none
-          rustc --version | grep -q "^rustc $pin" || { echo "unexpected rustc: $(rustc --version)"; exit 2; }
+          version=$(rustc --version) || { echo "could not query rustc version"; exit 2; }
+          case "$version" in
+            "rustc $pin"|"rustc $pin "*) ;;
+            *) echo "unexpected rustc: $version"; exit 2 ;;
+          esac
           cargo --version
           rustfmt --version
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
@@ -67,6 +112,8 @@ jobs:
 
   offline-python:
     name: offline python tests (py${{ matrix.python }})
+    needs: [changes]
+    if: ${{ needs.changes.outputs.docs_only != 'true' }}
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     strategy:
@@ -92,7 +139,11 @@ jobs:
           test -n "$pin"
           rustup toolchain install "$pin" --profile minimal \
             --component rustfmt --component clippy --target x86_64-unknown-none
-          rustc --version | grep -q "^rustc $pin" || { echo "unexpected rustc: $(rustc --version)"; exit 2; }
+          version=$(rustc --version) || { echo "could not query rustc version"; exit 2; }
+          case "$version" in
+            "rustc $pin"|"rustc $pin "*) ;;
+            *) echo "unexpected rustc: $version"; exit 2 ;;
+          esac
       - name: Install python dependencies of the offline checks
         run: python3 -m pip install --disable-pip-version-check -r requirements-ci.txt
       - name: Check workflow security policy
@@ -106,6 +157,8 @@ jobs:
 
   kernel-modules:
     name: kernel module build (nvidia_rs)
+    needs: [changes]
+    if: ${{ needs.changes.outputs.docs_only != 'true' }}
     runs-on: ubuntu-24.04
     timeout-minutes: 60
     steps:
@@ -133,7 +186,11 @@ jobs:
           test -n "$pin"
           rustup toolchain install "$pin" --profile minimal \
             --component rustfmt --component clippy --target x86_64-unknown-none
-          rustc --version | grep -q "^rustc $pin" || { echo "unexpected rustc: $(rustc --version)"; exit 2; }
+          version=$(rustc --version) || { echo "could not query rustc version"; exit 2; }
+          case "$version" in
+            "rustc $pin"|"rustc $pin "*) ;;
+            *) echo "unexpected rustc: $version"; exit 2 ;;
+          esac
       - name: make modules
         run: make modules
       - name: IBT rule status of this module
@@ -160,6 +217,8 @@ jobs:
 
   lint:
     name: actionlint + ruff error subset
+    needs: [changes]
+    if: ${{ needs.changes.outputs.docs_only != 'true' }}
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     steps:
@@ -179,46 +238,52 @@ jobs:
         env:
           SHELLCHECK_OPTS: -e SC2012
         run: actionlint
-      # Only syntax errors and undefined names (E9, F63, F7, F82); no style
-      # rules and no ruff format. reports/ and analysis/ hold recorded evidence.
+      # Syntax errors, undefined names and selected correctness checks only.
+      # No style rules or formatting. reports/ and analysis/ hold recorded evidence.
       # The 12 tools/ files below still fail F821 on master (baseline reduced
       # after fixing hbm_gate.py and perf_bench.py). They are a baseline, not
       # an endorsement: fix a file, then delete its line here.
       - name: ruff check (error subset)
         run: |
           set -euo pipefail
-          ruff check --select E9,F63,F7,F82 \
+          ruff check --select E9,F63,F7,F82,B006,B012,B025,PLE0704 \
             --extend-exclude reports --extend-exclude analysis \
-            --extend-exclude tools/check_gpu_acr_construct_binary.py \
-            --extend-exclude tools/check_gpu_acr_load_binary.py \
-            --extend-exclude tools/check_gpu_acr_unload_binary.py \
             --extend-exclude tools/check_gpu_bar1_setup_binary.py \
-            --extend-exclude tools/check_gpu_falcon_ls_start_binary.py \
-            --extend-exclude tools/check_gpu_falcon_vaspace_binary.py \
-            --extend-exclude tools/check_gpu_pmu_fbq_binary.py \
-            --extend-exclude tools/check_gpu_pmu_level_binary.py \
-            --extend-exclude tools/check_gpu_pmu_ls_start_binary.py \
-            --extend-exclude tools/check_gpu_pmu_service_binary.py \
-            --extend-exclude tools/check_gpu_pmu_unbind_binary.py \
             --extend-exclude tools/pmu_original_environment.py
 
   build-gate:
     name: build-gate
     runs-on: ubuntu-24.04
-    needs: [rust-and-fixtures, offline-python, kernel-modules, lint]
-    if: always()
+    needs: [changes, rust-and-fixtures, offline-python, kernel-modules, lint]
+    if: ${{ always() && (github.event_name != 'pull_request' || !github.event.pull_request.draft) }}
     timeout-minutes: 5
     steps:
-      - name: Fail unless every needed job succeeded
+      - name: Fail unless every required job succeeded
         env:
-          NEEDS_RESULTS: ${{ join(needs.*.result, ' ') }}
+          CHANGES_RESULT: ${{ needs.changes.result }}
+          DOCS_ONLY: ${{ needs.changes.outputs.docs_only }}
+          RUST_RESULT: ${{ needs.rust-and-fixtures.result }}
+          PYTHON_RESULT: ${{ needs.offline-python.result }}
+          KERNEL_RESULT: ${{ needs.kernel-modules.result }}
+          LINT_RESULT: ${{ needs.lint.result }}
         run: |
           set -euo pipefail
-          echo "needed job results: $NEEDS_RESULTS"
-          test -n "$NEEDS_RESULTS" || exit 1
-          for r in $NEEDS_RESULTS; do
-            if [ "$r" != success ]; then
-              echo "build-gate: a needed job finished as '$r', not 'success'"
-              exit 1
+          echo "changes=$CHANGES_RESULT docs_only=$DOCS_ONLY rust=$RUST_RESULT python=$PYTHON_RESULT kernel=$KERNEL_RESULT lint=$LINT_RESULT"
+          if [ "$CHANGES_RESULT" != success ]; then
+            echo "build-gate: changes job finished as '$CHANGES_RESULT', not 'success'"
+            exit 1
+          fi
+          for item in "rust-and-fixtures:$RUST_RESULT" "offline-python:$PYTHON_RESULT" "kernel-modules:$KERNEL_RESULT" "lint:$LINT_RESULT"; do
+            res=${item#*:}
+            if [ "$res" = success ]; then
+              continue
             fi
+            if [ "$DOCS_ONLY" = true ] && [ "$res" = skipped ]; then
+              continue
+            fi
+            echo "build-gate: $item (docs_only=$DOCS_ONLY)"
+            exit 1
           done
+          if [ "$DOCS_ONLY" = true ]; then
+            echo "build-gate: docs-only PR fast-path passed"
+          fi

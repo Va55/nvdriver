@@ -8,7 +8,7 @@ Use the current reviewed source commit and an already inventoried discrete BOOT4
 
 ```sh
 python3 tools/generation_integration.py init --base "$(git rev-parse HEAD)" \
-  --reference 17:2 --target 3f:1 > generation-plan.json
+  --reference 17:2 --target 3f:1 > generation-plan.json &&
 python3 tools/generation_integration.py check generation-plan.json
 ```
 
@@ -25,7 +25,9 @@ The plan pins its baseline commit and hashes of canonical hardware fixtures and 
 Use chip_interface_delta, driver_profile.py and the source-backed profile/engine extractors to compare known interfaces. Once the plan passes, produce a reviewable Rust contract scaffold:
 
 ```sh
-python3 tools/generation_integration.py render generation-plan.json > contracts.rs
+# A trailing marker keeps command substitution from stripping final newlines.
+contracts=$(python3 tools/generation_integration.py render generation-plan.json && printf '.') &&
+  printf '%s' "${contracts%.}" > contracts.rs
 ```
 
 This emits the existing Rust Contract/Requirement types and an ordered requirement array (ORDER), plus the prospective TARGET_BOOT42 identity, in deterministic dependency order, omits absent domains, and refuses incomplete or baseline-changing plans. The output is a scaffold, not compiled into production automatically. Review it and translate the evidenced decisions into actual Manifest and EngineSet/Dispatcher bindings as applicable; reuse only verified interfaces, add implementations for changed/new functions, and leave unknown or absent functions disabled. No new PCI ID, register mapping, class or firmware route is enabled by this tool.
@@ -39,10 +41,17 @@ explicit chip IDs and the source hashes. Attach a comparison to a plan without
 turning observations into reuse decisions:
 
 ```sh
-python3 tools/generation_integration.py observe generation-plan.json \
-  --database analysis/generation-review/class-db.json > observed-plan.json
+(set -C; python3 tools/generation_integration.py observe generation-plan.json \
+  --database analysis/generation-review/class-db.json > observed-plan.json) &&
 python3 tools/generation_integration.py check observed-plan.json
 ```
+
+Use a new output filename if `observed-plan.json` already exists, and use that
+filename in the later commands. The subshell refuses to overwrite an existing
+plan; the output path must also differ from the input plan.
+If `observe` fails, it can leave an empty or partial output file. Do not use
+that file as a plan. Retry with a fresh output filename, and use that filename
+in the later commands.
 
 The comparison retains ordered metadata equality, added and removed rows and
 unknown engine kinds. The checker revalidates the source hash and comparison.

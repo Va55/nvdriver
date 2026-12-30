@@ -49,6 +49,24 @@ class TestOracleCheckAndPtDecoderTools(unittest.TestCase):
                     mod.main([str(stock), str(bridge)])
                 self.assertIn("no undefined nvUvmInterface* symbols", str(ctx.exception))
 
+    def test_check_uvm_620_exports_requires_defined_export_entries(self):
+        mod = _load("tools/check_uvm_620_exports.py", "check_uvm_620_exports")
+        symbol = "nvUvmInterfaceSecond"
+        need = f" U nvUvmInterfaceFirst\n U {symbol}\n"
+        first = "00000000 r __ksymtab_nvUvmInterfaceFirst\n"
+        for exports, missing in (
+            ("", ["nvUvmInterfaceFirst", symbol]),
+            (first + f"00000000 T {symbol}\n", [symbol]),
+            (first + f" U __ksymtab_{symbol}\n", [symbol]),
+            (first + f" w __ksymtab_{symbol}\n", [symbol]),
+            (first + f"00000000 r __ksymtab_{symbol}\n", []),
+        ):
+            with self.subTest(exports=exports), mock.patch.object(Path, "is_file", return_value=True):
+                with mock.patch.object(mod.subprocess, "check_output", side_effect=[need, exports]):
+                    with mock.patch("sys.stdout", new_callable=io.StringIO) as stdout:
+                        self.assertEqual(mod.main(["stock.ko", "bridge.ko"]), int(bool(missing)))
+                self.assertEqual(stdout.getvalue().splitlines()[1:], [f"  MISSING {name}" for name in missing])
+
     def test_check_compat_layout_resolves_env_overrides(self):
         mod = _load("tools/check_compat_layout.py", "check_compat_layout")
         with tempfile.TemporaryDirectory() as td:

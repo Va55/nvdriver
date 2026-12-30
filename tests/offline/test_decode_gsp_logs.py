@@ -122,6 +122,15 @@ class DecodeGspLogsTests(unittest.TestCase):
         self.assertEqual(rings[0], dec.DmesgRing(None, [None] * 765 + [0, 1, 2]))
         self.assertEqual(dec.parse_dmesg_rings(line + "301 0 1 2"), {})
 
+    def test_truncated_dmesg_triple_leaves_gap(self) -> None:
+        line = "libos q (log<<32|pos, q0, q1, q2) "
+        rings = dec.parse_dmesg_rings([
+            "libos log (index, put) 0 5 0 0",
+            line + "0 1 2",
+            line + "3 4 5 0",
+        ])
+        self.assertEqual(rings[0], dec.DmesgRing(5, [None, None, None, 4, 5]))
+
     def test_only_the_eight_producer_slots_can_allocate_rings(self) -> None:
         headers = [f"libos log (index, put) {i:x} 300 0 0" for i in range(32)]
         words = [f"libos q (log<<32|pos, q0, q1, q2) {i << 32:x} 1 2 3" for i in range(32, 64)]
@@ -212,6 +221,23 @@ class DecodeGspLogsTests(unittest.TestCase):
                     self.assertEqual(dec.main(), 1)
                 self.assertIn(name, err.getvalue())
                 path.unlink()
+
+    def test_raw_ring_rejects_partial_qword(self) -> None:
+        blob = struct.pack("<5Q", 6, 0xA0, 0xA1, 0xA2, 0xA3)
+        for size in (7, len(blob) - 1):
+            with self.subTest(size=size), self.assertRaisesRegex(ValueError, "partial qword"):
+                dec.ring_words(blob[:size])
+
+    def test_pointer_decoder_skips_unknown_word_and_reports_truncated_record(self) -> None:
+        data = bytearray(64)
+        data[:8] = b"f.c\0%u!\0"
+        struct.pack_into("<QQIBB", data, 32, 0, 4, 10, 1, 1)
+        res = dec.Resolver([dec.Region("fw", ".logging", 0, data)])
+        with redirect_stdout(StringIO()) as output:
+            self.assertEqual(dec.decode_words("rm", 4, [0xDEAD, 32, 42, 32], res, True, "pointer"), 1)
+        self.assertIn("?? 0x000000000000dead", output.getvalue())
+        self.assertIn("f.c:10: 42!", output.getvalue())
+        self.assertIn("(truncated/missing args)", output.getvalue())
 
     def test_packed_trailer_decoding_matches_libos_log_cursor(self) -> None:
         base = 0x1_0000_0000

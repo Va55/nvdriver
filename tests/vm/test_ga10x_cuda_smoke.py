@@ -229,6 +229,20 @@ class VmmSmokeTests(unittest.TestCase):
 
 
 class ConcurrentSmokeTests(unittest.TestCase):
+    def test_missing_worker_reply_reports_timeout_after_cleanup(self):
+        with patch.object(smoke, "load_cuda", return_value=VmmCuda(65536)), \
+             contextlib.redirect_stdout(io.StringIO()), patch.object(smoke.mp, "get_context") as get_context:
+            ctx = get_context.return_value
+            replies = ctx.Queue.return_value
+            replies.get.side_effect = [(2, "OK"), queue.Empty]
+            worker = ctx.Process.return_value
+            worker.is_alive.return_value = False
+            with self.assertRaisesRegex(RuntimeError, r"MULTIPROC_2X: timed out .* \(1/2 received\)"):
+                smoke.main()
+            self.assertEqual(worker.join.call_count, 2)
+            replies.close.assert_called_once_with()
+            replies.cancel_join_thread.assert_called_once_with()
+
     def test_both_contexts_live_through_both_submissions(self):
         # A ready kernel on the first worker must not be enough. Delay the
         # second worker at both setup and submission to test both joins.

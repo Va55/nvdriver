@@ -1129,7 +1129,7 @@ Product { device: 0x2f38, subvendor: None, subdevice: None, name: "NVIDIA RTX PR
 Product { device: 0x2f58, subvendor: None, subdevice: None, name: "NVIDIA GeForce RTX 5070 Ti Laptop GPU", route: Route::OpenOnly },
 Product { device: 0x3182, subvendor: Some(0x10de), subdevice: Some(0x20e6), name: "NVIDIA B300 SXM6 AC", route: Route::OpenOnly },
 Product { device: 0x31c2, subvendor: Some(0x10de), subdevice: Some(0x21f1), name: "NVIDIA GB300", route: Route::OpenOnly },
-Product { device: 0x13bd, subvendor: Some(0x10de), subdevice: Some(0x1160), name: "NVIDIA Tesla M10", route: Route::Proprietary },
+Product { device: 0x13bd, subvendor: Some(0x10de), subdevice: Some(0x1160), name: "Tesla M10", route: Route::Proprietary },
 ];
 pub static LEGACY: [Legacy; 1388] = [
 Legacy { device: 32, subvendor: 0, subdevice: 0, branch: 1 },

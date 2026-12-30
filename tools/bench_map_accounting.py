@@ -3,6 +3,7 @@
 import argparse
 import hashlib
 import json
+import math
 import os
 from pathlib import Path
 import platform
@@ -59,10 +60,25 @@ fn main() {
 def sha(data):
     return hashlib.sha256(data).hexdigest()
 
+def parse_samples(output, *, name, records, mode, pair):
+    case = f'{name}, records={records}, mode={mode}, pair={pair}'
+    try:
+        samples = [float(value) for value in output.split()]
+    except ValueError as error:
+        raise SystemExit(f'{case}: invalid timing output') from error
+    if len(samples) != 11:  # The harness emits 12 batches minus its warmup.
+        raise SystemExit(f'{case}: expected 11 timed batches, got {len(samples)}')
+    if any(not math.isfinite(sample) or sample < 0 for sample in samples):
+        raise SystemExit(f'{case}: invalid timing output')
+    return samples
+
+
 def main():
     parser=argparse.ArgumentParser(description=__doc__)
     parser.add_argument('base_ref'); parser.add_argument('--pairs', type=int, default=9)
     args=parser.parse_args()
+    if args.pairs < 1:
+        parser.error('--pairs must be at least 1')
     base=subprocess.check_output(['git','rev-parse',args.base_ref],cwd=ROOT,text=True,timeout=GIT_TIMEOUT).strip()
     old=subprocess.check_output(['git','show',f'{base}:{SOURCE}'],cwd=ROOT,timeout=GIT_TIMEOUT)
     new=(ROOT/SOURCE).read_bytes()
@@ -81,7 +97,8 @@ def main():
                 for i in range(args.pairs):
                     row={}
                     for name in (['baseline','candidate'] if i%2==0 else ['candidate','baseline']):
-                        row[name]=[float(x) for x in subprocess.check_output([str(bins[name]),str(n),mode],text=True,timeout=BENCH_TIMEOUT).split()]
+                        output = subprocess.check_output([str(bins[name]), str(n), mode], text=True, timeout=BENCH_TIMEOUT)
+                        row[name] = parse_samples(output, name=name, records=n, mode=mode, pair=i + 1)
                     pairs.append(row)
                 summary={}
                 for name in bins:

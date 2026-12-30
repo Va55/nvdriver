@@ -1212,6 +1212,24 @@ mod tests {
     use alloc::{boxed::Box, vec, vec::Vec};
 
     #[test]
+    fn no_answer_to_a_parked_control_is_kept() {
+        let mut cache = RmCtrlCache::new();
+        cache.note_mig_disabled();
+        for cmd in crate::rmapi::server::PARKED_CONTROLS {
+            let mut block = vec![0; 2024];
+            assert!(matches!(
+                cache.lookup(0x2080, cmd, &mut block),
+                Lookup::Miss(None)
+            ));
+            cache.note_answer(0x2080, cmd, None, 0, Some(&mut block));
+            assert!(matches!(
+                cache.lookup(0x2080, cmd, &mut block),
+                Lookup::Miss(None)
+            ));
+        }
+    }
+
+    #[test]
     fn whole_and_keyed_cache_roundtrip_and_class_isolation() {
         let mut cache = RmCtrlCache::new();
         let mut out = [0u8; 16];

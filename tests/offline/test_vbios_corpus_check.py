@@ -374,6 +374,24 @@ class CorpusCheckTests(unittest.TestCase):
         lines = "".join(f"{s} {len(x)}\n" for s, x in sorted((hashlib.sha256(x).hexdigest(), x) for x in (a, b)))
         self.assertEqual(vcc.manifest_hash(imgs), hashlib.sha256(lines.encode()).hexdigest())
 
+    def test_inventory_keeps_same_named_images_distinct_across_directories(self):
+        a, b = image(), nvflash(image(device=0x1401))
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            first, second, copy = (root / name / "gpu.rom" for name in ("a", "b", "c"))
+            for path, data in ((second, b), (copy, a), (first, a)):
+                path.parent.mkdir()
+                path.write_bytes(data)
+            scanned, skipped = vcc.inventory([str(root)])
+            explicit, explicit_skips = vcc.inventory([str(p) for p in (copy, second, first)])
+            self.assertFalse(skipped)
+            self.assertFalse(explicit_skips)
+            expected = {hashlib.sha256(a).hexdigest(): [str(first), str(copy)],
+                        hashlib.sha256(b).hexdigest(): [str(second)]}
+            self.assertEqual({key: record["paths"] for key, record in scanned.items()}, expected)
+            self.assertEqual({key: sorted(record["paths"]) for key, record in explicit.items()}, expected)
+            self.assertEqual(vcc.manifest_hash(scanned), vcc.manifest_hash(explicit))
+
     def test_representations(self):
         img = image()
         raw = nvflash(img)

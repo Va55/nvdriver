@@ -23,6 +23,15 @@ accounting and the GPU page-table entries answer three different questions.
   Record command descriptor and constant buffer placement separately from
   weight placement.
 
+## Interpreting process-kill tests
+
+For managed-memory teardown, a run with no Xid is inconclusive unless the
+managed-memory kernel actually started before the process was killed.
+In the [Quadro P400 retest (#2089)](https://github.com/nvdriver/nvdriver/issues/2089),
+`master` `202f2b44` reported no Xid, but CUDA could not create a context
+and no kernel launched. That run does not resolve the earlier Xid 31
+observed on a build that included the #545 GP107 runtime.
+
 ## Physical observations from other execution paths
 
 Inference with `nvidia_rs.ko` remains **`NOT_RUN`** for these workloads.
@@ -53,6 +62,16 @@ was not isolated. The earlier H100 build did not test that combination.
 UVM mappings. The [cold log][cold] records P1 before the next cache check
 failed at 0.8878. The [warm log][warm] starts separately at 100% cache.
 Keep failed preconditions in the report and separate cold and warm samples.
+
+## Opt-in eviction on an RTX 2080
+
+The [RTX 2080 report (#2275)](https://github.com/nvdriver/nvdriver/issues/2275)
+separates eviction of idle allocations from spill on new allocations. With
+`580.178.04` firmware and `620.73.04` userspace, a second program could reclaim
+video memory from an idle program, whose data remained correct when it resumed.
+When both programs were active, nothing moved; new allocations spilled to
+system memory instead. The report covers opt-in tests and does not establish
+game or daily desktop behavior.
 
 ## Offline checks and a matched comparison
 

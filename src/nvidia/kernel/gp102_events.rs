@@ -24,6 +24,7 @@ use crate::ga10x_gsp;
 use crate::irq::{IrqCallbacks, HANDLED, MSI, NONE, WAKE_THREAD};
 use crate::rmapi_node::RmapiNodeLockGuard;
 use nv_rs_core::gpu::gp102_nonstall::{self as ns, flags, mode, note, Bar0, PtopError, Routing};
+use nv_rs_core::gpu::intr_routing::{errno_note, sat};
 
 unsafe extern "C" {
     fn nv_rs_irq_prepare(
@@ -353,14 +354,6 @@ struct Table([UnsafeCell<Entry>; MAX_GP102]);
 unsafe impl Sync for Table {}
 
 static GP102: Table = Table([const { UnsafeCell::new(Entry::empty()) }; MAX_GP102]);
-
-fn sat(v: u64) -> u32 {
-    u32::try_from(v).unwrap_or(u32::MAX)
-}
-
-fn errno_note(rc: i32) -> u32 {
-    0x8000_0000 | rc.unsigned_abs()
-}
 
 /// Closes an owned `nv_rs_irq` handle outside `EventsLock`.
 ///
@@ -826,7 +819,16 @@ pub(crate) fn start(pci: *mut c_void, with_node_lock: &mut dyn FnMut(&mut dyn Fn
     }
 
     let mut io = Io::new(pci);
-    let routing = match Routing::from_ptop(&mut io, ns::GP102_CE_PRESENT) {
+    let routing = match Routing::from_ptop(
+        |i| {
+            if io.failed() {
+                return None;
+            }
+            let value = io.rd(ns::PTOP_DEVICE_INFO + i * 4);
+            if io.failed() { None } else { Some(value) }
+        },
+        ns::GP102_CE_PRESENT,
+    ) {
         Ok(r) => r,
         Err(PtopError::Bar0Failed) => {
             // SAFETY: `pci` is a live PCI adapter handle.

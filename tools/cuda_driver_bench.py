@@ -694,6 +694,20 @@ def bar1(cu, reps, trial, arg):
                 sample("bar1_cpu_write_gbps", rate, size)
 
 
+def managed_untouched(cu, reps, trial, size):
+    with cu.context():
+        for index in range(reps + 1):
+            with trial(warmup=index == 0) as sample:
+                start = time.perf_counter_ns()
+                ptr = cu.get(DEVICE_PTR, "cuMemAllocManaged", size, MEM_ATTACH_GLOBAL)
+                try:
+                    alloc_us = elapsed_us(start)
+                    sample("managed_untouched_alloc_us", alloc_us, size)
+                finally:
+                    free_us = time_call(cu, "cuMemFree_v2", ptr)
+                sample("managed_untouched_free_us", free_us, size)
+
+
 def managed(cu, reps, trial, arg):
     size = MANAGED_BYTES
     pages = size // PAGE

@@ -8,7 +8,11 @@ R = Path(__file__).resolve().parent.parent
 
 
 def _arr(h: str) -> str:
-    return '&[' + ','.join('0x' + h[i:i + 2] for i in range(0, len(h), 2)) + ']'
+    try:
+        data = bytes.fromhex(h)
+    except ValueError as error:
+        raise SystemExit(f'invalid replay hex buffer: {error}') from None
+    return '&[' + ','.join(f'0x{byte:02x}' for byte in data) + ']'
 
 
 def main(argv=None) -> None:

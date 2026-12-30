@@ -7,9 +7,12 @@
 #include <limits.h>
 #include <errno.h>
 #include <assert.h>
+typedef uint8_t u8;
 typedef uint16_t u16;
 typedef uint32_t u32;
 typedef uint64_t u64;
+typedef int32_t s32;
+typedef int64_t s64;
 typedef uint64_t resource_size_t;
 #define __iomem
 #define GFP_KERNEL 0
@@ -29,12 +32,15 @@ typedef uint64_t resource_size_t;
 #define PCI_EXP_DEVSTA_TRPND 0x20
 #define PCI_DEV_FLAGS_NO_RELAXED_ORDERING (1u << 11)
 #define U16_MAX UINT16_MAX
+#define U64_MAX UINT64_MAX
 #define PCI_BASE_CLASS_DISPLAY 3
 #define PCIBIOS_SUCCESSFUL 0
 #define PCI_DEVFN(slot,function) (((slot)<<3)|(function))
 #define DMA_BIT_MASK(bits) ((bits)==64?UINT64_MAX:((1ULL<<(bits))-1))
 #define READ_ONCE(v) (v)
 #define WRITE_ONCE(v,n) ((v)=(n))
+#define smp_store_release(p, v) __atomic_store_n((p), (v), __ATOMIC_RELEASE)
+#define smp_load_acquire(p) __atomic_load_n((p), __ATOMIC_ACQUIRE)
 #define container_of(ptr,type,field) ((type*)((char*)(ptr)-offsetof(type,field)))
 #ifndef KERNEL_VERSION
 #define KERNEL_VERSION(a,b,c) (((a) << 16) + ((b) << 8) + (c))
@@ -60,6 +66,9 @@ struct mutex {int placeholder;};
 static void mutex_init(struct mutex*m){(void)m;}
 static void mutex_lock(struct mutex*m){(void)m;}
 static void mutex_unlock(struct mutex*m){(void)m;}
+#define mutex_destroy(m) ((void)(m))
+static u64 mock_now_ns;
+static inline u64 ktime_get_ns(void){return mock_now_ns;}
 typedef struct { bool held; } raw_spinlock_t;
 #define raw_spin_lock_init(lock) ((lock)->held = false)
 #define raw_spin_lock_irqsave(lock, flags) do { \
@@ -71,9 +80,18 @@ typedef struct { bool held; } raw_spinlock_t;
 struct kref {unsigned int count;};
 static void kref_init(struct kref*k){k->count=1;}
 static inline void kref_get(struct kref*k){assert(k->count);k->count++;}
+struct nv_rs_pci;
+static inline u32 nv_rs_pci_gpu_id(struct nv_rs_pci *p) { (void)p; return 0; }
+static inline bool nv_rs_gpu_pm_retry_dma_leases(u32 gpu_id) { (void)gpu_id; return true; }
 static bool kref_get_unless_zero(struct kref*k){if(!k->count)return false;k->count++;return true;}
 static void kref_put(struct kref*k,void(*release)(struct kref*)){assert(k->count);if(!--k->count)release(k);}
-struct device {u64 mask,stream;bool locked;};
+struct device {u64 mask,stream;bool locked;const void *dma_ops,*dma_range_map;bool iommu;};
+static inline const void *get_dma_ops(struct device *d) { return d->dma_ops; }
+static inline bool device_iommu_mapped(struct device *d) { return d->iommu; }
+static inline const void *iommu_get_domain_for_dev(struct device *d) { return d->iommu ? d : NULL; }
+/* This PCI-only fixture does not create an hwmon device. */
+static inline void nv_rs_hwmon_worker_stop(struct device *dev)
+{ (void)dev; }
 static inline void device_lock(struct device *d)
 { assert(!d->locked); d->locked = true; }
 static inline bool device_trylock(struct device *d)
@@ -82,13 +100,16 @@ static inline void device_unlock(struct device *d)
 { assert(d->locked); d->locked = false; }
 struct pci_driver {const char *name;};
 #ifdef NV_RS_PCI_TEST_REBAR
-struct resource {struct resource *child; resource_size_t start,end; unsigned long flags;};
+struct resource {struct resource *child,*parent; resource_size_t start,end; unsigned long flags;};
 static inline resource_size_t resource_size(const struct resource *r){return r->end-r->start+1;}
 struct pci_host_bridge {bool preserve_config;};
 #endif
-#ifdef NV_RS_PCI_TEST_RELAXED_ORDERING
+#if defined(NV_RS_PCI_TEST_RELAXED_ORDERING) || defined(NV_RS_PCI_TEST_SRIOV)
 struct pci_dev;
 struct pci_bus {struct pci_dev *self;};
+typedef struct pci_bus *mock_pci_bus_t;
+#else
+typedef unsigned int mock_pci_bus_t;
 #endif
 struct pci_dev {struct pci_driver *driver;unsigned int vendor,class,domain;
 #ifdef NV_RS_PCI_TEST_RELAXED_ORDERING
@@ -100,6 +121,10 @@ int devctl_read_error, devctl_write_error;
 unsigned int devctl_read_fail_at, devctl_reads;
 bool devctl_ignore_set;
 unsigned int devctl_sets, devctl_clears;
+#elif defined(NV_RS_PCI_TEST_SRIOV)
+struct pci_bus *bus;
+unsigned int bus_nr;
+bool is_physfn;
 #else
 unsigned int bus;
 #endif
@@ -120,7 +145,11 @@ int power_error, reset_error;
 unsigned int resets;
 u16 device_status;
 #ifdef NV_RS_PCI_TEST_REBAR
+#ifdef NV_RS_PCI_TEST_SRIOV
+struct resource resource[13]; /* 6 PF BARs, the ROM, 6 VF BARs */
+#else
 struct resource resource[6];
+#endif
 #endif
 };
 static int fail_at,allocations,warnings;
@@ -153,11 +182,16 @@ kzalloc_calls++;if(kzalloc_fail_at&&kzalloc_calls==kzalloc_fail_at)return NULL;
 #endif
 void*p=calloc(1,n);if(p)allocations++;return p;}
 static void kfree(void*p){if(p){allocations--;free(p);}}
+typedef u64 dma_addr_t;
+static unsigned int fixture_pci_claim_refs;
+enum { BUS_NOTIFY_UNBOUND_DRIVER, BUS_NOTIFY_DEL_DEVICE };
+static inline void dma_free_coherent(struct device *dev, size_t len, void *cpu, dma_addr_t address)
+{ (void)dev; (void)len; (void)address; kfree(cpu); }
 static struct pci_dev*pci_dev_get(struct pci_dev*p){p->references++;return p;}
 static void pci_dev_put(struct pci_dev*p){assert(p->references>1);p->references--;if(p==lookup_device)lookup_puts++;}
 static struct pci_dev*pci_get_domain_bus_and_slot(int domain,unsigned int bus,unsigned int devfn){
  assert(domain>=0&&bus<=255&&devfn<=255);lookup_calls++;
-#ifdef NV_RS_PCI_TEST_RELAXED_ORDERING
+#if defined(NV_RS_PCI_TEST_RELAXED_ORDERING) || defined(NV_RS_PCI_TEST_SRIOV)
  if(!lookup_device || lookup_device->domain!=(unsigned int)domain || lookup_device->bus_nr!=bus || PCI_DEVFN(lookup_device->slot,lookup_device->function)!=devfn)return NULL;
 #else
  if(!lookup_device || lookup_device->domain!=(unsigned int)domain || lookup_device->bus!=bus || PCI_DEVFN(lookup_device->slot,lookup_device->function)!=devfn)return NULL;
@@ -188,13 +222,49 @@ static bool rebar_assign_leaves_bar1_unset;
 static bool rebar_assign_leaves_bar3_unset;
 static bool rebar_assign_fail_once;
 static bool rebar_assign_zeroes_bar1_flags,rebar_assign_zeroes_bar3_flags;
-static int pf_assign_history[2], pf_assign_count, pf_fail_bar;
+static int pf_assign_count;
+#ifdef NV_RS_PCI_TEST_SRIOV
+#define CONFIG_PCI_IOV 1
+#define PCI_IOV_RESOURCES 7
+#define PCI_SRIOV_NUM_BARS 6
+#define PCI_EXT_CAP_ID_SRIOV 0x10
+#define IORESOURCE_PREFETCH 0x2000
+#define BIT_ULL(n) (1ULL << (n))
+#define pr_info(...) ((void)0)
+#define pr_warn(...) ((void)0)
+/* The PF branch has a local that only its log line reads, so this dev_warn takes its arguments. */
+#undef dev_warn
+#define dev_warn(d, ...) ((void)(d), mock_log(__VA_ARGS__), ++dev_warns)
+static void mock_log(const char *format, ...) { (void)format; }
+static const char *pci_name(const struct pci_dev *p) { (void)p; return "mock"; }
+static struct resource mock_bridge_window;
+static int mock_total_vfs, mock_num_vfs, mock_reveal_target;
+static int pci_find_ext_capability(struct pci_dev *p, int cap)
+{ return p->is_physfn && cap == PCI_EXT_CAP_ID_SRIOV ? 0xbcc : 0; }
+static int pci_sriov_get_totalvfs(struct pci_dev *p) { (void)p; return mock_total_vfs; }
+static int pci_num_vf(struct pci_dev *p) { (void)p; return mock_num_vfs; }
+static int nv_rs_sriov_is_verified_reveal_target(const struct pci_dev *p)
+{ (void)p; return mock_reveal_target; }
+/* PF BARs always fit again; no VF BAR fits. */
+static int pci_assign_resource(struct pci_dev *p, int bar)
+{
+    assert(p == current);
+    pf_assign_count++;
+    if (bar >= PCI_IOV_RESOURCES)
+        return -ENOSPC;
+    p->resource[bar].flags &= ~IORESOURCE_UNSET;
+    p->resource[bar].parent = &mock_bridge_window;
+    return 0;
+}
+#else
+static int pf_assign_history[2], pf_fail_bar;
 static int pci_assign_resource(struct pci_dev *p, int bar)
 {
     assert(p == current && pf_assign_count < 2);
     pf_assign_history[pf_assign_count++] = bar;
     return bar == pf_fail_bar ? -ENOSPC : 0;
 }
+#endif
 int nv_rs_pci_bar_index(struct pci_dev *pdev, unsigned int bar);
 static int fls(unsigned long x){int r=0;while(x){x>>=1;r++;}return r;}
 static void clear_bit(int nr,unsigned long *addr){*addr &= ~(1UL<<nr);}
@@ -213,14 +283,14 @@ static int pci_rebar_bytes_to_size(u64 bytes)
     }
     return size;
 }
-static struct pci_host_bridge *pci_find_host_bridge(unsigned int bus){(void)bus;return &rebar_host_bridge;}
+static struct pci_host_bridge *pci_find_host_bridge(mock_pci_bus_t bus){(void)bus;return &rebar_host_bridge;}
 static struct pci_dev *vga_default_device(void){return rebar_vga_default;}
 #ifdef NV_RS_HAVE_VIDEO_IS_PRIMARY_DEVICE
 static inline bool video_is_primary_device(struct device *dev){(void)dev;return rebar_video_primary;}
 #endif
 static int pci_read_config_word(struct pci_dev *p,int where,u16 *val){(void)p;assert(where==PCI_COMMAND);if(rebar_cmd_read_fail)return -EIO;*val=rebar_pci_cmd;return 0;}
 static int pci_write_config_word(struct pci_dev *p,int where,u16 val){(void)p;assert(where==PCI_COMMAND);rebar_cmd_writes++;if(rebar_cmd_writes==rebar_cmd_write_fail_at)return -EIO;rebar_pci_cmd=val;return 0;}
-static void pci_release_resource(struct pci_dev *p,int bar){rebar_releases++;rebar_release_mask|=(1u<<bar);p->resource[bar].flags|=IORESOURCE_UNSET;}
+static void pci_release_resource(struct pci_dev *p,int bar){rebar_releases++;rebar_release_mask|=(1u<<bar);p->resource[bar].flags|=IORESOURCE_UNSET;p->resource[bar].parent=NULL;}
 static int pci_resize_resource(struct pci_dev *p,int bar,int size){
  if(rebar_resize_calls<8)rebar_resize_history[rebar_resize_calls]=size;
  rebar_resize_calls++;
@@ -234,7 +304,7 @@ static int pci_resize_resource(struct pci_dev *p,int bar,int size){
  p->resource[bar].end=p->resource[bar].start+((1ULL<<20)<<size)-1;
  return 0;
 }
-static void pci_assign_unassigned_bus_resources(unsigned int bus){
+static void pci_assign_unassigned_bus_resources(mock_pci_bus_t bus){
  (void)bus;rebar_assign_calls++;
  bool fail_this = !rebar_assign_fail_once || rebar_assign_calls == 1;
  /* Index-aware, so the 64-bit BAR0 layout (BAR1 = resource 2, BAR3 = resource 4) is covered too. */

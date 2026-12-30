@@ -33,3 +33,15 @@ class BaselineTests(unittest.TestCase):
   self.assertFalse(mod.linear_baseline(INDEXED));self.assertFalse(mod.linear_baseline(INDEXED+LEGACY));self.assertFalse(mod.linear_baseline(b'// t.methods.iter().find(|method| method.id == cmd)'))
  def test_comment_or_changed_shape(self):
   self.assertFalse(mod.linear_baseline(LINEAR.replace(b'    if let',b'    // if let')))
+
+ def test_requires_exactly_one_match_in_the_target_function(self):
+  for source, name in ((LINEAR, b"control_info_in"), (LEGACY, b"control_info")):
+   lookup = source[source.index(b"    if let"):source.index(b"    None")]
+   decoy = source.replace(name + b"(", b"unrelated(")
+   without_lookup = source.replace(lookup, b"")
+   duplicate_lookup = source.replace(lookup, lookup * 2)
+   with self.subTest(function=name):
+    self.assertFalse(mod.linear_baseline(without_lookup + decoy))
+    self.assertFalse(mod.linear_baseline(duplicate_lookup))
+    self.assertFalse(mod.linear_baseline(source * 2))
+    self.assertTrue(mod.linear_baseline(source + decoy))

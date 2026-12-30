@@ -148,6 +148,22 @@ pub fn kept(eng: Eng, engines: &impl Engines) -> bool {
     }
 }
 
+/// The R580 firmware list can include classes owned solely by GSP or OBJVMMU.
+/// Use the CPU database's unconditional removals only for those engines. Keep
+/// unknown classes and classes shared with any other engine in firmware order.
+pub fn retain_580_firmware_class(db: &[(u32, Eng)], engines: &impl Engines, class: u32) -> bool {
+    let mut found = false;
+    for &(id, eng) in db {
+        if id == class {
+            if !matches!(eng, Eng::Gsp | Eng::Vmmu) || kept(eng, engines) {
+                return true;
+            }
+            found = true;
+        }
+    }
+    !found
+}
+
 /// `gpuGetClassList(.., ENG_INVALID)` over `db` with the removals above, into `out`. Returns the number of
 /// classes; `Err(count)` when they do not fit (INVALID_PARAM_STRUCT, `out` filled as far as it goes).
 pub fn class_list(

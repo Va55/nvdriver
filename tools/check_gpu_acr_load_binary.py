@@ -75,6 +75,57 @@ source = SOURCE.read_text()
 require(MARKER in source)
 exec(compile(source[:source.index(MARKER)], str(SOURCE), "exec", optimize=0), globals())  # noqa: S102
 
+# The prefix and its hooks share this namespace with the cases below.
+ACR = globals()["ACR"]
+BSS = globals()["BSS"]
+CHIP = globals()["CHIP"]
+DATA = globals()["DATA"]
+DEFAULT = globals()["DEFAULT"]
+DIGEST = globals()["DIGEST"]
+F_PMU = globals()["F_PMU"]
+F_SEC2 = globals()["F_SEC2"]
+GPU = globals()["GPU"]
+HEAP = globals()["HEAP"]
+LSFM = globals()["LSFM"]
+MEMMGR = globals()["MEMMGR"]
+MEMORY = globals()["MEMORY"]
+PMU = globals()["PMU"]
+RM = globals()["RM"]
+ROOT = globals()["ROOT"]
+SCRATCH = globals()["SCRATCH"]
+SEC2 = globals()["SEC2"]
+SETUP = globals()["SETUP"]
+SYSTEM = globals()["SYSTEM"]
+TEXT = globals()["TEXT"]
+TRANSCRIPT = globals()["TRANSCRIPT"]
+UC_HOOK_CODE = globals()["UC_HOOK_CODE"]
+UC_X86_REG_RIP = globals()["UC_X86_REG_RIP"]
+VBIOS = globals()["VBIOS"]
+address_of = globals()["address_of"]
+b = globals()["b"]
+by_name = globals()["by_name"]
+byte = globals()["byte"]
+call = globals()["call"]
+cpu = globals()["cpu"]
+d = globals()["d"]
+diagnostics = globals()["diagnostics"]
+entries = globals()["entries"]
+executed = globals()["executed"]
+function_at = globals()["function_at"]
+heap = globals()["heap"]
+hook = globals()["hook"]
+hooks = globals()["hooks"]
+installed = globals()["installed"]
+pointer = globals()["pointer"]
+prepare = globals()["prepare"]
+q = globals()["q"]
+rodata = globals()["rodata"]
+service = globals()["service"]
+snapshot = globals()["snapshot"]
+text = globals()["text"]
+track = globals()["track"]
+word = globals()["word"]
+
 from unicorn import UC_HOOK_MEM_WRITE as MEM_WRITE  # noqa: E402
 from unicorn.x86_const import UC_X86_REG_RSP as RSP  # noqa: E402
 
@@ -704,7 +755,7 @@ def init_case(registered=None, addresses=(V100["primary"], V100["shadow"], 0x7fd
         label = "lsfm"
     else:
         begin(TRACED_READS, addresses, (), settings)
-        for _index, request in enumerate(registered):
+        for request in registered:
             cpu.mem_write(SCRATCH + 0x100, struct.pack("<6I", *request))
             require(call("_nv016949rm", GPU, ACR, SCRATCH + 0x100, 0) == 0)
         label = ";".join(":".join(f"{value:x}" for value in request) for request in registered)

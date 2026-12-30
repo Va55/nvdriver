@@ -28,7 +28,7 @@ def main():
         for args in ([f"{NO}/modeset", "--card", f"{NO}/card1"], [f"{NO}/modeset", f"--card={NO}/card1"],
                      [f"{NO}/card1", "--card", f"{NO}/card2"]):
             cp = run(*args)
-            if not (cp.returncode == 2 and "--card must come before positional arguments" in cp.stderr):
+            if not (cp.returncode == 2 and cp.stdout == "" and "--card must come before positional arguments" in cp.stderr):
                 raise SystemExit((args, cp))
         for args in (["--card", f"{NO}/a", "--card", f"{NO}/b"], [f"--card={NO}/a", f"--card={NO}/b"],
                      ["--card", f"{NO}/a", f"--card={NO}/b"], ["--connector", "DP-1", "--connector", "DP-2"],
@@ -48,7 +48,7 @@ def main():
         if not (cp.returncode == 0 and cp.stdout == f"card={NO}/card1 connector=DP-2 modeset=\n"):
             raise SystemExit(cp)
         cp = run(f"{NO}/card1", f"{NO}/modeset")
-        if not (cp.stdout == f"card={NO}/card1 connector= modeset={NO}/modeset\n"):
+        if not (cp.returncode == 0 and cp.stdout == f"card={NO}/card1 connector= modeset={NO}/modeset\n"):
             raise SystemExit(cp)
     print("desktop smoke args: ok")
 

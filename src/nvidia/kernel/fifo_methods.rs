@@ -454,3 +454,468 @@ pub fn bind_to_ramfc<M: Bar2Mapper>(
     ])
     .map_err(Error::Instance)
 }
+
+#[cfg(test)]
+#[cfg(feature = "host")]
+mod tests {
+    use super::*;
+    use crate::{
+        gpu::{self, KernelGpu, ProbeInfo},
+        small_vm::{Layout, Program, SmallVm},
+    };
+    use core::mem::MaybeUninit;
+    use std::{cell::RefCell, rc::Rc, vec::Vec};
+
+    unsafe extern "C" {
+        fn fixture_pci_create() -> *mut c_void;
+        fn fixture_pci_close(pci: *mut c_void) -> i32;
+        fn fixture_pci_remove(pci: *mut c_void);
+        fn fixture_mmio_enable();
+        fn fixture_mmio_disable();
+        fn fixture_mmio_set(offset: u64, value: u32);
+        fn fixture_gpu_owner_destroy(owner: *mut c_void);
+        fn fixture_gpu_owner_retry(owner: *mut c_void);
+        fn fixture_gpu_owner_lock(owner: *mut c_void) -> i32;
+        fn fixture_gpu_owner_unlock(owner: *mut c_void);
+        fn fixture_live_dma() -> u32;
+    }
+
+    struct GpuFixture {
+        pci: *mut c_void,
+        raw: *mut KernelGpu,
+        disable_mmio: bool,
+    }
+
+    impl GpuFixture {
+        fn new(boot_family: u32, device: u16, init_mmio: bool) -> Self {
+            // SAFETY: Single-threaded host test allocates fresh PCI and pinned `KernelGpu`
+            // storage with matching `ProbeInfo`.
+            unsafe {
+                if init_mmio {
+                    fixture_mmio_enable();
+                }
+                let boot0 = boot_family | 0xa1;
+                fixture_mmio_set(0, boot0);
+                let pci = fixture_pci_create();
+                assert!(!pci.is_null());
+                let storage = Box::into_raw(Box::new(MaybeUninit::<KernelGpu>::uninit()));
+                let info = ProbeInfo {
+                    vendor: 0x10de,
+                    device,
+                    subvendor: 0x10de,
+                    subdevice: 0,
+                    boot0,
+                    boot1: 0,
+                    boot42: boot_family,
+                };
+                assert_eq!(
+                    gpu::nv_rs_gpu_prepare_owned(
+                        pci,
+                        &info,
+                        storage.cast(),
+                        storage.cast(),
+                        Some(fixture_gpu_owner_destroy),
+                        Some(fixture_gpu_owner_retry),
+                        Some(fixture_gpu_owner_lock),
+                        Some(fixture_gpu_owner_unlock),
+                    ),
+                    0
+                );
+                assert_eq!(
+                    gpu::nv_rs_gpu_set_probe_identity(storage.cast(), 0, 1, 0, 0, 0),
+                    0
+                );
+                Self {
+                    pci,
+                    raw: storage.cast(),
+                    disable_mmio: init_mmio,
+                }
+            }
+        }
+
+        fn lease(&self) -> GpuLease {
+            // SAFETY: `self.raw` remains prepared and pinned for the lifetime of `GpuFixture`.
+            unsafe { GpuLease::acquire_pinned(self.raw).unwrap() }
+        }
+    }
+
+    impl Drop for GpuFixture {
+        fn drop(&mut self) {
+            // SAFETY: Releases the mock GPU and PCI storage once all leases are dropped; skips
+            // double-panic during unwinding.
+            unsafe {
+                gpu::nv_rs_gpu_mark_removed(self.raw);
+                fixture_pci_remove(self.pci);
+                gpu::nv_rs_gpu_release_driver(self.raw);
+                let rc = fixture_pci_close(self.pci);
+                if rc == 0 {
+                    drop(Box::from_raw(self.raw.cast::<MaybeUninit<KernelGpu>>()));
+                } else if !std::thread::panicking() {
+                    panic!("fixture_pci_close failed with {rc}");
+                }
+                if self.disable_mmio {
+                    fixture_mmio_disable();
+                }
+            }
+        }
+    }
+
+    #[derive(Default)]
+    struct MapperState {
+        next_id: usize,
+        addresses: Vec<u64>,
+        fail_insert: Option<NvStatus>,
+        partial_on_fail: bool,
+        fail_remove: bool,
+        insert_calls: usize,
+        removed_ids: Vec<usize>,
+        closed: bool,
+    }
+
+    struct MockMapper {
+        expected_gpu: GpuLease,
+        state: Rc<RefCell<MapperState>>,
+    }
+
+    // SAFETY: Single-threaded host mock satisfies `Bar2Mapper` contract without touching hardware.
+    unsafe impl Bar2Mapper for MockMapper {
+        type Mapping = (usize, u64);
+
+        fn matches_gpu(&self, gpu: &GpuLease) -> bool {
+            self.expected_gpu.same_owner(gpu)
+        }
+
+        unsafe fn insert_system_coherent(
+            &mut self,
+            _backing: DeviceMapping,
+            _operation: &mut LockedGpuRegisters,
+        ) -> MapAttempt<Self::Mapping> {
+            let mut st = self.state.borrow_mut();
+            st.insert_calls += 1;
+            let id = st.next_id;
+            st.next_id += 1;
+            let addr = st
+                .addresses
+                .get(id)
+                .copied()
+                .unwrap_or(0x1_0000 + (id as u64) * 0x1_0000);
+            if let Some(status) = st.fail_insert {
+                let mapping = if st.partial_on_fail {
+                    Some((id, addr))
+                } else {
+                    None
+                };
+                return MapAttempt {
+                    status: Err(status),
+                    mapping,
+                };
+            }
+            MapAttempt {
+                status: Ok(()),
+                mapping: Some((id, addr)),
+            }
+        }
+
+        fn address(&self, mapping: &Self::Mapping) -> Result<u64, NvStatus> {
+            Ok(mapping.1)
+        }
+
+        unsafe fn remove(
+            &mut self,
+            mapping: &mut Self::Mapping,
+            _operation: Option<&mut LockedGpuRegisters>,
+        ) -> Result<(), NvStatus> {
+            let mut st = self.state.borrow_mut();
+            if st.fail_remove {
+                return Err(NvStatus(0x55));
+            }
+            st.removed_ids.push(mapping.0);
+            Ok(())
+        }
+
+        fn close(&mut self) -> Result<(), NvStatus> {
+            self.state.borrow_mut().closed = true;
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn checked_address_and_prepare_system_enforce_bounds_pci_mapper_and_identity() {
+        assert_eq!(checked_address(0, 4096), Err(Error::Address));
+        assert_eq!(checked_address(0x1001, 4096), Err(Error::Address));
+        assert_eq!(
+            checked_address((1u64 << 49) - 4096, 8192),
+            Err(Error::Address)
+        );
+        assert_eq!(
+            checked_address((1u64 << 49) - 4096, 4096),
+            Ok((1u64 << 49) - 4096)
+        );
+
+        let gv100 = GpuFixture::new(0x1400_0000, 0x1db5, true);
+        let gp106 = GpuFixture::new(0x1360_0000, 0x1c03, false);
+
+        // Foreign PCI -> Gpu(-22).
+        let state = Rc::new(RefCell::new(MapperState::default()));
+        let mapper = MockMapper {
+            expected_gpu: gv100.lease(),
+            state: Rc::clone(&state),
+        };
+        // SAFETY: Tests foreign PCI rejection against live mock GPU lease.
+        let mut foreign_pci = match unsafe {
+            MethodBuffers::prepare_system(gv100.lease(), gp106.pci, 32, 0x3, mapper)
+        } {
+            Err(failure) => {
+                assert_eq!(failure.error, Error::Gpu(-22));
+                failure.owner
+            }
+            Ok(_) => panic!("foreign PCI must be rejected"),
+        };
+        // SAFETY: Test runs in host single-threaded context without holding operation lock.
+        assert_eq!(unsafe { foreign_pci.close() }, Ok(()));
+        assert!(state.borrow().closed);
+
+        // Foreign mapper -> Gpu(-22).
+        let state = Rc::new(RefCell::new(MapperState::default()));
+        let mapper = MockMapper {
+            expected_gpu: gp106.lease(),
+            state: Rc::clone(&state),
+        };
+        // SAFETY: Tests foreign mapper rejection against live mock GPU lease.
+        let mut foreign_mapper = match unsafe {
+            MethodBuffers::prepare_system(gv100.lease(), gv100.pci, 32, 0x3, mapper)
+        } {
+            Err(failure) => {
+                assert_eq!(failure.error, Error::Gpu(-22));
+                failure.owner
+            }
+            Ok(_) => panic!("foreign mapper must be rejected"),
+        };
+        // SAFETY: Test runs in host single-threaded context without holding operation lock.
+        assert_eq!(unsafe { foreign_mapper.close() }, Ok(()));
+        assert!(state.borrow().closed);
+
+        // Non-GV100 GPU -> Gpu(-95).
+        let state = Rc::new(RefCell::new(MapperState::default()));
+        let mapper = MockMapper {
+            expected_gpu: gp106.lease(),
+            state: Rc::clone(&state),
+        };
+        // SAFETY: Tests non-GV100 rejection against live mock GP106 lease.
+        let mut wrong_chip = match unsafe {
+            MethodBuffers::prepare_system(gp106.lease(), gp106.pci, 32, 0x3, mapper)
+        } {
+            Err(failure) => {
+                assert_eq!(failure.error, Error::Gpu(-95));
+                failure.owner
+            }
+            Ok(_) => panic!("non-GV100 GPU must be rejected"),
+        };
+        // SAFETY: Test runs in host single-threaded context without holding operation lock.
+        assert_eq!(unsafe { wrong_chip.close() }, Ok(()));
+
+        // Out-of-range DMA bit widths (31 and 41) -> Gpu(-95).
+        for bad_bits in [31u8, 41u8] {
+            let mapper = MockMapper {
+                expected_gpu: gv100.lease(),
+                state: Rc::new(RefCell::new(MapperState::default())),
+            };
+            // SAFETY: Tests invalid DMA width rejection on mock GV100 lease.
+            let mut bad = match unsafe {
+                MethodBuffers::prepare_system(gv100.lease(), gv100.pci, bad_bits, 0x3, mapper)
+            } {
+                Err(failure) => {
+                    assert_eq!(failure.error, Error::Gpu(-95));
+                    failure.owner
+                }
+                Ok(_) => panic!("bits={bad_bits} must be rejected"),
+            };
+            // SAFETY: Test runs in host single-threaded context without holding operation lock.
+            assert_eq!(unsafe { bad.close() }, Ok(()));
+        }
+    }
+
+    #[test]
+    fn partial_map_and_invalid_address_retain_mappings_until_explicit_close() {
+        let gv100 = GpuFixture::new(0x1400_0000, 0x1db5, true);
+
+        // Failed partial insertion retains token, blocks remap, and retires on close().
+        let state = Rc::new(RefCell::new(MapperState {
+            fail_insert: Some(NvStatus(0x51)),
+            partial_on_fail: true,
+            ..Default::default()
+        }));
+        let mapper = MockMapper {
+            expected_gpu: gv100.lease(),
+            state: Rc::clone(&state),
+        };
+        // SAFETY: Test owns mock GV100 GPU lease, matching PCI handle, and mock mapper.
+        let mut bufs = match unsafe {
+            MethodBuffers::prepare_system(gv100.lease(), gv100.pci, 32, 0x3, mapper)
+        } {
+            Ok(b) => b,
+            Err(f) => panic!("prepare_system failed: {:?}", f.error),
+        };
+        assert_eq!(bufs.bytes_per_queue(), policy::buffer_bytes(0x3));
+        // SAFETY: Reads mock live DMA allocation counter (2 runqueues).
+        assert_eq!(unsafe { fixture_live_dma() }, 2);
+        // SAFETY: Exercises failed partial BAR2 insertion on queue 0.
+        assert_eq!(
+            unsafe { bufs.map_queue(0) },
+            Err(Error::Mapping(NvStatus(0x51)))
+        );
+        assert_eq!(bufs.bar2_address(0), Err(Error::State));
+        // Retry on queue 0 must be refused while the partial mapping is still retained.
+        state.borrow_mut().fail_insert = None;
+        // SAFETY: Verifies retry is rejected while partial mapping token is retained.
+        assert_eq!(unsafe { bufs.map_queue(0) }, Err(Error::State));
+        // SAFETY: Explicit close retires partial mapping, releases DMA, and closes mapper.
+        assert_eq!(unsafe { bufs.close() }, Ok(()));
+        assert_eq!(state.borrow().removed_ids, std::vec![0]);
+        assert!(state.borrow().closed);
+        // SAFETY: Confirms both DMA buffers were released.
+        assert_eq!(unsafe { fixture_live_dma() }, 0);
+
+        // Unaligned BAR2 address fails Address while retaining mapping for close().
+        let state = Rc::new(RefCell::new(MapperState {
+            addresses: std::vec![0x1001],
+            ..Default::default()
+        }));
+        let mapper = MockMapper {
+            expected_gpu: gv100.lease(),
+            state: Rc::clone(&state),
+        };
+        // SAFETY: Test owns mock GV100 GPU lease, matching PCI handle, and mock mapper.
+        let mut bufs = match unsafe {
+            MethodBuffers::prepare_system(gv100.lease(), gv100.pci, 32, 0x1, mapper)
+        } {
+            Ok(b) => b,
+            Err(f) => panic!("prepare_system failed: {:?}", f.error),
+        };
+        // SAFETY: Exercises unaligned BAR2 address rejection on queue 0.
+        assert_eq!(unsafe { bufs.map_queue(0) }, Err(Error::Address));
+        // SAFETY: Explicit close retires the retained mapping and releases DMA.
+        assert_eq!(unsafe { bufs.close() }, Ok(()));
+        assert_eq!(state.borrow().removed_ids, std::vec![0]);
+        assert!(state.borrow().closed);
+        // SAFETY: Confirms all DMA buffers were released.
+        assert_eq!(unsafe { fixture_live_dma() }, 0);
+    }
+
+    #[test]
+    fn map_publish_bind_to_ramfc_and_reverse_close_retry_work_end_to_end() {
+        let gv100 = GpuFixture::new(0x1400_0000, 0x1db5, true);
+        let other = GpuFixture::new(0x1400_0000, 0x1db5, false);
+        let gv_lease = gv100.lease();
+        let other_lease = other.lease();
+
+        let state = Rc::new(RefCell::new(MapperState {
+            addresses: std::vec![0x0000_0001_2345_0000, 0x0000_0002_3456_0000],
+            ..Default::default()
+        }));
+        let mapper = MockMapper {
+            expected_gpu: gv100.lease(),
+            state: Rc::clone(&state),
+        };
+        // SAFETY: Test owns mock GV100 GPU lease, matching PCI handle, and mock mapper.
+        let mut bufs = match unsafe {
+            MethodBuffers::prepare_system(gv100.lease(), gv100.pci, 32, 0x3, mapper)
+        } {
+            Ok(b) => b,
+            Err(f) => panic!("prepare_system failed: {:?}", f.error),
+        };
+        assert!(bufs.matches_gpu(&gv_lease));
+        assert!(!bufs.matches_gpu(&other_lease));
+        assert_eq!(bufs.mark_gpu_visible(), Err(Error::State));
+        assert_eq!(bufs.bar2_address(0), Err(Error::State));
+        // SAFETY: Verifies out-of-range queue index rejection.
+        assert_eq!(unsafe { bufs.map_queue(2) }, Err(Error::State));
+
+        // Foreign operation guard rejected by map_queue_with_operation and close_with_operation.
+        // SAFETY: Acquires `other` GPU's operation guard exclusively in single-threaded test.
+        let mut other_op = unsafe { other_lease.lock_register_io().unwrap() };
+        assert_eq!(
+            bufs.map_queue_with_operation(0, &mut other_op),
+            Err(Error::Gpu(-22))
+        );
+        assert_eq!(
+            bufs.close_with_operation(&mut other_op),
+            Err(Error::Gpu(-22))
+        );
+        drop(other_op);
+
+        // Map queue 0, verify idempotent remap does not call mapper twice, then map queue 1.
+        // SAFETY: Test runs in host single-threaded context without holding operation lock.
+        assert_eq!(unsafe { bufs.map_queue(0) }, Ok(()));
+        assert_eq!(bufs.bar2_address(0), Ok(0x0000_0001_2345_0000));
+        // SAFETY: Idempotent second map_queue(0) returns Ok without invoking insert again.
+        assert_eq!(unsafe { bufs.map_queue(0) }, Ok(()));
+        assert_eq!(state.borrow().insert_calls, 1);
+
+        // Bind queue 0's BAR2 address into a real unpublished SmallVm RAMFC (0x220/0x224).
+        let layout = Layout::from_base(0x10_0000).unwrap();
+        let program = Program {
+            code: &[1, 2, 3, 4],
+            constants: &[],
+            output_initial: &[],
+            qmd: &[],
+        };
+        // SAFETY: Test owns mock GV100 GPU lease and matching PCI handle.
+        let mut vm = match unsafe { SmallVm::prepare(gv100.lease(), gv100.pci, layout, program) } {
+            Ok(vm) => vm,
+            Err(f) => panic!("SmallVm::prepare failed: {:?}", f.error),
+        };
+        assert_eq!(
+            bind_to_ramfc(&mut vm, &other_lease, &bufs, 0),
+            Err(Error::Gpu(-22))
+        );
+        assert_eq!(
+            bind_to_ramfc(&mut vm, &gv_lease, &bufs, 1),
+            Err(Error::State)
+        );
+        assert_eq!(bind_to_ramfc(&mut vm, &gv_lease, &bufs, 0), Ok(()));
+        let mut ramfc_words = [0u8; 8];
+        assert_eq!(vm.read_instance(0x220, &mut ramfc_words), Ok(()));
+        assert_eq!(nv_rs_core::le::idx::u32(&ramfc_words, 0), 0x2345_0000);
+        assert_eq!(nv_rs_core::le::idx::u32(&ramfc_words, 4), 0x0000_0001);
+        assert_eq!(vm.close(), Ok(()));
+
+        // Publishing while only queue 0 is mapped blocks mapping queue 1 and close().
+        assert_eq!(bufs.mark_gpu_visible(), Ok(()));
+        // SAFETY: Verifies published buffers reject mapping a new runqueue and close().
+        unsafe {
+            assert_eq!(bufs.map_queue(1), Err(Error::State));
+            assert_eq!(bufs.close(), Err(Error::State));
+        }
+
+        // Quiesce, map queue 1, re-publish, then verify reverse-order close retry [1, 0].
+        // SAFETY: No hardware consumer exists in host mock.
+        unsafe { bufs.mark_quiescent() };
+        // SAFETY: Maps queue 1 after unpublishing.
+        assert_eq!(unsafe { bufs.map_queue(1) }, Ok(()));
+        assert_eq!(bufs.bar2_address(1), Ok(0x0000_0002_3456_0000));
+        assert_eq!(bufs.mark_gpu_visible(), Ok(()));
+        // SAFETY: Verifies published buffers reject close().
+        assert_eq!(unsafe { bufs.close() }, Err(Error::State));
+
+        // Mark quiescent, fail remove once to verify retry, then verify reverse removal [1, 0].
+        // SAFETY: No hardware consumer exists in host mock.
+        unsafe { bufs.mark_quiescent() };
+        state.borrow_mut().fail_remove = true;
+        // SAFETY: Exercises failed remove retaining mapping/DMA/mapper for retry.
+        assert_eq!(unsafe { bufs.close() }, Err(Error::Mapping(NvStatus(0x55))));
+        assert!(!state.borrow().closed);
+        // SAFETY: Confirms failed BAR2 removal retained both DMA allocations before retry.
+        assert_eq!(unsafe { fixture_live_dma() }, 2);
+        state.borrow_mut().fail_remove = false;
+        // SAFETY: Retries close after clearing injected removal error.
+        assert_eq!(unsafe { bufs.close() }, Ok(()));
+        assert_eq!(state.borrow().removed_ids, std::vec![1, 0]);
+        assert!(state.borrow().closed);
+        assert!(!bufs.matches_gpu(&gv_lease));
+        // SAFETY: Third close is idempotent Ok(()).
+        assert_eq!(unsafe { bufs.close() }, Ok(()));
+        // SAFETY: Confirms all DMA allocations were released.
+        assert_eq!(unsafe { fixture_live_dma() }, 0);
+    }
+}

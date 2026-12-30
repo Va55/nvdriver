@@ -18,8 +18,17 @@ static CUresult read_surface(void *dst, unsigned long long src, size_t size) {
     return 0;
 }
 
-/* Change just one frame's chroma, leaving its luma and row padding intact. */
-static void change_chroma(const char *mode, unsigned int frame) {
+/* Change one frame's active samples, leaving row padding intact. */
+static void change_frame(const char *mode, unsigned int frame) {
+    for (unsigned int y = 0; y < FRAME_H; ++y) {
+        for (unsigned int x = 0; x < FRAME_W; ++x) {
+            uint8_t *luma = &surface[y * PITCH + x];
+            if (strcmp(mode, "dark") == 0) *luma = 16 + *luma / 64;
+            if (strcmp(mode, "bright") == 0) *luma = 235 - (235 - *luma) / 64;
+            if (strcmp(mode, "muted-y") == 0) *luma = 128 + (*luma - 128) / 8;
+            if (strcmp(mode, "lossy") == 0) *luma += ((x + y) & 1u) ? 3 : -2;
+        }
+    }
     static uint8_t previous[sizeof(surface)];
     fill_synthetic_nv12(previous, PITCH, FRAME_W, FRAME_H, frame - 1);
     for (unsigned int y = FRAME_H; y < FRAME_H * 3 / 2; ++y) {
@@ -30,6 +39,13 @@ static void change_chroma(const char *mode, unsigned int frame) {
             if (strcmp(mode, "stale-v") == 0) uv[1] = previous[pos + 1];
             if (strcmp(mode, "gray") == 0) uv[0] = uv[1] = 128;
             if (strcmp(mode, "muted-u") == 0) uv[0] = 128 + (uv[0] - 128) / 8;
+            /* U is even, has mean 127 and repeats on every row. At half
+             * contrast, alternate rounding so the pattern ties its mean. */
+            if (strcmp(mode, "tie-u") == 0) uv[0] = (uv[0] + ((y & 1u) ? 126 : 128)) / 2;
+            if (strcmp(mode, "high-u") == 0) uv[0] += 64;
+            if (strcmp(mode, "low-u") == 0) uv[0] -= 64;
+            if (strcmp(mode, "high-v") == 0) uv[1] += 64;
+            if (strcmp(mode, "low-v") == 0) uv[1] -= 64;
             if (strcmp(mode, "swap-uv") == 0) {
                 uint8_t u = uv[0];
                 uv[0] = uv[1];
@@ -60,7 +76,7 @@ int main(int argc, char **argv) {
             if (strcmp(argv[1], "repeat") == 0 && i == 2) source = 1;
             if (strcmp(argv[1], "swap") == 0 && (i == 1 || i == 2)) source = 3 - i;
             fill_synthetic_nv12(surface, PITCH, FRAME_W, FRAME_H, source);
-            if (i == 2) change_chroma(argv[1], i);
+            if (i == 2) change_frame(argv[1], i);
         }
         if (!cb_display(&state, &display)) return 1;
     }

@@ -79,6 +79,40 @@ class TestBringupVerdict(unittest.TestCase):
 
 
 class TestRunNativeHello(unittest.TestCase):
+    def test_signal_exit_cannot_pass_even_with_success_json(self) -> None:
+        mod = load_module("run_native_hello", "tools/run_native_hello.py")
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            binary = root / "target/hardware-hello/native-hello"
+            binary.parent.mkdir(parents=True)
+            binary.touch()
+            cubin = root / "fixture.cubin"
+            cubin.touch()
+            result = subprocess.CompletedProcess(
+                ["strace"], -15,
+                json.dumps({"passed": True, "seed": 0x12F04321, "verified_words": 64,
+                            "context_destroyed": True}),
+                "terminated",
+            )
+            with mock.patch.object(mod, "ROOT", root), \
+                    mock.patch.object(mod, "binding", return_value="fixture"), \
+                    mock.patch.object(mod, "digest", return_value="synthetic"), \
+                    mock.patch.object(mod, "resolve_libcuda", return_value=root / "libcuda.so.1"), \
+                    mock.patch.object(Path, "exists", return_value=False), \
+                    mock.patch.object(mod.subprocess, "check_output", return_value="synthetic"), \
+                    mock.patch.object(mod.subprocess, "run", return_value=result) as run, \
+                    mock.patch("builtins.print"):
+                rc = mod.main(["--pci", "0000:01:00.0", "--expect-pci-driver", "fixture",
+                               "--label", "test", "--cubin", str(cubin)])
+            report = json.loads((root / "reports/native-hello-test/validation.json").read_text())
+        self.assertEqual(rc, 1)
+        run.assert_called_once()
+        self.assertFalse(report["passed"])
+        self.assertEqual(len(report["runs"]), 1)
+        self.assertFalse(report["runs"][0]["passed"])
+        self.assertEqual(report["runs"][0]["exit_code"], -15)
+        self.assertEqual(report["runs"][0]["stderr"], "terminated")
+
     def test_import_has_no_side_effects_and_helpers_handle_missing(self) -> None:
         mod = load_module("run_native_hello", "tools/run_native_hello.py")
         with tempfile.TemporaryDirectory() as td:

@@ -1594,55 +1594,6 @@ pub fn decode_single_reply(cmd: u32, v580_in: &[u8], r620_out: &mut [u8]) -> Res
             wr32(r620_out, 0x188, rd32(v580_in, 0x110));
             Ok(())
         }
-        CMD_FAN_COOLER_GET_INFO
-            if v580_in.len() == SIZE_580_FAN_COOLER_INFO
-                && r620_out.len() == SIZE_595_FAN_COOLER_INFO =>
-        {
-            zero(r620_out);
-            let mask = rd32(v580_in, 4);
-            if mask == 0 {
-                return Ok(());
-            }
-            wr32(r620_out, 0, 1);
-            wr32(r620_out, 4, mask);
-            copy(&mut r620_out[0x0c..0x14], &v580_in[0x08..0x10]);
-            let mut i = 0usize;
-            while i < FAN_COOLER_COUNT {
-                if mask & (1 << i) != 0 {
-                    let s = 0x10 + i * FAN_COOLER_INFO_ENTRY_580;
-                    let d = 0x14 + i * FAN_COOLER_INFO_ENTRY_595;
-                    // The 595 numbers of the other types are not known.
-                    if rd32(v580_in, s) != FAN_COOLER_TYPE_580 {
-                        zero(r620_out);
-                        return Err(status::NOT_SUPPORTED.0);
-                    }
-                    wr32(r620_out, d, FAN_COOLER_TYPE_595);
-                    copy(&mut r620_out[d + 8..d + 36], &v580_in[s + 4..s + 32]);
-                }
-                i += 1;
-            }
-            Ok(())
-        }
-        CMD_PMGR_PWR_POLICY_GET_INFO
-            if v580_in.len() == SIZE_580_PMGR_PWR_POLICY_INFO
-                && r620_out.len() == SIZE_595_PMGR_PWR_POLICY_INFO =>
-        {
-            let (head, tail) = r620_out.split_at_mut(SIZE_580_PMGR_PWR_POLICY_INFO);
-            copy(head, v580_in);
-            copy(&mut tail[..8], &v580_in[0x04..0x0c]);
-            copy(&mut tail[8..], &v580_in[0x10..0x14]);
-            Ok(())
-        }
-        CMD_PMGR_PWR_POLICY_GET_CONTROL
-            if v580_in.len() == SIZE_580_PMGR_PWR_POLICY_GET_CONTROL
-                && r620_out.len() == SIZE_595_PMGR_PWR_POLICY_GET_CONTROL =>
-        {
-            // The limit (mW) of policy 2: +0x110 in the 580 reply, +0x188 in the 595 one.
-            zero(r620_out);
-            copy(&mut r620_out[0x0c..0x14], &v580_in[0x0c..0x14]);
-            wr32(r620_out, 0x188, rd32(v580_in, 0x110));
-            Ok(())
-        }
         CMD_PMGR_PWR_POLICY_GET_CONTROL
             if v580_in.len() == SIZE_580_PMGR_PWR_POLICY_GET_CONTROL
                 && matches!(
@@ -1918,6 +1869,10 @@ impl GpuInfoV2Plan {
     }
 }
 
+/// `INDEX_FORWARD_TO_PHYSICAL` (`NV2080_CTRL_GPU_INFO_INDEX_RESERVED`, bit 31): set by a vGPU
+/// guest or GSP client RM on entries that physical RM must answer (`subdevice_ctrl_gpu_kernel.c:87`).
+const GPU_INFO_INDEX_FORWARD_TO_PHYSICAL: u32 = 0x8000_0000;
+
 /// Validates a 588-byte R620 or 580-byte R610 `0x2080_0102` request and builds a [`GpuInfoV2Plan`].
 /// Both sizes use one 580 rule: entries whose index [`gpu_info_index_in_580`] takes are forwarded,
 /// the rest (`0x1c`, `0x43` and the R610/R620-only `0x46..=0x48`) are answered locally.
@@ -1940,11 +1895,11 @@ pub fn gpu_info_v2_plan(r620_in: &[u8]) -> Result<GpuInfoV2Plan, u32> {
     };
     let mut i = 0usize;
     while i < count {
-        let idx = idx::u32(r620_in, 4 + i * 8);
-        if idx > max_index {
+        let base_idx = crate::gpu::cpu_rm_info::gpu_info_base_index(idx::u32(r620_in, 4 + i * 8));
+        if base_idx > max_index {
             return Err(status::INVALID_ARGUMENT.0);
         }
-        if gpu_info_index_in_580(idx) {
+        if gpu_info_index_in_580(base_idx) {
             plan.mark_forwarded(i);
             plan.forwarded_len += 1;
         }
@@ -1973,8 +1928,10 @@ pub fn gpu_info_v2_encode_batch(
         if plan.is_forwarded(orig) {
             if seen >= start && seen < start + n {
                 let j = seen - start;
-                let idx = idx::u32(r620_in, 4 + orig * 8);
-                wr32(v580_out, 4 + j * 8, idx);
+                let raw_idx = idx::u32(r620_in, 4 + orig * 8);
+                let data = idx::u32(r620_in, 4 + orig * 8 + 4);
+                wr32(v580_out, 4 + j * 8, raw_idx);
+                wr32(v580_out, 4 + j * 8 + 4, data);
             }
             seen += 1;
         }
@@ -1999,7 +1956,9 @@ pub fn gpu_info_v2_decode_batch(
         if plan.is_forwarded(orig) {
             if seen >= start && seen < start + n {
                 let j = seen - start;
+                let raw_idx = idx::u32(v580_in, 4 + j * 8);
                 let data = idx::u32(v580_in, 4 + j * 8 + 4);
+                wr32(r620_out, 4 + orig * 8, raw_idx);
                 wr32(r620_out, 4 + orig * 8 + 4, data);
             }
             seen += 1;
@@ -2018,8 +1977,14 @@ pub fn gpu_info_v2_fill_r620_only(plan: &GpuInfoV2Plan, r620_out: &mut [u8], upt
     let mut i = 0usize;
     while i < count {
         if !plan.is_forwarded(i) {
-            let idx = idx::u32(r620_out, 4 + i * 8);
-            let data = if idx == GPU_INFO_INDEX_GPU_UPTIME {
+            let raw_idx = idx::u32(r620_out, 4 + i * 8);
+            let base_idx = crate::gpu::cpu_rm_info::gpu_info_base_index(raw_idx);
+            wr32(
+                r620_out,
+                4 + i * 8,
+                raw_idx & !GPU_INFO_INDEX_FORWARD_TO_PHYSICAL,
+            );
+            let data = if base_idx == GPU_INFO_INDEX_GPU_UPTIME {
                 uptime_s
             } else {
                 0
@@ -3176,6 +3141,86 @@ mod tests {
 
         // Invalid index (> 0x48) rejected.
         wr32(&mut r620, 4, 0x49);
+        assert_eq!(
+            gpu_info_v2_plan(&r620).err(),
+            Some(status::INVALID_ARGUMENT.0)
+        );
+    }
+
+    #[test]
+    fn gpu_info_v2_preserves_forward_to_physical_on_forwarded_and_clears_on_local() {
+        let mut r620 = vec![0u8; SIZE_620_GPU_GET_INFO_V2];
+        wr32(&mut r620, 0, 3);
+        // Entry 0: forwarded 580 index (0x11) with INDEX_FORWARD_TO_PHYSICAL set and non-zero data.
+        let fwd_raw = GPU_INFO_INDEX_FORWARD_TO_PHYSICAL | 0x11;
+        wr32(&mut r620, 4, fwd_raw);
+        wr32(&mut r620, 8, 0x1234_5678);
+        // Entry 1: R620-only index (0x48) with INDEX_FORWARD_TO_PHYSICAL set.
+        wr32(&mut r620, 12, GPU_INFO_INDEX_FORWARD_TO_PHYSICAL | 0x48);
+        wr32(&mut r620, 16, 0xdead_beef);
+        // Entry 2: local GPU_UPTIME index (0x1c) with INDEX_FORWARD_TO_PHYSICAL set.
+        wr32(
+            &mut r620,
+            20,
+            GPU_INFO_INDEX_FORWARD_TO_PHYSICAL | GPU_INFO_INDEX_GPU_UPTIME,
+        );
+        wr32(&mut r620, 24, 0xbeef_cafe);
+
+        let plan = gpu_info_v2_plan(&r620).unwrap();
+        assert_eq!(plan.total_count, 3);
+        assert_eq!(plan.forwarded_len, 1);
+        assert!(plan.is_forwarded(0));
+        assert!(!plan.is_forwarded(1));
+        assert!(!plan.is_forwarded(2));
+
+        let mut v580 = vec![0u8; SIZE_580_GPU_GET_INFO_V2];
+        gpu_info_v2_encode_batch(&plan, 0, 1, &r620, &mut v580);
+        assert_eq!(idx::u32(&v580, 0), 1);
+        // Both raw index (with bit 31 preserved) and input data are forwarded.
+        assert_eq!(idx::u32(&v580, 4), fwd_raw);
+        assert_eq!(idx::u32(&v580, 8), 0x1234_5678);
+
+        // Simulated physical-RM reply clears bit 31 on the forwarded entry and sets reply data.
+        wr32(&mut v580, 4, 0x11);
+        wr32(&mut v580, 8, 0xabcd_0011);
+        gpu_info_v2_decode_batch(&plan, 0, 1, &v580, &mut r620);
+        gpu_info_v2_fill_r620_only(&plan, &mut r620, 99);
+
+        // Decode writes back the reply's raw index word (bit 31 cleared by physical RM) and data.
+        assert_eq!(idx::u32(&r620, 4), 0x11);
+        assert_eq!(idx::u32(&r620, 8), 0xabcd_0011);
+        // R620-only entry clears bit 31 and zeroes data.
+        assert_eq!(idx::u32(&r620, 12), 0x48);
+        assert_eq!(idx::u32(&r620, 16), 0);
+        // Local GPU_UPTIME entry clears bit 31 and fills uptime_s.
+        assert_eq!(idx::u32(&r620, 20), GPU_INFO_INDEX_GPU_UPTIME);
+        assert_eq!(idx::u32(&r620, 24), 99);
+
+        // R610 boundary with high bit set: max R610 index passes, max + 1 is rejected.
+        let mut r610 = vec![0u8; SIZE_610_GPU_GET_INFO_V2];
+        wr32(&mut r610, 0, 1);
+        wr32(
+            &mut r610,
+            4,
+            GPU_INFO_INDEX_FORWARD_TO_PHYSICAL | GPU_INFO_INDEX_MAX_610,
+        );
+        assert!(gpu_info_v2_plan(&r610).is_ok());
+        wr32(
+            &mut r610,
+            4,
+            GPU_INFO_INDEX_FORWARD_TO_PHYSICAL | (GPU_INFO_INDEX_MAX_610 + 1),
+        );
+        assert_eq!(
+            gpu_info_v2_plan(&r610).err(),
+            Some(status::INVALID_ARGUMENT.0)
+        );
+
+        // base_idx > GPU_INFO_INDEX_MAX_620 is still rejected when high bits are set.
+        wr32(
+            &mut r620,
+            4,
+            GPU_INFO_INDEX_FORWARD_TO_PHYSICAL | (GPU_INFO_INDEX_MAX_620 + 1),
+        );
         assert_eq!(
             gpu_info_v2_plan(&r620).err(),
             Some(status::INVALID_ARGUMENT.0)

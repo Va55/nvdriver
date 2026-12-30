@@ -191,6 +191,8 @@ pub(crate) struct Storage {
 }
 impl Storage {
     pub(crate) fn zeroed(bytes: usize) -> Option<Self> {
+        // SAFETY: `nv_rs_clock_store_alloc` returns either null or a freshly zeroed kernel
+        // allocation of `bytes` bytes exclusively owned by the returned `Storage`.
         let pointer = NonNull::new(unsafe { nv_rs_clock_store_alloc(bytes) })?;
         Some(Self { pointer })
     }
@@ -201,7 +203,8 @@ impl Storage {
 }
 impl Drop for Storage {
     fn drop(&mut self) {
-        // Process context is the same as at allocation, so this cannot refuse.
+        // SAFETY: `self.pointer` was returned by `nv_rs_clock_store_alloc`, is uniquely owned,
+        // and is freed once here in the same process context.
         let _ = unsafe { nv_rs_clock_store_free(self.pointer.as_ptr()) };
     }
 }
@@ -209,6 +212,8 @@ impl Drop for Storage {
 pub(crate) struct Notes(pub(crate) *mut c_void);
 impl Notes {
     pub(crate) fn note(&self, code: u32, value: u32) {
+        // SAFETY: `self.0` is the live PCI adapter token passed by the caller (or null, which
+        // `nv_rs_bringup_note` handles safely) and takes only plain value arguments.
         unsafe { nv_rs_bringup_note(self.0, code, value) };
     }
     /// Diagnostic only: the value of each register of `list` that reads,
@@ -782,6 +787,7 @@ impl hs::Io for NvdecIo<'_> {
     /// thread-state timeout, the CPU yield and the flags of _nv059509rm.
     type Timeout = u64;
     fn delay_us(&mut self, microseconds: u32) -> Result<(), NvStatus> {
+        // SAFETY: `nv_rs_os_busy_us` performs a plain kernel busy-wait taking only a `u32` value.
         unsafe { nv_rs_os_busy_us(microseconds) };
         Ok(())
     }
@@ -888,9 +894,8 @@ pub(crate) fn engine_records<'a>(
     if !storage.aligned_for::<Cache>() || !topology.aligned_for::<Topology>() {
         return None;
     }
-    // Both allocations are exclusively owned, large enough and live for 'a.
-    // The allocator's zeroes are a valid topology (plain integers and a flag)
-    // and a valid empty cache (the contract stated at `EngineCache`).
+    // SAFETY: Both allocations are exclusively owned, aligned (checked above), large enough, and
+    // live for `'a`; zeroed storage is a valid topology and a valid empty `EngineCache`.
     let (cache, scratch) = unsafe {
         (
             &mut *storage.pointer.cast::<Cache>().as_ptr(),
@@ -1153,8 +1158,8 @@ pub(crate) fn run(
     // report, lines 139275-139278).
     let mut memory = hs::MemorySystem::default();
     io.observed.vpr_reads = 0;
-    // Zeroed storage is a valid workspace (see its definition); both
-    // allocations are exclusively owned until the end of this function.
+    // SAFETY: Zeroed storage is a valid `Workspace` (aligned, checked above); both allocations
+    // (`workspace` and `IMAGE_BYTES`-sized `image`) are exclusively owned for this function.
     let (workspace, scratch) = unsafe {
         (
             &mut *workspace.pointer.cast::<Workspace>().as_ptr(),

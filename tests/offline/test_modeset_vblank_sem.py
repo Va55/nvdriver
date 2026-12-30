@@ -87,6 +87,7 @@ int main(void)
                 "kms_head_vblank_count",
                 "kms_vblank_sem_active",
                 "kms_vblank_sem_start",
+                "kms_vblank_sem_write_locked",
                 "kms_vblank_sem_write",
                 "kms_vblank_sem_revoke_bar1",
                 "kms_vblank_sem_detach_bar1_revoker",
@@ -159,6 +160,11 @@ static struct mutex nv_rs_modeset_owner_lock;
 static struct mutex nv_rs_kms_lock;
 static void mutex_lock(struct mutex *m) { (void)m; }
 static void mutex_unlock(struct mutex *m) { (void)m; }
+static bool kms_mutex_lock_until(struct mutex *m, unsigned long deadline) {
+    (void)m;
+    (void)deadline;
+    return true;
+}
 
 typedef struct { int v; } atomic_t;
 static inline int atomic_read(const atomic_t *a) { return a->v; }
@@ -190,16 +196,19 @@ static unsigned long copy_to_user(void *to, const void *from, unsigned long n)
 }
 
 struct file { int dummy; };
+static unsigned long jiffies = 1;
+#define time_after(a, b) ((long)((b) - (a)) < 0)
 struct nv_rs_kms_ioctl_params { u32 cmd; u32 size; u64 address; };
 struct nv_rs_kms_bar1_revoker {
     struct list_head link;
-    void (*revoke)(struct nv_rs_kms_bar1_revoker *rev);
+    int (*revoke)(struct nv_rs_kms_bar1_revoker *rev, unsigned long deadline, bool permanent);
 };
 struct nv_rs_kms_memory {
     void *kmap_addr;
     u64 size;
     u8 is_vidmem;
     bool bar1_revoked;
+    bool bar1_suspended;
     struct mutex bar1_lock;
     struct mutex bar1_revoke_lock;
     struct list_head bar1_revokers;
@@ -219,6 +228,8 @@ struct nv_rs_kms_head_state {
     int mode;
     u32 dpy_id, flip_seq;
     atomic64_t hw_vblank_seq;
+    bool hw_audio_active;
+    u32 hw_audio_cleanup_mask;
 };
 struct nv_rs_kms_head_commit { u32 head, dpy_id; u8 enable; int mode; };
 struct nv_rs_kms_device {
@@ -281,6 +292,8 @@ static void kms_start_vblank_locked(struct nv_rs_kms_head_state *hs)
 static void kms_virtual_set_period(struct nv_rs_kms_head_state *hs) { (void)hs; }
 static void kms_dp_adopt_retained_cleanups_locked(struct nv_rs_kms_device *dev) { (void)dev; }
 #define __iomem
+static void kms_audio_disable_head(struct nv_rs_kms_device *dev, struct nv_rs_kms_head_state *hs, bool pre_modeset)
+{ (void)dev; (void)hs; (void)pre_modeset; }
 static int kms_hw_commit_head(struct nv_rs_kms_device *dev, const struct nv_rs_kms_head_commit *commit,
                               void **ctrl, u32 *put)
 {
@@ -575,8 +588,9 @@ int main(void)
     map_is_vidmem = 1;
     assert(enable_one(&file_a, 1, 0, &h1) == 0);
     assert(!list_empty(&kdev.vblank_sem_list) && !list_empty(&last_mem->bar1_revokers));
-    list_entry(last_mem->bar1_revokers.next, struct nv_rs_kms_bar1_revoker, link)->revoke(
-        list_entry(last_mem->bar1_revokers.next, struct nv_rs_kms_bar1_revoker, link));
+    assert(list_entry(last_mem->bar1_revokers.next, struct nv_rs_kms_bar1_revoker, link)->revoke(
+        list_entry(last_mem->bar1_revokers.next, struct nv_rs_kms_bar1_revoker, link),
+        jiffies + 10, true) == 0);
     memset(map_buf, 0xaa, sizeof(map_buf));
     assert(disable_one(&file_a, 1, 1) == 0);
     for (size_t i = 0; i < sizeof(map_buf); i++)

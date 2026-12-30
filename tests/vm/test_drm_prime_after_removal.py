@@ -29,6 +29,7 @@ typedef unsigned int pgprot_t;
 #define pgprot_writecombine(prot) (prot)
 #define pgprot_noncached(prot) (prot)
 #define READ_ONCE(x) (*(volatile __typeof__(x) *)&(x))
+#define WRITE_ONCE(x, v) ((x) = (v))
 #define cmpxchg(p, old, new) __sync_val_compare_and_swap((p), (old), (new))
 #define ERR_PTR(error) ((void *)(intptr_t)(error))
 enum { NV_RS_GEM_NVKMS, NV_RS_GEM_DMABUF, NV_RS_GEM_USERMEMORY };
@@ -42,7 +43,7 @@ static void mutex_lock(struct mutex *lock) { assert(!lock->held); lock->held = 1
 static void mutex_unlock(struct mutex *lock) { assert(lock->held); lock->held = 0; }
 struct nv_rs_kms_device { int unused; };
 struct nv_rs_kms_memory {
-    bool is_vidmem, bar1_revoked;
+    bool is_vidmem, bar1_revoked, bar1_suspended;
     u64 bar1_phys, size;
     struct mutex bar1_lock;
     struct page **pages;

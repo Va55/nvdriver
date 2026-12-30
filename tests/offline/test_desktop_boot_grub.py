@@ -11,8 +11,8 @@ from test_uninstall_unbind_order import sandbox_bind_usr_local_sbin_args, sandbo
 ROOT = Path(__file__).resolve().parents[2]
 
 DESKTOP_MODULES = (
-    "nvidia_rs.ko", "nvidia_rs_modeset.ko", "nvidia_rs_drm.ko", "nvidia_rs_peermem.ko",
-    "modeset_bridge/nvidia_rs_modeset_bridge.ko",
+    "nvidia_rs_dma_retention.ko", "nvidia_rs.ko", "nvidia_rs_modeset.ko", "nvidia_rs_drm.ko",
+    "nvidia_rs_peermem.ko", "modeset_bridge/nvidia_rs_modeset_bridge.ko",
 )
 
 HOOKS = r'''

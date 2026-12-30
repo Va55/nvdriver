@@ -731,4 +731,83 @@ mod multistate_oracle_bridge {
         }
         writer.flush().unwrap();
     }
+
+    #[test]
+    fn ctrl_ext10_handlers_validate_lengths_and_outputs() {
+        let mut short_f8_3 = vec![0xaa; 0x809];
+        assert_eq!(
+            dispatch(CMD_CLS_00F8_0103, &mut short_f8_3),
+            Some(status::INVALID_PARAM_STRUCT)
+        );
+        let mut f8_3 = vec![0xaa; 0x80a];
+        assert_eq!(
+            dispatch(CMD_CLS_00F8_0103, &mut f8_3),
+            Some(status::INVALID_ARGUMENT)
+        );
+        assert_eq!(f8_3[0x807], 0xaa);
+        assert_eq!(le::get::u16(&f8_3, 0x808), Some(0));
+
+        let mut short_f8_4 = vec![0xbb; 0x209];
+        assert_eq!(
+            dispatch(CMD_CLS_00F8_0104, &mut short_f8_4),
+            Some(status::INVALID_PARAM_STRUCT)
+        );
+        let mut f8_4 = vec![0xbb; 0x20a];
+        assert_eq!(
+            dispatch(CMD_CLS_00F8_0104, &mut f8_4),
+            Some(status::INVALID_ARGUMENT)
+        );
+        assert_eq!(f8_4[0x207], 0xbb);
+        assert_eq!(le::get::u16(&f8_4, 0x208), Some(0));
+
+        let mut short_fb = vec![0xcc; 0x854];
+        assert_eq!(
+            dispatch(CMD_CLS_00FB_0101, &mut short_fb),
+            Some(status::INVALID_PARAM_STRUCT)
+        );
+        let mut fb = vec![0xcc; 0x856];
+        assert_eq!(
+            dispatch(CMD_CLS_00FB_0101, &mut fb),
+            Some(status::INVALID_ARGUMENT)
+        );
+        assert_eq!(fb[0x853], 0xcc);
+        assert_eq!(fb[0x854], 0);
+        assert_eq!(fb[0x855], 0xcc);
+
+        assert_eq!(
+            dispatch(CMD_CLS_2082_0101, &mut [0u8; 3]),
+            Some(status::INVALID_PARAM_STRUCT)
+        );
+        assert_eq!(
+            dispatch(CMD_CLS_C365_0105, &mut [0u8; 3]),
+            Some(status::INVALID_PARAM_STRUCT)
+        );
+        let mut c365 = [0xffu8; 8];
+        assert_eq!(dispatch(CMD_CLS_C365_0105, &mut c365), Some(status::OK));
+        assert_eq!(le::get::u32(&c365, 0), Some(0));
+        assert_eq!(le::get::u32(&c365, 4), Some(0xffff_ffff));
+    }
+
+    #[test]
+    fn ctrl_ext10_dispatch_covers_static_status_groups_and_unknown() {
+        assert_eq!(dispatch(CMD_CLS_0100_0102, &mut []), Some(NvStatus(0x2f)));
+        assert_eq!(
+            dispatch(CMD_CLS_0004_0110, &mut []),
+            Some(status::INVALID_ARGUMENT)
+        );
+        assert_eq!(
+            dispatch(CMD_CLS_0002_0101, &mut []),
+            Some(status::INVALID_OBJECT)
+        );
+        assert_eq!(
+            dispatch(CMD_CLS_00FE_0101, &mut []),
+            Some(status::INVALID_STATE)
+        );
+        assert_eq!(
+            dispatch(CMD_CLS_0002_0102, &mut []),
+            Some(status::NOT_SUPPORTED)
+        );
+        assert_eq!(dispatch(CMD_CLS_000F_0101, &mut []), Some(status::OK));
+        assert_eq!(dispatch(0xdead_beef, &mut []), None);
+    }
 }

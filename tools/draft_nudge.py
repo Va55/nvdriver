@@ -48,6 +48,8 @@ def wants_nudge(pr: dict, now: datetime, days: int) -> bool:
 
 def select(prs: list[dict], now: datetime, days: int, limit: int) -> list[dict]:
     """Oldest-updated first, at most `limit`."""
+    if limit < 0:
+        raise ValueError(f"limit must be >= 0, got {limit}")
     due = [p for p in prs if wants_nudge(p, now, days)]
     due.sort(key=lambda p: p["updatedAt"])
     return due[:limit]
@@ -117,6 +119,8 @@ def label(repo: str, pr: int) -> None:
 def run(repo: str, days: int, limit: int, dry: bool, now: datetime | None = None,
         fetch=open_prs, fetch_comments=comments, do_post=post, do_unlabel=unlabel,
         do_label=label, do_finish=finish) -> int:
+    if limit < 0:
+        raise ValueError(f"limit must be >= 0, got {limit}")
     now = now or datetime.now(timezone.utc)
     prs = fetch(repo)
     remaining = limit
@@ -158,11 +162,21 @@ def run(repo: str, days: int, limit: int, dry: bool, now: datetime | None = None
     return 0
 
 
+def _non_negative_int(value: str) -> int:
+    try:
+        parsed = int(value)
+    except ValueError as exc:
+        raise argparse.ArgumentTypeError(f"invalid int value: {value!r}") from exc
+    if parsed < 0:
+        raise argparse.ArgumentTypeError(f"must be >= 0, got {parsed}")
+    return parsed
+
+
 def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(description=__doc__.split("\n")[0])
     ap.add_argument("--repo", default=os.environ.get("REPO", "nvdriver/nvdriver"))
     ap.add_argument("--days", type=int, default=21)
-    ap.add_argument("--limit", type=int, default=20)
+    ap.add_argument("--limit", type=_non_negative_int, default=20)
     a = ap.parse_args(argv)
     try:
         return run(a.repo, a.days, a.limit, dry=os.environ.get("DRY") == "1")

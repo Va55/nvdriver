@@ -85,6 +85,40 @@ pub const GV100_INTERFACE: Interface = Interface {
     byte_14: false,
 };
 
+/// `nvdec_hs_run::Io::vbios_slot_270` on a GP104 (chip HAL 0x1f): `_nv006018rm`
+/// takes the `rax == 0` path (`0x1f >> 5 == 0`, bit 31 clear in `0x1f00_0000`)
+/// and binds the same `_nv059896rm` zero-returning stub at `OBJVBIOS+0x270`.
+pub const GP104_VBIOS_SLOT_270: bool = false;
+
+/// Bundle returned by GP104 `OBJBSP+0x260` (`_nv005951rm` binds `_nv018229rm`
+/// for chip HAL `0x1e..=0x1f`, returning `.rodata+0x298b8` / ELF region offset
+/// `0x114_6f18` with the six HS tags `0x23, 0x18, 0x31, 0x32, 0x0d, 0x0e`;
+/// `OBJBSP+0x268` and `+0x270` are null stubs).
+pub const GP104_BUNDLE_260: u32 = 0x114_6f18;
+
+/// Falcon register bases GP104 `OBJBSP+0x3c8` (`_nv005952rm` binds `_nv046934rm`,
+/// identical to GV100) reports for NVDEC0.
+pub const GP104_NVDEC_BASE: u32 = super::nvdec_hs_run::NVDEC_BASE;
+pub const GP104_NVDEC_BASE2: u32 = super::nvdec_hs_run::NVDEC_BASE2;
+
+/// The interface of a GP104 NVDEC object (chip HAL 0x1f) after `_nv006624rm`:
+/// `_nv003365rm` takes the `rax == 0` (`0x1f >> 5 == 0`) path and writes
+/// `byte_10 = 1`, `byte_12 = 0`, `byte_13 = 1`, `byte_14 = 0`.
+pub const GP104_INTERFACE: Interface = Interface {
+    byte_10: true,
+    byte_11: false,
+    byte_12: false,
+    byte_13: true,
+    byte_14: false,
+};
+
+/// `OBJBSP+0x50`, `+0x423`, and `+0x425` as `_nv005811rm` stores them for GP104
+/// (chip HAL `0x1f`, silicon platform `2`): clears `+0x422..=+0x423` and `+0x50`,
+/// and sets `+0x425 = 1` (`bt 31, 0xff00_0000`).
+pub const GP104_PROPERTY_50: bool = false;
+pub const GP104_PROPERTY_423: bool = false;
+pub const GP104_PROPERTY_425: bool = true;
+
 /// OBJBSP+50 and +423 as the GV100 property initializer _nv005811rm stores
 /// them.
 pub const GV100_PROPERTY_50: bool = false;
@@ -170,6 +204,32 @@ mod tests {
 
     fn words(text: &str) -> Vec<u32> {
         text.split_whitespace().map(hex).collect()
+    }
+
+    #[test]
+    fn gp104_nvdec_inputs_and_engine_construct_match_580_hal_0x1f() {
+        const {
+            assert!(!GP104_VBIOS_SLOT_270);
+            assert!(!GP104_PROPERTY_50);
+            assert!(!GP104_PROPERTY_423);
+            assert!(GP104_PROPERTY_425);
+            assert!(GP104_NVDEC_BASE == 0x8_4000 && GP104_NVDEC_BASE2 == 0x8_4600);
+            assert!(GP104_BUNDLE_260 == 0x114_6f18);
+            assert!(GP104_BUNDLE_260 != super::super::nvdec_hs_run::BUNDLE_260);
+        }
+        assert_eq!(GP104_INTERFACE, GV100_INTERFACE);
+        let built = engine_construct(None, Some(1), Some(2), 0, GP104_INTERFACE);
+        assert_eq!(
+            built,
+            EngineConstructed {
+                byte_50: false,
+                byte_420: true,
+                byte_421: true,
+                engine: 0x8f99_e100,
+                word_57c: 0x0e,
+                falcon_3a2: true,
+            }
+        );
     }
 
     #[test]

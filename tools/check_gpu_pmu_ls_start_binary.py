@@ -60,6 +60,41 @@ HERE = Path(__file__).resolve()
 exec(compile((HERE.with_name("pmu_original_environment.py")).read_text(),  # noqa: S102
              str(HERE.with_name("pmu_original_environment.py")), "exec"), globals())
 
+# Bind the exports of the fixture executed in this module.
+DIGEST = globals()["DIGEST"]
+F_PMU = globals()["F_PMU"]
+GPU = globals()["GPU"]
+LPWR = globals()["LPWR"]
+LPWR_GATING = globals()["LPWR_GATING"]
+PMU = globals()["PMU"]
+PMUX = globals()["PMUX"]
+ROOT = globals()["ROOT"]
+VBIOS = globals()["VBIOS"]
+asserts = globals()["asserts"]
+b = globals()["b"]
+byte = globals()["byte"]
+call = globals()["call"]
+calls = globals()["calls"]
+construct_engine = globals()["construct_engine"]
+construct_pmu = globals()["construct_pmu"]
+cpu = globals()["cpu"]
+d = globals()["d"]
+descriptors = globals()["descriptors"]
+diag = globals()["diag"]
+hooks = globals()["hooks"]
+knobs = globals()["knobs"]
+pmu_restore = globals()["pmu_restore"]
+pmu_snapshot = globals()["pmu_snapshot"]
+pmu_vm = globals()["pmu_vm"]
+pointer = globals()["pointer"]
+q = globals()["q"]
+state = globals()["state"]
+sym = globals()["sym"]
+trace = globals()["trace"]
+transcript_numbered = globals()["transcript_numbered"]
+transcript_reads = globals()["transcript_reads"]
+word = globals()["word"]
+
 V100_PMU = dict(instance=0x7fdf7e000, surface=0x7fdb98000, buffer=0x7fdf7d000,
                 surface_va=0x4000000, buffer_va=0x5000000)
 LS_SETTINGS = dict(g90c=0, g916=0, g6d59=0, g69e4=0, freq=540000, clk=0, fuse=0x56, fusev=0,

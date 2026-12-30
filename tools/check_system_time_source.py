@@ -78,15 +78,17 @@ int main(void) {
 
 def main():
     original = resolve_original_os_interface()
+    original_bytes = original.read_bytes()
+    replacement_bytes = REPLACEMENT.read_bytes()
     out = R / "target/system-time-source"
     out.mkdir(parents=True, exist_ok=True)
     c = out / "original-and-replacement.c"
     exe = out / "comparison"
     c.write_text(
         PROLOGUE
-        + body(original.read_text(), "NV_STATUS NV_API_CALL os_get_system_time(")
+        + body(original_bytes.decode("utf-8"), "NV_STATUS NV_API_CALL os_get_system_time(")
         + "\n"
-        + body(REPLACEMENT.read_text(), "void nv_rs_clock_system_time(")
+        + body(replacement_bytes.decode("utf-8"), "void nv_rs_clock_system_time(")
         + EPILOGUE
     )
     subprocess.run(
@@ -101,7 +103,8 @@ def main():
         "passed": True,
         "cases": cases,
         "source_sha256": {
-            str(p): hashlib.sha256(p.read_bytes()).hexdigest() for p in [original, REPLACEMENT]
+            str(original): hashlib.sha256(original_bytes).hexdigest(),
+            str(REPLACEMENT): hashlib.sha256(replacement_bytes).hexdigest(),
         },
         "scope": (
             "Unchanged original and adapter conversion bodies compiled with the same scripted "

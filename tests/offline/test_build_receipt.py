@@ -76,10 +76,23 @@ class BuildReceiptTests(unittest.TestCase):
             with self.assertRaisesRegex(ValueError,"digest mismatch"):
                 validate(r,self.root,self.commit,self.audit["module_sha256"],"fixture")
             p.write_bytes(original)
-        for changes in ({"checks":{}},{"module_checks_run":False},{"object_sha256":"f"*64}):
+        for changes in (
+            {"checks": {}},
+            {"module_checks_run": False},
+            {"passed": False},
+            {"checks": {**self.audit["checks"], "module_present": False}},
+            {"object_sha256": "f" * 64},
+        ):
             (self.root/"audit").write_text(json.dumps(dict(self.audit,**changes)))
             with self.assertRaises(ValueError):
                 self.capture()
+
+    def test_swapped_binary_roles_are_rejected(self):
+        receipt = self.capture()
+        artifacts = receipt["artifacts"]
+        artifacts["module"], artifacts["rust_object"] = artifacts["rust_object"], artifacts["module"]
+        with self.assertRaisesRegex(ValueError, "build receipt module mismatch"):
+            validate(receipt, self.root, self.commit, self.audit["module_sha256"], "fixture")
 
     def test_actual_metadata_must_agree_with_receipt(self):
         receipt = self.capture()

@@ -21,6 +21,12 @@ The matrix rejects a first-open diagnostic that returned ENOTSUP even if the dia
 
 For the proposed component interfaces and synthetic integration example, see [hardware onboarding](COMPOSABLE_HARDWARE_ONBOARDING.md).
 
+An out-of-range or non-integer architecture tuple is an input error (exit
+`2`). An in-range tuple whose inventory does not establish a known
+architecture blocks qualification. The checker retains that row in the
+JSON verdict; `combine` reports the blocked verdict on stderr and emits
+no matrix on stdout. Both return `1` for the blocked verdict.
+
 ## External tester handoff
 
 After authorized isolated testing, a tester can assemble one row from the
@@ -29,7 +35,10 @@ of writing the qualification matrix by hand. Keep raw performance artifacts
 and all reports. Agree on an artifact root and unique tester subdirectory
 names before capture: all report and raw-artifact paths are relative to
 the shared root, not to the JSON file's directory. Keep that root outside
-the candidate checkout. Preserve that layout
+the candidate checkout. The positional `matrix.json` passed to the checker
+is different: a relative matrix filename is resolved from the shell's
+working directory. Moving the matrix does not change the base for paths
+inside it or inside its build receipts and performance manifests. Preserve that layout
 when copying bundles. Review the evidence for sensitive data before sharing.
 
 The following command is a template, not a hardware test invocation.
@@ -38,15 +47,20 @@ host and firmware identifiers must be the sanitized identifiers actually
 recorded in the performance environment. The parity module digest must
 come from the actual tested module, not be guessed from another report.
 
+Use a fresh output filename and keep `set -C` in the subshells below:
+ordinary `>` can truncate an existing report before Python starts. A failed
+command can leave an empty or partial new file; use it only after the
+command exits successfully.
+
 ```sh
-python3 tools/assemble_qualification_evidence.py \
+(set -C; python3 tools/assemble_qualification_evidence.py \
   --artifact-dir /path/to/captures --candidate-commit EXACT_COMMIT row \
   --arch ARCH --implementation IMPL \
   --first-open tester-a/first-open.json --parity tester-a/parity.json \
   --performance tester-a/performance.json \
   --host-id SANITIZED_HOST --firmware RECORDED_FIRMWARE_ID \
   --parity-module-sha256 ACTUAL_MODULE_DIGEST --attest-report-linkage \
-  > /path/to/captures/tester-a/fragment.json
+  > /path/to/captures/tester-a/fragment.json)
 ```
 
 The command hashes the source reports and calls the existing matrix checker.
@@ -54,23 +68,35 @@ Its attestation flag means the operator explicitly affirms the recorded
 source/module/host/firmware link, not that the tool authenticated the link.
 A successful row has no row blockers but is still insufficient for a full
 matrix pass. The verdict is printed on stderr; a rejected row returns
-nonzero and emits no fragment on stdout. Preserve any failed original
+nonzero and emits no fragment on stdout. Use or share the redirected
+fragment only if the command exits successfully, even when stderr has
+no row blockers. Preserve any failed original
 captures and report their blockers rather than modifying evidence to pass.
 
 After receiving fragments from at least two distinct architectures on the
-same exact candidate commit, the coordinator runs:
+same exact candidate commit, the coordinator runs the following commands.
+Each input fragment must contain exactly one entry in its `architectures`
+array. An already combined multi-row matrix is not a fragment; pass it
+directly to `qualify_composable_hardware.py` instead.
 
 ```sh
+(
+set -Ce
 python3 tools/assemble_qualification_evidence.py \
   --artifact-dir /path/to/captures --candidate-commit EXACT_COMMIT combine \
-  tester-a/fragment.json tester-b/fragment.json > /path/to/captures/matrix.json
+  tester-a/fragment.json tester-b/fragment.json > /path/to/captures/matrix.json &&
 python3 tools/qualify_composable_hardware.py /path/to/captures/matrix.json \
   --artifact-dir /path/to/captures
+)
 ```
 
 Combination retains each fragment's original report hashes, rechecks all
 raw evidence and rejects duplicate architectures or reused evidence using
 the existing gate. It emits a matrix only when the declared checks pass.
+Use `rows[].blockers` in the verdict to see the reasons recorded for each
+architecture. An unreadable or invalid evidence file stops further checks
+for that row, but the checker still evaluates the other rows. Fix the
+input problem and recheck to reveal any remaining blockers in that row.
 No test command is executed, no driver binding or system setting is changed,
 and even a successful matrix is not independent physical attestation or
 permission to activate hardware. Maintainers must inspect the original
@@ -84,14 +110,17 @@ configuration. Keep them private until reviewed for identifying paths or other
 sensitive information. With an exact, clean candidate checkout, create a receipt:
 
 ```sh
-python3 tools/capture_build_receipt.py \
+(set -C; python3 tools/capture_build_receipt.py \
   --repo /path/to/candidate --artifact-dir /path/to/captures \
   --candidate-commit EXACT_COMMIT --kernel TEST_KERNEL_RELEASE \
   --module tester-a/nvidia_rs.ko --rust-object tester-a/nv-rust.o_binary \
   --audit tester-a/audit.json --build-log tester-a/modules.log \
   --kernel-config tester-a/kernel.config --attest-build-linkage \
-  > /path/to/captures/tester-a/build-receipt.json
+  > /path/to/captures/tester-a/build-receipt.json)
 ```
+
+If capture fails, the shell redirection may leave an empty file. Retry with
+a new output filename and use that filename in `--build-receipt` below.
 
 The receipt captures the clean checkout commit and tree before/after reading,
 pins all five artifacts, and requires the full kernel module audit to have
@@ -101,8 +130,10 @@ belong to the candidate build and tested kernel; a clean checkout at capture
 does not prove how existing binaries were built. This tool does not build,
 load, independently attest or authorize a driver.
 
-Add `--build-receipt tester-a/build-receipt.json` to the row assembler command
-to select matrix schema 2. All fragments in one matrix must use the same schema.
+To select matrix schema 2, put `--build-receipt tester-a/build-receipt.json`
+after the `row` subcommand and before the output redirection. The path is
+relative to `--artifact-dir`, like the other row inputs. All fragments in one
+matrix must use the same schema.
 Schema 2 requires a pinned build receipt per row and rechecks each retained
 artifact, the first-open module digest, source revision and reported kernel.
 Schema 1 is retained for older captures and explicitly reports
@@ -130,6 +161,11 @@ python3 tools/qualification_cargo.py \
   --candidate-commit EXACT_COMMIT
 ```
 
+The runner invokes `cargo test --workspace --locked`. It uses the members
+declared in the candidate's root `Cargo.toml` with their default features;
+it does not enable opt-in features such as `note-ring` or update `Cargo.lock`.
+The candidate must already contain a lockfile that matches its manifests.
+
 This selects a namespace derived from the canonical checkout path, exact
 commit/tree and reported Cargo/Rust toolchain versions. It isolates both
 Cargo target and intermediate build directories, and disables compiler
@@ -145,6 +181,11 @@ the checks cannot prove the absence of transient source mutations, tampered
 cache contents or toolchain overrides. The printed identity and test output
 are caller-observed software evidence, not a build receipt, independent
 attestation or proof of physical execution. No driver is loaded.
+
+Retain stderr along with stdout: the runner emits the checkout, toolchain
+and cache identity as JSON on stderr before Cargo starts. That identity is
+not a test verdict. Check the runner's final exit status before accepting
+the test output.
 
 Qualification JSON readers reject duplicate object keys at every nesting
 level and nonfinite numeric values, including overflowed decimal exponents.

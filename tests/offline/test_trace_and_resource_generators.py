@@ -10,6 +10,7 @@ import json
 import os
 from pathlib import Path
 import shutil
+import struct
 import subprocess
 import tempfile
 import unittest
@@ -69,6 +70,36 @@ class TraceAndResourceGeneratorsTest(unittest.TestCase):
                     mod.main(["--record", str(rec)])
                 with contextlib.redirect_stdout(io.StringIO()):
                     mod.main(["--record", str(rec), "--check"])
+
+    def test_transport_trace_preserves_order_and_rejects_empty_input(self):
+        mod = _load("generate_transport_trace", "tools/generate_transport_trace.py")
+        with tempfile.TemporaryDirectory() as tmp, mock.patch.object(mod, "ROOT", Path(tmp)):
+            source = Path(tmp) / "capture.jsonl"
+            fixture = Path(tmp) / "src/nvidia/tests/fixtures/transport-trace.bin"
+            report = Path(tmp) / "reports/transport-trace-provenance.json"
+            records = [(0xC020462A, 1), (0x1234, 2), (0xC020462A, 3)]
+            source.write_text("\n".join(json.dumps({
+                "request": hex(request), "before": "00", "after": f"{after:02x}",
+                "params_before": "", "params_after": "",
+            }) for request, after in records), encoding="utf-8")
+            with contextlib.redirect_stdout(io.StringIO()):
+                mod.main(["--input", str(source)])
+            expected = b"".join(struct.pack("<IIIBB", request, 1, 0, 0, after)
+                                for request, after in records)
+            self.assertEqual(fixture.read_bytes(), expected)
+            provenance = report.read_bytes()
+            self.assertEqual(json.loads(provenance)["implemented_transport_records"], 2)
+
+            for content, error in ((None, "input capture not found"), (" \n", "contains no records")):
+                with self.subTest(content=content):
+                    if content is None:
+                        source.unlink()
+                    else:
+                        source.write_text(content, encoding="utf-8")
+                    with self.assertRaisesRegex(SystemExit, error):
+                        mod.main(["--input", str(source)])
+                    self.assertEqual(fixture.read_bytes(), expected)
+                    self.assertEqual(report.read_bytes(), provenance)
 
     def test_transport_trace_rejects_mismatched_lengths_under_O(self):
         mod = _load("generate_transport_trace", "tools/generate_transport_trace.py")

@@ -3,8 +3,10 @@ import copy
 import sys
 from pathlib import Path
 import unittest
+from unittest.mock import patch
+from xml.etree.ElementTree import ParseError
 sys.path.insert(0,str(Path(__file__).resolve().parents[2]/"tools"))
-from capture_board_reference import parse, compare
+from capture_board_reference import capture, parse, compare
 
 IDENTITY = {"bdf":"0000:0d:00.0","product":0x10de2705,"subsystem":0x10de0000,"revision":0xa1,"driver":"nvidia"}
 XML = b"""<nvidia_smi_log><driver_version>620.85.02</driver_version>
@@ -15,6 +17,24 @@ XML = b"""<nvidia_smi_log><driver_version>620.85.02</driver_version>
 </gpu></nvidia_smi_log>"""
 
 class BoardTests(unittest.TestCase):
+    def test_capture_distinguishes_unavailable_value_from_incomplete_output(self):
+        unknown = XML.replace(b"84 C", b"Not Supported")
+        with patch("capture_board_reference.sysfs_identity", return_value=IDENTITY), \
+                patch("capture_board_reference.subprocess.run") as run:
+            run.return_value.stdout = unknown
+            result = capture(IDENTITY["bdf"])
+            self.assertIsNone(result["thermal"]["target_c"])
+            self.assertEqual(result["missing"], ["target_c"])
+            self.assertFalse(result["reported_reference_complete"])
+
+            run.return_value.stdout = unknown.replace(b"</nvidia_smi_log>", b"")
+            with self.assertRaises(ParseError):
+                capture(IDENTITY["bdf"])
+
+            run.return_value.stdout = XML.replace(b"84 C", b"")
+            with self.assertRaisesRegex(ValueError, "invalid C observation"):
+                capture(IDENTITY["bdf"])
+
     def test_exact_units_and_privacy(self):
         r = parse(XML, IDENTITY)
         self.assertTrue(r["reported_reference_complete"])

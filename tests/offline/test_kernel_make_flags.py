@@ -38,7 +38,7 @@ class KernelMakeFlagsTests(unittest.TestCase):
         self.env = dict(os.environ, LC_ALL="C", RUSTC=str(self.compiler),
                         COMPILER_LOG=str(self.log), NV_RS_ARCH="x86_64",
                         KERNEL_OUTPUT=str(root / "headers"))
-        for name in ("MAKEFLAGS", "MFLAGS", "MAKEOVERRIDES", "TARGET_STOCK_ABI",
+        for name in ("GNUMAKEFLAGS", "MAKEFLAGS", "MFLAGS", "MAKEOVERRIDES", "TARGET_STOCK_ABI",
                      "NV_RS_TARGET_STOCK_ABI"):
             self.env.pop(name, None)
 
@@ -51,6 +51,78 @@ class KernelMakeFlagsTests(unittest.TestCase):
 
     def compile_count(self):
         return self.log.read_text().count("compile\n")
+
+    def use_jobserver_compiler(self):
+        self.compiler.write_text("""#!/usr/bin/env python3
+import os
+import stat
+import sys
+from pathlib import Path
+if sys.argv[1] == "-vV":
+    sys.exit(0)
+flags = os.environ["MAKEFLAGS"].partition(" -- ")[0].split()
+# The last setting wins. GNU Make 4.4 can explicitly disable pipe access
+# for a non-recursive command by appending --jobserver-auth=-2,-2.
+auth = next(f.partition("=")[2] for f in reversed(flags)
+            if f.startswith(("--jobserver-auth=", "--jobserver-fds=")))
+if auth.startswith("fifo:"):
+    if not stat.S_ISFIFO(os.stat(auth[5:]).st_mode):
+        sys.exit("jobserver path is not a FIFO")
+elif auth == "-2,-2":
+    sys.exit("jobserver disabled in a default parallel build")
+else:
+    reader, writer = (os.fstat(int(fd)) for fd in auth.split(","))
+    if not stat.S_ISFIFO(reader.st_mode) or not os.path.samestat(reader, writer):
+        sys.exit("jobserver descriptors do not name the same pipe")
+with open(os.environ["COMPILER_LOG"], "a") as log:
+    print(sys.argv[sys.argv.index("--crate-name") + 1], file=log)
+Path(sys.argv[-1]).touch()
+""")
+
+    def test_parallel_compiler_inherits_the_make_jobserver(self):
+        self.use_jobserver_compiler()
+        for name in ("src/nvidia/src/lib.rs", "src/nvidia/kernel/lib.rs",
+                     "src/nvidia/kernel/rmapi_memory.rs", "rust-toolchain.toml"):
+            (self.root / name).touch()
+        archive = self.library.with_name("libnv_rs_kernel.a")
+        result = self.make("-j2", archive, check=False)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertTrue(archive.is_file())
+
+    def test_parallel_codegen_compilers_inherit_the_make_jobserver(self):
+        self.use_jobserver_compiler()
+        (self.root / "src/nvidia/src/lib.rs").touch()
+        # Stop after the last compiler, before any real linker or object checks.
+        linker = self.root / "linker"
+        linker.write_text('#!/bin/sh\n[ "$1" != -r ] || exit 42\n')
+        linker.chmod(0o755)
+        for path, command, extra, crate in (
+            ("tests/software-manager/codegen.mk", ["make", "-f"], "", "software_manager_codegen"),
+            ("tools/test_gpu_arch_codegen.sh", ["sh"], "-Cdebuginfo=0", "nv_arch_audit"),
+            ("tools/test_gpu_arch_codegen.sh", ["sh"], "", "nv_arch_audit"),
+        ):
+            with self.subTest(path=path, extra=extra):
+                script = self.root / path
+                script.parent.mkdir(parents=True, exist_ok=True)
+                shutil.copyfile(ROOT / path, script)
+                self.log.unlink(missing_ok=True)
+                result = subprocess.run(
+                    [*command, str(script)], cwd=self.root,
+                    env=dict(self.env, MAKEFLAGS="-j2", RUST_KERNEL_EXTRA_FLAGS=extra, LD=str(linker)),
+                    capture_output=True, text=True, check=False, timeout=SUBPROCESS_TIMEOUT,
+                )
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn("Error 42", result.stderr)
+                self.assertEqual(self.log.read_text().splitlines(), ["nv_rs_abi", "nv_rs_core", crate])
+
+    def test_parallel_non_build_modes_do_not_compile(self):
+        self.make(self.library)
+        before = self.compile_count()
+        for option, status in (("-n", 0), ("-q", 1), ("-t", 0)):
+            with self.subTest(option=option):
+                result = self.make("-j2", "-B", option, self.library, check=False)
+                self.assertEqual(result.returncode, status, result.stderr)
+                self.assertEqual(self.compile_count(), before)
 
     def test_changing_ibt_rebuilds_an_existing_rust_library_once(self):
         self.make(self.library, "NV_RS_KERNEL_IBT=0")

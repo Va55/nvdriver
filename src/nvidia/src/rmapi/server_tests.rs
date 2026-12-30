@@ -3265,6 +3265,31 @@ fn only_memory_from_after_the_context_creation_is_the_programs() {
     assert!(!server.is_program_memory(0x1234, 0x5c00_008f), "no client");
 }
 
+#[test]
+fn older_context_ready_generation_does_not_overwrite_newer_boundary() {
+    let mut server: Server<4, 16> = Server::new();
+    let mut objects = AnyClass {
+        destroyed: Vec::new(),
+    };
+    let c = client(&mut server, &mut objects);
+    let gen_a = server.begin_context_ready(c);
+    let gen_b = server.begin_context_ready(c);
+    assert!(gen_b > gen_a && gen_a != 0);
+
+    // B publishes first with handle 20; A completes later with handle 10 -> 20 stays library memory.
+    server.context_ready_at(c, 20, gen_b);
+    server.context_ready_at(c, 10, gen_a);
+    assert!(!server.is_program_memory(c, 20));
+    assert!(server.is_program_memory(c, 21));
+
+    // A later synchronous enable also supersedes an older deferred enable.
+    let gen_c = server.begin_context_ready(c);
+    server.context_ready(c, 40);
+    server.context_ready_at(c, 30, gen_c);
+    assert!(!server.is_program_memory(c, 40));
+    assert!(server.is_program_memory(c, 41));
+}
+
 /// The CLIENT targets of `NV_ESC_RM_SHARE` stop at 16 per resource: a 17th compose grant to a new client is
 /// refused and leaves the earlier grants in place, a grant to a client already named needs no entry whatever that
 /// policy's mask, and a plain share starts the list over.
@@ -4043,6 +4068,20 @@ fn privileged_status_follows_the_caller_and_the_client_class() {
             "class {class:#x} admin {} kernel {}",
             who.admin,
             who.is_kernel()
+        );
+    }
+}
+
+/// 0x100 is `RMCTRL_FLAGS_API_LOCK_READONLY`, 0x40 `ROUTE_TO_PHYSICAL`, 0x40_0000 `NO_API_LOCK`.
+#[test]
+fn parked_controls_are_under_stocks_read_lock() {
+    use crate::rmapi::{control_table::METHODS, server::PARKED_CONTROLS};
+    for cmd in PARKED_CONTROLS {
+        let mut methods = METHODS.iter().filter(|m| m.id == cmd).peekable();
+        assert!(methods.peek().is_some(), "{cmd:#x}");
+        assert!(
+            methods.all(|m| m.flags & 0x140 != 0 && m.flags & 0x40_0000 == 0),
+            "{cmd:#x}"
         );
     }
 }

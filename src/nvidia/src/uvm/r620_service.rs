@@ -1307,7 +1307,7 @@ fn preprocess(
                 f.client_type as u8,
             )
         };
-        insertion_sort(&mut w.order[..n], |a, b| {
+        sort_fault_indices(&mut w.order[..n], |a, b| {
             key(&w.batch.faults[a as usize]) < key(&w.batch.faults[b as usize])
         });
     }
@@ -1335,7 +1335,7 @@ fn preprocess(
     }
     let faults = &w.batch.faults;
     let pdb = &w.pdb;
-    insertion_sort(&mut w.order[..n], |a, b| {
+    sort_fault_indices(&mut w.order[..n], |a, b| {
         let (fa, fb) = (&faults[a as usize], &faults[b as usize]);
         (
             pdb[a as usize],
@@ -1350,15 +1350,48 @@ fn preprocess(
     Ok(Pre::Ready)
 }
 
-/// A stable insertion sort (at most [`MAX_BATCH`] entries; stock's `sort()` is not stable, so equal keys may come in
-/// another order there: only the order among faults with the same VA space, address and access differs).
-fn insertion_sort(v: &mut [u16], less: impl Fn(u16, u16) -> bool) {
-    for i in 1..v.len() {
-        let mut j = i;
-        while j > 0 && less(v[j], v[j - 1]) {
-            v.swap(j, j - 1);
-            j -= 1;
+/// Stable at both steps of [`preprocess`], including the instance order among equal VA space, address and access
+/// keys (stock's `sort()` can order ties differently). Limit insertion sort to short runs so a disordered batch
+/// takes O(n log n) comparisons. Already ordered runs need only the boundary comparison.
+fn sort_fault_indices(order: &mut [u16], mut less: impl FnMut(u16, u16) -> bool) {
+    const RUN: usize = 16;
+    for run in order.chunks_mut(RUN) {
+        for i in 1..run.len() {
+            let mut j = i;
+            while j > 0 && less(run[j], run[j - 1]) {
+                run.swap(j, j - 1);
+                j -= 1;
+            }
         }
+    }
+
+    // Every index is below MAX_BATCH, and a left run is at most half a batch. Keep just that run on the stack.
+    const _: () = assert!(MAX_BATCH.is_power_of_two() && MAX_BATCH <= 256);
+    let mut left = [0u8; MAX_BATCH / 2];
+    let mut width = RUN;
+    while width < order.len() {
+        for pair in order.chunks_mut(2 * width) {
+            if pair.len() <= width || !less(pair[width], pair[width - 1]) {
+                continue;
+            }
+            for i in 0..width {
+                left[i] = pair[i] as u8;
+            }
+            // Until the left run is spent, out < right. The remaining right suffix is already in place.
+            let mut right = width;
+            let mut out = 0;
+            for &idx in &left[..width] {
+                let idx = u16::from(idx);
+                while right < pair.len() && less(pair[right], idx) {
+                    pair[out] = pair[right];
+                    out += 1;
+                    right += 1;
+                }
+                pair[out] = idx;
+                out += 1;
+            }
+        }
+        width *= 2;
     }
 }
 
@@ -1804,6 +1837,31 @@ pub fn service_pass(
     st.stats.batches = st.stats.batches.saturating_add(u64::from(pass.batches));
     pass.replays = w.starts;
     pass
+}
+
+#[test]
+fn fault_indices_keep_ties_and_bound_comparisons() {
+    // A filtered batch can still contain index 255. Start in a different order from the index order, as the
+    // second sort in preprocess does, and compare every tail length against a stable host sort.
+    for n in 0..=MAX_BATCH {
+        let mut order: [u16; MAX_BATCH] =
+            core::array::from_fn(|i| ((197 * i + 255) % MAX_BATCH) as u16);
+        let mut expected = order;
+        expected[..n].sort_by_key(|i| i % 7);
+        sort_fault_indices(&mut order[..n], |a, b| a % 7 < b % 7);
+        assert_eq!(order, expected, "n={n}");
+    }
+
+    let mut order: [u16; MAX_BATCH] = core::array::from_fn(|i| (MAX_BATCH - 1 - i) as u16);
+    for limit in [12 * MAX_BATCH, MAX_BATCH - 1] {
+        let mut comparisons = 0;
+        sort_fault_indices(&mut order, |a, b| {
+            comparisons += 1;
+            a < b
+        });
+        assert_eq!(order, core::array::from_fn(|i| i as u16));
+        assert!(comparisons <= limit, "{comparisons} > {limit}");
+    }
 }
 
 #[cfg(test)]

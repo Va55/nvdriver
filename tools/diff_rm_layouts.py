@@ -255,8 +255,9 @@ def main() -> int:
         print(f"{label}  {n}: {a} / {b}")
     for use, t in TYPES:
         a, b = l580.get(t, "missing"), l615.get(t, "missing")
-        size = re.search(r"total size \(bytes\):\s*(\d+)", b)
-        measured = "total size (bytes)" in a and "total size (bytes)" in b
+        pattern = r"total size \(bytes\):[ \t]*(\d+)[ \t]*\*/"
+        size = re.search(pattern, b)
+        measured = size is not None and re.search(pattern, a) is not None
         same = measured and a == b
         diffs += not same
         label = "same" if same else ("DIFF" if measured else "MISSING")

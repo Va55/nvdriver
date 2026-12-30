@@ -302,6 +302,8 @@ pub(crate) enum GspCeScrubOutcome {
 #[cfg(not(nv_rs_edu_guest))]
 #[inline(never)]
 pub(crate) fn bar1_identity_window_locked(gpu_id: u32) -> (u64, u64) {
+    // SAFETY: Caller holds `nv_rs_rmapi_lock`, which serializes all mutations of `GSP_SESSIONS`,
+    // so no concurrent writer can alias this shared reference for its lifetime.
     let pool = unsafe { &*ptr::addr_of!(GSP_SESSIONS) };
     let Some(session) = pool
         .sessions
@@ -327,6 +329,8 @@ pub(crate) fn bar1_identity_window_locked(gpu_id: u32) -> (u64, u64) {
 #[cfg(not(nv_rs_edu_guest))]
 #[inline(never)]
 pub(crate) fn has_scrub_provider_locked(gpu_id: u32, clear_cbc: bool) -> bool {
+    // SAFETY: Caller holds `nv_rs_rmapi_lock`, which serializes all mutations of `GSP_SESSIONS`,
+    // so no concurrent writer can alias this shared reference for its lifetime.
     let pool = unsafe { &*ptr::addr_of!(GSP_SESSIONS) };
     let Some(session) = pool
         .sessions
@@ -362,6 +366,8 @@ pub(crate) fn has_scrub_provider_locked(gpu_id: u32, clear_cbc: bool) -> bool {
 #[cfg(not(nv_rs_edu_guest))]
 #[inline(never)]
 pub(crate) fn has_async_scrub_ready_locked(gpu_id: u32) -> bool {
+    // SAFETY: Caller holds `nv_rs_rmapi_lock`, which serializes all mutations of `GSP_SESSIONS`,
+    // so no concurrent writer can alias this shared reference for its lifetime.
     let pool = unsafe { &*ptr::addr_of!(GSP_SESSIONS) };
     let Some(session) = pool
         .sessions
@@ -638,6 +644,7 @@ pub(crate) fn setup_bar1_identity_gsp(
         return;
     }
     let mut aperture = 0u64;
+    // SAFETY: `session.pci` was checked non-null above and `&mut aperture` is a valid stack out-pointer.
     if unsafe { nv_rs_pci_bar1_bytes(session.pci, &mut aperture) } != 0 || aperture <= 0x0800_0000 {
         return;
     }
@@ -816,6 +823,7 @@ pub(crate) fn setup_bar1_identity_gsp(
         tlb_ok,
         pending_rollback_page,
     );
+    // SAFETY: `session.pci` is the active session's live PCI adapter token; remaining args are plain scalars.
     unsafe {
         nv_rs_gsp_log(
             session.pci,
@@ -954,15 +962,26 @@ pub(crate) fn defer_retire_scrub_ce(
 
 /// Hardware interface for testable GSP CE scrubber semaphore waits and GPFIFO submits.
 pub(crate) trait ScrubCeIo {
-    fn read_sem(&mut self) -> Option<u32>;
+    fn read_sem(&mut self, state: &GspBar1CeScrubState) -> Option<u32>;
     fn read_ptimer_ns(&mut self) -> u64;
     fn host_monotonic_ns(&mut self) -> u64;
     fn busy_us(&mut self, us: u32);
     fn schedule_tick(&mut self);
-    fn write_pb(&mut self, pb_off: u64, bytes: &[u8]) -> Result<(), ()>;
-    fn write_gpfifo_and_flush(&mut self, gp_off: u64, gp_bytes: &[u8; 8]) -> Result<(), ()>;
+    fn write_pb(
+        &mut self,
+        state: &GspBar1CeScrubState,
+        pb_off: u64,
+        bytes: &[u8],
+    ) -> Result<(), ()>;
+    fn write_gpfifo_and_flush(
+        &mut self,
+        state: &GspBar1CeScrubState,
+        gp_off: u64,
+        gp_bytes: &[u8; 8],
+    ) -> Result<(), ()>;
     fn write_gp_put_and_ring(
         &mut self,
+        state: &GspBar1CeScrubState,
         next_put: u32,
         doorbell_bar0: u32,
         token: u32,
@@ -981,7 +1000,7 @@ pub(crate) fn gsp_ce_scrub_wait_with<I: ScrubCeIo>(
     timeout_us: u32,
 ) -> GspCeScrubOutcome {
     let mut read_failed = false;
-    match io.read_sem() {
+    match io.read_sem(state) {
         Some(sem0) if gv100_ce_scrub::scrub_seq_reached(sem0, target_seq) => {
             return GspCeScrubOutcome::Done;
         }
@@ -990,7 +1009,7 @@ pub(crate) fn gsp_ce_scrub_wait_with<I: ScrubCeIo>(
     }
     if !read_failed {
         for _ in 0..64u32 {
-            match io.read_sem() {
+            match io.read_sem(state) {
                 Some(sem) if gv100_ce_scrub::scrub_seq_reached(sem, target_seq) => {
                     return GspCeScrubOutcome::Done;
                 }
@@ -1012,7 +1031,7 @@ pub(crate) fn gsp_ce_scrub_wait_with<I: ScrubCeIo>(
         let fast_us = timeout_us.min(4_000);
         for _ in 0..fast_us {
             io.busy_us(1);
-            match io.read_sem() {
+            match io.read_sem(state) {
                 Some(sem) if gv100_ce_scrub::scrub_seq_reached(sem, target_seq) => {
                     return GspCeScrubOutcome::Done;
                 }
@@ -1033,7 +1052,7 @@ pub(crate) fn gsp_ce_scrub_wait_with<I: ScrubCeIo>(
         let safety_ticks = timeout_us.div_ceil(100).max(100).saturating_mul(2);
         for _ in 0..safety_ticks {
             io.schedule_tick();
-            match io.read_sem() {
+            match io.read_sem(state) {
                 Some(sem) if gv100_ce_scrub::scrub_seq_reached(sem, target_seq) => {
                     return GspCeScrubOutcome::Done;
                 }
@@ -1090,7 +1109,7 @@ fn gsp_ce_scrub_enqueue_inner<I: ScrubCeIo>(
                 other => return other,
             }
         } else {
-            match io.read_sem() {
+            match io.read_sem(state) {
                 Some(done_seq) if gv100_ce_scrub::scrub_seq_reached(done_seq, prev_slot_seq) => {}
                 Some(_) => return GspCeScrubOutcome::Busy,
                 None => {
@@ -1106,7 +1125,7 @@ fn gsp_ce_scrub_enqueue_inner<I: ScrubCeIo>(
     for i in 0..dwords {
         idx::put_u32(&mut ws.page_tmp, i * 4, ws.scrub_pb[i]);
     }
-    if io.write_pb(pb_off, &ws.page_tmp[..dwords * 4]).is_err() {
+    if io.write_pb(state, pb_off, &ws.page_tmp[..dwords * 4]).is_err() {
         return GspCeScrubOutcome::PrePublishFallback;
     }
     let gp = gv100_ce_scrub::encode_gpfifo_entry_user(pb_va, dwords as u32);
@@ -1114,14 +1133,14 @@ fn gsp_ce_scrub_enqueue_inner<I: ScrubCeIo>(
     idx::put_u32(&mut gp_bytes, 0, gp[0]);
     idx::put_u32(&mut gp_bytes, 4, gp[1]);
     let gp_off = SCRUB_GPFIFO_OFF + u64::from(gp_put) * 8;
-    if io.write_gpfifo_and_flush(gp_off, &gp_bytes).is_err() {
+    if io.write_gpfifo_and_flush(state, gp_off, &gp_bytes).is_err() {
         return GspCeScrubOutcome::PrePublishFallback;
     }
     let next_put = (gp_put + 1) % SCRUB_GPFIFO_ENTRIES;
     let doorbell_bar0 = state.scrub_ce.doorbell_bar0;
     let token = state.scrub_ce.work_submit_token;
     if io
-        .write_gp_put_and_ring(next_put, doorbell_bar0, token)
+        .write_gp_put_and_ring(state, next_put, doorbell_bar0, token)
         .is_ok()
     {
         state.scrub_ce.gp_put = next_put;
@@ -1204,7 +1223,7 @@ pub(crate) fn scrub_ce_memset_zero_with<I: ScrubCeIo>(
     // wait only for its completion semaphore (0 us if the GPU already finished it).
     // If the semaphore cannot be read, fail closed and retire the channel before allowing
     // CPU/BAR1 fallback so any in-flight async clear cannot race with reallocation.
-    let Some(done_seq) = io.read_sem() else {
+    let Some(done_seq) = io.read_sem(state) else {
         io.log_error(0xdead_0003, state.scrub_ce.seq);
         return if io.retire_client(state, ws) {
             GspCeScrubOutcome::Fallback
@@ -1351,7 +1370,7 @@ pub(crate) fn async_scrub_enqueue_with<I: ScrubCeIo>(
         rem -= covered;
     }
     if final_seq != 0 && covered_total != 0 {
-        if let Some(done_seq) = io.read_sem() {
+        if let Some(done_seq) = io.read_sem(state) {
             if !ws
                 .async_scrubs
                 .insert(offset, covered_total, final_seq, done_seq)
@@ -1385,35 +1404,8 @@ fn send_scrub_client_free(
     ws: &mut GspWorkspace,
     sc_client: u32,
 ) -> NvStatus {
-    if session.pci.is_null() {
-        return NvStatus(0x28);
-    }
-    let queue = match (
-        session.dma.as_mut(),
-        session.cmdq_dma.as_ref(),
-        session.msgq_dma.as_ref(),
-    ) {
-        (Some(dma), Some(cmdq), Some(msgq)) => Some(GspQueueDma { dma, cmdq, msgq }),
-        _ => None,
-    };
-    let mut host = GspPciHost {
-        pci: session.pci,
-        reg_save_area: [0; 8],
-        queue,
-    };
-    match session.engine.rm_free_staged(
-        &mut host,
-        &mut ws.cmdq,
-        &mut ws.msgq,
-        &mut ws.scratch,
-        &mut ws.tx_payload,
-        &mut ws.rx_payload,
-        sc_client,
-        sc_client,
-    ) {
-        Ok(st) => st,
-        Err((st, _)) => st,
-    }
+    let (mut io, _, _) = split_live_scrub_io(session, ws);
+    io.send_scrub_client_free(sc_client)
 }
 
 #[cfg(all(not(nv_rs_edu_guest), not(test)))]
@@ -1428,6 +1420,7 @@ pub(crate) fn abort_scrub_ce_setup(
     stage: u32,
     code: u32,
 ) {
+    // SAFETY: `session.pci` is the active session's live PCI adapter token; remaining args are plain scalars.
     unsafe { nv_rs_gsp_log(session.pci, 89, 0x8000_0000 | (stage << 16) | (code & 0xffff), 0) };
     let retired = if has_client {
         let fst = send_scrub_client_free(session, ws, SCRUB_CE_CLIENT);
@@ -1456,59 +1449,97 @@ pub(crate) fn stop_and_retire_scrub_ce(
     session: &mut LiveGspSession,
     ws: &mut GspWorkspace,
 ) -> bool {
-    let sc_client = session.ce_scrub.scrub_ce.client;
-    let fst = if sc_client != 0 {
-        send_scrub_client_free(session, ws, sc_client)
-    } else {
-        NvStatus::OK
-    };
-    let mut dma_opt = session.dma.as_mut();
-    stop_and_retire_scrub_ce_with(
-        &mut session.ce_scrub,
-        &mut ws.ce_scrub.async_scrubs,
-        |_| fst,
-        |buf| {
-            if let Some(dma) = dma_opt.as_deref_mut() {
-                buf.release(dma);
-            }
-        },
-    )
+    let (mut io, state, ce_ws) = split_live_scrub_io(session, ws);
+    io.retire_client(state, ce_ws)
 }
 
 #[cfg(all(not(nv_rs_edu_guest), not(test)))]
 struct LiveScrubCeIo<'a> {
     pci: *mut core::ffi::c_void,
-    dma: *mut Option<super::NativeDma>,
-    ctrl: *const Option<DmaBuffer>,
-    session: *mut LiveGspSession,
-    ws_full: *mut GspWorkspace,
-    _marker: core::marker::PhantomData<&'a mut ()>,
+    dma: &'a mut Option<super::NativeDma>,
+    cmdq_dma: &'a Option<DmaBuffer>,
+    msgq_dma: &'a Option<DmaBuffer>,
+    engine: &'a mut super::GspRpcEngine,
+    cmdq: &'a mut [u8; super::GSP_RING_BYTES],
+    msgq: &'a mut [u8; super::GSP_RING_BYTES],
+    scratch: &'a mut [u8; super::GSP_SCRATCH_BYTES],
+    tx_payload: &'a mut [u8; super::GSP_MAX_RPC_PAYLOAD],
+    rx_payload: &'a mut [u8; super::GSP_MAX_RPC_PAYLOAD],
+}
+
+#[cfg(all(not(nv_rs_edu_guest), not(test)))]
+fn split_live_scrub_io<'a>(
+    session: &'a mut LiveGspSession,
+    ws: &'a mut GspWorkspace,
+) -> (
+    LiveScrubCeIo<'a>,
+    &'a mut GspBar1CeScrubState,
+    &'a mut GspCeScrubWorkspace,
+) {
+    let io = LiveScrubCeIo {
+        pci: session.pci,
+        dma: &mut session.dma,
+        cmdq_dma: &session.cmdq_dma,
+        msgq_dma: &session.msgq_dma,
+        engine: &mut session.engine,
+        cmdq: &mut ws.cmdq,
+        msgq: &mut ws.msgq,
+        scratch: &mut ws.scratch,
+        tx_payload: &mut ws.tx_payload,
+        rx_payload: &mut ws.rx_payload,
+    };
+    (io, &mut session.ce_scrub, &mut ws.ce_scrub)
 }
 
 #[cfg(all(not(nv_rs_edu_guest), not(test)))]
 impl LiveScrubCeIo<'_> {
-    unsafe fn from_raw(session: *mut LiveGspSession, ws_full: *mut GspWorkspace) -> Self {
-        Self {
-            pci: unsafe { (*session).pci },
-            dma: unsafe { &mut (*session).dma },
-            ctrl: unsafe { &(*session).ce_scrub.scrub_ce.ctrl_dma },
-            session,
-            ws_full,
-            _marker: core::marker::PhantomData,
-        }
+    fn dma_and_ctrl<'s>(
+        &'s mut self,
+        state: &'s GspBar1CeScrubState,
+    ) -> Option<(&'s mut LinuxDma, &'s DmaBuffer)> {
+        let dma = self.dma.as_deref_mut()?;
+        let ctrl = state.scrub_ce.ctrl_dma.as_ref()?;
+        Some((dma, ctrl))
     }
 
-    fn dma_and_ctrl(&mut self) -> Option<(&mut LinuxDma, &DmaBuffer)> {
-        let dma = unsafe { (*self.dma).as_deref_mut() }?;
-        let ctrl = unsafe { (*self.ctrl).as_ref() }?;
-        Some((dma, ctrl))
+    #[inline(never)]
+    fn send_scrub_client_free(&mut self, sc_client: u32) -> NvStatus {
+        if self.pci.is_null() {
+            return NvStatus(0x28);
+        }
+        let queue = match (
+            self.dma.as_mut(),
+            self.cmdq_dma.as_ref(),
+            self.msgq_dma.as_ref(),
+        ) {
+            (Some(dma), Some(cmdq), Some(msgq)) => Some(GspQueueDma { dma, cmdq, msgq }),
+            _ => None,
+        };
+        let mut host = GspPciHost {
+            pci: self.pci,
+            reg_save_area: [0; 8],
+            queue,
+        };
+        match self.engine.rm_free_staged(
+            &mut host,
+            self.cmdq,
+            self.msgq,
+            self.scratch,
+            self.tx_payload,
+            self.rx_payload,
+            sc_client,
+            sc_client,
+        ) {
+            Ok(st) => st,
+            Err((st, _)) => st,
+        }
     }
 }
 
 #[cfg(all(not(nv_rs_edu_guest), not(test)))]
 impl ScrubCeIo for LiveScrubCeIo<'_> {
-    fn read_sem(&mut self) -> Option<u32> {
-        let (dma, ctrl) = self.dma_and_ctrl()?;
+    fn read_sem(&mut self, state: &GspBar1CeScrubState) -> Option<u32> {
+        let (dma, ctrl) = self.dma_and_ctrl(state)?;
         ctrl.read_u32(dma, SCRUB_SEM_OFF)
     }
 
@@ -1522,35 +1553,58 @@ impl ScrubCeIo for LiveScrubCeIo<'_> {
     }
 
     fn host_monotonic_ns(&mut self) -> u64 {
+        // SAFETY: `nv_rs_os_cpu_clock` reads the Linux monotonic clock using only a scalar
+        // clock selector and takes no pointers.
         unsafe { nv_rs_os_cpu_clock(3) }
     }
 
     fn busy_us(&mut self, us: u32) {
+        // SAFETY: `nv_rs_os_busy_us` performs a bounded kernel `udelay` with a scalar microsecond
+        // count and no pointers.
         unsafe { super::nv_rs_os_busy_us(us) };
     }
 
     fn schedule_tick(&mut self) {
+        // SAFETY: `nv_rs_os_schedule_tick` yields/sleeps briefly in sleepable kernel context;
+        // callers enter live GSP scrub paths while holding `nv_rs_rmapi_lock` in process context.
         unsafe { nv_rs_os_schedule_tick() };
     }
 
-    fn write_pb(&mut self, pb_off: u64, bytes: &[u8]) -> Result<(), ()> {
-        let (dma, ctrl) = self.dma_and_ctrl().ok_or(())?;
+    fn write_pb(
+        &mut self,
+        state: &GspBar1CeScrubState,
+        pb_off: u64,
+        bytes: &[u8],
+    ) -> Result<(), ()> {
+        let (dma, ctrl) = self.dma_and_ctrl(state).ok_or(())?;
+        // SAFETY: `ctrl.backing` is a live `DmaBuffer` allocated by `dma` for the active scrubber
+        // channel; `write_backing` checks `[pb_off, pb_off + bytes.len())` against its byte length.
         unsafe { dma.write_backing(&ctrl.backing, pb_off, bytes) }.map_err(|_| ())
     }
 
-    fn write_gpfifo_and_flush(&mut self, gp_off: u64, gp_bytes: &[u8; 8]) -> Result<(), ()> {
-        let (dma, ctrl) = self.dma_and_ctrl().ok_or(())?;
+    fn write_gpfifo_and_flush(
+        &mut self,
+        state: &GspBar1CeScrubState,
+        gp_off: u64,
+        gp_bytes: &[u8; 8],
+    ) -> Result<(), ()> {
+        let (dma, ctrl) = self.dma_and_ctrl(state).ok_or(())?;
+        // SAFETY: `ctrl.backing` is a live `DmaBuffer` allocated by `dma` for the active scrubber
+        // channel; `write_backing` checks `[gp_off, gp_off + 8)` against its byte length.
         unsafe { dma.write_backing(&ctrl.backing, gp_off, gp_bytes) }.map_err(|_| ())?;
         dma.flush_backing(&ctrl.backing).map_err(|_| ())
     }
 
     fn write_gp_put_and_ring(
         &mut self,
+        state: &GspBar1CeScrubState,
         next_put: u32,
         doorbell_bar0: u32,
         token: u32,
     ) -> Result<(), ()> {
-        let (dma, ctrl) = self.dma_and_ctrl().ok_or(())?;
+        let (dma, ctrl) = self.dma_and_ctrl(state).ok_or(())?;
+        // SAFETY: `ctrl.backing` and `ctrl.mapping` belong to the same live `DmaBuffer` allocated
+        // by `dma`, and `SCRUB_USERD_GP_PUT_OFF` is 4-byte aligned within the control buffer.
         unsafe {
             dma.write_shared_word(&ctrl.backing, &ctrl.mapping, SCRUB_USERD_GP_PUT_OFF, next_put)
         }
@@ -1565,20 +1619,33 @@ impl ScrubCeIo for LiveScrubCeIo<'_> {
     }
 
     fn log_error(&mut self, tag: u32, seq: u32) {
+        // SAFETY: `self.pci` is the active session's live `nv_rs_pci_dev` handle (or null, which
+        // `nv_rs_gsp_log` handles safely) and the remaining arguments are scalar diagnostics.
         unsafe { nv_rs_gsp_log(self.pci, 89, tag, seq) };
     }
 
     fn retire_client(
         &mut self,
-        _state: &mut GspBar1CeScrubState,
-        _ws: &mut GspCeScrubWorkspace,
+        state: &mut GspBar1CeScrubState,
+        ws: &mut GspCeScrubWorkspace,
     ) -> bool {
-        // SAFETY: `LiveScrubCeIo` is only created inside functions that hold exclusive `&mut`
-        // access to both `LiveGspSession` and `GspWorkspace`, and `retire_client` is only called
-        // after no references into `state`/`ws` are live across the call.
-        let session = unsafe { &mut *self.session };
-        let ws_full = unsafe { &mut *self.ws_full };
-        stop_and_retire_scrub_ce(session, ws_full)
+        let sc_client = state.scrub_ce.client;
+        let fst = if sc_client != 0 {
+            self.send_scrub_client_free(sc_client)
+        } else {
+            NvStatus::OK
+        };
+        let mut dma_opt = self.dma.as_mut();
+        stop_and_retire_scrub_ce_with(
+            state,
+            &mut ws.async_scrubs,
+            |_| fst,
+            |buf| {
+                if let Some(dma) = dma_opt.as_deref_mut() {
+                    buf.release(dma);
+                }
+            },
+        )
     }
 }
 
@@ -1592,13 +1659,7 @@ pub(crate) fn gsp_ce_scrub_enqueue(
     seq: u32,
     timeout_us: u32,
 ) -> GspCeScrubOutcome {
-    let session_ptr: *mut LiveGspSession = session;
-    let ws_ptr: *mut GspWorkspace = ws;
-    // SAFETY: `io` only dereferences `session`/`ws_full` inside `retire_client` (on error path)
-    // and never aliases `ce_scrub` fields simultaneously with `dma`/`ctrl` reads.
-    let mut io = unsafe { LiveScrubCeIo::from_raw(session_ptr, ws_ptr) };
-    let state = unsafe { &mut (*session_ptr).ce_scrub };
-    let ce_ws = unsafe { &mut (*ws_ptr).ce_scrub };
+    let (mut io, state, ce_ws) = split_live_scrub_io(session, ws);
     gsp_ce_scrub_enqueue_with(state, ce_ws, &mut io, dwords, seq, timeout_us)
 }
 
@@ -1612,12 +1673,25 @@ pub(crate) fn gsp_ce_scrub_submit(
     seq: u32,
     timeout_us: u32,
 ) -> GspCeScrubOutcome {
-    let session_ptr: *mut LiveGspSession = session;
-    let ws_ptr: *mut GspWorkspace = ws;
-    let mut io = unsafe { LiveScrubCeIo::from_raw(session_ptr, ws_ptr) };
-    let state = unsafe { &mut (*session_ptr).ce_scrub };
-    let ce_ws = unsafe { &mut (*ws_ptr).ce_scrub };
+    let (mut io, state, ce_ws) = split_live_scrub_io(session, ws);
     gsp_ce_scrub_submit_with(state, ce_ws, &mut io, dwords, seq, timeout_us)
+}
+
+#[cfg(all(not(nv_rs_edu_guest), not(test)))]
+fn with_live_scrub_io<R>(
+    session: &mut LiveGspSession,
+    f: impl FnOnce(&mut GspBar1CeScrubState, &mut GspCeScrubWorkspace, &mut LiveScrubCeIo<'_>) -> R,
+) -> Option<R> {
+    if session.workspace.is_null() {
+        return None;
+    }
+    let ws_ptr = session.workspace;
+    // SAFETY: `ws_ptr` is the separate heap-allocated `GspWorkspace` owned by this active
+    // `LiveGspSession` (checked non-null above) and disjoint from `session`; exclusive access is
+    // guaranteed by `&mut LiveGspSession` under `nv_rs_rmapi_lock`.
+    let ws = unsafe { &mut *ws_ptr };
+    let (mut io, state, ce_ws) = split_live_scrub_io(session, ws);
+    Some(f(state, ce_ws, &mut io))
 }
 
 #[cfg(all(not(nv_rs_edu_guest), not(test)))]
@@ -1627,19 +1701,16 @@ pub(crate) fn scrub_ce_memset_zero_gsp(
     offset: u64,
     bytes: u64,
 ) -> GspCeScrubOutcome {
-    if session.workspace.is_null() {
-        return if session.ce_scrub.scrub_ce.retire_pending {
+    with_live_scrub_io(session, |state, ce_ws, io| {
+        scrub_ce_memset_zero_with(state, ce_ws, io, offset, bytes)
+    })
+    .unwrap_or_else(|| {
+        if session.ce_scrub.scrub_ce.retire_pending {
             GspCeScrubOutcome::RetirePending
         } else {
             GspCeScrubOutcome::Fallback
-        };
-    }
-    let session_ptr: *mut LiveGspSession = session;
-    let ws_ptr = session.workspace;
-    let mut io = unsafe { LiveScrubCeIo::from_raw(session_ptr, ws_ptr) };
-    let state = unsafe { &mut (*session_ptr).ce_scrub };
-    let ce_ws = unsafe { &mut (*ws_ptr).ce_scrub };
-    scrub_ce_memset_zero_with(state, ce_ws, &mut io, offset, bytes)
+        }
+    })
 }
 
 /// Enqueues a non-blocking hardware CE scrub when a user VRAM extent is freed so the next
@@ -1657,25 +1728,23 @@ pub(crate) fn async_scrub_video_memory_locked(gpu_id: u32, offset: u64, bytes: u
         let Some(end) = offset.checked_add(bytes) else {
             return;
         };
+        // SAFETY: Caller holds `nv_rs_rmapi_lock`, which serializes all mutable access to the
+        // global `GSP_SESSIONS` table.
         let pool = unsafe { &mut *ptr::addr_of_mut!(GSP_SESSIONS) };
         let Some(session) = pool.by_gpu_mut(gpu_id) else {
             return;
         };
         if !session.is_active()
             || session.pci.is_null()
-            || session.workspace.is_null()
             || !session.ce_scrub.scrub_ce.active
             || session.ce_scrub.scrub_ce.retire_pending
             || end > session.ce_scrub.scrub_ce.vram_limit
         {
             return;
         }
-        let session_ptr: *mut LiveGspSession = session;
-        let ws_ptr = session.workspace;
-        let mut io = unsafe { LiveScrubCeIo::from_raw(session_ptr, ws_ptr) };
-        let state = unsafe { &mut (*session_ptr).ce_scrub };
-        let ce_ws = unsafe { &mut (*ws_ptr).ce_scrub };
-        async_scrub_enqueue_with(state, ce_ws, &mut io, offset, bytes);
+        let _ = with_live_scrub_io(session, |state, ce_ws, io| {
+            async_scrub_enqueue_with(state, ce_ws, io, offset, bytes);
+        });
     }
     #[cfg(test)]
     {
@@ -1709,6 +1778,7 @@ pub(crate) fn scrub_video_memory_for_kind_locked(
     }
     #[cfg(not(test))]
     {
+        // SAFETY: Caller holds `nv_rs_rmapi_lock`, serializing all mutable access to `GSP_SESSIONS`.
         let pool = unsafe { &mut *ptr::addr_of_mut!(GSP_SESSIONS) };
         let Some(session) = pool.by_gpu_mut(gpu_id) else {
             return nv_rs_core::rmapi::status::INVALID_STATE;
@@ -1754,6 +1824,8 @@ pub(crate) fn scrub_video_memory_for_kind_locked(
             let Some(bar1_off) = id_base.checked_add(offset) else {
                 return NvStatus::INVALID_ARGUMENT;
             };
+            // SAFETY: `pci` is the active session's non-null PCI token; `bar1_off..bar1_off+fast_len`
+            // lies inside the mapped BAR1 identity window (`fast_len <= id_len - offset`).
             if unsafe { nv_rs_pci_bar1_zero_wc(pci, bar1_off, fast_len) } != 0 {
                 return NvStatus(0x65);
             }
@@ -1812,6 +1884,8 @@ pub(crate) fn scrub_video_memory_for_kind_locked(
                         let _ = host_flush_tlb_ga102(&mut host, bar1_pde3);
                         return NvStatus(0x65);
                     }
+                    // SAFETY: `pci` is the active session's non-null PCI token; `scratch_va + intra`
+                    // for `chunk` bytes lies within the freshly mapped and TLB-flushed BAR1 scratch window.
                     let rc = unsafe { nv_rs_pci_bar1_zero_wc(pci, scratch_va + intra, chunk) };
                     let mut clear_ok = true;
                     let mut k = 0u64;
@@ -1893,7 +1967,7 @@ mod tests {
     }
 
     impl ScrubCeIo for MockScrubIo {
-        fn read_sem(&mut self) -> Option<u32> {
+        fn read_sem(&mut self, _state: &GspBar1CeScrubState) -> Option<u32> {
             self.sem
         }
 
@@ -1924,7 +1998,12 @@ mod tests {
             }
         }
 
-        fn write_pb(&mut self, pb_off: u64, bytes: &[u8]) -> Result<(), ()> {
+        fn write_pb(
+            &mut self,
+            _state: &GspBar1CeScrubState,
+            pb_off: u64,
+            bytes: &[u8],
+        ) -> Result<(), ()> {
             if self.fail_pb || self.fail_pb_after.is_some_and(|n| self.pb_writes.len() >= n) {
                 return Err(());
             }
@@ -1932,7 +2011,12 @@ mod tests {
             Ok(())
         }
 
-        fn write_gpfifo_and_flush(&mut self, gp_off: u64, gp_bytes: &[u8; 8]) -> Result<(), ()> {
+        fn write_gpfifo_and_flush(
+            &mut self,
+            _state: &GspBar1CeScrubState,
+            gp_off: u64,
+            gp_bytes: &[u8; 8],
+        ) -> Result<(), ()> {
             if self.fail_gpfifo {
                 return Err(());
             }
@@ -1942,6 +2026,7 @@ mod tests {
 
         fn write_gp_put_and_ring(
             &mut self,
+            _state: &GspBar1CeScrubState,
             next_put: u32,
             doorbell_bar0: u32,
             token: u32,

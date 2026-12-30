@@ -113,6 +113,7 @@ Do not change, disarm or work around any of these. If one of them fires, the fir
 ## 3. PR review and merge gate
 
 - **Small, single-topic PRs:** Keep each PR scoped to one issue or subsystem (do not bundle unrelated fixes into a single PR) to minimize merge conflicts for concurrent contributors and keep `git bisect` clean.
+- **Soft WIP cap (#4365):** Keep at most **20** open non-draft PRs per contributor or automated pipeline at a time. Queue additional work locally or as Draft PRs until existing PRs merge so shared CI runners and review quotas stay healthy.
 - **Automated review approval is required before merging code changes.** Agents are only allowed to merge PRs containing code changes after an approved automated review on the latest head commit with no unresolved actionable findings.
 - **Primary reviewer (CodeRabbit):** Wait for CodeRabbit to complete its review (never merge while CodeRabbit is `Review in progress`, unreviewed, or has unresolved actionable findings).
 - **Rate-limit fallback (Greptile):** When CodeRabbit is `Review rate limited`, do not merge unreviewed — either wait for CodeRabbit quota to refill (`@coderabbitai review`) **or** trigger `@greptileai` and confirm a completed Greptile review on the latest head commit with all actionable findings resolved before merging.

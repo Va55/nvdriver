@@ -154,3 +154,513 @@ fn process_memory(
     }
     status::OK
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    struct Chunk {
+        target: u64,
+        len: usize,
+        is_write: bool,
+    }
+
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    struct UserTransfer {
+        user: u64,
+        len: usize,
+        buf_offset: usize,
+    }
+
+    struct MockToolsIo {
+        copy_to_user_fail_at: Option<usize>,
+        copy_from_user_fail_at: Option<usize>,
+        managed_fail_at: Option<(usize, NvStatus)>,
+        to_user_calls: usize,
+        from_user_calls: usize,
+        uuid_calls: usize,
+        managed_calls: usize,
+        last_uuid_len: usize,
+        to_user: [Option<UserTransfer>; 8],
+        to_user_len: usize,
+        to_user_data: [u8; 8192],
+        to_user_data_len: usize,
+        from_user: [Option<UserTransfer>; 8],
+        from_user_len: usize,
+        written_data: [u8; 8192],
+        written_data_len: usize,
+        chunks: [Option<Chunk>; 8],
+        chunk_len: usize,
+    }
+
+    impl MockToolsIo {
+        fn new() -> Self {
+            Self {
+                copy_to_user_fail_at: None,
+                copy_from_user_fail_at: None,
+                managed_fail_at: None,
+                to_user_calls: 0,
+                from_user_calls: 0,
+                uuid_calls: 0,
+                managed_calls: 0,
+                last_uuid_len: 0,
+                to_user: [None; 8],
+                to_user_len: 0,
+                to_user_data: [0; 8192],
+                to_user_data_len: 0,
+                from_user: [None; 8],
+                from_user_len: 0,
+                written_data: [0; 8192],
+                written_data_len: 0,
+                chunks: [None; 8],
+                chunk_len: 0,
+            }
+        }
+
+        fn total_calls(&self) -> usize {
+            self.to_user_calls + self.from_user_calls + self.uuid_calls + self.managed_calls
+        }
+
+        fn to_user_payload(&self, idx: usize) -> &[u8] {
+            let t = self.to_user[idx].expect("recorded copy_to_user transfer");
+            &self.to_user_data[t.buf_offset..t.buf_offset + t.len]
+        }
+    }
+
+    impl ToolsIo for MockToolsIo {
+        fn copy_to_user(&mut self, user: u64, bytes: &[u8]) -> bool {
+            self.to_user_calls += 1;
+            let buf_offset = self.to_user_data_len;
+            assert!(
+                buf_offset + bytes.len() <= self.to_user_data.len(),
+                "to_user_data buffer overflow"
+            );
+            self.to_user_data[buf_offset..buf_offset + bytes.len()].copy_from_slice(bytes);
+            self.to_user_data_len += bytes.len();
+            assert!(self.to_user_len < self.to_user.len());
+            self.to_user[self.to_user_len] = Some(UserTransfer {
+                user,
+                len: bytes.len(),
+                buf_offset,
+            });
+            self.to_user_len += 1;
+            self.copy_to_user_fail_at != Some(self.to_user_calls)
+        }
+
+        fn copy_from_user(&mut self, bytes: &mut [u8], user: u64) -> bool {
+            self.from_user_calls += 1;
+            assert!(self.from_user_len < self.from_user.len());
+            self.from_user[self.from_user_len] = Some(UserTransfer {
+                user,
+                len: bytes.len(),
+                buf_offset: 0,
+            });
+            self.from_user_len += 1;
+            if self.copy_from_user_fail_at == Some(self.from_user_calls) {
+                return false;
+            }
+            let tag = self.from_user_calls as u8;
+            for (i, b) in bytes.iter_mut().enumerate() {
+                *b = (i as u8).wrapping_add(0x40).wrapping_add(tag);
+            }
+            true
+        }
+
+        fn uuid_table(&mut self, _command: u32, table: &mut [u8]) {
+            self.uuid_calls += 1;
+            self.last_uuid_len = table.len();
+            for (i, b) in table.iter_mut().enumerate() {
+                *b = (i as u8).wrapping_mul(5).wrapping_add(0x99);
+            }
+        }
+
+        fn access_managed(&mut self, target: u64, bytes: &mut [u8], is_write: bool) -> NvStatus {
+            self.managed_calls += 1;
+            // Every chunk must stay within a single 4 KiB target page.
+            assert!((target & (PAGE - 1)) + bytes.len() as u64 <= PAGE);
+            if self.chunk_len < self.chunks.len() {
+                self.chunks[self.chunk_len] = Some(Chunk {
+                    target,
+                    len: bytes.len(),
+                    is_write,
+                });
+                self.chunk_len += 1;
+            }
+            if let Some((at, err)) = self.managed_fail_at {
+                if at == self.managed_calls {
+                    return err;
+                }
+            }
+            if is_write {
+                let start = self.written_data_len;
+                assert!(start + bytes.len() <= self.written_data.len());
+                self.written_data[start..start + bytes.len()].copy_from_slice(bytes);
+                self.written_data_len += bytes.len();
+            } else {
+                let tag = self.managed_calls as u8;
+                for (i, b) in bytes.iter_mut().enumerate() {
+                    *b = (i as u8).wrapping_add(tag);
+                }
+            }
+            status::OK
+        }
+    }
+
+    #[test]
+    fn command_classification_and_uuid_table_geometry_match_abi() {
+        for cmd in [
+            ioctl::UVM_TOOLS_READ_PROCESS_MEMORY,
+            ioctl::UVM_TOOLS_WRITE_PROCESS_MEMORY,
+            ioctl::UVM_TOOLS_GET_PROCESSOR_UUID_TABLE,
+            ioctl::UVM_TOOLS_GET_PROCESSOR_UUID_TABLE_V2,
+        ] {
+            assert!(copies_user_memory(cmd));
+        }
+        assert!(!copies_user_memory(ioctl::UVM_INITIALIZE));
+        assert!(!copies_user_memory(0));
+
+        assert_eq!(
+            uuid_table_bytes(ioctl::UVM_TOOLS_GET_PROCESSOR_UUID_TABLE),
+            Some(UUID_TABLE_V1_ENTRIES * 16)
+        );
+        assert_eq!(
+            uuid_table_bytes(ioctl::UVM_TOOLS_GET_PROCESSOR_UUID_TABLE_V2),
+            Some(UUID_TABLE_V2_ENTRIES * 16)
+        );
+        assert_eq!(uuid_table_bytes(ioctl::UVM_TOOLS_READ_PROCESS_MEMORY), None);
+
+        assert_eq!(
+            uuid_table_slot(ioctl::UVM_TOOLS_GET_PROCESSOR_UUID_TABLE, 0),
+            Some(1)
+        );
+        assert_eq!(
+            uuid_table_slot(ioctl::UVM_TOOLS_GET_PROCESSOR_UUID_TABLE, 3),
+            Some(4)
+        );
+        assert_eq!(
+            uuid_table_slot(ioctl::UVM_TOOLS_GET_PROCESSOR_UUID_TABLE_V2, 0),
+            Some(1)
+        );
+        assert_eq!(
+            uuid_table_slot(ioctl::UVM_TOOLS_GET_PROCESSOR_UUID_TABLE_V2, 3),
+            Some(3 * SUB_PROCESSORS + 1)
+        );
+        assert_eq!(
+            uuid_table_slot(ioctl::UVM_TOOLS_GET_PROCESSOR_UUID_TABLE, PARENT_SLOTS),
+            None
+        );
+        assert_eq!(
+            uuid_table_slot(ioctl::UVM_TOOLS_READ_PROCESS_MEMORY, 0),
+            None
+        );
+    }
+
+    #[test]
+    fn finish_gates_status_size_stage_and_handles_uuid_table_commands() {
+        let mut stage = [0u8; STAGE_BYTES];
+        let v1_route = ioctl::route_of(ioctl::UVM_TOOLS_GET_PROCESSOR_UUID_TABLE).unwrap();
+        let v2_route = ioctl::route_of(ioctl::UVM_TOOLS_GET_PROCESSOR_UUID_TABLE_V2).unwrap();
+
+        // Non-tools command, wrong block size (with OK status), and non-OK status do nothing.
+        let mut io = MockToolsIo::new();
+        let mut block = [0x5au8; 64];
+        let before = block;
+        finish(&mut io, ioctl::UVM_INITIALIZE, &mut block, Some(&mut stage));
+        assert_eq!(block, before);
+
+        let mut short_ok = [0u8; 64];
+        put32(&mut short_ok, v1_route.status, status::OK.0);
+        let short_before = short_ok;
+        finish(
+            &mut io,
+            ioctl::UVM_TOOLS_GET_PROCESSOR_UUID_TABLE,
+            &mut short_ok[..v1_route.size - 1],
+            Some(&mut stage),
+        );
+        assert_eq!(short_ok, short_before);
+
+        let mut err_block = [0u8; 64];
+        put32(&mut err_block, v1_route.status, status::INVALID_STATE.0);
+        let err_before = err_block;
+        finish(
+            &mut io,
+            ioctl::UVM_TOOLS_GET_PROCESSOR_UUID_TABLE,
+            &mut err_block[..v1_route.size],
+            Some(&mut stage),
+        );
+        assert_eq!(err_block, err_before);
+        assert_eq!(io.total_calls(), 0);
+
+        // Missing or undersized stage returns NO_MEMORY without touching io.
+        let mut v1_block = [0u8; 64];
+        put64(&mut v1_block, 0, 0x7000_0000);
+        put32(&mut v1_block, v1_route.status, status::OK.0);
+        finish(
+            &mut io,
+            ioctl::UVM_TOOLS_GET_PROCESSOR_UUID_TABLE,
+            &mut v1_block[..v1_route.size],
+            None,
+        );
+        assert_eq!(get32(&v1_block, v1_route.status), status::NO_MEMORY.0);
+        put32(&mut v1_block, v1_route.status, status::OK.0);
+        finish(
+            &mut io,
+            ioctl::UVM_TOOLS_GET_PROCESSOR_UUID_TABLE,
+            &mut v1_block[..v1_route.size],
+            Some(&mut stage[..STAGE_BYTES - 1]),
+        );
+        assert_eq!(get32(&v1_block, v1_route.status), status::NO_MEMORY.0);
+        assert_eq!(io.total_calls(), 0);
+
+        // V1 succeeds with exact V1 table size, user pointer, and payload bytes.
+        put32(&mut v1_block, v1_route.status, status::OK.0);
+        finish(
+            &mut io,
+            ioctl::UVM_TOOLS_GET_PROCESSOR_UUID_TABLE,
+            &mut v1_block[..v1_route.size],
+            Some(&mut stage),
+        );
+        assert_eq!(get32(&v1_block, v1_route.status), status::OK.0);
+        assert_eq!(io.last_uuid_len, UUID_TABLE_V1_ENTRIES * 16);
+        assert_eq!(io.to_user_len, 1);
+        assert_eq!(
+            io.to_user[0],
+            Some(UserTransfer {
+                user: 0x7000_0000,
+                len: UUID_TABLE_V1_ENTRIES * 16,
+                buf_offset: 0,
+            })
+        );
+        let v1_payload = io.to_user_payload(0);
+        for (i, &b) in v1_payload.iter().enumerate() {
+            assert_eq!(b, (i as u8).wrapping_mul(5).wrapping_add(0x99));
+        }
+
+        // V2 copy_to_user failure returns INVALID_ADDRESS after transferring full V2 payload.
+        let mut io2 = MockToolsIo::new();
+        io2.copy_to_user_fail_at = Some(1);
+        let mut v2_block = [0u8; 64];
+        put64(&mut v2_block, 0, 0x8000_0000);
+        put32(&mut v2_block, v2_route.status, status::OK.0);
+        finish(
+            &mut io2,
+            ioctl::UVM_TOOLS_GET_PROCESSOR_UUID_TABLE_V2,
+            &mut v2_block[..v2_route.size],
+            Some(&mut stage),
+        );
+        assert_eq!(get32(&v2_block, v2_route.status), status::INVALID_ADDRESS.0);
+        assert_eq!(io2.last_uuid_len, UUID_TABLE_V2_ENTRIES * 16);
+        assert_eq!(
+            io2.to_user[0],
+            Some(UserTransfer {
+                user: 0x8000_0000,
+                len: UUID_TABLE_V2_ENTRIES * 16,
+                buf_offset: 0,
+            })
+        );
+    }
+
+    #[test]
+    fn finish_reads_and_writes_process_memory_one_page_at_a_time_and_tracks_partial_progress() {
+        let mut stage = [0u8; STAGE_BYTES];
+        let read_route = ioctl::route_of(ioctl::UVM_TOOLS_READ_PROCESS_MEMORY).unwrap();
+        let write_route = ioctl::route_of(ioctl::UVM_TOOLS_WRITE_PROCESS_MEMORY).unwrap();
+
+        // Cross-page read: target 0x2fe0, size 0x1040 -> chunks (0x2fe0, 0x20), (0x3000, 0x1000), (0x4000, 0x20).
+        let mut io = MockToolsIo::new();
+        let mut blk = [0u8; 64];
+        put64(&mut blk, 0, 0x1000_0000); // buffer
+        put64(&mut blk, 8, 0x1040); // size
+        put64(&mut blk, 16, 0x2fe0); // targetVa
+        put64(&mut blk, 24, 0xdead_beef); // stale bytesRead must be zeroed
+        put32(&mut blk, read_route.status, status::OK.0);
+        finish(
+            &mut io,
+            ioctl::UVM_TOOLS_READ_PROCESS_MEMORY,
+            &mut blk[..read_route.size],
+            Some(&mut stage),
+        );
+        assert_eq!(get32(&blk, read_route.status), status::OK.0);
+        assert_eq!(get64(&blk, 24), 0x1040);
+        assert_eq!(
+            &io.chunks[..io.chunk_len],
+            &[
+                Some(Chunk {
+                    target: 0x2fe0,
+                    len: 0x20,
+                    is_write: false,
+                }),
+                Some(Chunk {
+                    target: 0x3000,
+                    len: 0x1000,
+                    is_write: false,
+                }),
+                Some(Chunk {
+                    target: 0x4000,
+                    len: 0x20,
+                    is_write: false,
+                }),
+            ]
+        );
+        assert_eq!(
+            &io.to_user[..io.to_user_len],
+            &[
+                Some(UserTransfer {
+                    user: 0x1000_0000,
+                    len: 0x20,
+                    buf_offset: 0,
+                }),
+                Some(UserTransfer {
+                    user: 0x1000_0020,
+                    len: 0x1000,
+                    buf_offset: 0x20,
+                }),
+                Some(UserTransfer {
+                    user: 0x1000_1020,
+                    len: 0x20,
+                    buf_offset: 0x1020,
+                }),
+            ]
+        );
+        for (chunk_idx, expected_len) in [(0usize, 0x20usize), (1, 0x1000), (2, 0x20)] {
+            let payload = io.to_user_payload(chunk_idx);
+            assert_eq!(payload.len(), expected_len);
+            let tag = (chunk_idx + 1) as u8;
+            for (i, &b) in payload.iter().enumerate() {
+                assert_eq!(b, (i as u8).wrapping_add(tag));
+            }
+        }
+
+        // Cross-page write succeeds, advancing user address and transferring exact bytes per chunk.
+        let mut io = MockToolsIo::new();
+        put64(&mut blk, 24, 0xface_0000);
+        put32(&mut blk, write_route.status, status::OK.0);
+        finish(
+            &mut io,
+            ioctl::UVM_TOOLS_WRITE_PROCESS_MEMORY,
+            &mut blk[..write_route.size],
+            Some(&mut stage),
+        );
+        assert_eq!(get32(&blk, write_route.status), status::OK.0);
+        assert_eq!(get64(&blk, 24), 0x1040);
+        assert_eq!(
+            &io.chunks[..io.chunk_len],
+            &[
+                Some(Chunk {
+                    target: 0x2fe0,
+                    len: 0x20,
+                    is_write: true,
+                }),
+                Some(Chunk {
+                    target: 0x3000,
+                    len: 0x1000,
+                    is_write: true,
+                }),
+                Some(Chunk {
+                    target: 0x4000,
+                    len: 0x20,
+                    is_write: true,
+                }),
+            ]
+        );
+        assert_eq!(
+            &io.from_user[..io.from_user_len],
+            &[
+                Some(UserTransfer {
+                    user: 0x1000_0000,
+                    len: 0x20,
+                    buf_offset: 0,
+                }),
+                Some(UserTransfer {
+                    user: 0x1000_0020,
+                    len: 0x1000,
+                    buf_offset: 0,
+                }),
+                Some(UserTransfer {
+                    user: 0x1000_1020,
+                    len: 0x20,
+                    buf_offset: 0,
+                }),
+            ]
+        );
+        assert_eq!(io.written_data_len, 0x1040);
+        for (i, &b) in io.written_data[..0x20].iter().enumerate() {
+            assert_eq!(b, (i as u8).wrapping_add(0x41));
+        }
+        for (i, &b) in io.written_data[0x20..0x1020].iter().enumerate() {
+            assert_eq!(b, (i as u8).wrapping_add(0x42));
+        }
+        for (i, &b) in io.written_data[0x1020..0x1040].iter().enumerate() {
+            assert_eq!(b, (i as u8).wrapping_add(0x43));
+        }
+
+        // Read with missing stage zeroes bytesRead and sets NO_MEMORY.
+        put64(&mut blk, 24, 0x9999);
+        put32(&mut blk, read_route.status, status::OK.0);
+        finish(
+            &mut io,
+            ioctl::UVM_TOOLS_READ_PROCESS_MEMORY,
+            &mut blk[..read_route.size],
+            None,
+        );
+        assert_eq!(get64(&blk, 24), 0);
+        assert_eq!(get32(&blk, read_route.status), status::NO_MEMORY.0);
+
+        // Read copy_to_user failure on chunk 2 overwrites stale bytesRead with chunk 1's 0x20.
+        let mut io = MockToolsIo::new();
+        io.copy_to_user_fail_at = Some(2);
+        put64(&mut blk, 24, 0xbeef_0001);
+        put32(&mut blk, read_route.status, status::OK.0);
+        finish(
+            &mut io,
+            ioctl::UVM_TOOLS_READ_PROCESS_MEMORY,
+            &mut blk[..read_route.size],
+            Some(&mut stage),
+        );
+        assert_eq!(get32(&blk, read_route.status), status::INVALID_ARGUMENT.0);
+        assert_eq!(get64(&blk, 24), 0x20);
+
+        // Write failure on chunk 1 zeroes stale bytesWritten and reports zero progress.
+        let mut io = MockToolsIo::new();
+        io.managed_fail_at = Some((1, status::INVALID_ADDRESS));
+        put64(&mut blk, 24, 0xbeef_0002);
+        put32(&mut blk, write_route.status, status::OK.0);
+        finish(
+            &mut io,
+            ioctl::UVM_TOOLS_WRITE_PROCESS_MEMORY,
+            &mut blk[..write_route.size],
+            Some(&mut stage),
+        );
+        assert_eq!(get32(&blk, write_route.status), status::INVALID_ADDRESS.0);
+        assert_eq!(get64(&blk, 24), 0);
+
+        // Write failure in access_managed on chunk 2 overwrites sentinel with chunk 1's 0x20.
+        let mut io = MockToolsIo::new();
+        io.managed_fail_at = Some((2, status::INVALID_ADDRESS));
+        put64(&mut blk, 24, 0xbeef_0003);
+        put32(&mut blk, write_route.status, status::OK.0);
+        finish(
+            &mut io,
+            ioctl::UVM_TOOLS_WRITE_PROCESS_MEMORY,
+            &mut blk[..write_route.size],
+            Some(&mut stage),
+        );
+        assert_eq!(get32(&blk, write_route.status), status::INVALID_ADDRESS.0);
+        assert_eq!(get64(&blk, 24), 0x20);
+
+        // Write copy_from_user failure on chunk 2 overwrites sentinel with chunk 1's 0x20.
+        let mut io = MockToolsIo::new();
+        io.copy_from_user_fail_at = Some(2);
+        put64(&mut blk, 24, 0xbeef_0004);
+        put32(&mut blk, write_route.status, status::OK.0);
+        finish(
+            &mut io,
+            ioctl::UVM_TOOLS_WRITE_PROCESS_MEMORY,
+            &mut blk[..write_route.size],
+            Some(&mut stage),
+        );
+        assert_eq!(get32(&blk, write_route.status), status::INVALID_ARGUMENT.0);
+        assert_eq!(get64(&blk, 24), 0x20);
+    }
+}

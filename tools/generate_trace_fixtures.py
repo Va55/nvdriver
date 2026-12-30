@@ -5,11 +5,15 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import runpy
 import shutil
 import subprocess
 
 ROOT = Path(__file__).resolve().parents[1]
-DEFAULT_ANALYSIS_ROOT = Path.home() / 'nvidia-driver/analysis-580.178.04'
+_paths = runpy.run_path(str(Path(__file__).resolve().with_name('_generator_paths.py')))
+analysis_root = _paths['analysis_root']
+cargo_rustfmt = _paths['cargo_rustfmt']
+
 CAPTURE_REL = 'reports/cuda-compute-exact-allocation-ioctl-payloads.jsonl'
 
 
@@ -18,8 +22,7 @@ def find_input(explicit: Path | None = None) -> Path:
         if not explicit.is_file():
             raise SystemExit(f'input capture not found: {explicit}')
         return explicit
-    analysis = Path(os.environ.get('NV_RS_ANALYSIS_ROOT', str(DEFAULT_ANALYSIS_ROOT)))
-    candidate = analysis / CAPTURE_REL
+    candidate = analysis_root() / CAPTURE_REL
     if candidate.is_file():
         return candidate
     raise SystemExit(f'input capture not found at {candidate}; pass --input or set NV_RS_ANALYSIS_ROOT')
@@ -31,14 +34,7 @@ def find_rustfmt() -> str:
     which = shutil.which('rustfmt')
     if which:
         return which
-    candidates = []
-    if os.environ.get('CARGO_HOME'):
-        candidates.append(Path(os.environ['CARGO_HOME']) / 'bin/rustfmt')
-    candidates.append(Path.home() / '.cargo/bin/rustfmt')
-    for candidate in candidates:
-        if candidate.is_file():
-            return str(candidate)
-    raise SystemExit('rustfmt not found; set RUSTFMT or add rustfmt to PATH')
+    return cargo_rustfmt()
 
 
 def _arr(h: str) -> str:

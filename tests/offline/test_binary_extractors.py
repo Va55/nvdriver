@@ -39,8 +39,15 @@ class BinaryExtractorsTest(unittest.TestCase):
             row(0x2b, selected, selected, device, 0x80),
             row(0x2b, selected, device, selected_sub, 0x2080),
             row(0x2b, first, device, memory, 0x40),
+            row(0x4e, selected, device, memory, 0),  # No allocation in this client yet.
             row(0x2b, selected, selected_sub, memory, 0x40),
             row(0x29, first, device, memory, 0),
+            row(0x4e, selected, device, memory, 0),
+            row(0x4f, selected, device, memory, 0),
+            row(0x4e, selected, device, memory, 0),
+            row(0x29, selected, device, memory, 0),
+            row(0x4e, selected, device, memory, 0),  # Handle no longer live.
+            row(0x2b, selected, device, memory, 0x40),
             row(0x4e, selected, device, memory, 0),
             row(0x29, selected, device, memory, 0),
         ]
@@ -51,7 +58,8 @@ class BinaryExtractorsTest(unittest.TestCase):
                 mod.main(["--input", str(cap)])
             ops = json.loads(target.read_text(encoding="utf-8"))["operations"]
         self.assertEqual([(op["index"], op["kind"]) for op in ops],
-                         [(5, "alloc"), (7, "map"), (8, "free")])
+                         [(6, "alloc"), (8, "map"), (9, "unmap"), (10, "map"),
+                          (11, "free"), (13, "alloc"), (14, "map"), (15, "free")])
         self.assertEqual(struct.unpack("<4I", bytes.fromhex(ops[0]["reply"])),
                          (0xc1d00001, 0xcaf00001, memory, 0x40))
 
@@ -98,9 +106,16 @@ class BinaryExtractorsTest(unittest.TestCase):
             dev_after = struct.pack("<4I", 0x1111, 0x1111, 0x2222, 0x80).hex()
             sub_after = struct.pack("<4I", 0x1111, 0x2222, 0x3333, 0x2080).hex()
             cap = tmp_path / "cap.jsonl"
+            device_row = json.dumps({"device": "/dev/nvidiactl", "request": "0xc030462b",
+                                     "before": dev_after, "after": dev_after,
+                                     "params_before": "", "params_after": ""})
+            cap.write_text(device_row + "\n", encoding="utf-8")
+            with self.assertRaisesRegex(SystemExit, "no RM subdevice allocation .* for device 0x2222"):
+                mod.main(["--input", str(cap), "--check"])
+
             cap.write_text(
                 "\n".join([
-                    json.dumps({"device": "/dev/nvidiactl", "request": "0xc030462b", "before": dev_after, "after": dev_after, "params_before": "", "params_after": ""}),
+                    device_row,
                     json.dumps({"device": "/dev/nvidiactl", "request": "0xc030462b", "before": sub_after, "after": sub_after, "params_before": "", "params_after": ""}),
                 ]) + "\n",
                 encoding="utf-8",

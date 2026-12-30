@@ -27,6 +27,33 @@ import gpu_binding  # noqa: E402
 
 
 class DualGpuParityTests(unittest.TestCase):
+    def test_suite_cache_tracks_the_ptx_target_header(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            source = root / "cuda_parity_suite.c"
+            header = root / "cuda_ptx_target.h"
+            suite = root / "cuda-parity-suite"
+            for path in (source, header, suite):
+                path.touch()
+                os.utime(path, (1000, 1000))
+
+            args = mock.Mock(gpu="v100")
+            with (mock.patch.multiple(dual_gpu_parity, SUITE_SRC=source, SUITE_BIN=suite, OUT_DIR=root),
+                  mock.patch.object(dual_gpu_parity, "dirty_sentinel"),
+                  mock.patch.object(dual_gpu_parity, "sh") as build,
+                  mock.patch.object(dual_gpu_parity, "check_health", return_value=(0, False)) as health,
+                  contextlib.redirect_stdout(io.StringIO())):
+                dual_gpu_parity.run_parity(args, mock.Mock(), "stock", "rust")
+                build.assert_not_called()
+                health.assert_called_once_with()
+                health.reset_mock()
+                os.utime(header, (2000, 2000))
+                build.side_effect = subprocess.CalledProcessError(1, "cc")
+                with self.assertRaises(subprocess.CalledProcessError):
+                    dual_gpu_parity.run_parity(args, mock.Mock(), "stock", "rust")
+                build.assert_called_once()
+                health.assert_not_called()
+
     def test_suite_output_directory_exists_before_the_compile(self):
         class Compiled(Exception):
             pass

@@ -5,15 +5,17 @@ import re
 import subprocess
 import sys
 import tempfile
+from contextlib import contextmanager
 from pathlib import Path
 
 _VM_TESTS = str(Path(__file__).resolve().parents[2] / "tests/vm")
 if _VM_TESTS not in sys.path:
     sys.path.insert(0, _VM_TESTS)
-from cc_helper import cc_cmd  # noqa: E402
+from cc_helper import cc_cmd
 
 
-def run_c_harness(name: str, source: str, extra_cflags: tuple[str, ...] = ()) -> None:
+@contextmanager
+def compiled_c_harness(name: str, source: str, extra_cflags: tuple[str, ...] = ()):
     with tempfile.TemporaryDirectory() as tmp:
         src = Path(tmp) / f"{name}.c"
         exe = Path(tmp) / name
@@ -23,6 +25,11 @@ def run_c_harness(name: str, source: str, extra_cflags: tuple[str, ...] = ()) ->
             check=True,
             timeout=60,
         )
+        yield exe
+
+
+def run_c_harness(name: str, source: str, extra_cflags: tuple[str, ...] = ()) -> None:
+    with compiled_c_harness(name, source, extra_cflags) as exe:
         subprocess.run([str(exe)], check=True, timeout=60)
 
 

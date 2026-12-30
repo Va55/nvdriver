@@ -19,10 +19,15 @@ class FirstOpenReportTests(unittest.TestCase):
         tree = ast.parse(text)
         probe = next(node for node in tree.body
                      if isinstance(node, ast.FunctionDef) and node.name == "kernel_log")
-        finish = next(i for i, node in enumerate(tree.body)
-                      if ast.unparse(node).splitlines()[0] in
-                      {"try:", "dmesg_status, dmesg_error, lines = kernel_log()"}
-                      and "dmesg_status, dmesg_error, lines = kernel_log()" in ast.unparse(node))
+        # Python 3.10 unparses the tuple target with parentheses.
+        assignment = ast.parse("dmesg_status, dmesg_error, lines = kernel_log()").body[0]
+        matches = []
+        for i, node in enumerate(tree.body):
+            statement = node.body[0] if isinstance(node, ast.Try) else node
+            if isinstance(statement, ast.Assign) and ast.dump(statement) == ast.dump(assignment):
+                matches.append(i)
+        self.assertEqual(len(matches), 1, "expected one final kernel_log() assignment")
+        finish = matches[0]
         code = compile(ast.Module(body=[probe, *tree.body[finish:]], type_ignores=[]), str(source), "exec")
         timeout = subprocess.TimeoutExpired(["dmesg"], 30)
         steps = [{"command": ["restore"], "exit_code": 0}]

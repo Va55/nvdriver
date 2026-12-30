@@ -4,7 +4,8 @@
 Uses only Python ctypes + libcuda.so.1 (no nvcc/PyTorch/cuBLAS required) so it runs
 directly inside lightweight VFIO KVM guests and bare-metal hosts to measure whether
 SM Speed-Select FP32-accumulate Tensor Core throughput is half-rate (~0.5x FP16-acc)
-or full-rate (~1.0x FP16-acc).
+or full-rate (~1.0x FP16-acc). Turing (sm_75) runs m16n8k8 and sm_80+ runs m16n8k16, so
+compare TFLOPS only between runs with the same `mma_shape`.
 """
 from __future__ import annotations
 
@@ -36,34 +37,30 @@ def ck(rc: int, what: str) -> None:
         raise RuntimeError(f"{what} failed with CUDA error {rc}")
 
 
+def mma_k(sm: int) -> int:
+    """K of the largest FP16 `mma.sync` shape, m16n8k<K>: Turing only has m16n8k8 (PTX 6.5)."""
+    if sm < 75:
+        raise RuntimeError(f"mma.sync.aligned.m16n8k8 requires sm_75+ (got sm_{sm})")
+    return 16 if sm >= 80 else 8
+
+
 def build_mma_ptx(sm: int, fp32_acc: bool, inner_unroll: int = 16) -> bytes:
-    if sm < 80:
-        raise RuntimeError(f"mma.sync.aligned.m16n8k16 requires sm_80+ (got sm_{sm})")
-    # Both kernels use Ampere instructions. The driver JIT targets the actual GPU.
+    k = mma_k(sm)
+    # Both kernels use Turing or Ampere instructions. The driver JIT targets the actual GPU.
+    header = ".version 7.5\n.target sm_80" if k == 16 else ".version 6.5\n.target sm_75"
+    factors = "{%a0, %a1, %a2, %a3}, {%a4, %a5}" if k == 16 else "{%a0, %a1}, {%a4}"
     if fp32_acc:
         # 4 independent accumulators per warp to hide MMA pipeline latency.
         mma_lines = []
         for _ in range(inner_unroll):
-            mma_lines.append(
-                "    mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 "
-                "{%f0, %f1, %f2, %f3}, {%a0, %a1, %a2, %a3}, {%a4, %a5}, {%f0, %f1, %f2, %f3};"
-            )
-            mma_lines.append(
-                "    mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 "
-                "{%f4, %f5, %f6, %f7}, {%a0, %a1, %a2, %a3}, {%a4, %a5}, {%f4, %f5, %f6, %f7};"
-            )
-            mma_lines.append(
-                "    mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 "
-                "{%f8, %f9, %f10, %f11}, {%a0, %a1, %a2, %a3}, {%a4, %a5}, {%f8, %f9, %f10, %f11};"
-            )
-            mma_lines.append(
-                "    mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 "
-                "{%f12, %f13, %f14, %f15}, {%a0, %a1, %a2, %a3}, {%a4, %a5}, {%f12, %f13, %f14, %f15};"
-            )
+            for c in range(0, 16, 4):
+                acc = f"{{%f{c}, %f{c + 1}, %f{c + 2}, %f{c + 3}}}"
+                mma_lines.append(
+                    f"    mma.sync.aligned.m16n8k{k}.row.col.f32.f16.f16.f32 {acc}, {factors}, {acc};"
+                )
         body = "\n".join(mma_lines)
         ptx = f"""\
-.version 7.5
-.target sm_80
+{header}
 .address_size 64
 
 .visible .entry mma_bench(
@@ -117,26 +114,14 @@ DONE:
     else:
         mma_lines = []
         for _ in range(inner_unroll):
-            mma_lines.append(
-                "    mma.sync.aligned.m16n8k16.row.col.f16.f16.f16.f16 "
-                "{%c0, %c1}, {%a0, %a1, %a2, %a3}, {%a4, %a5}, {%c0, %c1};"
-            )
-            mma_lines.append(
-                "    mma.sync.aligned.m16n8k16.row.col.f16.f16.f16.f16 "
-                "{%c2, %c3}, {%a0, %a1, %a2, %a3}, {%a4, %a5}, {%c2, %c3};"
-            )
-            mma_lines.append(
-                "    mma.sync.aligned.m16n8k16.row.col.f16.f16.f16.f16 "
-                "{%c4, %c5}, {%a0, %a1, %a2, %a3}, {%a4, %a5}, {%c4, %c5};"
-            )
-            mma_lines.append(
-                "    mma.sync.aligned.m16n8k16.row.col.f16.f16.f16.f16 "
-                "{%c6, %c7}, {%a0, %a1, %a2, %a3}, {%a4, %a5}, {%c6, %c7};"
-            )
+            for c in range(0, 8, 2):
+                acc = f"{{%c{c}, %c{c + 1}}}"
+                mma_lines.append(
+                    f"    mma.sync.aligned.m16n8k{k}.row.col.f16.f16.f16.f16 {acc}, {factors}, {acc};"
+                )
         body = "\n".join(mma_lines)
         ptx = f"""\
-.version 7.5
-.target sm_80
+{header}
 .address_size 64
 
 .visible .entry mma_bench(
@@ -190,22 +175,24 @@ DONE:
 
 
 def compute_ratio_and_rate(
-    fp32_median_s: float, fp16_median_s: float
+    fp32_median: float | None, fp16_median: float | None
 ) -> tuple[float | None, str]:
     """Computes FP32/FP16 throughput ratio from unrounded median GPU times.
 
     Both modes execute identical FLOPs, so throughput(fp32) / throughput(fp16) ==
-    fp16_median_s / fp32_median_s. Returns `(None, "inconclusive")` if either median
-    is non-positive or non-finite.
+    fp16_median / fp32_median. Returns `(None, "inconclusive")` if either median
+    is missing, non-positive or non-finite.
     """
     if (
-        not math.isfinite(fp32_median_s)
-        or not math.isfinite(fp16_median_s)
-        or fp32_median_s <= 0.0
-        or fp16_median_s <= 0.0
+        fp32_median is None
+        or fp16_median is None
+        or not math.isfinite(fp32_median)
+        or not math.isfinite(fp16_median)
+        or fp32_median <= 0.0
+        or fp16_median <= 0.0
     ):
         return None, "inconclusive"
-    ratio = fp16_median_s / fp32_median_s
+    ratio = fp16_median / fp32_median
     if not math.isfinite(ratio):
         return None, "inconclusive"
     return ratio, ("full" if ratio >= 0.78 else "half")
@@ -220,7 +207,8 @@ def run_kernel(
     iters: int,
     inner_unroll: int,
     repeats: int,
-) -> tuple[dict[str, float | None], float]:
+    k: int,
+) -> tuple[dict[str, float | None], float | None]:
     mod = c_void_p()
     err_buf = ctypes.create_string_buffer(4096)
     opts = (c_int * 2)(CU_JIT_ERROR_LOG_BUFFER, CU_JIT_ERROR_LOG_BUFFER_SIZE_BYTES)
@@ -251,10 +239,10 @@ def run_kernel(
         ck(cu.cuCtxSynchronize(), "cuCtxSynchronize(warmup)")
 
         warps = grid_x * (block_x // 32)
-        # 4 independent mma instructions per unroll step, each 2 * 16 * 8 * 16 = 4096 FLOPs per warp
-        flops_per_run = warps * iters * inner_unroll * 4 * 4096
+        # 4 independent mma instructions per unroll step, each 2 * 16 * 8 * K FLOPs per warp
+        flops_per_run = warps * iters * inner_unroll * 4 * (2 * 16 * 8 * k)
 
-        times_s: list[float] = []
+        times_ms: list[float] = []
         elapsed_ms = c_float()
         for _ in range(repeats):
             ck(cu.cuEventRecord(ev_start, c_void_p(0)), "cuEventRecord(start)")
@@ -267,15 +255,27 @@ def run_kernel(
             ck(cu.cuEventRecord(ev_stop, c_void_p(0)), "cuEventRecord(stop)")
             ck(cu.cuEventSynchronize(ev_stop), "cuEventSynchronize")
             ck(cu.cuEventElapsedTime(byref(elapsed_ms), ev_start, ev_stop), "cuEventElapsedTime")
-            times_s.append(elapsed_ms.value / 1e3)
+            times_ms.append(elapsed_ms.value)
     finally:
         if ev_stop.value:
             cu.cuEventDestroy_v2(ev_stop)
         if ev_start.value:
             cu.cuEventDestroy_v2(ev_start)
         ck(cu.cuModuleUnload(mod), "cuModuleUnload")
-    median_s = float(statistics.median(times_s))
-    best_s = float(min(times_s))
+    return summarize_timings(times_ms, flops_per_run)
+
+
+def summarize_timings(
+    times_ms: list[float], flops_per_run: int
+) -> tuple[dict[str, float | None], float | None]:
+    if not times_ms or any(not math.isfinite(time) or time <= 0 for time in times_ms):
+        return dict.fromkeys(("median_ms", "best_ms", "median_tflops", "best_tflops")), None
+    # Preserve the event units for the ratio. Converting 39 ms and 50 ms
+    # to seconds first puts their quotient just below the 0.78 cutoff.
+    median_ms = statistics.median(times_ms)
+    median_s = median_ms / 1e3
+    best_ms = min(times_ms)
+    best_s = best_ms / 1e3
     median_tflops = (
         round((flops_per_run / median_s) / 1e12, 3)
         if (math.isfinite(median_s) and median_s > 0.0)
@@ -288,8 +288,8 @@ def run_kernel(
     )
     return (
         {
-            "median_ms": round(median_s * 1e3, 3) if math.isfinite(median_s) else None,
-            "best_ms": round(best_s * 1e3, 3) if math.isfinite(best_s) else None,
+            "median_ms": median_ms,
+            "best_ms": round(best_ms, 3),
             "median_tflops": median_tflops,
             "best_tflops": best_tflops,
         },
@@ -362,24 +362,28 @@ def main() -> int:
         ck(cu.cuMemAlloc_v2(byref(d_out), out_bytes), "cuMemAlloc_v2")
         try:
             inner_unroll = 16
-            fp32, fp32_median_s = run_kernel(
+            fp32, _ = run_kernel(
                 cu, build_mma_ptx(sm, True, inner_unroll), d_out, grid_x, block_x,
-                args.iters, inner_unroll, args.repeats,
+                args.iters, inner_unroll, args.repeats, mma_k(sm),
             )
-            fp16, fp16_median_s = run_kernel(
+            fp16, _ = run_kernel(
                 cu, build_mma_ptx(sm, False, inner_unroll), d_out, grid_x, block_x,
-                args.iters, inner_unroll, args.repeats,
+                args.iters, inner_unroll, args.repeats, mma_k(sm),
             )
         finally:
             cu.cuMemFree_v2(d_out)
     finally:
         cu.cuCtxDestroy_v2(ctx)
 
-    ratio, inferred_rate = compute_ratio_and_rate(fp32_median_s, fp16_median_s)
+    ratio, inferred_rate = compute_ratio_and_rate(fp32["median_ms"], fp16["median_ms"])
+    for timing in (fp32, fp16):
+        if timing["median_ms"] is not None:
+            timing["median_ms"] = round(timing["median_ms"], 3)
     report = {
         "device": name_buf.value.decode("utf-8", errors="replace"),
         "sm": f"sm_{sm}",
         "sm_count": sm_count.value,
+        "mma_shape": f"m16n8k{mma_k(sm)}",
         "fp16_to_fp32_acc": fp32,
         "fp16_to_fp16_acc": fp16,
         "fp32_to_fp16_ratio": round(ratio, 3) if ratio is not None else None,

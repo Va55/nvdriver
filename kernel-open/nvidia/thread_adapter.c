@@ -24,3 +24,8 @@ u32 nv_rs_thread_cpu_id_limit(void)
 {
     return nr_cpu_ids;
 }
+
+u64 nv_rs_current_thread_token(void)
+{
+    return (u64)(uintptr_t)current;
+}

@@ -19,47 +19,94 @@ Exit status: 0 done, 1 an --expect check failed, 2 the files cannot be compared 
 """
 import argparse
 import csv
+from fractions import Fraction
 import math
 import os
-import statistics
 import sys
 import tempfile
 
 STEADY = 0.005   # readings within 0.5 % of each other count as one clock
 
 
+def positive_midpoint(a, b):
+    # Split only on overflow so tiny inputs retain normal rounding.
+    total = a + b
+    return total / 2 if math.isfinite(total) else a / 2 + b / 2
+
+
+def positive_median(values):
+    ordered = sorted(values)
+    mid = len(ordered) // 2
+    return ordered[mid] if len(ordered) % 2 else positive_midpoint(ordered[mid - 1], ordered[mid])
+
+
 def load(path):
     """(header, {(span, stride): median}, {(span, stride): spread}) for the sweep section."""
     header, samples = {}, {}
+    repetitions = None
+    seen = {}
     with open(path, newline="") as stream:
-        lines = stream.read().splitlines()
+        lines = [line.rstrip("\r\n") for line in stream]
     for line in lines:
+        if line.startswith("# label="):
+            header.setdefault("label", line[8:])
+            continue
         if line.startswith("# gpu="):      # the GPU name has spaces
             header.setdefault("gpu", line[6:].split(" compute_capability=")[0])
         if line.startswith("# "):
             for item in line[2:].split():
                 key, sep, value = item.partition("=")
+                if key == "reps" and sep and key not in header:
+                    try:
+                        repetitions = int(value)
+                    except ValueError as exc:
+                        raise ValueError(f"{path}: invalid reps={value!r}; expected a positive integer") from exc
+                    if repetitions < 1:
+                        raise ValueError(f"{path}: invalid reps={value!r}; expected a positive integer")
                 if sep:
                     header.setdefault(key, value)
+    fields = next(csv.reader(line for line in lines if line and not line.startswith("#")), [])
+    if len(fields) != len(set(fields)):
+        raise ValueError(f"{path}: duplicate CSV column names")
     data = [line for line in lines if line and not line.startswith("#")]
     for row in csv.DictReader(data):
         if row.get("section") != "sweep":
             continue
-        try:
-            span = int(row.get("span_bytes") or "")
-        except ValueError:
-            # A log that also caught stderr can hold a summary line ("sweep, median Mreads/s
-            # ..."); its second field is text. A signed number is a row and is checked below.
+        span_field = (row.get("span_bytes") or "").strip()
+        if span_field.startswith("median Mreads/s ("):
+            # A capture that also includes stderr can contain the textual summary.
             continue
+        try:
+            span = int(span_field)
+        except ValueError:
+            raise ValueError(f"{path}: invalid sweep span {span_field!r}") from None
         key = (span, int(row["stride_bytes"]))
-        rate = float(row["mreads_per_s"])
+        if None in row:
+            raise ValueError(f"{path}: sweep row has extra CSV fields for pair {key}")
+        rate_field = row.get("mreads_per_s")
+        if rate_field is None:
+            raise ValueError(f"{path}: sweep row is missing mreads_per_s for pair {key}")
+        try:
+            rate = float(rate_field)
+        except ValueError as exc:
+            problem = f"invalid mreads_per_s {rate_field!r}" if rate_field else "empty mreads_per_s"
+            raise ValueError(f"{path}: sweep row has {problem} for pair {key}") from exc
         # A zero stride or rate would divide by zero later; NaN would pass every --expect check.
         if key[0] <= 0 or key[1] <= 0 or not math.isfinite(rate) or rate <= 0:
             raise ValueError(f"{path}: span {key[0]}, stride {key[1]}, rate {row['mreads_per_s']} is not a sweep row")
+        if repetitions is not None:
+            rep = int(row.get("rep") or "")
+            indices = seen.setdefault(key, set())
+            if not 0 <= rep < repetitions or rep in indices:
+                raise ValueError(f"{path}: invalid or duplicate repetition {rep} for pair {key}")
+            indices.add(rep)
         samples.setdefault(key, []).append(rate)
+    for key, values in samples.items():
+        if repetitions is not None and len(values) != repetitions:
+            raise ValueError(f"{path}: pair {key} has {len(values)} samples, expected {repetitions}")
     if not samples:
         raise ValueError(f"{path} has no sweep rows")
-    medians = {key: statistics.median(values) for key, values in samples.items()}
+    medians = {key: positive_median(values) for key, values in samples.items()}
     spreads = {key: (max(v) - min(v)) / medians[key] for key, v in samples.items()}
     return header, medians, spreads
 
@@ -75,6 +122,19 @@ def clocks(header):
 
 def steady(pair):
     return pair is not None and abs(pair[1] - pair[0]) / pair[0] <= STEADY
+
+
+def scale_ratio(value, clock_a, clock_b):
+    product = value * clock_a
+    if not all(map(math.isfinite, (value, clock_a, clock_b))) or (
+        math.isfinite(product) and product >= sys.float_info.min
+    ):
+        return product / clock_b
+    # Avoid losing a representable result in the intermediate multiplication.
+    try:
+        return float(Fraction(value) * Fraction(clock_a) / Fraction(clock_b))
+    except OverflowError:
+        return math.inf
 
 
 def size(n):
@@ -96,7 +156,7 @@ def within(ratio, pct):
 
 def summary(ratios, tolerances):
     values = sorted(ratios.values())
-    lines = [f"pairs {len(values)}; B/A median {statistics.median(values):.4f}, "
+    lines = [f"pairs {len(values)}; B/A median {positive_median(values):.4f}, "
              f"range {values[0]:.4f} to {values[-1]:.4f}"]
     for pct in tolerances:
         count = sum(within(v, pct) for v in values)
@@ -115,14 +175,18 @@ def main(argv=None):
     parser.add_argument("--expect-within", metavar="PCT:COUNT",
                         help="fail unless at least COUNT pairs are within PCT percent")
     args = parser.parse_args(argv)
+    if args.expect_min_ratio is not None and not math.isfinite(args.expect_min_ratio):
+        parser.error("--expect-min-ratio must be finite")
     try:
         tolerances = [float(t) for t in args.within.split(",")]
         expect_within = None
-        if args.expect_within:
+        if args.expect_within is not None:
             pct, count = args.expect_within.split(":")
             expect_within = (float(pct), int(count))
     except ValueError:
         parser.error("--within takes numbers; --expect-within takes PCT:COUNT")
+    if expect_within is not None and expect_within[1] < 0:
+        parser.error("--expect-within COUNT must be nonnegative")
 
     csv_path = os.path.realpath(args.csv) if args.csv else None
     for name in (args.a, args.b):
@@ -142,6 +206,11 @@ def main(argv=None):
         return 2
     keys = sorted(ma)
     ratios = {key: mb[key] / ma[key] for key in keys}
+    for (span, stride), ratio in ratios.items():
+        if not math.isfinite(ratio) or ratio <= 0:
+            print(f"error: B/A ratio out of range at span {size(span)}, stride {size(stride)}",
+                  file=sys.stderr)
+            return 2
 
     for name, header, spreads in (("A", ha, sa), ("B", hb, sb)):
         clock = clocks(header)
@@ -170,7 +239,7 @@ def main(argv=None):
     else:
         for label_a, fa in ([("mean", sum(ca) / 2)] if steady(ca) else [("before", ca[0]), ("after", ca[1])]):
             for label_b, fb in ([("mean", sum(cb) / 2)] if steady(cb) else [("before", cb[0]), ("after", cb[1])]):
-                scaled = {key: value * fa / fb for key, value in ratios.items()}
+                scaled = {key: scale_ratio(value, fa, fb) for key, value in ratios.items()}
                 print(f"  if A ran at its {label_a} reading ({fa:.1f} MHz) and B at its {label_b} reading ({fb:.1f} MHz):")
                 print("  " + "\n  ".join(summary(scaled, tolerances)))
         if not (steady(ca) and steady(cb)):
@@ -191,19 +260,28 @@ def main(argv=None):
                 out.writerow(["span_bytes", "stride_bytes", "distinct_addresses", "a_mreads_per_s", "b_mreads_per_s",
                               "b_over_a", "a_spread", "b_spread"])
                 for key in keys:
-                    out.writerow([key[0], key[1], key[0] // key[1], f"{ma[key]:.4f}", f"{mb[key]:.4f}",
-                                  f"{ratios[key]:.5f}", f"{sa[key]:.5f}", f"{sb[key]:.5f}"])
+                    out.writerow([key[0], key[1], key[0] // key[1], ma[key], mb[key],
+                                  ratios[key], sa[key], sb[key]])
             os.replace(tmp_path, csv_path)
+            tmp_path = None
         except OSError as err:
-            if tmp_path is not None and os.path.exists(tmp_path):
-                os.unlink(tmp_path)
             print(f"error: cannot write --csv {args.csv}: {err}", file=sys.stderr)
             return 2
+        finally:
+            if tmp_path is not None:
+                try:
+                    os.unlink(tmp_path)
+                except FileNotFoundError:
+                    pass
+                except OSError as err:
+                    print(f"warning: cannot remove temporary CSV {tmp_path}: {err}", file=sys.stderr)
 
     failed = []
+    if (args.expect_min_ratio is not None or expect_within) and "0" in (ha.get("complete"), hb.get("complete")):
+        failed.append("at least one run did not complete")
     if args.expect_min_ratio is not None and min(ratios.values()) < args.expect_min_ratio:
         worst = min(keys, key=lambda k: ratios[k])
-        failed.append(f"B/A {ratios[worst]:.4f} at span {size(worst[0])}, stride {size(worst[1])} "
+        failed.append(f"B/A {ratios[worst]} at span {size(worst[0])}, stride {size(worst[1])} "
                       f"is below {args.expect_min_ratio}")
     if expect_within:
         count = sum(within(v, expect_within[0]) for v in ratios.values())

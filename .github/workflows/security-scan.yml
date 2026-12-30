@@ -10,6 +10,7 @@ name: security-scan
 # Runs on pull_request, so fork PRs get no secrets. It needs none.
 on:
   pull_request:
+    types: [opened, synchronize, reopened, ready_for_review]
   schedule:
     - cron: "41 4 * * 1"          # weekly full audit of master
   workflow_dispatch:
@@ -25,6 +26,7 @@ jobs:
   security-scan:
     name: security-scan
     runs-on: ubuntu-24.04
+    if: ${{ github.event_name != 'pull_request' || !github.event.pull_request.draft }}
     timeout-minutes: 15
     permissions:
       contents: read

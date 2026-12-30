@@ -12,6 +12,7 @@
 #include <linux/uuid.h>
 #include <linux/workqueue.h>
 #include "acpi_power_adapter.h"
+#include "nv_rs_pci_id.h"
 #include "nv_rs_wq.h"
 #include "pci_adapter.h"
 
@@ -118,13 +119,6 @@ static void nv_rs_acpi_psr_work_fn(struct work_struct *work);
 static DECLARE_WORK(psr_work, nv_rs_acpi_psr_work_fn);
 static void nv_rs_acpi_psr_retry_fn(struct work_struct *work);
 static DECLARE_DELAYED_WORK(psr_retry_work, nv_rs_acpi_psr_retry_fn);
-
-static u32 nv_rs_acpi_gpu_id(struct pci_dev *pdev)
-{
-    return (((u32)pci_domain_nr(pdev->bus) & 0xffffu) << 16) |
-           ((u32)pdev->bus->number << 8) |
-           (u32)PCI_SLOT(pdev->devfn);
-}
 
 static int nv_rs_acpi_eval_dsm_u32(acpi_handle handle,
                                    const guid_t *guid,
@@ -695,7 +689,7 @@ int nv_rs_acpi_power_register(struct pci_dev *pdev)
             slot->dnot_retries = 0;
             slot->pending_aux = -1;
             spin_lock_init(&slot->dnot_lock);
-            slot->gpu_id = nv_rs_acpi_gpu_id(pdev);
+            slot->gpu_id = nv_rs_pci_dev_id32(pdev);
             slot->pdev = pdev;
             slot->dev_handle = handle;
             INIT_DELAYED_WORK(&slot->dnot_work, nv_rs_acpi_dnot_work_fn);

@@ -221,3 +221,109 @@ impl Drop for SystemPlatform {
         let _ = self.close();
     }
 }
+
+#[cfg(test)]
+#[cfg(feature = "host")]
+mod tests {
+    use super::*;
+
+    unsafe extern "C" {
+        fn fixture_fault_cpu_fail_alloc(fail: bool);
+        fn fixture_fault_cpu_fail_free(count: u32);
+        fn fixture_fault_cpu_live() -> u32;
+        fn fixture_event_process(value: bool);
+    }
+
+    struct FixtureReset;
+    impl Drop for FixtureReset {
+        fn drop(&mut self) {
+            // SAFETY: Restores single-threaded mock fixture toggles after each test.
+            unsafe {
+                fixture_event_process(true);
+                fixture_fault_cpu_fail_alloc(false);
+                fixture_fault_cpu_fail_free(0);
+            }
+        }
+    }
+
+    #[test]
+    fn construct_refs_table_init_phases_and_close_retry() {
+        let _reset = FixtureReset;
+        // SAFETY: `fixture_fault_cpu_live` reads a plain test counter.
+        let base_live = unsafe { fixture_fault_cpu_live() };
+        let logical = NonZeroU64::new(0x5_0000_0000).unwrap();
+
+        // Non-process context -> -EAGAIN (-11).
+        // SAFETY: Configures single-threaded mock process-context flag.
+        unsafe { fixture_event_process(false) };
+        assert_eq!(SystemPlatform::construct(logical).err(), Some(-11));
+        // SAFETY: Restores mock process-context flag.
+        unsafe { fixture_event_process(true) };
+
+        // Allocation failure -> -ENOMEM (-12).
+        // SAFETY: Configures mock CPU allocation failure toggle.
+        unsafe { fixture_fault_cpu_fail_alloc(true) };
+        assert_eq!(SystemPlatform::construct(logical).err(), Some(-12));
+        // SAFETY: Restores mock CPU allocation failure toggle.
+        unsafe { fixture_fault_cpu_fail_alloc(false) };
+
+        let mut plat = SystemPlatform::construct(logical).expect("construct platform");
+        assert_eq!(
+            // SAFETY: `fixture_fault_cpu_live` reads a plain test counter.
+            unsafe { fixture_fault_cpu_live() },
+            base_live + 1
+        );
+
+        let r1 = plat.reference().expect("first reference");
+        assert_eq!(r1.logical_base(), logical);
+        let r2 = r1.try_clone().expect("cloned reference");
+        assert_eq!(r2.logical_base(), logical);
+
+        // Verify constructed NBSI prefix image matches nbsi_prefix::initialize byte-for-byte.
+        let mut expected_img = [0u8; nbsi_prefix::BYTES];
+        nbsi_prefix::initialize(&mut expected_img);
+        assert!(r1.with_initial_image(|img| img == &expected_img));
+
+        // begin_table_initialization: out-of-range -> -EINVAL (-22); duplicate -> -EBUSY (-16).
+        assert_eq!(plat.begin_table_initialization(32), Err(-22));
+        assert_eq!(plat.begin_table_initialization(0), Ok(()));
+        assert_eq!(plat.begin_table_initialization(0), Err(-16));
+        assert_eq!(plat.begin_table_initialization(31), Ok(()));
+        assert_eq!(plat.begin_table_initialization(31), Err(-16));
+
+        // Close fails with -EBUSY (-16) while external references remain alive.
+        assert_eq!(plat.close(), Err(-16));
+        drop(r1);
+        assert_eq!(plat.close(), Err(-16));
+        drop(r2);
+
+        // Non-process close refuses with -EAGAIN (-11); transient free failure retains storage.
+        // SAFETY: Configures single-threaded mock process-context flag.
+        unsafe { fixture_event_process(false) };
+        assert_eq!(plat.close(), Err(-11));
+        // SAFETY: Restores mock process-context flag.
+        unsafe { fixture_event_process(true) };
+
+        // SAFETY: Configures single-threaded mock CPU free failure counter.
+        unsafe { fixture_fault_cpu_fail_free(1) };
+        assert_eq!(plat.close(), Err(-11));
+        assert_eq!(
+            // SAFETY: `fixture_fault_cpu_live` reads a plain test counter.
+            unsafe { fixture_fault_cpu_live() },
+            base_live + 1
+        );
+
+        // Retry succeeds; post-close accessors fail with -ENODEV (-19) and close is idempotent.
+        assert_eq!(plat.close(), Ok(()));
+        assert_eq!(plat.close(), Ok(()));
+        assert_eq!(plat.reference().err(), Some(-19));
+        assert_eq!(plat.begin_table_initialization(1), Err(-19));
+
+        assert_eq!(
+            // SAFETY: `fixture_fault_cpu_live` reads a plain test counter.
+            unsafe { fixture_fault_cpu_live() },
+            base_live
+        );
+    }
+}
+

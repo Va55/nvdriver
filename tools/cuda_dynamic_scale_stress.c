@@ -124,6 +124,16 @@ typedef CUresult (*fn_cuLaunchKernel)(CUfunction, unsigned int, unsigned int, un
         } \
     } while (0)
 
+static void record_first_rc(CUresult *dst, const char **step_out, CUresult rc, const char *step) {
+    if (rc != 0) {
+        fprintf(stderr, "FAIL %s: CUresult=%d\n", step, rc);
+        if (*dst == 0) {
+            *dst = rc;
+            *step_out = step;
+        }
+    }
+}
+
 int main(int argc, char **argv) {
     if (argc != 1) {
         fprintf(stderr, "usage: %s\n", argv[0]);
@@ -236,71 +246,86 @@ int main(int argc, char **argv) {
         digest = fnv1a_u32(digest, out_buf[0]);
         digest = fnv1a_u32(digest, out_buf[SMALL_BUF_WORDS - 1]);
     }
+    CUresult rc_teardown = 0;
+    const char *teardown_step = NULL;
     for (int i = 0; i < SMALL_BUFS_TOTAL; i++) {
-        CHECK_CU(cuCtxSetCurrent(base_ctxs[small_owner[i]]), "phase1_free_ctx");
-        CHECK_CU(cuMemFree_v2(small_bufs[i]), "phase1_free");
+        CUresult cr = cuCtxSetCurrent(base_ctxs[small_owner[i]]);
+        record_first_rc(&rc_teardown, &teardown_step, cr, "phase1_free_ctx");
+        if (cr == 0) {
+            record_first_rc(&rc_teardown, &teardown_step, cuMemFree_v2(small_bufs[i]), "phase1_free");
+        }
     }
 
     /* Phase 2: 48 simultaneous Managed Memory ranges (> old MAX_MANAGED_RANGES=32) */
-    CUdeviceptr managed_bufs[MANAGED_RANGES_TOTAL];
-    for (int i = 0; i < MANAGED_RANGES_TOTAL; i++) {
-        int g = i % gpu_count;
-        CHECK_CU(cuCtxSetCurrent(base_ctxs[g]), "phase2_alloc_ctx");
-        CHECK_CU(cuMemAllocManaged(&managed_bufs[i], MANAGED_RANGE_WORDS * sizeof(uint32_t), CU_MEM_ATTACH_GLOBAL),
-                 "phase2_alloc_managed");
-        uint32_t *cpu_ptr = (uint32_t *)(uintptr_t)managed_bufs[i];
-        if (!cpu_ptr) {
-            fprintf(stderr, "phase2 null managed pointer for range=%d\n", i);
-            printf("{\"passed\":false,\"failed_step\":\"phase2_alloc_managed_null\"}\n");
-            dlclose(lib);
-            return 1;
-        }
-        for (uint32_t w = 0; w < MANAGED_RANGE_WORDS; w++) {
-            cpu_ptr[w] = 0x13579BDFu ^ ((uint32_t)i << 16) ^ w;
-        }
-    }
-    for (int i = 0; i < MANAGED_RANGES_TOTAL; i++) {
-        int g = i % gpu_count;
-        CHECK_CU(cuCtxSetCurrent(base_ctxs[g]), "phase2_launch_ctx");
-        uint64_t ptr = managed_bufs[i];
-        uint32_t xor_mask = 0xA5A55A5Au ^ (uint32_t)i;
-        uint32_t add_val = (uint32_t)(i * 31 + 7);
-        uint32_t count = MANAGED_RANGE_WORDS;
-        void *params[] = { &ptr, &xor_mask, &add_val, &count };
-        CHECK_CU(cuLaunchKernel(base_fns[g], MANAGED_RANGE_WORDS / 256, 1, 1, 256, 1, 1, 0, NULL, params, NULL),
-                 "phase2_launch");
-    }
-    for (int g = 0; g < gpu_count; g++) {
-        CHECK_CU(cuCtxSetCurrent(base_ctxs[g]), "phase2_sync_ctx");
-        CHECK_CU(cuCtxSynchronize(), "phase2_sync");
-    }
-    for (int i = 0; i < MANAGED_RANGES_TOTAL; i++) {
-        uint32_t *cpu_ptr = (uint32_t *)(uintptr_t)managed_bufs[i];
-        uint32_t xor_mask = 0xA5A55A5Au ^ (uint32_t)i;
-        uint32_t add_val = (uint32_t)(i * 31 + 7);
-        for (uint32_t w = 0; w < MANAGED_RANGE_WORDS; w++) {
-            uint32_t init = 0x13579BDFu ^ ((uint32_t)i << 16) ^ w;
-            uint32_t exp = (init ^ xor_mask) + add_val;
-            if (cpu_ptr[w] != exp) {
-                fprintf(stderr, "phase2 mismatch range=%d word=%u got=0x%08x exp=0x%08x\n",
-                        i, w, cpu_ptr[w], exp);
-                printf("{\"passed\":false,\"failed_step\":\"phase2_verify\"}\n");
+    int managed_ranges_total = 0;
+    if (rc_teardown == 0) {
+        managed_ranges_total = MANAGED_RANGES_TOTAL;
+        CUdeviceptr managed_bufs[MANAGED_RANGES_TOTAL];
+        for (int i = 0; i < MANAGED_RANGES_TOTAL; i++) {
+            int g = i % gpu_count;
+            CHECK_CU(cuCtxSetCurrent(base_ctxs[g]), "phase2_alloc_ctx");
+            CHECK_CU(cuMemAllocManaged(&managed_bufs[i], MANAGED_RANGE_WORDS * sizeof(uint32_t), CU_MEM_ATTACH_GLOBAL),
+                     "phase2_alloc_managed");
+            uint32_t *cpu_ptr = (uint32_t *)(uintptr_t)managed_bufs[i];
+            if (!cpu_ptr) {
+                fprintf(stderr, "phase2 null managed pointer for range=%d\n", i);
+                printf("{\"passed\":false,\"failed_step\":\"phase2_alloc_managed_null\"}\n");
                 dlclose(lib);
                 return 1;
             }
+            for (uint32_t w = 0; w < MANAGED_RANGE_WORDS; w++) {
+                cpu_ptr[w] = 0x13579BDFu ^ ((uint32_t)i << 16) ^ w;
+            }
         }
-        digest = fnv1a_u32(digest, cpu_ptr[0]);
-        digest = fnv1a_u32(digest, cpu_ptr[MANAGED_RANGE_WORDS - 1]);
-    }
-    for (int i = 0; i < MANAGED_RANGES_TOTAL; i++) {
-        CHECK_CU(cuCtxSetCurrent(base_ctxs[i % gpu_count]), "phase2_free_ctx");
-        CHECK_CU(cuMemFree_v2(managed_bufs[i]), "phase2_free");
+        for (int i = 0; i < MANAGED_RANGES_TOTAL; i++) {
+            int g = i % gpu_count;
+            CHECK_CU(cuCtxSetCurrent(base_ctxs[g]), "phase2_launch_ctx");
+            uint64_t ptr = managed_bufs[i];
+            uint32_t xor_mask = 0xA5A55A5Au ^ (uint32_t)i;
+            uint32_t add_val = (uint32_t)(i * 31 + 7);
+            uint32_t count = MANAGED_RANGE_WORDS;
+            void *params[] = { &ptr, &xor_mask, &add_val, &count };
+            CHECK_CU(cuLaunchKernel(base_fns[g], MANAGED_RANGE_WORDS / 256, 1, 1, 256, 1, 1, 0, NULL, params, NULL),
+                     "phase2_launch");
+        }
+        for (int g = 0; g < gpu_count; g++) {
+            CHECK_CU(cuCtxSetCurrent(base_ctxs[g]), "phase2_sync_ctx");
+            CHECK_CU(cuCtxSynchronize(), "phase2_sync");
+        }
+        for (int i = 0; i < MANAGED_RANGES_TOTAL; i++) {
+            uint32_t *cpu_ptr = (uint32_t *)(uintptr_t)managed_bufs[i];
+            uint32_t xor_mask = 0xA5A55A5Au ^ (uint32_t)i;
+            uint32_t add_val = (uint32_t)(i * 31 + 7);
+            for (uint32_t w = 0; w < MANAGED_RANGE_WORDS; w++) {
+                uint32_t init = 0x13579BDFu ^ ((uint32_t)i << 16) ^ w;
+                uint32_t exp = (init ^ xor_mask) + add_val;
+                if (cpu_ptr[w] != exp) {
+                    fprintf(stderr, "phase2 mismatch range=%d word=%u got=0x%08x exp=0x%08x\n",
+                            i, w, cpu_ptr[w], exp);
+                    printf("{\"passed\":false,\"failed_step\":\"phase2_verify\"}\n");
+                    dlclose(lib);
+                    return 1;
+                }
+            }
+            digest = fnv1a_u32(digest, cpu_ptr[0]);
+            digest = fnv1a_u32(digest, cpu_ptr[MANAGED_RANGE_WORDS - 1]);
+        }
+        for (int i = 0; i < MANAGED_RANGES_TOTAL; i++) {
+            CUresult cr = cuCtxSetCurrent(base_ctxs[i % gpu_count]);
+            record_first_rc(&rc_teardown, &teardown_step, cr, "phase2_free_ctx");
+            if (cr == 0) {
+                record_first_rc(&rc_teardown, &teardown_step, cuMemFree_v2(managed_bufs[i]), "phase2_free");
+            }
+        }
     }
 
     for (int g = 0; g < gpu_count; g++) {
-        CHECK_CU(cuCtxSetCurrent(base_ctxs[g]), "base_cleanup_ctx");
-        CHECK_CU(cuModuleUnload(base_mods[g]), "base_module_unload");
-        CHECK_CU(cuCtxDestroy_v2(base_ctxs[g]), "base_ctx_destroy");
+        CUresult cr = cuCtxSetCurrent(base_ctxs[g]);
+        record_first_rc(&rc_teardown, &teardown_step, cr, "base_cleanup_ctx");
+        if (cr == 0) {
+            record_first_rc(&rc_teardown, &teardown_step, cuModuleUnload(base_mods[g]), "base_module_unload");
+        }
+        record_first_rc(&rc_teardown, &teardown_step, cuCtxDestroy_v2(base_ctxs[g]), "base_ctx_destroy");
     }
 
     /* Phase 3 & 4: 2 waves x 24 simultaneous concurrent CUDA contexts (48 total contexts,
@@ -312,7 +337,9 @@ int main(int argc, char **argv) {
     CUevent events[CONCURRENT_CTXS_PER_WAVE][EVENTS_PER_CTX];
     CUdeviceptr ctx_bufs[CONCURRENT_CTXS_PER_WAVE];
 
-    for (int wave = 0; wave < CTX_WAVES; wave++) {
+    int total_contexts = 0;
+    for (int wave = 0; wave < CTX_WAVES && rc_teardown == 0; wave++) {
+        total_contexts += CONCURRENT_CTXS_PER_WAVE;
         for (int i = 0; i < CONCURRENT_CTXS_PER_WAVE; i++) {
             int c = wave * CONCURRENT_CTXS_PER_WAVE + i;
             int g = i % gpu_count;
@@ -367,27 +394,37 @@ int main(int argc, char **argv) {
             digest = fnv1a_u32(digest, out_buf[SMALL_BUF_WORDS - 1]);
         }
         for (int i = 0; i < CONCURRENT_CTXS_PER_WAVE; i++) {
-            CHECK_CU(cuCtxSetCurrent(ctxs[i]), "phase3_cleanup_ctx");
-            CHECK_CU(cuMemFree_v2(ctx_bufs[i]), "phase3_free");
-            for (int e = 0; e < EVENTS_PER_CTX; e++) {
-                CHECK_CU(cuEventDestroy_v2(events[i][e]), "phase3_ev_destroy");
+            CUresult cr = cuCtxSetCurrent(ctxs[i]);
+            record_first_rc(&rc_teardown, &teardown_step, cr, "phase3_cleanup_ctx");
+            if (cr == 0) {
+                record_first_rc(&rc_teardown, &teardown_step, cuMemFree_v2(ctx_bufs[i]), "phase3_free");
+                for (int e = 0; e < EVENTS_PER_CTX; e++) {
+                    record_first_rc(&rc_teardown, &teardown_step, cuEventDestroy_v2(events[i][e]), "phase3_ev_destroy");
+                }
+                for (int s = 0; s < STREAMS_PER_CTX; s++) {
+                    record_first_rc(&rc_teardown, &teardown_step, cuStreamDestroy_v2(streams[i][s]), "phase3_stream_destroy");
+                }
+                record_first_rc(&rc_teardown, &teardown_step, cuModuleUnload(mods[i]), "phase3_mod_unload");
             }
-            for (int s = 0; s < STREAMS_PER_CTX; s++) {
-                CHECK_CU(cuStreamDestroy_v2(streams[i][s]), "phase3_stream_destroy");
-            }
-            CHECK_CU(cuModuleUnload(mods[i]), "phase3_mod_unload");
-            CHECK_CU(cuCtxDestroy_v2(ctxs[i]), "phase3_ctx_destroy");
+            record_first_rc(&rc_teardown, &teardown_step, cuCtxDestroy_v2(ctxs[i]), "phase3_ctx_destroy");
         }
     }
 
-    printf("{\"passed\":true,\"gpu_count\":%d,\"small_bufs_total\":%d,\"managed_ranges_total\":%d,"
+    int passed = (rc_teardown == 0);
+    printf("{\"passed\":%s,\"gpu_count\":%d,\"small_bufs_total\":%d,\"managed_ranges_total\":%d,"
            "\"concurrent_contexts_per_wave\":%d,\"total_contexts\":%d,\"total_streams\":%d,"
-           "\"total_events\":%d,\"digest\":\"0x%016llx\"}\n",
-           gpu_count, SMALL_BUFS_TOTAL, MANAGED_RANGES_TOTAL,
-           CONCURRENT_CTXS_PER_WAVE, CONCURRENT_CTXS_PER_WAVE * CTX_WAVES,
-           CONCURRENT_CTXS_PER_WAVE * CTX_WAVES * STREAMS_PER_CTX,
-           CONCURRENT_CTXS_PER_WAVE * CTX_WAVES * EVENTS_PER_CTX,
-           (unsigned long long)digest);
+           "\"total_events\":%d,\"digest\":\"0x%016llx\",\"rc_teardown\":%d",
+           passed ? "true" : "false",
+           gpu_count, SMALL_BUFS_TOTAL, managed_ranges_total,
+           CONCURRENT_CTXS_PER_WAVE, total_contexts,
+           total_contexts * STREAMS_PER_CTX,
+           total_contexts * EVENTS_PER_CTX,
+           (unsigned long long)digest,
+           rc_teardown);
+    if (teardown_step) {
+        printf(",\"failed_step\":\"%s\",\"cu_result\":%d", teardown_step, rc_teardown);
+    }
+    printf("}\n");
     dlclose(lib);
-    return 0;
+    return passed ? 0 : 1;
 }

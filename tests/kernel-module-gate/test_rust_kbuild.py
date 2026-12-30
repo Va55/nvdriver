@@ -2,15 +2,71 @@
 """Exercise the production Rust-object rule with real Kbuild command tracking."""
 import os
 from pathlib import Path
+import signal
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
 
 ROOT = Path(__file__).resolve().parents[2]
 KBUILD = ROOT / "kernel-open/Kbuild"
 KERNEL = Path(os.environ.get("KERNEL_OUTPUT", os.environ.get(
     "KDIR", f"/lib/modules/{os.uname().release}/build")))
+SUBPROCESS_TIMEOUT = 60
+TERM_GRACE = 2.0
+
+
+def _wait_leader_without_reap(pid, grace):
+    deadline = time.monotonic() + grace
+    while time.monotonic() < deadline:
+        try:
+            info = os.waitid(os.P_PID, pid, os.WEXITED | os.WNOHANG | os.WNOWAIT)
+        except ChildProcessError:
+            return
+        if info is not None:
+            return
+        time.sleep(0.05)
+
+
+def _stop_group(proc):
+    if proc.returncode is not None:
+        return
+    try:
+        os.killpg(proc.pid, signal.SIGTERM)
+    except ProcessLookupError:
+        pass
+    _wait_leader_without_reap(proc.pid, TERM_GRACE)
+    try:
+        os.killpg(proc.pid, signal.SIGKILL)
+    except ProcessLookupError:
+        pass
+    try:
+        proc.wait(timeout=TERM_GRACE)
+    except subprocess.TimeoutExpired:
+        pass
+
+
+def _run_group(cmd, *, env, timeout=SUBPROCESS_TIMEOUT):
+    proc = subprocess.Popen(
+        cmd,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+        env=env,
+        start_new_session=True,
+    )
+    try:
+        stdout, stderr = proc.communicate(timeout=timeout)
+    except BaseException:
+        _stop_group(proc)
+        raise
+    finally:
+        if proc.stdout is not None:
+            proc.stdout.close()
+        if proc.stderr is not None:
+            proc.stderr.close()
+    return subprocess.CompletedProcess(cmd, proc.returncode, stdout, stderr)
 
 
 class RustKbuildTests(unittest.TestCase):
@@ -44,10 +100,17 @@ class RustKbuildTests(unittest.TestCase):
                 f"#!{sys.executable}\nimport shutil, sys\n"
                 "shutil.copyfile(sys.argv[-2], sys.argv[-1])\nsys.exit(9)\n")
             wrapper.chmod(0o755)
-        subprocess.run(["as", "--64", "-o", self.source], input=(
-            ".text\n.globl probe\n.type probe,@function\n"
-            "probe: jmp __x86_return_thunk\n.size probe,.-probe\n"
-            ".section .debug_info,\"\",@progbits\n.byte 0\n"), text=True, check=True)
+        subprocess.run(
+            ["as", "--64", "-o", self.source],
+            input=(
+                ".text\n.globl probe\n.type probe,@function\n"
+                "probe: jmp __x86_return_thunk\n.size probe,.-probe\n"
+                ".section .debug_info,\"\",@progbits\n.byte 0\n"
+            ),
+            text=True,
+            check=True,
+            timeout=SUBPROCESS_TIMEOUT,
+        )
         self.original = self.source.read_bytes()
         self.makefile = self.root / "Makefile"
         self.makefile.write_text(f"""
@@ -79,10 +142,10 @@ FORCE:
                    NV_RETHUNK_FAIL="7" if fail else "0")
         if copy_fail:
             env["PATH"] = str(self.failbin) + os.pathsep + env["PATH"]
-        result = subprocess.run(
+        result = _run_group(
             ["make", "-rR", "--no-print-directory", "-f", self.makefile, self.output, *args],
-            capture_output=True, text=True,
-            env=env)
+            env=env,
+        )
         if not (fail or copy_fail):
             self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         self.assertEqual(self.source.read_bytes(), self.original)
@@ -96,7 +159,11 @@ FORCE:
                         path.unlink(missing_ok=True)
                     self.build(f"abi={abi}", f"enabled={enabled}", f"BTF={btf}")
                     self.assertEqual(self.log.exists(), abi != "undefined" and bool(enabled))
-                    sections = subprocess.check_output(["readelf", "-SW", self.output], text=True)
+                    sections = subprocess.check_output(
+                        ["readelf", "-SW", self.output],
+                        text=True,
+                        timeout=SUBPROCESS_TIMEOUT,
+                    )
                     self.assertEqual(".debug_info" in sections, not btf)
 
     def test_objtool_failure_stops_build_and_retries(self):

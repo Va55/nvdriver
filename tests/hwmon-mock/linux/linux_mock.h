@@ -73,6 +73,7 @@ typedef struct { long long counter; } atomic64_t;
 #define atomic_andnot(i, v) ((v)->counter &= ~(i))
 #define atomic64_read(v) ((v)->counter)
 #define atomic64_set(v, i) ((v)->counter = (i))
+#define atomic64_inc_return(v) (++(v)->counter)
 
 struct mutex { int locked; };
 #define DEFINE_MUTEX(name) struct mutex name = { .locked = 0 }
@@ -168,6 +169,8 @@ enum hwmon_sensor_types {
 #define hwmon_temp_max 2
 #define hwmon_temp_crit 3
 #define hwmon_temp_label 4
+#define hwmon_temp_max_alarm 5
+#define hwmon_temp_crit_alarm 6
 #define hwmon_power_average 1
 #define hwmon_power_cap 2
 #define hwmon_in_input 1
@@ -184,6 +187,7 @@ enum hwmon_sensor_types {
 /* Mirrors the kernel derivation: the label config bit is the label
  * attribute's bit position. */
 #define HWMON_T_LABEL BIT(hwmon_temp_label)
+#define HWMON_T_MAX_ALARM BIT(hwmon_temp_max_alarm)
 #define HWMON_P_AVERAGE BIT(0)
 #define HWMON_P_CAP BIT(1)
 #define HWMON_I_INPUT BIT(0)
@@ -221,8 +225,13 @@ struct pci_dev {
     unsigned short vendor;
     unsigned short device;
     struct device dev;
+    bool disconnected;
 };
 static inline int pci_domain_nr(struct pci_bus *bus) { (void)bus; return 0; }
+static inline bool pci_dev_is_disconnected(const struct pci_dev *pdev)
+{
+    return pdev->disconnected;
+}
 #define PCI_SLOT(devfn) (((devfn) >> 3) & 0x1f)
 
 #define min_t(type, a, b) ((type)(a) < (type)(b) ? (type)(a) : (type)(b))

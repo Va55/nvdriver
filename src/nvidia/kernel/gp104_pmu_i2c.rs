@@ -23,7 +23,8 @@ use nv_rs_core::{
         firmware_pack::Pack,
         firmware_unpack::{self, Limits, Workspace},
         gp106_acr, gp106_acr_verify, gp106_sec2_boot, gp106_sec2_control, gp106_sec2_inputs,
-        gp106_sec2_run, gp106_upload, gp106_wpr, gr_level, nvdec_hs_run as flcn, pmu_bar2,
+        gp106_sec2_run, gp106_upload, gp106_wpr, gr_level, legacy_hal,
+        lsf_entry::AllocationRequest, nvdec_hs_run as flcn, pmu_bar2,
         pmu_events, pmu_fbq,
         pmu_i2c::{self, CarveLayout, PMU_PT_PAGES, WPR_BYTES},
         pmu_irq_service, pmu_level, pmu_ls_start, pmu_reset, pmu_unload,
@@ -50,6 +51,7 @@ unsafe extern "C" {
 const NV_PMC_BOOT_0: u32 = 0;
 const NOTE_PMU_I2C_STAGE: u32 = 0x5049_0001;
 const NOTE_PMU_I2C_DETAIL: u32 = 0x5049_0002;
+const NOTE_STAGE_GP104_GR_WPR: u32 = 0x02;
 
 const PMU_SURF_BYTES: u32 = 0x20_7a00;
 const PMU_SURF_ALLOC_BYTES: u64 = 0x20_8000;
@@ -679,7 +681,7 @@ pub(crate) fn reconcile_recovery(
         return Ok(());
     }
     let pci = lease.pci_token();
-    let (need_wpr_unload, sec2_root, fuse_word) = {
+    let (need_wpr_unload, wpr_has_gr, sec2_root, fuse_word) = {
         // SAFETY: called in sleepable worker/runtime context with a valid `GpuLease` and no recursive lock.
         let mut guard = unsafe { lease.lock_register_io() }?;
         guard.check_or_claim_gp104_recovery()?;
@@ -714,7 +716,7 @@ pub(crate) fn reconcile_recovery(
             }
             Ok(Ok(_)) if owned_obligation => {
                 let fuse = guard.read(flcn::REG_10AC08).unwrap_or(0);
-                (true, rec.sec2_root, fuse)
+                (true, rec.wpr_has_gr_clients(), rec.sec2_root, fuse)
             }
             Ok(Ok(_)) => {
                 // Pre-existing/foreign locked WPR1 that this driver did not
@@ -747,17 +749,21 @@ pub(crate) fn reconcile_recovery(
         })?;
         let pack = loaded.pack().map_err(|_| -22)?;
         let unload_ok = matches!(
-            run_acr_unload(lease, pci, sec2_root, &pack, fuse_word),
+            run_acr_unload(lease, pci, sec2_root, &pack, fuse_word, wpr_has_gr),
             Ok((NvStatus::OK, 0, Some(r1))) if is_wpr_unlocked(r1)
         );
         // SAFETY: called in sleepable worker/runtime context with a valid `GpuLease` and no recursive lock.
         if let Ok(guard) = unsafe { lease.lock_register_io() } {
             let mut rec = guard.gp104_pmu_i2c_recovery();
             rec.set_wpr_obligation(!unload_ok);
+            if !unload_ok && wpr_has_gr {
+                rec.set_wpr_has_gr_clients(true);
+            }
             guard.set_gp104_pmu_i2c_recovery(rec);
         } else if !unload_ok {
             let mut rec = crate::gpu::Gp104PmuI2cRecovery::default();
             rec.set_wpr_obligation(true);
+            rec.set_wpr_has_gr_clients(wpr_has_gr);
             lease.retain_gp104_pmu_i2c_recovery(rec);
         }
         if !unload_ok {
@@ -794,6 +800,8 @@ fn reconcile_non_wpr_under_guard(guard: &mut LockedGpuRegisters) -> Result<(), i
         rec.set_sec2_state(None);
         if sec2_state.submitted {
             rec.set_wpr_obligation(true);
+        } else if !rec.wpr_owned() && !rec.wpr_unresolved() {
+            rec.set_wpr_has_gr_clients(false);
         }
         guard.set_gp104_pmu_i2c_recovery(rec);
     }
@@ -803,6 +811,19 @@ fn reconcile_non_wpr_under_guard(guard: &mut LockedGpuRegisters) -> Result<(), i
             return Err(-16);
         }
         rec.set_pmu_unresolved(false);
+        guard.set_gp104_pmu_i2c_recovery(rec);
+    }
+    if rec.pgraph_restore_gated() {
+        if !pmu_is_halted_or_reset(guard) {
+            let mut bus = Bus(guard);
+            if pmu_reset_hold_release(&mut bus).is_err() || !pmu_is_halted_or_reset(guard) {
+                return Err(-16);
+            }
+        }
+        if !restore_pgraph_after_acr_unload(guard, true) {
+            return Err(-16);
+        }
+        rec.set_pgraph_restore_gated(false);
         guard.set_gp104_pmu_i2c_recovery(rec);
     }
     Ok(())
@@ -1013,6 +1034,7 @@ struct SessionInner {
     sec2_state: Option<gp106_sec2_run::State>,
     pmu_started: bool,
     wpr_loaded: bool,
+    gr_clients_staged: bool,
 }
 
 pub struct Session {
@@ -1102,6 +1124,18 @@ impl Session {
                 StartError::Clean(err)
             });
         }
+        if lease.boot().is_ok_and(|b| is_gp104_boot0(b.boot0))
+            && wpr_blob::has_any_gp104_gr_record(pack)
+            && !gp104_gr_preflight_ok(pack)
+        {
+            // SAFETY: `pci` is valid for this GPU lease; `nv_rs_bringup_note` copies immediate diagnostic words.
+            unsafe { nv_rs_bringup_note(pci, NOTE_PMU_I2C_STAGE, 0x15) };
+            return Err(if prior_unresolved {
+                StartError::Unresolved(-22)
+            } else {
+                StartError::Clean(-22)
+            });
+        }
         let Some(layout) = retired_pages
             .and_then(|pages| CarveLayout::from_vram(probed_vram, vram_bytes, pages, reserved_ranges))
         else {
@@ -1147,6 +1181,7 @@ impl Session {
             (&raw mut (*inner).sec2_state).write(None);
             (&raw mut (*inner).pmu_started).write(false);
             (&raw mut (*inner).wpr_loaded).write(false);
+            (&raw mut (*inner).gr_clients_staged).write(false);
         }
         let mut session = Self { storage };
         if let Err(start_err) = session.start_locked(lease, pack, prior_unresolved) {
@@ -1188,7 +1223,7 @@ impl Session {
         prior_unresolved: bool,
     ) -> Result<(), StartError> {
         let pci = lease.pci_token();
-        let (sec2_root, owned_stale_wpr, fuse_word) = {
+        let (sec2_root, owned_stale_wpr, wpr_has_gr, fuse_word) = {
             // SAFETY: called in sleepable worker/runtime context with a valid `GpuLease` and no recursive lock.
             let mut guard = unsafe { lease.lock_register_io() }.map_err(|e| {
                 if prior_unresolved || !lease.gp104_pmu_i2c_recovery().is_clean() {
@@ -1249,11 +1284,11 @@ impl Session {
                         rec.set_wpr_obligation(false);
                         guard.set_gp104_pmu_i2c_recovery(rec);
                     }
-                    (sec2_root, false, 0)
+                    (sec2_root, false, false, 0)
                 }
                 ExistingWpr::OwnedLocked => {
                     let fuse = guard.read(flcn::REG_10AC08).unwrap_or(0);
-                    (sec2_root, true, fuse)
+                    (sec2_root, true, rec.wpr_has_gr_clients(), fuse)
                 }
                 ExistingWpr::ForeignLocked => {
                     // Pre-existing/foreign locked WPR1: this session did not
@@ -1268,17 +1303,21 @@ impl Session {
         };
         if owned_stale_wpr {
             let unload_ok = matches!(
-                run_acr_unload(lease, pci, sec2_root, pack, fuse_word),
+                run_acr_unload(lease, pci, sec2_root, pack, fuse_word, wpr_has_gr),
                 Ok((NvStatus::OK, 0, Some(r1))) if is_wpr_unlocked(r1)
             );
             // SAFETY: called in sleepable worker/runtime context with a valid `GpuLease` and no recursive lock.
             if let Ok(guard) = unsafe { lease.lock_register_io() } {
                 let mut rec = guard.gp104_pmu_i2c_recovery();
                 rec.set_wpr_obligation(!unload_ok);
+                if !unload_ok && wpr_has_gr {
+                    rec.set_wpr_has_gr_clients(true);
+                }
                 guard.set_gp104_pmu_i2c_recovery(rec);
             } else if !unload_ok {
                 let mut rec = crate::gpu::Gp104PmuI2cRecovery::default();
                 rec.set_wpr_obligation(true);
+                rec.set_wpr_has_gr_clients(wpr_has_gr);
                 lease.retain_gp104_pmu_i2c_recovery(rec);
             }
             if !unload_ok {
@@ -1393,6 +1432,9 @@ impl Session {
                 rec.set_sec2_state(sec2.as_ref());
                 rec.sec2_root = inner.layout.sec2_page(1);
                 rec.set_wpr_obligation(inner.wpr_loaded);
+                if (inner.wpr_loaded || sec2.is_some()) && inner.gr_clients_staged {
+                    rec.set_wpr_has_gr_clients(true);
+                }
                 rec.set_pmu_unresolved(inner.pmu_started);
                 rec.set_pramin_restore(inner.pramin.pending_restore());
                 lease.retain_gp104_pmu_i2c_recovery(rec);
@@ -1426,6 +1468,9 @@ impl Session {
             if inner.wpr_loaded {
                 rec.set_wpr_obligation(true);
             }
+            if (inner.wpr_loaded || sec2.is_some()) && inner.gr_clients_staged {
+                rec.set_wpr_has_gr_clients(true);
+            }
             rec.set_pmu_unresolved(rec.pmu_unresolved() || inner.pmu_started);
             if rec.pramin_restore().is_none() {
                 rec.set_pramin_restore(inner.pramin.pending_restore());
@@ -1433,7 +1478,7 @@ impl Session {
             guard.set_gp104_pmu_i2c_recovery(rec);
             return Err(-5);
         }
-        let (wpr_loaded, pmu_unresolved, sec2_root, fuse_word) = {
+        let (wpr_loaded, gr_clients_staged, pmu_unresolved, sec2_root, fuse_word) = {
             let SessionInner {
                 layout,
                 transport,
@@ -1442,6 +1487,7 @@ impl Session {
                 sec2_state,
                 pmu_started,
                 wpr_loaded,
+                gr_clients_staged,
             } = self.inner_mut();
             if let Some(mut st) = sec2_state.take() {
                 let mut acr_io = AcrIo {
@@ -1455,6 +1501,9 @@ impl Session {
                     rec.sec2_root = layout.sec2_page(1);
                     if *wpr_loaded {
                         rec.set_wpr_obligation(true);
+                    }
+                    if *gr_clients_staged {
+                        rec.set_wpr_has_gr_clients(true);
                     }
                     rec.set_pmu_unresolved(rec.pmu_unresolved() || *pmu_started);
                     if rec.pramin_restore().is_none() {
@@ -1536,6 +1585,9 @@ impl Session {
                     rec.set_pmu_unresolved(true);
                     if *wpr_loaded {
                         rec.set_wpr_obligation(true);
+                        if *gr_clients_staged {
+                            rec.set_wpr_has_gr_clients(true);
+                        }
                     }
                     guard.set_gp104_pmu_i2c_recovery(rec);
                 }
@@ -1547,7 +1599,7 @@ impl Session {
             } else {
                 0
             };
-            (*wpr_loaded, pmu_unresolved, layout.sec2_page(1), fuse)
+            (*wpr_loaded, *gr_clients_staged, pmu_unresolved, layout.sec2_page(1), fuse)
         };
         drop(guard);
 
@@ -1555,7 +1607,7 @@ impl Session {
             let mut wpr_released = false;
             if !pmu_unresolved {
                 if let Some(pack) = fw_pack {
-                    match run_acr_unload(lease, pci, sec2_root, pack, fuse_word) {
+                    match run_acr_unload(lease, pci, sec2_root, pack, fuse_word, gr_clients_staged) {
                         Ok((status, mb, r1_opt)) => {
                             let unlocked = r1_opt.is_some_and(is_wpr_unlocked);
                             // SAFETY: `pci` is valid for this GPU lease; `nv_rs_bringup_note` copies immediate diagnostic words.
@@ -1600,6 +1652,7 @@ impl Session {
             }
             if wpr_released {
                 self.inner_mut().wpr_loaded = false;
+                self.inner_mut().gr_clients_staged = false;
                 // SAFETY: called in sleepable worker/runtime context with a valid `GpuLease` and no recursive lock.
                 if let Ok(guard) = unsafe { lease.lock_register_io() } {
                     let mut rec = guard.gp104_pmu_i2c_recovery();
@@ -1612,10 +1665,14 @@ impl Session {
                 if let Ok(guard) = unsafe { lease.lock_register_io() } {
                     let mut rec = guard.gp104_pmu_i2c_recovery();
                     rec.set_wpr_obligation(true);
+                    if gr_clients_staged {
+                        rec.set_wpr_has_gr_clients(true);
+                    }
                     guard.set_gp104_pmu_i2c_recovery(rec);
                 } else {
                     let mut rec = crate::gpu::Gp104PmuI2cRecovery::default();
                     rec.set_wpr_obligation(true);
+                    rec.set_wpr_has_gr_clients(gr_clients_staged);
                     lease.retain_gp104_pmu_i2c_recovery(rec);
                 }
             }
@@ -1673,16 +1730,70 @@ fn build_sec2_mapping(layout: &CarveLayout, hs_len: u32) -> Result<gp106_sec2::M
     .map_err(|_| -22)
 }
 
+fn gp104_gr_preflight_ok(pack: &Pack<'_>) -> bool {
+    wpr_blob::has_all_gp104_gr_records(pack)
+        && wpr_blob::Firmware::Gp104.scratch_bytes(pack, None).is_ok()
+}
+
+fn is_gp104_boot0(boot0: u32) -> bool {
+    matches!(
+        legacy_hal::chip::profile_for_pmc_boot(boot0, 0).map(|p| p.id),
+        Some(legacy_hal::chip::ChipId::Gp104)
+    )
+}
+
+fn composed_gp104_gr_clients(composed: &wpr_blob::Composed) -> Result<bool, i32> {
+    let slice = &composed.clients[..composed.count.min(wpr_blob::MAX_CLIENTS)];
+    let has = |id: u32| slice.iter().flatten().any(|c| c.falcon_id == id);
+    let (has_fecs, has_gpccs) = (has(wpr_blob::FALCON_FECS), has(wpr_blob::FALCON_GPCCS));
+    if !has(wpr_blob::FALCON_PMU) || !has(wpr_blob::FALCON_SEC2) || has_fecs != has_gpccs {
+        return Err(-22);
+    }
+    Ok(has_fecs)
+}
+
+/// Composes either 4-client GP104 WPR (`wpr_blob::Firmware::Gp104`) or 2-client (`gp106_wpr`).
 #[inline(never)]
-fn prepare_wpr_and_upload(
-    guard: &mut LockedGpuRegisters,
-    layout: &CarveLayout,
+fn compose_wpr_image(
+    pci: *mut c_void,
+    use_gp104_4client: bool,
+    inputs: &wpr_blob::Inputs,
     pack: &Pack<'_>,
     ws: &mut Workspace,
-    win: &mut pramin::Window,
-    descriptor: &mut [u8; 0x54],
-) -> Result<(u32, u32, u32), i32> {
-    let pci = guard.pci_token();
+    composed: &mut wpr_blob::Composed,
+) -> Result<(HeapBuf, AllocationRequest, bool), i32> {
+    if use_gp104_4client {
+        let scratch_sz = wpr_blob::Firmware::Gp104
+            .scratch_bytes(pack, None)
+            .map_err(|_| -22)?;
+        let mut scratch = HeapBuf::alloc(scratch_sz).ok_or(-12)?;
+        let mut wpr_buf = HeapBuf::alloc(WPR_BYTES as usize).ok_or(-12)?;
+        let ok = wpr_blob::Firmware::Gp104
+            .compose_into(
+                pack,
+                inputs,
+                ws,
+                scratch.as_mut_slice(),
+                wpr_buf.as_mut_slice(),
+                composed,
+            )
+            .is_ok()
+            && u64::from(composed.request.allocation_bytes) <= WPR_BYTES
+            && composed.total_bytes > 0
+            && composed.total_bytes & 3 == 0
+            && composed.total_bytes <= composed.request.allocation_bytes;
+        let gr_clients = if ok {
+            composed_gp104_gr_clients(composed).ok()
+        } else {
+            None
+        };
+        let Some(gr_staged) = gr_clients else {
+            // SAFETY: `pci` is null or valid for this GPU lease; `nv_rs_bringup_note` handles null and copies immediate diagnostic words.
+            unsafe { nv_rs_bringup_note(pci, NOTE_PMU_I2C_STAGE, 0x20) };
+            return Err(-22);
+        };
+        return Ok((wpr_buf, composed.request, gr_staged));
+    }
     let req_scratch_sz = gp106_wpr::scratch_bytes(pack).map_err(|_| -22)?;
     let mut req_scratch = HeapBuf::alloc(req_scratch_sz).ok_or(-12)?;
     let wpr_req = gp106_wpr::request(pack, ws, req_scratch.as_mut_slice()).map_err(|_| -22)?;
@@ -1690,6 +1801,45 @@ fn prepare_wpr_and_upload(
         return Err(-22);
     }
     let mut wpr_buf = HeapBuf::alloc(wpr_req.allocation_bytes as usize).ok_or(-12)?;
+    let g_in = gp106_wpr::Inputs {
+        region_base: inputs.region_base,
+        debug_word: inputs.pmu_debug_word,
+        pmu_hwcfg: inputs.pmu_hwcfg,
+        sec2_hwcfg: inputs.sec2_hwcfg,
+    };
+    let Some(dst) = wpr_buf.as_mut_slice().get_mut(..wpr_req.logical_bytes as usize) else {
+        // SAFETY: `pci` is null or valid for this GPU lease; `nv_rs_bringup_note` handles null and copies immediate diagnostic words.
+        unsafe { nv_rs_bringup_note(pci, NOTE_PMU_I2C_STAGE, 0x20) };
+        return Err(-22);
+    };
+    if gp106_wpr::compose_into(pack, &g_in, ws, req_scratch.as_mut_slice(), dst, composed).is_err()
+    {
+        // SAFETY: `pci` is null or valid for this GPU lease; `nv_rs_bringup_note` handles null and copies immediate diagnostic words.
+        unsafe { nv_rs_bringup_note(pci, NOTE_PMU_I2C_STAGE, 0x20) };
+        return Err(-22);
+    }
+    Ok((wpr_buf, wpr_req, false))
+}
+
+#[inline(never)]
+fn prepare_wpr_and_upload(
+    guard: &mut LockedGpuRegisters,
+    layout: &CarveLayout,
+    boot0: u32,
+    pack: &Pack<'_>,
+    ws: &mut Workspace,
+    win: &mut pramin::Window,
+    descriptor: &mut [u8; 0x54],
+) -> Result<(u32, u32, u32, bool), i32> {
+    let pci = guard.pci_token();
+    let use_gp104_4client = is_gp104_boot0(boot0) && wpr_blob::has_any_gp104_gr_record(pack);
+    if use_gp104_4client {
+        if !gp104_gr_preflight_ok(pack) {
+            return Err(-22);
+        }
+    } else {
+        let _ = gp106_wpr::scratch_bytes(pack).map_err(|_| -22)?;
+    }
     let acr_scratch_sz = gp106_acr::scratch_bytes(pack).map_err(|_| -22)?;
     let mut acr_scratch = HeapBuf::alloc(acr_scratch_sz).ok_or(-12)?;
     let mut sec2_pages = HeapBuf::alloc(gp106_sec2::STORAGE_BYTES).ok_or(-12)?;
@@ -1699,6 +1849,12 @@ fn prepare_wpr_and_upload(
     let debug_word = guard.read(flcn::REG_10AC08)?;
     let pmu_hwcfg = guard.read(pmu_ls_start::HWCFG)?;
     let sec2_hwcfg = guard.read(gp106_sec2_boot::BASE + 0x108)?;
+    if !legacy_hal::readable_u32(debug_word)
+        || !legacy_hal::readable_u32(pmu_hwcfg)
+        || !legacy_hal::readable_u32(sec2_hwcfg)
+    {
+        return Err(-5);
+    }
 
     let mut composed_buf = HeapBuf::alloc(mem::size_of::<wpr_blob::Composed>()).ok_or(-12)?;
     // SAFETY: `composed_buf` is exclusively owned `HeapBuf` of `size_of::<wpr_blob::Composed>()` bytes; every field is initialized before forming `&mut *ptr`.
@@ -1715,24 +1871,20 @@ fn prepare_wpr_and_upload(
         }
         &mut *ptr
     };
-    gp106_wpr::compose_into(
-        pack,
-        &gp106_wpr::Inputs {
+    let (mut wpr_buf, wpr_req, gr_clients_staged) = compose_wpr_image(
+        pci,
+        use_gp104_4client,
+        &wpr_blob::Inputs {
             region_base: layout.wpr_primary(),
-            debug_word,
+            pmu_debug_word: debug_word,
+            nvdec_select_word: None,
             pmu_hwcfg,
             sec2_hwcfg,
         },
+        pack,
         ws,
-        req_scratch.as_mut_slice(),
-        &mut wpr_buf.as_mut_slice()[..wpr_req.logical_bytes as usize],
         composed,
-    )
-    .map_err(|_| {
-        // SAFETY: `pci` is valid for this GPU lease; `nv_rs_bringup_note` copies immediate diagnostic words.
-        unsafe { nv_rs_bringup_note(pci, NOTE_PMU_I2C_STAGE, 0x20) };
-        -22
-    })?;
+    )?;
 
     let hs = {
         let mut acr_io = AcrIo {
@@ -1781,6 +1933,10 @@ fn prepare_wpr_and_upload(
             .map_err(|_| -5)?;
     }
 
+    let wpr_slice = wpr_buf
+        .as_mut_slice()
+        .get_mut(..wpr_region.bytes as usize)
+        .ok_or(-22)?;
     let upload_res = gp106_upload::upload(
         guard,
         win,
@@ -1788,7 +1944,7 @@ fn prepare_wpr_and_upload(
         wpr_region,
         gp106_upload::Images {
             hs: hs.bytes,
-            wpr: wpr_buf.as_mut_slice(),
+            wpr: wpr_slice,
             logical_bytes: composed.total_bytes,
             pages: sec2_pages.as_slice(),
         },
@@ -1799,7 +1955,12 @@ fn prepare_wpr_and_upload(
         unsafe { nv_rs_bringup_note(pci, NOTE_PMU_I2C_STAGE, 0x25) };
         return Err(-5);
     }
-    Ok((hs_len, wpr_region.bytes, wpr_region.attributes[1]))
+    Ok((
+        hs_len,
+        wpr_region.bytes,
+        wpr_region.attributes[1],
+        gr_clients_staged,
+    ))
 }
 
 #[inline(never)]
@@ -1825,14 +1986,17 @@ fn boot_acr(
         })?
     };
     let boot0 = guard.read(0)?;
+    if !legacy_hal::readable_u32(boot0) {
+        return Err(-5);
+    }
 
     let mut desc_buf = HeapBuf::alloc(0x54).ok_or(-12)?;
     let descriptor: &mut [u8; 0x54] = desc_buf
         .as_mut_slice()
         .try_into()
         .map_err(|_| -22)?;
-    let (hs_len, wpr_bytes, wpr_attr1) =
-        prepare_wpr_and_upload(guard, layout, pack, ws, win, descriptor)?;
+    let (hs_len, wpr_bytes, wpr_attr1, gr_clients_staged) =
+        prepare_wpr_and_upload(guard, layout, boot0, pack, ws, win, descriptor)?;
     let mapping = build_sec2_mapping(layout, hs_len)?;
 
     let loader_scratch_sz = gp106_acr::loader_scratch_bytes(pack).map_err(|_| -22)?;
@@ -1872,6 +2036,7 @@ fn boot_acr(
     match run_res {
         Ok(NvStatus::OK) => {
             inner.wpr_loaded = true;
+            inner.gr_clients_staged = gr_clients_staged;
             if sec2_recovery_pending(&run_state) {
                 let _ = run_state.finish(&mut acr_io);
                 if sec2_recovery_pending(&run_state) {
@@ -1889,6 +2054,9 @@ fn boot_acr(
             if sec2_recovery_pending(&run_state) {
                 let _ = run_state.finish(&mut acr_io);
                 if sec2_recovery_pending(&run_state) {
+                    if run_state.submitted {
+                        inner.gr_clients_staged = gr_clients_staged;
+                    }
                     inner.sec2_state = Some(run_state);
                 }
             }
@@ -1899,6 +2067,7 @@ fn boot_acr(
                 )
             {
                 inner.wpr_loaded = true;
+                inner.gr_clients_staged = gr_clients_staged;
             }
             return Err(-5);
         }
@@ -1911,6 +2080,9 @@ fn boot_acr(
             if sec2_recovery_pending(&run_state) {
                 let _ = run_state.finish(&mut acr_io);
                 if sec2_recovery_pending(&run_state) {
+                    if run_state.submitted {
+                        inner.gr_clients_staged = gr_clients_staged;
+                    }
                     inner.sec2_state = Some(run_state);
                 }
             }
@@ -1921,6 +2093,7 @@ fn boot_acr(
                 )
             {
                 inner.wpr_loaded = true;
+                inner.gr_clients_staged = gr_clients_staged;
             }
             return Err(-5);
         }
@@ -1960,6 +2133,10 @@ fn boot_acr(
         // SAFETY: `pci` is valid for this GPU lease; `nv_rs_bringup_note` copies immediate diagnostic words.
         unsafe { nv_rs_bringup_note(pci, NOTE_PMU_I2C_STAGE, 0x34) };
         return Err(-5);
+    }
+    if inner.gr_clients_staged {
+        // SAFETY: `pci` is valid for this GPU lease; `nv_rs_bringup_note` copies immediate diagnostic words.
+        unsafe { nv_rs_bringup_note(pci, NOTE_PMU_I2C_STAGE, NOTE_STAGE_GP104_GR_WPR) };
     }
     Ok(())
 }
@@ -2093,6 +2270,7 @@ fn run_acr_unload(
     sec2_root: u64,
     pack: &Pack<'_>,
     fuse_word: u32,
+    need_pgraph: bool,
 ) -> Result<(NvStatus, u32, Option<acr_wpr_region::Region>), i32> {
     // SAFETY: called in sleepable worker/runtime context with a valid `GpuLease` and no recursive lock.
     let mut guard = unsafe { lease.lock_register_io() }?;
@@ -2177,9 +2355,15 @@ fn run_acr_unload(
         if pci_cmd == u32::MAX {
             return Err(-5);
         }
+        let pgraph_enabled = if need_pgraph {
+            enable_pgraph_for_acr_unload(&mut guard)?
+        } else {
+            false
+        };
         let master_was_on = pci_cmd & PCI_BUS_MASTER != 0;
         // SAFETY: `pci` is valid and `guard` serializes config/register modifications on this GPU.
         if !master_was_on && unsafe { nv_rs_pci_bus_master(pci, true) } != 0 {
+            restore_or_record_pgraph(&mut guard, pgraph_enabled);
             return Err(-5);
         }
 
@@ -2202,6 +2386,16 @@ fn run_acr_unload(
             &inputs,
             &desc,
         );
+        let pgraph_restored = if !pgraph_enabled {
+            true
+        } else {
+            let pmu_stopped = pmu_state.stop_confirmed || pmu_is_halted_or_reset(&mut guard);
+            let restored = pmu_stopped && restore_pgraph_after_acr_unload(&mut guard, true);
+            if !restored {
+                record_pgraph_restore_gated(&mut guard, !pmu_stopped);
+            }
+            restored
+        };
         let master_restored = if !master_was_on {
             // SAFETY: `pci` is valid and `guard` serializes config/register modifications on this GPU.
             unsafe { nv_rs_pci_bus_master(pci, false) == 0 }
@@ -2209,7 +2403,7 @@ fn run_acr_unload(
             true
         };
         let status = launch_res.map_err(|_| -5)?;
-        if !master_restored {
+        if !pgraph_restored || !master_restored {
             return Err(-5);
         }
         let mb = guard.read(pmu_ls_start::PMU_BASE + 0x040).unwrap_or(u32::MAX);
@@ -2234,6 +2428,81 @@ fn run_acr_unload(
     }
     guard.retain_devinit_dma(dma);
     Err(-5)
+}
+
+/// Ungates `NV_PMC_ENABLE_PGRAPH` before stock `0x11413c0` ACR unload resets FECS/GPCCS.
+/// Returns `Ok(true)` when this call enabled PGRAPH (caller must restore), `Ok(false)` if already on.
+fn enable_pgraph_for_acr_unload(guard: &mut LockedGpuRegisters) -> Result<bool, i32> {
+    use legacy_hal::pre_gsp_boot::{
+        FALCON_DMACTL, FALCON_DMACTL_SCRUBBING, FECS_FALCON_BASE, GPCCS_FALCON_BASE, NV_PMC_ENABLE,
+        NV_PMC_ENABLE_PGRAPH,
+    };
+    let pmc = guard.read(NV_PMC_ENABLE).unwrap_or(u32::MAX);
+    if !legacy_hal::readable_u32(pmc) {
+        return Err(-5);
+    }
+    if pmc & NV_PMC_ENABLE_PGRAPH != 0 {
+        return Ok(false);
+    }
+    let ok = guard.write(NV_PMC_ENABLE, pmc | NV_PMC_ENABLE_PGRAPH).is_ok()
+        && guard
+            .read(NV_PMC_ENABLE)
+            .is_ok_and(|v| legacy_hal::readable_u32(v) && v & NV_PMC_ENABLE_PGRAPH != 0);
+    if !ok {
+        restore_or_record_pgraph(guard, true);
+        return Err(-5);
+    }
+    for _ in 0..1000 {
+        let (fecs, gpccs) = (
+            guard.read(FECS_FALCON_BASE + FALCON_DMACTL).unwrap_or(u32::MAX),
+            guard.read(GPCCS_FALCON_BASE + FALCON_DMACTL).unwrap_or(u32::MAX),
+        );
+        if !legacy_hal::readable_u32(fecs) || !legacy_hal::readable_u32(gpccs) {
+            break;
+        }
+        if ((fecs | gpccs) & FALCON_DMACTL_SCRUBBING) == 0 {
+            return Ok(true);
+        }
+        // SAFETY: thread-safe busy-wait delay helper.
+        unsafe { nv_rs_os_busy_us(POLL_STEP_US) };
+    }
+    restore_or_record_pgraph(guard, true);
+    Err(-5)
+}
+
+fn restore_or_record_pgraph(guard: &mut LockedGpuRegisters, we_enabled: bool) {
+    if !restore_pgraph_after_acr_unload(guard, we_enabled) {
+        record_pgraph_restore_gated(guard, false);
+    }
+}
+
+fn restore_pgraph_after_acr_unload(guard: &mut LockedGpuRegisters, we_enabled: bool) -> bool {
+    use legacy_hal::pre_gsp_boot::{NV_PMC_ENABLE, NV_PMC_ENABLE_PGRAPH};
+    if !we_enabled {
+        return true;
+    }
+    let cur = guard.read(NV_PMC_ENABLE).unwrap_or(u32::MAX);
+    if !legacy_hal::readable_u32(cur) {
+        return false;
+    }
+    if cur & NV_PMC_ENABLE_PGRAPH == 0 {
+        return true;
+    }
+    guard
+        .write(NV_PMC_ENABLE, cur & !NV_PMC_ENABLE_PGRAPH)
+        .is_ok()
+        && guard
+            .read(NV_PMC_ENABLE)
+            .is_ok_and(|v| legacy_hal::readable_u32(v) && v & NV_PMC_ENABLE_PGRAPH == 0)
+}
+
+fn record_pgraph_restore_gated(guard: &mut LockedGpuRegisters, pmu_unresolved: bool) {
+    let mut rec = guard.gp104_pmu_i2c_recovery();
+    rec.set_pgraph_restore_gated(true);
+    if pmu_unresolved {
+        rec.set_pmu_unresolved(true);
+    }
+    guard.set_gp104_pmu_i2c_recovery(rec);
 }
 
 /// Decides whether the ACR unload launch may release its DMA context.
@@ -2521,6 +2790,10 @@ mod tests {
             fn fixture_gp104_mmu_pdb_hi_value() -> u32;
             fn fixture_gp104_sec2_irq_value() -> u32;
             fn fixture_gp104_set_display_fuse(word: u32);
+            fn fixture_gp104_set_pmc_enable(word: u32);
+            fn fixture_gp104_pmc_enable_value() -> u32;
+            fn fixture_gp104_set_gr_dmactl(fecs: u32, gpccs: u32);
+            fn fixture_gp104_set_pmu_halted(halted: bool);
         }
 
         static LOCK_HELD: AtomicBool = AtomicBool::new(false);
@@ -2658,6 +2931,7 @@ mod tests {
                     sec2_state,
                     pmu_started: false,
                     wpr_loaded,
+                    gr_clients_staged: false,
                 });
             }
             Session { storage }
@@ -4380,6 +4654,287 @@ mod tests {
                             Ok((NvStatus::OK, display))
                         );
                     }
+                }
+                drop(lease);
+                nv_rs_gpu_release_driver(gpu);
+                fixture_pci_remove(pci);
+                assert_eq!(fixture_pci_close(pci), 0);
+                fixture_gp104_disable();
+            }
+        }
+
+        #[test]
+        fn pgraph_acr_unload_rmw_gate_restore_and_recovery() {
+            use legacy_hal::pre_gsp_boot::NV_PMC_ENABLE_PGRAPH;
+            let mut storage = core::mem::MaybeUninit::uninit();
+            let info = gp104_probe_info();
+            // SAFETY: serialized host test fixture manipulating thread-safe C mock globals and stack `MaybeUninit<KernelGpu>` storage.
+            unsafe {
+                LOCK_HELD.store(false, AtomicOrdering::Release);
+                FAIL_NEXT_LOCK.store(false, AtomicOrdering::Release);
+                FAIL_SECOND_LOCK.store(false, AtomicOrdering::Release);
+                fixture_gp104_enable(info.boot0, 0x2, 0x9900, true);
+                let pci = fixture_pci_create();
+                let gpu = storage.as_mut_ptr();
+                assert_eq!(
+                    nv_rs_gpu_prepare_owned(
+                        pci,
+                        &info,
+                        gpu,
+                        pci,
+                        Some(test_destroy),
+                        Some(test_retry),
+                        Some(test_lock),
+                        Some(test_unlock),
+                    ),
+                    0
+                );
+                assert_eq!(nv_rs_gpu_set_probe_identity(gpu, 0, 1, 0, 0, 0), 0);
+                let lease = GpuLease::acquire_pinned(gpu).unwrap();
+                {
+                    let mut guard = lease.lock_register_io().unwrap();
+                    fixture_gp104_set_pmc_enable(0xbadf_5040);
+                    assert_eq!(enable_pgraph_for_acr_unload(&mut guard), Err(-5));
+                    fixture_gp104_set_pmc_enable(0x0010_0001 | NV_PMC_ENABLE_PGRAPH);
+                    assert_eq!(enable_pgraph_for_acr_unload(&mut guard), Ok(false));
+                    fixture_gp104_set_pmc_enable(0x0010_0001);
+                    fixture_gp104_set_gr_dmactl(0, 0);
+                    assert_eq!(enable_pgraph_for_acr_unload(&mut guard), Ok(true));
+                    assert_eq!(
+                        fixture_gp104_pmc_enable_value(),
+                        0x0010_0001 | NV_PMC_ENABLE_PGRAPH
+                    );
+                    // Another bit toggled while PGRAPH was ungated must survive RMW restore.
+                    fixture_gp104_set_pmc_enable(0x0010_0101 | NV_PMC_ENABLE_PGRAPH);
+                    assert!(restore_pgraph_after_acr_unload(&mut guard, true));
+                    assert_eq!(fixture_gp104_pmc_enable_value(), 0x0010_0101);
+                    // Already-gated restore short-circuits cleanly; unreadable DMACTL rolls back.
+                    assert!(restore_pgraph_after_acr_unload(&mut guard, true));
+                    fixture_gp104_set_gr_dmactl(0xbadf_5040, 0);
+                    assert_eq!(enable_pgraph_for_acr_unload(&mut guard), Err(-5));
+                    assert_eq!(fixture_gp104_pmc_enable_value(), 0x0010_0101);
+                    // Deferred PGRAPH restore refuses gating until PMU halt is confirmed, then clears cleanly.
+                    record_pgraph_restore_gated(&mut guard, true);
+                    let mut merged = crate::gpu::Gp104PmuI2cRecovery::default();
+                    merged.merge_from(guard.gp104_pmu_i2c_recovery());
+                    assert!(
+                        merged.pgraph_restore_gated()
+                            && merged.pmu_unresolved()
+                            && !merged.is_clean()
+                    );
+                    fixture_gp104_set_pmc_enable(0x0010_0101 | NV_PMC_ENABLE_PGRAPH);
+                    assert_eq!(reconcile_non_wpr_under_guard(&mut guard), Err(-16));
+                    assert!(
+                        guard.gp104_pmu_i2c_recovery().pgraph_restore_gated()
+                            && fixture_gp104_pmc_enable_value()
+                                == 0x0010_0101 | NV_PMC_ENABLE_PGRAPH
+                    );
+                    fixture_gp104_set_pmu_halted(true);
+                    fixture_gp104_set_pmc_enable(0xbadf_5040);
+                    assert_eq!(reconcile_non_wpr_under_guard(&mut guard), Err(-16));
+                    assert!(
+                        !guard.gp104_pmu_i2c_recovery().pmu_unresolved()
+                            && guard.gp104_pmu_i2c_recovery().pgraph_restore_gated()
+                    );
+                    fixture_gp104_set_pmu_halted(false);
+                    fixture_gp104_set_pmc_enable(0x0010_0101 | NV_PMC_ENABLE_PGRAPH);
+                    assert_eq!(reconcile_non_wpr_under_guard(&mut guard), Err(-16));
+                    assert!(
+                        guard.gp104_pmu_i2c_recovery().pgraph_restore_gated()
+                            && fixture_gp104_pmc_enable_value()
+                                == 0x0010_0101 | NV_PMC_ENABLE_PGRAPH
+                    );
+                    fixture_gp104_set_pmu_halted(true);
+                    assert_eq!(reconcile_non_wpr_under_guard(&mut guard), Ok(()));
+                    assert!(
+                        guard.gp104_pmu_i2c_recovery().is_clean()
+                            && fixture_gp104_pmc_enable_value() == 0x0010_0101
+                    );
+                }
+                drop(lease);
+                nv_rs_gpu_release_driver(gpu);
+                fixture_pci_remove(pci);
+                assert_eq!(fixture_pci_close(pci), 0);
+                fixture_gp104_disable();
+            }
+        }
+
+        fn make_pack_from_rows(rows: &[(u32, u32, u32, &[u8])]) -> Vec<u8> {
+            use nv_rs_core::le::idx;
+            let table_end = 48 + 64 * rows.len();
+            let payload_len: usize = rows.iter().map(|r| r.3.len()).sum();
+            let mut out = std::vec![0u8; table_end + payload_len];
+            idx::copy(&mut out[..8], b"NVRSFW01");
+            idx::put_u32(&mut out, 8, 1);
+            idx::put_u32(&mut out, 12, rows.len() as u32);
+            let mut pay_off = table_end;
+            for (i, (d, b, t, data)) in rows.iter().enumerate() {
+                let base = 48 + 64 * i;
+                for (j, w) in [*d, *b, *t, data.len() as u32, data.len() as u32, 0, pay_off as u32, 0]
+                    .iter()
+                    .enumerate()
+                {
+                    idx::put_u32(&mut out, base + j * 4, *w);
+                }
+                idx::copy(&mut out[pay_off..pay_off + data.len()], data);
+                pay_off += data.len();
+            }
+            out
+        }
+
+        #[test]
+        fn gp104_wpr_4client_composition_and_partial_gr_preflight() {
+            use nv_rs_core::le::idx;
+            assert!(is_gp104_boot0(gp104_probe_info().boot0));
+            assert!(!is_gp104_boot0(gp106_probe_info().boot0) && !is_gp104_boot0(u32::MAX));
+
+            let make_sig = |id: u32, with_dbg: bool| {
+                let mut b = [0u8; 192];
+                b[0] = 0xa5;
+                idx::put_u32(&mut b, 64, 1);
+                if with_dbg {
+                    b[32] = 0x5a;
+                    idx::put_u32(&mut b, 68, 1);
+                }
+                idx::put_u32(&mut b, 72, id);
+                b
+            };
+            let mut ldr = std::vec![0u8; 0x88];
+            for (o, w) in [
+                (8, 4), (0x58, 256), (0x64, 256), (0x68, 256), (0x70, 256), (0x78, 256), (0x7c, 256), (0x80, 512),
+            ] {
+                idx::put_u32(&mut ldr, o, w);
+            }
+            let mut nl = std::vec![0x33u8; 56 + 1024];
+            idx::put_u32(&mut nl, 0, 1);
+            idx::put_u32(&mut nl, 4, 4);
+            for id in 0u32..4 {
+                let e = 8 + (id as usize) * 12;
+                idx::put_u32(&mut nl, e, id);
+                idx::put_u32(&mut nl, e + 4, 256);
+                idx::put_u32(&mut nl, e + 8, (56 + (id as usize) * 256) as u32);
+            }
+            let mut meta = [0u8; 24];
+            idx::put_u32(&mut meta, 0, 2);
+            idx::put_u32(&mut meta, 12, 256);
+            let (img, bl) = ([0x44u8; 512], [0x66u8; 512]);
+            let (pmu_sig, sec2_sig) = (make_sig(wpr_blob::FALCON_PMU, true), make_sig(wpr_blob::FALCON_SEC2, true));
+            let (fecs_sig, gpccs_sig) = (make_sig(wpr_blob::FALCON_FECS, false), make_sig(wpr_blob::FALCON_GPCCS, false));
+            let rows: [(u32, u32, u32, &[u8]); 13] = [
+                (gp106_wpr::PMU_IMAGE, 0, 0, &img), (gp106_wpr::PMU_LOADER, 0, 0, &ldr), (gp106_wpr::PMU_SIGNATURE, 0, 0, &pmu_sig),
+                (gp106_wpr::SEC2_IMAGE, 0, 0, &img), (gp106_wpr::SEC2_LOADER, 0, 0, &ldr), (gp106_wpr::SEC2_SIGNATURE, 0, 0, &sec2_sig),
+                (wpr_blob::GP104_GR_RECORDS[0], 0, 0, &nl), (wpr_blob::GP104_GR_RECORDS[1], 0, 0, &bl), (wpr_blob::GP104_GR_RECORDS[2], 0, 0, &meta),
+                (wpr_blob::GP104_GR_RECORDS[3], 0, 0, &fecs_sig), (wpr_blob::GP104_GR_RECORDS[4], 0, 0, &bl),
+                (wpr_blob::GP104_GR_RECORDS[5], 0, 0, &meta), (wpr_blob::GP104_GR_RECORDS[6], 0, 0, &gpccs_sig),
+            ];
+            let mut ws = std::boxed::Box::new(Workspace::new());
+            let run = |use_4c: bool, dbg: u32, bytes: &[u8], ws: &mut Workspace| {
+                let pack = Pack::parse(bytes).unwrap();
+                let mut c = wpr_blob::Composed::EMPTY;
+                let inp = wpr_blob::Inputs {
+                    region_base: 0x1_defe_0000,
+                    pmu_debug_word: dbg,
+                    nvdec_select_word: None,
+                    pmu_hwcfg: 0x400e_0100,
+                    sec2_hwcfg: 0x2042_0100,
+                };
+                (compose_wpr_image(core::ptr::null_mut(), use_4c, &inp, &pack, ws, &mut c), c)
+            };
+
+            let full = make_pack_from_rows(&rows);
+            let (res, c4) = run(true, 0, &full, &mut ws);
+            let (buf, req, gr) = res.unwrap();
+            assert!(gr && c4.count == 4 && u64::from(req.allocation_bytes) <= WPR_BYTES && buf.as_slice().len() >= req.allocation_bytes as usize);
+            let ids: Vec<u32> = c4.clients[..4].iter().map(|p| p.unwrap().falcon_id).collect();
+            assert_eq!(ids, [wpr_blob::FALCON_GPCCS, wpr_blob::FALCON_FECS, wpr_blob::FALCON_PMU, wpr_blob::FALCON_SEC2]);
+            let (r106, c106) = run(false, 0, &full, &mut ws);
+            assert!(!r106.unwrap().2 && c106.count == 2);
+            let (rdbg, cdbg) = run(true, 1 << 20, &full, &mut ws);
+            assert!(!rdbg.unwrap().2 && cdbg.count == 2);
+            let two = make_pack_from_rows(&rows[..6]);
+            assert!(!wpr_blob::has_any_gp104_gr_record(&Pack::parse(&two).unwrap()));
+            assert!(!run(false, 0, &two, &mut ws).0.unwrap().2);
+            let trunc = make_pack_from_rows(&rows[..12]);
+            let tpack = Pack::parse(&trunc).unwrap();
+            assert!(wpr_blob::has_any_gp104_gr_record(&tpack) && !gp104_gr_preflight_ok(&tpack));
+            assert_eq!(run(true, 0, &trunc, &mut ws).0.err(), Some(-22));
+            // Half-GR (only FECS signed for prod, GPCCS unsigned) is rejected before upload.
+            let mut half_rows = rows;
+            let unsigned_gpccs = [0u8; 192];
+            half_rows[12].3 = &unsigned_gpccs;
+            let half = make_pack_from_rows(&half_rows);
+            assert_eq!(run(true, 0, &half, &mut ws).0.err(), Some(-22));
+
+            // Recovery flag symmetry & 32-byte layout invariant.
+            assert_eq!(core::mem::size_of::<crate::gpu::Gp104PmuI2cRecovery>(), 32);
+            let mut rec = crate::gpu::Gp104PmuI2cRecovery::default();
+            rec.set_wpr_obligation(true);
+            rec.set_wpr_has_gr_clients(true);
+            let mut merged = crate::gpu::Gp104PmuI2cRecovery::default();
+            merged.merge_from(rec);
+            assert!(merged.wpr_owned() && merged.wpr_has_gr_clients());
+            merged.set_wpr_obligation(false);
+            assert!(merged.is_clean() && !merged.wpr_has_gr_clients());
+
+            // Session::start_with_pack fails closed (-22) on partial GP104 GR records before touching hardware.
+            let mut storage = core::mem::MaybeUninit::uninit();
+            let info = gp104_probe_info();
+            let mut partial_rows: Vec<(u32, u32, u32, &[u8])> = Vec::new();
+            let acr_dummy = [0u8; 32];
+            let unload_img = [0u8; 256];
+            let unload_hdr = [0u8; 28];
+            let patch_loc = [0u8; 4];
+            let sig16 = [0xaau8; 16];
+            let mut bl_hdr = [0u8; 16];
+            idx::put_u32(&mut bl_hdr, 12, 0x100);
+            for (i, tag) in [0x23u32, 0x18, 0x3d, 0x39, 0x3b, 0x3a].iter().enumerate() {
+                partial_rows.push((0x9000_0000 + i as u32, gp106_acr::BUNDLE, *tag, &acr_dummy));
+            }
+            partial_rows.push((0x9000_0010, ACR_UNLOAD_BUNDLE, 0x23, &unload_img));
+            partial_rows.push((0x9000_0011, ACR_UNLOAD_BUNDLE, 0x18, &unload_hdr));
+            partial_rows.push((0x9000_0012, ACR_UNLOAD_SIG_BUNDLE, 0x3b, &patch_loc));
+            partial_rows.push((0x9000_0013, ACR_UNLOAD_SIG_BUNDLE, 0x3d, &sig16));
+            partial_rows.push((0x9000_0014, ACR_UNLOAD_SIG_BUNDLE, 0x39, &sig16));
+            partial_rows.push((acr_unload::LOADER_HEADER, 0, 0, &bl_hdr));
+            partial_rows.push((acr_unload::LOADER_CODE, 0, 0, &unload_img));
+            partial_rows.push((wpr_blob::GP104_GR_RECORDS[0], 0, 0, &nl));
+            let partial_pack_bytes = make_pack_from_rows(&partial_rows);
+            let partial_pack = Pack::parse(&partial_pack_bytes).unwrap();
+            assert!(gp106_acr::records_present(&partial_pack) && preflight_acr_unload(&partial_pack).is_ok());
+            // SAFETY: serialized host test fixture manipulating thread-safe C mock globals and stack `MaybeUninit<KernelGpu>` storage.
+            unsafe {
+                LOCK_HELD.store(false, AtomicOrdering::Release);
+                FAIL_NEXT_LOCK.store(false, AtomicOrdering::Release);
+                FAIL_SECOND_LOCK.store(false, AtomicOrdering::Release);
+                fixture_gp104_enable(info.boot0, 0x2, 0x9901, true);
+                let pci = fixture_pci_create();
+                let gpu = storage.as_mut_ptr();
+                assert_eq!(
+                    nv_rs_gpu_prepare_owned(
+                        pci, &info, gpu, pci,
+                        Some(test_destroy), Some(test_retry), Some(test_lock), Some(test_unlock),
+                    ),
+                    0
+                );
+                let lease = GpuLease::acquire_pinned(gpu).unwrap();
+                fixture_gp104_reset_counters();
+                let res = Session::start_with_pack(&lease, &partial_pack, Some(8u64 << 30), 8u64 << 30, Some(&[]), &[]);
+                assert!(matches!(res, Err(StartError::Clean(-22))));
+                assert_eq!(fixture_gp104_carve_writes_count(), 0);
+                // Scrubbing WPR_HAS_GR_CLIENTS on clean records + Unresolved(-22) with prior obligation.
+                {
+                    let guard = lease.lock_register_io().unwrap();
+                    let mut stray = crate::gpu::Gp104PmuI2cRecovery::default();
+                    stray.set_wpr_has_gr_clients(true);
+                    guard.set_gp104_pmu_i2c_recovery(stray);
+                    assert!(!guard.gp104_pmu_i2c_recovery().wpr_has_gr_clients());
+                    guard.set_gp104_pmu_i2c_recovery(rec);
+                }
+                let res_unres = Session::start_with_pack(&lease, &partial_pack, Some(8u64 << 30), 8u64 << 30, Some(&[]), &[]);
+                assert!(matches!(res_unres, Err(StartError::Unresolved(-22))));
+                {
+                    let guard = lease.lock_register_io().unwrap();
+                    guard.set_gp104_pmu_i2c_recovery(crate::gpu::Gp104PmuI2cRecovery::default());
                 }
                 drop(lease);
                 nv_rs_gpu_release_driver(gpu);

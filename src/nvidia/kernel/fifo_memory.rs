@@ -319,3 +319,295 @@ impl FifoMemory {
         Ok(())
     }
 }
+
+#[cfg(test)]
+#[cfg(feature = "host")]
+mod tests {
+    use super::*;
+    use crate::gpu::{self, KernelGpu, ProbeInfo};
+    use core::mem::MaybeUninit;
+
+    unsafe extern "C" {
+        fn fixture_pci_create() -> *mut c_void;
+        fn fixture_pci_close(pci: *mut c_void) -> i32;
+        fn fixture_pci_remove(pci: *mut c_void);
+        fn fixture_mmio_enable();
+        fn fixture_mmio_disable();
+        fn fixture_mmio_set(offset: u64, value: u32);
+        fn fixture_gpu_owner_destroy(owner: *mut c_void);
+        fn fixture_gpu_owner_retry(owner: *mut c_void);
+        fn fixture_gpu_owner_lock(owner: *mut c_void) -> i32;
+        fn fixture_gpu_owner_unlock(owner: *mut c_void);
+        fn fixture_fail_nth_dma(n: u32);
+        fn fixture_fail_context_closes(count: u32);
+        fn fixture_live_dma() -> u32;
+        fn fixture_small_vm_produce(address: u64, index: u32, value: u32) -> i32;
+    }
+
+    struct GpuFixture {
+        pci: *mut c_void,
+        raw: *mut KernelGpu,
+        disable_mmio: bool,
+    }
+
+    impl GpuFixture {
+        fn new(boot_family: u32, device: u16, init_mmio: bool) -> Self {
+            // SAFETY: Single-threaded host test allocates fresh PCI and pinned `KernelGpu`
+            // storage with matching `ProbeInfo`.
+            unsafe {
+                if init_mmio {
+                    fixture_mmio_enable();
+                }
+                let boot0 = boot_family | 0xa1;
+                fixture_mmio_set(0, boot0);
+                let pci = fixture_pci_create();
+                assert!(!pci.is_null());
+                let storage = Box::into_raw(Box::new(MaybeUninit::<KernelGpu>::uninit()));
+                let info = ProbeInfo {
+                    vendor: 0x10de,
+                    device,
+                    subvendor: 0x10de,
+                    subdevice: 0,
+                    boot0,
+                    boot1: 0,
+                    boot42: boot_family,
+                };
+                assert_eq!(
+                    gpu::nv_rs_gpu_prepare_owned(
+                        pci,
+                        &info,
+                        storage.cast(),
+                        storage.cast(),
+                        Some(fixture_gpu_owner_destroy),
+                        Some(fixture_gpu_owner_retry),
+                        Some(fixture_gpu_owner_lock),
+                        Some(fixture_gpu_owner_unlock),
+                    ),
+                    0
+                );
+                Self {
+                    pci,
+                    raw: storage.cast(),
+                    disable_mmio: init_mmio,
+                }
+            }
+        }
+
+        fn lease(&self) -> GpuLease {
+            // SAFETY: `self.raw` remains prepared and pinned for the lifetime of `GpuFixture`.
+            unsafe { GpuLease::acquire_pinned(self.raw).unwrap() }
+        }
+    }
+
+    impl Drop for GpuFixture {
+        fn drop(&mut self) {
+            // SAFETY: Releases the mock GPU and PCI storage once all leases are dropped; skips
+            // double-panic during unwinding.
+            unsafe {
+                fixture_fail_nth_dma(0);
+                fixture_fail_context_closes(0);
+                gpu::nv_rs_gpu_mark_removed(self.raw);
+                fixture_pci_remove(self.pci);
+                gpu::nv_rs_gpu_release_driver(self.raw);
+                let rc = fixture_pci_close(self.pci);
+                if rc == 0 {
+                    drop(Box::from_raw(self.raw.cast::<MaybeUninit<KernelGpu>>()));
+                } else if !std::thread::panicking() {
+                    panic!("fixture_pci_close failed with {rc}");
+                }
+                if self.disable_mmio {
+                    fixture_mmio_disable();
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn prepare_rejects_foreign_pci_invalid_bits_dma_failure_and_removed_gpu() {
+        let gv100 = GpuFixture::new(0x1400_0000, 0x1db5, true);
+        let other = GpuFixture::new(0x1400_0000, 0x1db5, false);
+
+        // Foreign PCI pointer -> Lifetime(-22) with closable owner.
+        // SAFETY: Tests foreign PCI rejection against live mock GPU lease.
+        let mut foreign = match unsafe { FifoMemory::prepare(gv100.lease(), other.pci, 40) } {
+            Err(failure) => {
+                assert_eq!(failure.error, Error::Lifetime(-22));
+                failure.owner
+            }
+            Ok(_) => panic!("foreign PCI must be rejected"),
+        };
+        assert_eq!(foreign.close(), Ok(()));
+
+        // Invalid DMA bit widths (0 and 41) -> Lifetime(-22).
+        for bad_bits in [0u8, 41u8] {
+            // SAFETY: Tests invalid DMA width rejection on live mock GPU lease.
+            let mut bad = match unsafe { FifoMemory::prepare(gv100.lease(), gv100.pci, bad_bits) } {
+                Err(failure) => {
+                    assert_eq!(failure.error, Error::Lifetime(-22));
+                    failure.owner
+                }
+                Ok(_) => panic!("bits={bad_bits} must be rejected"),
+            };
+            assert_eq!(bad.close(), Ok(()));
+        }
+
+        // Conflicting DMA width (40 vs already-acquired 32-bit mask) -> Backend(-16).
+        // SAFETY: Tests DMA width conflict against the 32-bit mask held by `nv_rs_gpu_prepare_owned`.
+        let mut mismatch = match unsafe { FifoMemory::prepare(gv100.lease(), gv100.pci, 40) } {
+            Err(failure) => {
+                assert_eq!(failure.error, Error::Backend(dma::BackendError(-16)));
+                failure.owner
+            }
+            Ok(_) => panic!("mismatched DMA width must be rejected"),
+        };
+        assert_eq!(mismatch.close(), Ok(()));
+
+        // Failure on the second page allocation retains the first page until explicit close().
+        // SAFETY: Arms single-threaded DMA mock to fail the 2nd allocation.
+        unsafe { fixture_fail_nth_dma(2) };
+        // SAFETY: Tests partial DMA failure cleanup path on live mock GPU lease.
+        let mut partial = match unsafe { FifoMemory::prepare(gv100.lease(), gv100.pci, 32) } {
+            Err(failure) => {
+                assert!(matches!(failure.error, Error::Dma(_)));
+                failure.owner
+            }
+            Ok(_) => panic!("injected 2nd DMA allocation failure must error"),
+        };
+        // SAFETY: Reads mock live allocation counter before and after explicit close.
+        assert_eq!(unsafe { fixture_live_dma() }, 1);
+        assert_eq!(partial.close(), Ok(()));
+        // SAFETY: Confirms explicit close released the retained partial DMA page.
+        assert_eq!(unsafe { fixture_live_dma() }, 0);
+
+        // Removed GPU -> Lifetime(-19).
+        let other_lease = other.lease();
+        // SAFETY: Marks `other` GPU removed before calling `prepare`.
+        unsafe { gpu::nv_rs_gpu_mark_removed(other.raw) };
+        // SAFETY: Tests removed GPU rejection on `other`.
+        let mut removed = match unsafe { FifoMemory::prepare(other_lease, other.pci, 32) } {
+            Err(failure) => {
+                assert_eq!(failure.error, Error::Lifetime(-19));
+                failure.owner
+            }
+            Ok(_) => panic!("removed GPU must be rejected"),
+        };
+        assert_eq!(removed.close(), Ok(()));
+    }
+
+    #[test]
+    fn configure_freeze_gp_ring_and_close_retry_enforce_state_invariants() {
+        let gv100 = GpuFixture::new(0x1400_0000, 0x1db5, true);
+        let other = GpuFixture::new(0x1400_0000, 0x1db5, false);
+        let gv_lease = gv100.lease();
+        let other_lease = other.lease();
+
+        // SAFETY: Test owns mock GV100 GPU lease and matching PCI handle.
+        let mut mem = match unsafe { FifoMemory::prepare(gv100.lease(), gv100.pci, 32) } {
+            Ok(mem) => mem,
+            Err(failure) => panic!("prepare failed: {:?}", failure.error),
+        };
+        assert!(mem.matches_gpu(&gv_lease));
+        assert!(!mem.matches_gpu(&other_lease));
+
+        let userd_addr = mem.userd_address().unwrap();
+        let runlist_addr = mem.runlist_address().unwrap();
+        assert!(userd_addr != 0 && userd_addr & 4095 == 0);
+        assert!(runlist_addr != 0 && runlist_addr & 4095 == 0);
+        assert_ne!(userd_addr, runlist_addr);
+
+        // Unconfigured memory rejects freeze and GP_GET/GP_PUT access.
+        assert!(!mem.frozen());
+        assert_eq!(mem.freeze(), Err(Error::State));
+        // SAFETY: Verifies unfrozen USERD rejects read_gp_get/write_gp_put.
+        unsafe {
+            assert_eq!(mem.read_gp_get(), Err(Error::State));
+            assert_eq!(mem.write_gp_put(0), Err(Error::State));
+        }
+
+        let channel = RunlistChannel {
+            tsg: 1,
+            channel: 2,
+            runqueue: 0,
+            instance_address: 0x10000,
+            instance_aperture: Aperture::SystemCoherent,
+            // Deliberately bogus: `configure` must substitute its own coherent USERD mapping.
+            userd_address: 0,
+            userd_aperture: Aperture::SystemNoncoherent,
+            timeslice_scale: 3,
+            timeslice_timeout: 128,
+        };
+        // Non-power-of-two GPFIFO entry count is rejected.
+        assert_eq!(mem.configure(channel, 3), Err(Error::State));
+        assert_eq!(mem.configure(channel, 16), Ok(()));
+        // Configured but unfrozen memory still rejects an in-range GP_PUT write.
+        // SAFETY: Verifies unfrozen USERD rejects an in-range write_gp_put independently of bounds.
+        assert_eq!(unsafe { mem.write_gp_put(7) }, Err(Error::State));
+
+        // Verify the unpublished runlist page matches single_channel_runlist with real USERD.
+        let mut actual_runlist = [0u8; 32];
+        assert_eq!(mem.read_unpublished_runlist(&mut actual_runlist), Ok(()));
+        let mut expected_channel = channel;
+        expected_channel.userd_address = userd_addr;
+        expected_channel.userd_aperture = Aperture::SystemCoherent;
+        let expected_words = fifo::single_channel_runlist(expected_channel).unwrap();
+        let mut expected_runlist = [0u8; 32];
+        for (word, slot) in expected_words
+            .iter()
+            .zip(expected_runlist.as_chunks_mut::<4>().0.iter_mut())
+        {
+            nv_rs_core::le::idx::put_u32(slot, 0, *word);
+        }
+        assert_eq!(actual_runlist, expected_runlist);
+
+        // Freeze pins both pages, blocks reconfiguration/close, and enables GP_GET/GP_PUT.
+        assert_eq!(mem.freeze(), Ok(()));
+        assert!(mem.frozen());
+        assert_eq!(mem.freeze(), Ok(())); // idempotent while frozen
+        assert_eq!(mem.configure(channel, 16), Err(Error::State));
+        assert_eq!(mem.close(), Err(Error::State));
+
+        // SAFETY: USERD is frozen and coherent; verifies initial GP_GET == 0 and device write.
+        unsafe {
+            assert_eq!(mem.read_gp_get(), Ok(0));
+            assert_eq!(
+                fixture_small_vm_produce(userd_addr, (fifo::USERD_GP_GET / 4) as u32, 11),
+                0
+            );
+            assert_eq!(mem.read_gp_get(), Ok(11));
+            assert_eq!(mem.write_gp_put(16), Err(Error::State));
+            assert_eq!(mem.write_gp_put(7), Ok(()));
+        }
+
+        // Thaw unpins both pages and re-blocks GP_GET/GP_PUT.
+        // SAFETY: No GPU hardware exists in host mock; backing is quiescent.
+        assert_eq!(unsafe { mem.thaw_after_quiescence() }, Ok(()));
+        assert!(!mem.frozen());
+        // SAFETY: Verifies thawed USERD rejects read_gp_get and in-range write_gp_put again.
+        unsafe {
+            assert_eq!(mem.read_gp_get(), Err(Error::State));
+            assert_eq!(mem.write_gp_put(7), Err(Error::State));
+        }
+        // Confirm `write_gp_put(7)` actually persisted at `USERD_GP_PUT` in the USERD page.
+        let mut gp_put_bytes = [0u8; 4];
+        mem.pool
+            .as_mut()
+            .unwrap()
+            .read_cpu(
+                mem.handles[0].unwrap(),
+                fifo::USERD_GP_PUT,
+                &mut gp_put_bytes,
+            )
+            .unwrap();
+        assert_eq!(nv_rs_core::le::idx::u32(&gp_put_bytes, 0), 7);
+
+        // Close failure retains backend for retry; second close completes and third is idempotent.
+        // SAFETY: Injects one DMA context close failure.
+        unsafe { fixture_fail_context_closes(1) };
+        assert!(matches!(mem.close(), Err(Error::Backend(_))));
+        assert!(!mem.matches_gpu(&gv_lease));
+        assert_eq!(mem.close(), Ok(()));
+        assert_eq!(mem.close(), Ok(()));
+        // SAFETY: Confirms all DMA pages were released.
+        assert_eq!(unsafe { fixture_live_dma() }, 0);
+    }
+}

@@ -9,4 +9,5 @@ struct nv_rs_thread_context {
 };
 int nv_rs_thread_current(struct nv_rs_thread_context *out);
 u32 nv_rs_thread_cpu_id_limit(void);
+u64 nv_rs_current_thread_token(void);
 #endif

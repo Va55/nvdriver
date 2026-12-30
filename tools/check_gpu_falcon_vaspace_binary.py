@@ -110,11 +110,57 @@ source = SOURCE.read_text()
 require(source.count(INSTALL) == 1 and source.count(CASES) == 1)
 exec(compile(source[:source.index(INSTALL)], str(SOURCE), "exec", optimize=0), globals())  # noqa: S102
 
+# Bind the exports of the fixture executed in this module.
+BAR2 = globals()["BAR2"]
+BAR2_SIZE = globals()["BAR2_SIZE"]
+BASES = globals()["BASES"]
+BUS = globals()["BUS"]
+CHIP = globals()["CHIP"]
+DIGEST = globals()["DIGEST"]
+GPU = globals()["GPU"]
+HANDLERS = globals()["HANDLERS"]
+HOOKED = globals()["HOOKED"]
+MEMMGR = globals()["MEMMGR"]
+MMU = globals()["MMU"]
+OBJ = globals()["OBJ"]
+RM = globals()["RM"]
+ROOT = globals()["ROOT"]
+UC_HOOK_CODE = globals()["UC_HOOK_CODE"]
+UC_MEM_WRITE = globals()["UC_MEM_WRITE"]
+UC_X86_REG_RSP = globals()["UC_X86_REG_RSP"]
+allocate = globals()["allocate"]
+bar2_access = globals()["bar2_access"]
+by_name = globals()["by_name"]
+call = globals()["call"]
+copy = globals()["copy"]
+cpu = globals()["cpu"]
+d = globals()["d"]
+descriptor_size = globals()["descriptor_size"]
+destroy_descriptor = globals()["destroy_descriptor"]
+emit = globals()["emit"]
+executed = globals()["executed"]
+externals = globals()["externals"]
+fill = globals()["fill"]
+framebuffer_allocate = globals()["framebuffer_allocate"]
+function_at = globals()["function_at"]
+install = globals()["install"]
+map_descriptor = globals()["map_descriptor"]
+nested = globals()["nested"]
+q = globals()["q"]
+sections = globals()["sections"]
+state = globals()["state"]
+timeout_start = globals()["timeout_start"]
+translate = globals()["translate"]
+unmap_descriptor = globals()["unmap_descriptor"]
+wb = globals()["wb"]
+wd = globals()["wd"]
+wq = globals()["wq"]
+
 # ------------------------------------------------------------ fixture replacements
 (base_fill, base_copy, base_bar2_access, base_map_descriptor, base_unmap_descriptor,
  base_destroy_descriptor, base_framebuffer_allocate, base_timeout_start) = (
-    fill, copy, bar2_access, map_descriptor, unmap_descriptor,  # noqa: F821
-    destroy_descriptor, framebuffer_allocate, timeout_start)  # noqa: F821
+    fill, copy, bar2_access, map_descriptor, unmap_descriptor,
+    destroy_descriptor, framebuffer_allocate, timeout_start)
 REPLACED = ("os_mem_set", "os_mem_copy", "_nv043739rm", "_nv044028rm", "_nv043773rm",
             "_nv043699rm", "_nv043691rm", "_nv043704rm", "_nv059509rm")
 # Callers whose timeout start belongs to the invalidate and the bus flush.
@@ -262,7 +308,7 @@ def timeout_start(a):
     return 0
 
 
-HANDLERS.update({  # noqa: F821
+HANDLERS.update({
     "os_mem_set": fill, "os_mem_copy": copy,
     "_nv043739rm": lambda a: map_descriptor(a[1], a[2]),
     # In the Falcon phase the original _nv044028rm runs (None: no return from the hook).
@@ -270,10 +316,14 @@ HANDLERS.update({  # noqa: F821
     "_nv043773rm": unmap_descriptor, "_nv043699rm": destroy_descriptor,
     "_nv043691rm": framebuffer_allocate, "_nv043704rm": framebuffer_free,
     "_nv059509rm": timeout_start})
-require(set(REPLACED) <= set(HANDLERS))  # noqa: F821
+require(set(REPLACED) <= set(HANDLERS))
 
 exec(compile(source[source.index(INSTALL):source.index(CASES)], str(SOURCE), "exec", optimize=0),  # noqa: S102
      globals())
+
+# The installed BAR2 fixture supplies these entry points.
+record_function = globals()["record_function"]
+run = globals()["run"]
 
 # ------------------------------------------------------------ the Falcon environment
 SYSTEM, OBJ_1E60 = OBJ + 0x90000, OBJ + 0x91000

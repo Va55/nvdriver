@@ -84,6 +84,13 @@ them, copies the result back and compares it with a CPU result.
 
 The first `cuInit` after a two-card load takes about 19.1 s. Bring-up runs on first open, one card after the other.
 
+For single-card results, see the [P40 volunteer checklist and reports (#2127)](https://github.com/nvdriver/nvdriver/issues/2127).
+For a retest with that checklist, require `sample_mismatches=0`. The test can print a bandwidth
+result and exit successfully despite data mismatches, so neither the rate nor the exit status alone is a pass.
+The [bare-metal and VFIO reports](https://github.com/nvdriver/nvdriver/issues/2127#issuecomment-7913655236)
+record successful CUDA checks on `#545` at `7b1470fa4`. The `master` revisions tested in that thread
+failed at CUDA context creation. Those results describe the tested revisions.
+
 ### Two-card teardown
 
 The module was loaded with both cards 32 times, and all 32 unloads were clean. Each card was unbound in turn

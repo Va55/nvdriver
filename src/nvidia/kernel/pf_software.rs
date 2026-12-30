@@ -115,10 +115,14 @@ impl PfSoftware {
         {
             return Err((-75, None));
         }
+        // SAFETY: `nv_rs_clock_store_process_context` is a read-only kernel context check
+        // with no pointer arguments or preconditions.
         if !unsafe { nv_rs_clock_store_process_context() } {
             return Err((-11, None));
         }
         self.buffers[0].pointer =
+            // SAFETY: Process context was checked above; returns null or a zeroed
+            // `GPU_BYTES`-byte kernel allocation owned by `self.buffers[0]`.
             NonNull::new(unsafe { nv_rs_clock_store_alloc(pf_construct::GPU_BYTES) }.cast());
         if self.buffers[0].pointer.is_none() {
             return Err((-12, None));
@@ -151,6 +155,9 @@ impl PfSoftware {
         base: NonZeroU64,
         architecture: GpuArchOwner,
     ) -> Result<(), (i32, Option<NvStatus>)> {
+        // SAFETY: Caller upholds `construct_in_place`'s `# Safety` contract (`out` is valid,
+        // aligned, exclusive uninitialized `PfSoftware` storage); every field is written via
+        // raw field pointers before forming `&mut *out`.
         unsafe {
             let matches = architecture
                 .logical_base()
@@ -245,6 +252,8 @@ impl PfSoftware {
         if self.closed || self.constructed.is_none() {
             return Err(-19);
         }
+        // SAFETY: `nv_rs_clock_store_process_context` is a read-only kernel context check
+        // with no pointer arguments or preconditions.
         if !unsafe { nv_rs_clock_store_process_context() } {
             return Err(-11);
         }
@@ -352,6 +361,8 @@ impl PfSoftware {
             return Err(-19);
         }
         let pointer = self.buffers[0].pointer.ok_or(-19)?;
+        // SAFETY: `self.buffers[0]` is a live zeroed `self.buffers[0].bytes`-byte allocation
+        // from `nv_rs_clock_store_alloc`, and `&self` prevents concurrent mutation during `read`.
         Ok(read(unsafe {
             core::slice::from_raw_parts(pointer.as_ptr(), self.buffers[0].bytes)
         }))
@@ -421,6 +432,8 @@ impl PfSoftware {
         &mut self,
         defaults: &nv_rs_core::gpu::timeout::config::Defaults,
     ) -> Result<(), i32> {
+        // SAFETY: `nv_rs_clock_store_process_context` is a read-only kernel context check
+        // with no pointer arguments or preconditions.
         if !unsafe { nv_rs_clock_store_process_context() } {
             return Err(-11);
         }
@@ -447,6 +460,8 @@ impl PfSoftware {
         if self.closed || self.constructed.is_none() {
             return Err(-19);
         }
+        // SAFETY: `nv_rs_clock_store_process_context` is a read-only kernel context check
+        // with no pointer arguments or preconditions.
         if !unsafe { nv_rs_clock_store_process_context() } {
             return Err(-11);
         }
@@ -506,6 +521,8 @@ impl PfSoftware {
         if self.closed {
             return Ok(());
         }
+        // SAFETY: `nv_rs_clock_store_process_context` is a read-only kernel context check
+        // with no pointer arguments or preconditions.
         if !unsafe { nv_rs_clock_store_process_context() } {
             return Err(-11);
         }
@@ -515,6 +532,9 @@ impl PfSoftware {
         self.register_aperture = None;
         for buffer in self.buffers.iter_mut().rev() {
             if let Some(pointer) = buffer.pointer {
+                // SAFETY: Process context was checked above, `&mut self` guarantees no live
+                // slice borrows exist, `pointer` came from `nv_rs_clock_store_alloc`, and
+                // `buffer.pointer` is cleared immediately on `error == 0`.
                 let error = unsafe { nv_rs_clock_store_free(pointer.as_ptr().cast()) };
                 if error != 0 {
                     return Err(error);
@@ -536,6 +556,8 @@ impl Io for Backend<'_> {
         let buffer = &self.0.buffers[0];
         let pointer = buffer.pointer.ok_or(NvStatus(0x40))?;
         for index in 0..buffer.bytes {
+            // SAFETY: `pointer` is the live owned `buffer.bytes`-byte allocation in
+            // `self.0.buffers[0]`, `index < buffer.bytes`, and `&mut self` ensures exclusivity.
             unsafe { pointer.as_ptr().add(index).write(core::hint::black_box(0)) };
         }
         Ok(())
@@ -556,6 +578,8 @@ impl Io for Backend<'_> {
             return Err(NvStatus(0x40));
         }
         for i in 0..bytes {
+            // SAFETY: `start + bytes <= buffer.bytes` was verified above for `self.0.buffers[0]`
+            // and `&mut self` guarantees exclusive access.
             unsafe {
                 pointer
                     .as_ptr()
@@ -566,6 +590,8 @@ impl Io for Backend<'_> {
         Ok(())
     }
     fn allocate(&mut self, bytes: u32) -> Result<Option<NonZeroU64>, NvStatus> {
+        // SAFETY: `nv_rs_clock_store_process_context` is a read-only kernel context check
+        // with no pointer arguments or preconditions.
         if !unsafe { nv_rs_clock_store_process_context() } {
             return Err(NvStatus(0x40));
         }
@@ -576,6 +602,8 @@ impl Io for Backend<'_> {
             .skip(1)
             .find(|b| b.bytes == bytes as usize && b.pointer.is_none())
             .ok_or(NvStatus(0x40))?;
+        // SAFETY: Process context was checked above; returns null or a zeroed `buffer.bytes`-byte
+        // kernel allocation stored in `buffer.pointer`.
         buffer.pointer = NonNull::new(unsafe { nv_rs_clock_store_alloc(buffer.bytes) }.cast());
         Ok(buffer.pointer.map(|_| buffer.logical))
     }
@@ -588,6 +616,8 @@ impl Io for Backend<'_> {
             .find(|b| b.logical == address && b.bytes == bytes as usize)
             .ok_or(NvStatus(0x40))?;
         let pointer = buffer.pointer.ok_or(NvStatus(0x40))?;
+        // SAFETY: `pointer` is the live exclusively owned `buffer.bytes`-byte allocation
+        // returned by `nv_rs_clock_store_alloc` in `allocate`.
         unsafe { core::ptr::write_bytes(pointer.as_ptr(), 0, buffer.bytes) };
         Ok(())
     }

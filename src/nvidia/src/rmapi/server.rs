@@ -96,6 +96,11 @@ pub const CONTROL_FLAG_SERIALIZED: u32 = 4;
 /// `RMCTRL_FLAGS_COPYOUT_ON_ERROR` (620.85.02 `control.h:263`): a failed control still copies its parameters out.
 pub const RMCTRL_COPYOUT_ON_ERROR: u32 = 0x800;
 
+/// Controls that wait for GSP-RM without the RM API node's lock under `lock_park` (stock divergence SD-3145):
+/// 580.178.04 takes its API lock in READ mode for each, and no host state or kept answer follows its reply.
+/// It is run twice on the same buffers: it may not write them before it waits, and its reply fits one record.
+pub const PARKED_CONTROLS: [u32; 1] = [crate::rmapi::ctrl_ext4::CMD_PERF_A0D1];
+
 /// Owner tag for in-kernel RM API callers (`rm_kernel_rmapi_op` / `nvidia-modeset`).
 pub const KERNEL_MODESET_OWNER: u64 = 0x4d4f_4445_5345_5400;
 
@@ -335,6 +340,10 @@ struct Client {
     share: ShareList,
     /// See [`Server::context_ready`].
     own_memory_last: u32,
+    /// Monotonic submission counter for [`Server::begin_context_ready`] on this client.
+    context_ready_next_gen: u64,
+    /// Highest generation published via [`Server::context_ready_at`] on this client.
+    context_ready_gen: u64,
     /// Sticky set of GPUs (`gpu_id != 0`) this client has touched via devices, allocations,
     /// DMA mappings, or GSP sessions (survives remote FREE and GPU teardown).
     gpus: [u32; MAX_CLIENT_GPUS],
@@ -1197,30 +1206,57 @@ impl<const C: usize, const R: usize, A: RmAlloc> Server<C, R, A> {
         pi::pids_finish(params, count);
     }
 
-    /// libcuda has created a context: it ends with `gpu::CMD_PERF_SET_CUDA_LIMIT`. The memory objects of `client` up to
-    /// the handle `last` are libcuda's own. It counts its handles up, and shader local memory that grows keeps its handle.
-    /// shortcut: program memory from before a second context counts as libcuda's own; keep ranges when that matters.
-    pub fn context_ready(&mut self, client: u32, last: u32) {
+    /// Reserves a monotonic submission generation for a deferred [`Self::context_ready_at`]
+    /// publication on `client`, ordered against later synchronous and deferred enables.
+    pub fn begin_context_ready(&mut self, client: u32) -> u64 {
+        let Some(entry) = self
+            .client_slot(client)
+            .and_then(|slot| self.clients[slot].as_mut())
+        else {
+            return 0;
+        };
+        entry.context_ready_next_gen = entry.context_ready_next_gen.saturating_add(1);
+        entry.context_ready_next_gen
+    }
+
+    /// [`Self::context_ready`] for an enable submitted at `generation` (from
+    /// [`Self::begin_context_ready`]). Skips publication if a newer enable for this client has
+    /// already published its context boundary.
+    pub fn context_ready_at(&mut self, client: u32, last: u32, generation: u64) {
         if let Some(entry) = self
             .client_slot(client)
             .and_then(|slot| self.clients[slot].as_mut())
         {
+            if generation != 0 && generation < entry.context_ready_gen {
+                return;
+            }
+            if generation > entry.context_ready_gen {
+                entry.context_ready_gen = generation;
+            }
             entry.own_memory_last = last;
         }
+    }
+
+    /// libcuda has created a context: it ends with `gpu::CMD_PERF_SET_CUDA_LIMIT`. The memory objects of `client` up to
+    /// the handle `last` are libcuda's own. It counts its handles up, and shader local memory that grows keeps its handle.
+    /// shortcut: program memory from before a second context counts as libcuda's own; keep ranges when that matters.
+    pub fn context_ready(&mut self, client: u32, last: u32) {
+        let generation = self.begin_context_ready(client);
+        self.context_ready_at(client, last, generation);
     }
 
     /// Whether the memory `handle` of `client` belongs to the program and not to libcuda. False before the client's
     /// first [`Self::context_ready`].
     pub fn is_program_memory(&self, client: u32, handle: u32) -> bool {
         self.client_slot(client)
-            .and_then(|slot| self.clients[slot])
+            .and_then(|slot| self.clients[slot].as_ref())
             .is_some_and(|entry| entry.own_memory_last != 0 && handle > entry.own_memory_last)
     }
 
     /// Whether libcuda has created a context with `client` ([`Self::context_ready`]).
     pub fn has_cuda_context(&self, client: u32) -> bool {
         self.client_slot(client)
-            .and_then(|slot| self.clients[slot])
+            .and_then(|slot| self.clients[slot].as_ref())
             .is_some_and(|entry| entry.own_memory_last != 0)
     }
 
@@ -2326,6 +2362,8 @@ impl<const C: usize, const R: usize, A: RmAlloc> Server<C, R, A> {
             generator: 0,
             share: ShareList::new(),
             own_memory_last: 0,
+            context_ready_next_gen: 0,
+            context_ready_gen: 0,
             gpus: [0; MAX_CLIENT_GPUS],
             gpus_overflow: false,
         });
@@ -3480,7 +3518,7 @@ impl<const C: usize, const R: usize, A: RmAlloc> Server<C, R, A> {
             || (request.cmd == crate::rmapi::gpu::CMD_PCI_INFO_V2
                 && object.class == crate::rmapi::gpu::CLASS_SUBDEVICE
                 && request.params_size == 28)
-            || (request.cmd == 0x80_1b01
+            || (request.cmd == crate::rmapi::gpu::CMD_MSENC_GET_CAPS
                 && object.class == crate::rmapi::gpu::CLASS_DEVICE
                 && request.params_size == 16)
             || (request.cmd == 0x80_1c01
@@ -3605,9 +3643,14 @@ impl<const C: usize, const R: usize, A: RmAlloc> Server<C, R, A> {
         {
             return status::INVALID_ARGUMENT;
         }
-        // It checks the lists of these three at the same place, for the same callers. Each row has the place of the
-        // count and the bytes of an entry.
+        // Check embedded lists at the same point. Each row gives the count offset and entry size.
         let list = match request.cmd {
+            // Serialized GET_CLASSLIST bytes are opaque. The admission check handles them.
+            crate::rmapi::ctrl_ext7::CMD_DEV_0201
+                if request.flags & CONTROL_FLAG_SERIALIZED == 0 =>
+            {
+                Some((0, 4))
+            }
             ctrl_ext3::CMD_GPU_0123 => Some((0, 4)),
             ctrl_ext3::CMD_GPU_0124 => Some((4, 4)),
             ctrl_ext3::CMD_GPU_016E => Some((0, 32)),
@@ -3616,14 +3659,8 @@ impl<const C: usize, const R: usize, A: RmAlloc> Server<C, R, A> {
         if let (Some((count, entry_bytes)), 16) = (list, params.len()) {
             let count = crate::le::idx::u32(params, count);
             let list = crate::le::idx::u64(params, 8);
-            let refused = if caller.is_kernel() || request.flags & CONTROL_FLAG_SERIALIZED != 0 {
-                // stock divergence SD-124: `Node::nested_plan` does not map a longer list of words. The list of
-                // encoder sessions is never mapped.
-                entry_bytes == 4 && list != 0 && count > abi::EMBEDDED_WORDS_MAX
-            } else {
-                abi::embedded_entries_refused(count, list, entry_bytes)
-            };
-            if refused {
+            let skip_copy = caller.is_kernel() || request.flags & CONTROL_FLAG_SERIALIZED != 0;
+            if abi::control_list_refused(count, list, entry_bytes, skip_copy) {
                 return status::INVALID_ARGUMENT;
             }
         }

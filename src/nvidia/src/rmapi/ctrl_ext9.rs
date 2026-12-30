@@ -830,3 +830,274 @@ pub fn dispatch(cmd: u32, params: &mut [u8]) -> Option<NvStatus> {
     };
     Some(st)
 }
+
+#[cfg(test)]
+mod tests {
+    extern crate std;
+    use super::*;
+    use std::vec;
+
+    #[test]
+    fn disp_0101_0103_0105_0111_validate_lengths_and_fields() {
+        assert_eq!(
+            dispatch(CMD_DISP73_0101, &mut [0u8; 1]),
+            Some(status::INVALID_PARAM_STRUCT)
+        );
+        let mut d101 = [0xff, 0xee];
+        assert_eq!(dispatch(CMD_DISP73_0101, &mut d101), Some(status::OK));
+        assert_eq!(d101, [0, 0]);
+
+        assert_eq!(
+            dispatch(CMD_DISP73_0103, &mut [0u8; 31]),
+            Some(status::INVALID_PARAM_STRUCT)
+        );
+        let mut d103 = [0x55; 32];
+        assert_eq!(
+            dispatch(CMD_DISP73_0103, &mut d103),
+            Some(status::INVALID_ARGUMENT)
+        );
+        assert_eq!(le::get::u32(&d103, 8), Some(0xffff_ffff));
+        assert_eq!(le::get::u16(&d103, 12), Some(0));
+        assert_eq!(le::get::u64(&d103, 16), Some(u64::MAX));
+        assert_eq!(d103[24], 0);
+        assert_eq!(le::get::u32(&d103, 28), Some(0xffff_ffff));
+        assert_eq!(&d103[0..8], &[0x55; 8]);
+        assert_eq!(&d103[14..16], &[0x55; 2]);
+        assert_eq!(&d103[25..28], &[0x55; 3]);
+
+        assert_eq!(
+            dispatch(CMD_DISP73_0105, &mut [0u8; 15]),
+            Some(status::INVALID_PARAM_STRUCT)
+        );
+        let mut d105 = [0xaa; 16];
+        le::set::u32(&mut d105, 4, 8);
+        let before_invalid = d105;
+        assert_eq!(
+            dispatch(CMD_DISP73_0105, &mut d105),
+            Some(status::INVALID_ARGUMENT)
+        );
+        assert_eq!(d105, before_invalid);
+        le::set::u32(&mut d105, 4, 7);
+        assert_eq!(dispatch(CMD_DISP73_0105, &mut d105), Some(status::OK));
+        assert_eq!(le::get::u32(&d105, 12), Some(0));
+
+        assert_eq!(
+            dispatch(CMD_DISP73_0111, &mut [0u8; 7]),
+            Some(status::INVALID_PARAM_STRUCT)
+        );
+        let mut d111 = [0u8; 8];
+        assert_eq!(dispatch(CMD_DISP73_0111, &mut d111), Some(status::OK));
+        assert_eq!(le::get::u32(&d111, 4), Some(2));
+    }
+
+    #[test]
+    fn disp_0290_validates_power_of_two_and_writes_identity_lut() {
+        let mut short = vec![0u8; 1547];
+        assert_eq!(
+            dispatch(CMD_DISP73_0290, &mut short),
+            Some(status::INVALID_PARAM_STRUCT)
+        );
+
+        let mut buf = vec![0xaa; 1548];
+        for bad_id in [0u32, 3, 0b1010] {
+            le::set::u32(&mut buf, 4, bad_id);
+            assert_eq!(
+                dispatch(CMD_DISP73_0290, &mut buf),
+                Some(status::INVALID_ARGUMENT)
+            );
+        }
+
+        le::set::u32(&mut buf, 4, 1 << 5);
+        assert_eq!(dispatch(CMD_DISP73_0290, &mut buf), Some(status::OK));
+        assert_eq!(le::get::u16(&buf, 8), Some(0x0031));
+        assert_eq!(le::get::u16(&buf, 10), Some(0x0031));
+        for i in 0..256usize {
+            let want = (i as u16) << 8;
+            let off = 12 + i * 2;
+            assert_eq!(le::get::u16(&buf, off), Some(want));
+            assert_eq!(le::get::u16(&buf, off + 512), Some(want));
+            assert_eq!(le::get::u16(&buf, off + 1024), Some(want));
+        }
+    }
+
+    #[test]
+    fn disp_field_clear_and_subdev_predicate_handlers() {
+        for cmd in [CMD_DISP73_014C, CMD_DISP73_1376] {
+            assert_eq!(
+                dispatch(cmd, &mut [0u8; 11]),
+                Some(status::INVALID_PARAM_STRUCT)
+            );
+            let mut buf = [0xbb; 12];
+            assert_eq!(dispatch(cmd, &mut buf), Some(status::INVALID_ARGUMENT));
+            assert_eq!(buf[8], 0);
+            assert_eq!(buf[9], 0xbb);
+        }
+
+        assert_eq!(
+            dispatch(CMD_DISP73_0281, &mut [0u8; 11]),
+            Some(status::INVALID_PARAM_STRUCT)
+        );
+        let mut d281 = [0xbb; 12];
+        assert_eq!(
+            dispatch(CMD_DISP73_0281, &mut d281),
+            Some(status::INVALID_ARGUMENT)
+        );
+        assert_eq!(le::get::u32(&d281, 8), Some(0));
+
+        for cmd in [CMD_DISP73_02A7, CMD_DISP73_02AE] {
+            assert_eq!(
+                dispatch(cmd, &mut [0u8; 5]),
+                Some(status::INVALID_PARAM_STRUCT)
+            );
+            let mut buf = [0xcc; 6];
+            assert_eq!(dispatch(cmd, &mut buf), Some(status::OK));
+            assert_eq!(buf[4], 0);
+            assert_eq!(buf[5], 0xcc);
+        }
+
+        assert_eq!(
+            dispatch(CMD_DISP73_114A, &mut [0u8; 15]),
+            Some(status::INVALID_PARAM_STRUCT)
+        );
+        let mut d114a = [0xdd; 16];
+        assert_eq!(
+            dispatch(CMD_DISP73_114A, &mut d114a),
+            Some(status::INVALID_ARGUMENT)
+        );
+        assert_eq!(d114a[10], 0);
+        assert_eq!(d114a[11], 0xdd);
+
+        assert_eq!(
+            dispatch(CMD_DISP73_1153, &mut [0u8; 11]),
+            Some(status::INVALID_PARAM_STRUCT)
+        );
+        let mut d1153 = [0u8; 12];
+        le::set::u32(&mut d1153, 0, 1);
+        assert_eq!(
+            dispatch(CMD_DISP73_1153, &mut d1153),
+            Some(status::INVALID_ARGUMENT)
+        );
+        le::set::u32(&mut d1153, 0, 0);
+        assert_eq!(
+            dispatch(CMD_DISP73_1153, &mut d1153),
+            Some(status::NOT_SUPPORTED)
+        );
+        assert_eq!(le::get::u32(&d1153, 8), Some(0xffff_ffff));
+
+        assert_eq!(
+            dispatch(CMD_DISP73_1602, &mut [0u8; 11]),
+            Some(status::INVALID_PARAM_STRUCT)
+        );
+        let mut d1602 = [0xee; 12];
+        assert_eq!(dispatch(CMD_DISP73_1602, &mut d1602), Some(status::OK));
+        assert_eq!(d1602[9], 0);
+        assert_eq!(d1602[10], 0xee);
+    }
+
+    #[test]
+    fn disp_pow2_nonzero4_ff_and_subdev_then_groups() {
+        for cmd in [CMD_DISP73_013C, CMD_DISP73_0285] {
+            assert_eq!(
+                dispatch(cmd, &mut [0u8; 7]),
+                Some(status::INVALID_PARAM_STRUCT)
+            );
+            let mut buf = [0u8; 8];
+            assert_eq!(dispatch(cmd, &mut buf), Some(status::INVALID_ARGUMENT));
+            le::set::u32(&mut buf, 4, 3);
+            assert_eq!(dispatch(cmd, &mut buf), Some(status::INVALID_ARGUMENT));
+            le::set::u32(&mut buf, 4, 4);
+            assert_eq!(dispatch(cmd, &mut buf), Some(status::NOT_SUPPORTED));
+            le::set::u32(&mut buf, 0, 1);
+            assert_eq!(dispatch(cmd, &mut buf), Some(status::OBJECT_NOT_FOUND));
+        }
+
+        for cmd in [
+            CMD_DISP73_1367,
+            CMD_DISP73_136C,
+            CMD_DISP73_137E,
+            CMD_DISP73_137F,
+        ] {
+            assert_eq!(
+                dispatch(cmd, &mut [0u8; 7]),
+                Some(status::INVALID_PARAM_STRUCT)
+            );
+            let mut buf = [0u8; 8];
+            assert_eq!(dispatch(cmd, &mut buf), Some(status::INVALID_ARGUMENT));
+            le::set::u32(&mut buf, 4, 1);
+            assert_eq!(dispatch(cmd, &mut buf), Some(status::INVALID_ARGUMENT));
+            le::set::u32(&mut buf, 0, 1);
+            assert_eq!(dispatch(cmd, &mut buf), Some(status::OBJECT_NOT_FOUND));
+        }
+
+        assert_eq!(
+            dispatch(CMD_DISP73_0245, &mut [0u8; 3]),
+            Some(status::INVALID_PARAM_STRUCT)
+        );
+        assert_eq!(
+            dispatch(CMD_DISP73_0245, &mut 0u32.to_le_bytes()),
+            Some(status::OBJECT_NOT_FOUND)
+        );
+        assert_eq!(
+            dispatch(CMD_DISP73_0245, &mut 0xffff_ffffu32.to_le_bytes()),
+            Some(status::INVALID_ARGUMENT)
+        );
+
+        assert_eq!(
+            dispatch(CMD_DISP73_0246, &mut 0u32.to_le_bytes()),
+            Some(status::OBJECT_NOT_FOUND)
+        );
+        assert_eq!(
+            dispatch(CMD_DISP73_0246, &mut 0xffff_ffffu32.to_le_bytes()),
+            Some(status::INVALID_PARAM_STRUCT)
+        );
+
+        assert_eq!(
+            dispatch(CMD_DISP73_0130, &mut 0u32.to_le_bytes()),
+            Some(status::OBJECT_NOT_FOUND)
+        );
+        assert_eq!(
+            dispatch(CMD_DISP73_0130, &mut 1u32.to_le_bytes()),
+            Some(status::INVALID_ARGUMENT)
+        );
+
+        assert_eq!(
+            dispatch(CMD_DISP73_0502, &mut 0u32.to_le_bytes()),
+            Some(status::NOT_SUPPORTED)
+        );
+        assert_eq!(
+            dispatch(CMD_DISP73_0502, &mut 1u32.to_le_bytes()),
+            Some(status::INVALID_PARAMETER)
+        );
+
+        // subdev_then groups: subdev==0 returns group status; subdev!=0 returns INVALID_ARGUMENT
+        for (cmd, want) in [
+            (CMD_DISP73_135C, NvStatus(0xffff)),
+            (CMD_DISP73_138D, status::INVALID_PARAM_STRUCT),
+            (CMD_DISP73_012B, status::INVALID_STATE),
+            (CMD_DISP73_0106, status::NOT_SUPPORTED),
+            (CMD_DISP73_0102, status::OK),
+        ] {
+            assert_eq!(dispatch(cmd, &mut 0u32.to_le_bytes()), Some(want));
+            assert_eq!(
+                dispatch(cmd, &mut 1u32.to_le_bytes()),
+                Some(status::INVALID_ARGUMENT)
+            );
+        }
+
+        // Static status groups and unknown command
+        assert_eq!(
+            dispatch(CMD_DISP73_0104, &mut []),
+            Some(status::INVALID_ARGUMENT)
+        );
+        assert_eq!(
+            dispatch(CMD_DISP73_011D, &mut []),
+            Some(status::INVALID_STATE)
+        );
+        assert_eq!(
+            dispatch(CMD_DISP73_0151, &mut []),
+            Some(status::NOT_SUPPORTED)
+        );
+        assert_eq!(dispatch(CMD_DISP73_0122, &mut []), Some(status::OK));
+        assert_eq!(dispatch(0xdead_beef, &mut []), None);
+    }
+}

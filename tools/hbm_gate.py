@@ -37,6 +37,11 @@ CMP 100-100), GV100 (Tesla V100 / CMP 100-210), and GA100 (A100 / CMP 170HX):
    864 MHz HBM with every other check clean). Any differing run fails the rung
    (`FAIL_REFERENCE_TEXT`); the run count is always printed with the result.
 
+In each JSON `history` entry, `sec_delta` and `ded_delta` are corrected and
+uncorrected volatile ECC event counts over the observation window. Both are
+`null` when there is no follow-up sample, required telemetry is missing, or
+either counter decreases. An integer zero records a measured zero delta.
+
 Run `--self-check` for the offline unit test suite (touches no GPU or sysfs).
 """
 
@@ -133,8 +138,8 @@ class SweepOutcome:
     verdict: str  # PASS | FAIL_NEGATIVE_CONTROL | FAIL_TELEMETRY_UNAVAILABLE | FAIL_CLOCK_UNAPPLIED | FAIL_BYTE_COMPARE | FAIL_ECC_DELTA | FAIL_DIGEST | FAIL_THERMAL | FAIL_WORKLOAD | FAIL_REFERENCE_TEXT
     sweeps_completed: int
     mismatched_bytes: int = 0
-    sec_delta: int = 0
-    ded_delta: int = 0
+    sec_delta: Optional[int] = None
+    ded_delta: Optional[int] = None
     peak_gpu_temp_c: Optional[int] = None
     peak_mem_temp_c: Optional[int] = None
     measured_mem_clock_mhz: Optional[float] = None
@@ -435,7 +440,7 @@ def evaluate_gate(
     sweeps: int,
     max_temp_c: int,
     ecc_before: EccSample,
-    ecc_after: EccSample,
+    ecc_after: Optional[EccSample],
     byte_mismatches: int,
     digests: Sequence[str] = (),
     fp16_digests: Sequence[str] = (),
@@ -455,7 +460,9 @@ def evaluate_gate(
     require_workload_gpu_verified: bool = False,
 ) -> SweepOutcome:
     """Pure, deterministic fail-closed qualification gate evaluator."""
-    all_samples = [ecc_before, *extra_samples, ecc_after]
+    all_samples = [ecc_before, *extra_samples]
+    if ecc_after is not None:
+        all_samples.append(ecc_after)
     measured_mhz = next(
         (
             s.mem_clock_mhz
@@ -545,6 +552,9 @@ def evaluate_gate(
     elif thermal_exceeded:
         notes.append(f"temperature exceeded ceiling {max_temp_c}C (gpu={peak_gpu}C, mem={peak_mem}C)")
         verdict = "FAIL_THERMAL"
+    elif ecc_after is None:
+        notes.append("fail-closed: no follow-up ECC sample")
+        verdict = "FAIL_TELEMETRY_UNAVAILABLE"
     elif byte_mismatches > 0:
         notes.append(f"detected {byte_mismatches} mismatched VRAM byte(s)")
         verdict = "FAIL_BYTE_COMPARE"
@@ -590,14 +600,15 @@ def evaluate_gate(
     else:
         combined_digest = ""
 
+    ecc_delta_available = ecc_after is not None and telemetry_ok and not ecc_continuity_lost
     return SweepOutcome(
         ndiv=ndiv,
         mhz=mhz,
         verdict=verdict,
         sweeps_completed=sweeps,
         mismatched_bytes=byte_mismatches,
-        sec_delta=sec_delta,
-        ded_delta=ded_delta,
+        sec_delta=sec_delta if ecc_delta_available else None,
+        ded_delta=ded_delta if ecc_delta_available else None,
         peak_gpu_temp_c=peak_gpu,
         peak_mem_temp_c=peak_mem,
         measured_mem_clock_mhz=measured_mhz,
@@ -1432,7 +1443,7 @@ def run_rung_probe(
         if not has_required_telemetry(ecc_before) or exceeds_thermal_ceiling(ecc_before, max_temp_c):
             return evaluate_gate(
                 arch=arch, ndiv=ndiv, sweeps=0, max_temp_c=max_temp_c,
-                ecc_before=ecc_before, ecc_after=ecc_before, byte_mismatches=0,
+                ecc_before=ecc_before, ecc_after=None, byte_mismatches=0,
                 extra_notes=["NDIV unchanged: pre-write telemetry or thermal check failed"],
             )
         write_ndiv_fn(ndiv)
@@ -1448,7 +1459,7 @@ def run_rung_probe(
             sweeps=0,
             max_temp_c=max_temp_c,
             ecc_before=ecc_before,
-            ecc_after=ecc_before,
+            ecc_after=None,
             byte_mismatches=0,
             negative_control_ok=True,
             extra_notes=extra_notes,
@@ -1465,7 +1476,7 @@ def run_rung_probe(
                 sweeps=0,
                 max_temp_c=max_temp_c,
                 ecc_before=ecc_before,
-                ecc_after=ecc_before,
+                ecc_after=None,
                 byte_mismatches=0,
                 negative_control_ok=True,
                 clock_verified=False,
@@ -1482,7 +1493,7 @@ def run_rung_probe(
                 sweeps=0,
                 max_temp_c=max_temp_c,
                 ecc_before=ecc_before,
-                ecc_after=ecc_before,
+                ecc_after=None,
                 byte_mismatches=0,
                 negative_control_ok=True,
                 clock_verified=False,
@@ -1499,7 +1510,7 @@ def run_rung_probe(
             sweeps=0,
             max_temp_c=max_temp_c,
             ecc_before=ecc_before,
-            ecc_after=ecc_before,
+            ecc_after=None,
             byte_mismatches=0,
             negative_control_ok=True,
             clock_verified=clock_verified,

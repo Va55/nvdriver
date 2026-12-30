@@ -1327,7 +1327,13 @@ else
             break
         fi
         if grep -qiE "Failed to find specified window system|Failed to find window system|Failed to find usable window system|No such window system|ExtensionNotPresent|VK_EXT_headless_surface|IncompatibleDisplay|no display|0 display|not supported|not present" /tmp/vkmark_out.txt; then
-            VKMARK_UNSUPPORTED_COUNT=$((VKMARK_UNSUPPORTED_COUNT + 1))
+            # Match a measured scene as in parse_vkmark. Still try the next
+            # backend, but a later extension failure cannot justify a skip.
+            if grep -qE '^[[:space:]]*\\[[^]]+\\].*:[[:space:]]*FPS:[[:space:]]*[0-9]+([.][0-9]+)?[[:space:]]*FrameTime:[[:space:]]*[0-9]+([.][0-9]+)?[[:space:]]*ms' /tmp/vkmark_out.txt; then
+                VKMARK_HAD_EXEC_ERROR=1
+            else
+                VKMARK_UNSUPPORTED_COUNT=$((VKMARK_UNSUPPORTED_COUNT + 1))
+            fi
             continue
         fi
         VKMARK_HAD_EXEC_ERROR=1
@@ -1792,7 +1798,7 @@ def parse_vkpeak_metrics(section_text: str) -> dict[str, object]:
             listed_device = m_dev.group(1).strip()
             continue
         m = re.match(
-            r"^([a-zA-Z0-9][a-zA-Z0-9_.-]*)\s*(?:=|:)?\s+([0-9]+(?:\.[0-9]+)?)\s*(GFLOPS|GIOPS|GB/s|GBPS)\b",
+            r"^([a-zA-Z0-9][a-zA-Z0-9_.-]*)\s*(?:=|:)?\s+([0-9]+(?:\.[0-9]+)?)\s*(GFLOPS|GIOPS|GB/s|GBPS)$",
             s,
             flags=re.IGNORECASE,
         )

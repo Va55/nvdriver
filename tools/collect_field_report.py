@@ -807,7 +807,9 @@ def format_markdown(report: dict[str, Any]) -> str:
         "### GPU model & PCI ID",
         "",
     ]
-    funcs = pf["pci"]["nvidia_functions"]
+    pci = pf["pci"]
+    funcs = pci["nvidia_functions"]
+    identification_complete = pci.get("identification_complete", False)
     if funcs:
         for dev in funcs:
             iommu = dev.get("iommu", {})
@@ -817,8 +819,10 @@ def format_markdown(report: dict[str, Any]) -> str:
                 f"- `{dev.get('bdf', '?')}` device=`{dev.get('device') or '?'}` "
                 f"driver=`{dev.get('driver') or 'unbound'}` ({grp_str})"
             )
-    else:
+    elif identification_complete:
         lines.append("- None detected")
+    if not identification_complete:
+        lines.append("- PCI identification incomplete; additional NVIDIA functions may be present.")
 
     distro = os_info.get("pretty_name") or os_info.get("id") or "unknown"
     running_kernel = pf.get("running_kernel", "unknown")

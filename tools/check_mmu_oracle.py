@@ -10,15 +10,24 @@ R = Path(__file__).resolve().parents[1]
 D = R / "abi/mmu"
 COMPILE_TIMEOUT = 60
 ORACLE_TIMEOUT = 30
+ORACLE_ARCHES = ("maxwell", "pascal", "volta", "turing", "hopper")
 
 
 def verify_provenance(mmu_dir=D):
+    seen = set()
     for rec in json.loads((mmu_dir / "provenance.json").read_text()):
-        actual = hashlib.sha256((mmu_dir / rec["copy"]).read_bytes()).hexdigest()
+        name = rec["copy"]
+        if name in seen:
+            raise SystemExit(f"duplicate provenance entry for {name}")
+        seen.add(name)
+        actual = hashlib.sha256((mmu_dir / name).read_bytes()).hexdigest()
         if actual != rec["sha256"]:
             raise SystemExit(
                 f"provenance SHA-256 mismatch for {rec['copy']}: {actual} != {rec['sha256']}"
             )
+    required = {f"{arch}_{suffix}" for arch in ORACLE_ARCHES for suffix in ("mmu.c", "dev_mmu.h")}
+    if missing := required - seen:
+        raise SystemExit(f"missing provenance entries: {', '.join(sorted(missing))}")
 
 
 def function(text, name):
@@ -70,7 +79,7 @@ typedef uint64_t NvU64;typedef uint8_t NvU8;typedef int uvm_aperture_t;typedef i
 def main():
     verify_provenance(D)
     vectors = []
-    for idx, arch in enumerate(["maxwell", "pascal", "volta", "turing", "hopper"]):
+    for idx, arch in enumerate(ORACLE_ARCHES):
         source = (D / f"{arch}_mmu.c").read_text()
         body = function(source, "make_pte_" + arch)
         unmapped_arch = "pascal" if arch in ("volta", "turing") else arch

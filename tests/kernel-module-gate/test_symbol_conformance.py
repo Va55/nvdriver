@@ -212,6 +212,24 @@ class TestSymbolConformance(unittest.TestCase):
         self.assertEqual(report["exact_crc_match_count"], 0)
         self.assertEqual(report["bridge_exported_count"], 76)
 
+    def test_explicit_r620_passes_with_all_79_crcs_and_access_bits_backing(self) -> None:
+        data = self._uvm_base_inputs()
+        data["expected_symbol_count"] = 79
+        access_bits = uvm_check.R620_ACCESS_BITS_SYMBOLS
+        handlers = uvm_check.R620_ACCESS_BITS_HANDLERS
+        for key in ("stock_uvm_und", "stock_nv_def", "bridge_def"):
+            data[key].update(access_bits)
+        for key in ("stock_uvm_crcs", "bridge_symvers"):
+            data[key].update(dict.fromkeys(access_bits, "0x87654321"))
+        for key in ("bridge_und", "rust_def"):
+            data[key].update(handlers)
+        for key in ("bridge_modvers", "nv_rs_symvers"):
+            data[key].update(dict.fromkeys(handlers, "0xabcdef01"))
+
+        report = uvm_check.evaluate_conformance(**data)
+        self.assertTrue(report["passed"], report["checks"])
+        self.assertEqual(report["exact_crc_match_count"], 79)
+
     def test_explicit_r620_detects_missing_access_bits_backing(self) -> None:
         data = self._uvm_base_inputs()
         data["expected_symbol_count"] = 79
@@ -311,6 +329,22 @@ class TestSymbolConformance(unittest.TestCase):
         self.assertEqual(report["missing_modversions_inputs"], ["stock_drm"])
         # stock modeset and bridge CRCs for nvidia_get_rm_ops are equal, so crc_mismatches stays empty.
         self.assertEqual(report["crc_mismatches"], [])
+
+    def test_modeset_checks_shared_import_crc_in_each_consumer(self) -> None:
+        symbol = "nvidia_get_rm_ops"
+        for drm_crc in ("0xfb08ecf0", "0x11111111", None):
+            with self.subTest(drm_crc=drm_crc):
+                inputs = self._modeset_base_inputs()
+                inputs["stock_drm_und"].add(symbol)
+                if drm_crc is not None:
+                    inputs["stock_drm_crcs"][symbol] = drm_crc
+                report = ms_check.evaluate_conformance(**inputs)
+                matches = drm_crc == "0xfb08ecf0"
+                self.assertEqual(report["passed"], matches)
+                self.assertEqual(report["exact_crc_match_count"], int(matches))
+                if not matches:
+                    self.assertEqual(report["unexpected_crc_mismatches"][0]["consumer"], "stock_drm")
+                    self.assertEqual(report["unexpected_crc_mismatches"][0]["stock_crc"], drm_crc)
 
     def test_explicit_crc_exception_requires_both_values(self) -> None:
         cases = [

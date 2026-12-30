@@ -210,6 +210,29 @@ class TestLlamaAndPerfBench(unittest.TestCase):
                 self.assertIn(phase, report["error"])
                 self.assertNotIn("eager_launch_us", report)
 
+    def test_triad_rejects_a_result_left_over_from_warmup(self):
+        mod, torch = self.perf_tool()
+        output = torch.empty_like.return_value
+        torch.cuda.Event.return_value.elapsed_time.return_value = 25.0
+
+        def add(b, c, *, alpha, out):
+            if torch.add.call_count <= 10:
+                out.value = 5.0
+
+        def clear():
+            self.assertEqual(torch.add.call_count, 10)
+            torch.cuda.Event.assert_not_called()
+            output.value = 0.0
+
+        torch.add.side_effect = add
+        output.zero_.side_effect = clear
+        output.eq.return_value.all.return_value.item.side_effect = lambda: output.value == 5.0
+        with mock.patch.dict(sys.modules, {"torch": torch}), self.assertRaisesRegex(RuntimeError, "triad"):
+            mod._bench_stream_triad(torch, "fixture")
+        self.assertEqual(torch.add.call_count, 60)
+        output.zero_.assert_called_once_with()
+        output.eq.assert_called_once_with(5.0)
+
     def test_perf_bench_rejects_unusable_cuda_event_times(self):
         mod, torch = self.perf_tool()
         with mock.patch.dict(sys.modules, {"torch": torch}):

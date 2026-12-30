@@ -1,5 +1,7 @@
 extern crate std;
 use super::*;
+
+const DMEM_ARGUMENT: NvStatus = NvStatus(0x1f);
 use crate::gpu::clock_gating::Inputs as ClockInputs;
 use std::{
     boxed::Box, collections::BTreeMap, format, string::String, string::ToString, vec, vec::Vec,

@@ -29,12 +29,38 @@ fn main(){
 '''
 def sha(x):return hashlib.sha256(x).hexdigest()
 def validate_oracle(proof):
- if proof['baseline'] != proof['candidate'] or len(proof['baseline'].splitlines()) != 32768:
-  raise ValueError('differential oracle output mismatch or incomplete coverage')
+    baseline = proof['baseline']
+    rows = baseline.splitlines(keepends=True)
+    record = re.compile(rb'-?[0-9]+:NvkmsModeTiming \{ [^{}\r\n]+ \}\n')
+    if (baseline != proof['candidate'] or len(rows) != 32768
+            or any(not record.fullmatch(row) for row in rows)):
+        raise ValueError('differential oracle output mismatch or incomplete coverage')
 
 
 def _run_rustc(cmd):
  run_process_group(cmd, timeout=COMPILE_TIMEOUT, check=True)
+
+
+def build_benchmark(directory, modes_source, fixture, revision=None):
+    directory.mkdir()
+    (directory / 'modes.rs').write_bytes(modes_source)
+    harness = HARNESS.replace('BASE_BYTES', fixture)
+    # Older selectors are standalone. A selector using crate::le needs
+    # the helper from its own revision, including local candidate edits.
+    if re.search(rb'\bcrate::le\b', modes_source):
+        path = 'src/nvidia/src/le.rs'
+        if revision is None:
+            helper = (ROOT / path).read_bytes()
+        else:
+            helper = subprocess.check_output(['git', 'show', f'{revision}:{path}'],
+                                             cwd=ROOT, timeout=GIT_TIMEOUT)
+        (directory / 'le.rs').write_bytes(helper)
+        harness = 'mod le;\n' + harness
+    src = directory / 'bench.rs'
+    src.write_text(harness)
+    binary = directory / 'bench'
+    _run_rustc(['rustc', *FLAGS, '-A', 'dead_code', str(src), '-o', str(binary)])
+    return binary
 
 
 def base_fixture(revision, modes_source):
@@ -50,11 +76,15 @@ def base_fixture(revision, modes_source):
     return list(data)
 
 def main():
- p=argparse.ArgumentParser(description=__doc__);p.add_argument('base');p.add_argument('--pairs',type=int,default=15);a=p.parse_args();base=subprocess.check_output(['git','rev-parse',a.base],cwd=ROOT,text=True,timeout=GIT_TIMEOUT).strip();old=subprocess.check_output(['git','show',f'{base}:{SRC}'],cwd=ROOT,timeout=GIT_TIMEOUT);new=(ROOT/SRC).read_bytes();fixture=str(base_fixture(base, old));cpu=min(os.sched_getaffinity(0));os.sched_setaffinity(0,{cpu});cases=[]
+ p=argparse.ArgumentParser(description=__doc__);p.add_argument('base');p.add_argument('--pairs',type=int,default=15);a=p.parse_args()
+ if a.pairs <= 0:
+  p.error('--pairs must be positive')
+ base=subprocess.check_output(['git','rev-parse',a.base],cwd=ROOT,text=True,timeout=GIT_TIMEOUT).strip();old=subprocess.check_output(['git','show',f'{base}:{SRC}'],cwd=ROOT,timeout=GIT_TIMEOUT);new=(ROOT/SRC).read_bytes();fixture=str(base_fixture(base, old));cpu=min(os.sched_getaffinity(0));os.sched_setaffinity(0,{cpu});cases=[]
  with tempfile.TemporaryDirectory() as tmp:
   bins={};proof={}
   for name,src in [('baseline',old),('candidate',new)]:
-   d=Path(tmp)/name;d.mkdir();(d/'modes.rs').write_bytes(src);(d/'bench.rs').write_text(HARNESS.replace('BASE_BYTES',fixture));b=d/'bench';_run_rustc(['rustc',*FLAGS,'-A','dead_code',str(d/'bench.rs'),'-o',str(b)]);bins[name]=b;proof[name]=subprocess.check_output([str(b),'verify'],timeout=BENCH_TIMEOUT)
+   bins[name] = build_benchmark(Path(tmp) / name, src, fixture, base if name == 'baseline' else None)
+   proof[name] = subprocess.check_output([str(bins[name]), 'verify'], timeout=BENCH_TIMEOUT)
   validate_oracle(proof)
   for ext,index in [(256,0),(256,4),(256,5),(0,0),(0,3),(0,63),(1,0),(1,7),(1,63),(8,0),(8,7),(8,63)]:
    pairs=[]

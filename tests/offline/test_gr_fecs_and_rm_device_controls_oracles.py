@@ -17,6 +17,7 @@ SCRIPTS = (
     "tools/generate_gr_load_oracle.py",
     "tools/generate_gr_netlist_oracle.py",
     "tools/generate_rm_device_controls_oracle.py",
+    "tools/generate_tpc_partition_oracle.py",
 )
 
 
@@ -29,7 +30,7 @@ def _load(name: str, rel: str):
 
 
 class TestGrFecsAndRmDeviceControlsOracles(unittest.TestCase):
-    def test_all_four_import_cleanly_no_asserts_no_hardcoded_paths_and_support_help(self):
+    def test_all_import_cleanly_no_asserts_no_hardcoded_paths_and_support_help(self):
         for idx, rel in enumerate(SCRIPTS):
             path = ROOT / rel
             src = path.read_text()

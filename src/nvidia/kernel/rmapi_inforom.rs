@@ -23,6 +23,10 @@ unsafe extern "C" {
 #[cfg(not(nv_rs_edu_guest))]
 static mut RI_INFOROM_DESCRIPTORS: nv_rs_core::gpu::rom_descriptors::Descriptors<8> =
     nv_rs_core::gpu::rom_descriptors::Descriptors::EMPTY;
+/// The second walk of a Maxwell image chain without an `RI` record, under the same lock.
+#[cfg(not(nv_rs_edu_guest))]
+static mut RI_INFOROM_DESCRIPTORS_AGAIN: nv_rs_core::gpu::rom_descriptors::Descriptors<8> =
+    nv_rs_core::gpu::rom_descriptors::Descriptors::EMPTY;
 /// Private mount staging serialized by the RM API lock; never exposed through `GpuFacts`.
 #[cfg(not(nv_rs_edu_guest))]
 static mut GP100_INFOROM_READ_SCRATCH: nv_rs_core::gpu::gp100_inforom::Gp100InfoRom =
@@ -93,11 +97,11 @@ pub(super) fn gp100_inforom_pci_function(node: &Node, gpu_id: u32) -> Option<u8>
 
 #[cfg(not(nv_rs_edu_guest))]
 pub(super) fn gp100_inforom_seed_function(
-    arch: u32,
+    architecture: u32,
     gpu_id: u32,
     mut pci_bdf: impl FnMut() -> Option<(u32, u8)>,
 ) -> Option<u8> {
-    if arch != 0x130 {
+    if !nv_rs_core::gpu::inforom_locate::mounts_ri_inforom(architecture) {
         return None;
     }
     let (bdf_gpu_id, function) = pci_bdf()?;
@@ -357,7 +361,7 @@ pub unsafe extern "C" fn nv_rs_rmapi_gpu_inforom_remove(gpu_id: u32, function: u
     }
 }
 
-/// Locates and mounts the VBIOS RI block filesystem for Pascal. The
+/// Locates and mounts the VBIOS RI block filesystem for Maxwell and Pascal. The
 /// P100 PCIe 16 GB (15f8) also has an `RI` record, and on two boards it gives the offset and size
 /// that the magic scan finds (#1454). It keeps the scan because the `RI` path has no run on that board.
 ///
@@ -391,31 +395,68 @@ pub unsafe extern "C" fn nv_rs_rmapi_gpu_inforom_remove(gpu_id: u32, function: u
 /// `inforom_locate::admits_mount`). The DCB-version gate into SPI setup is modelled; later
 /// SPI object allocation/construction failures are not. Stock locates once on normal first
 /// open and caches the result.
+/// Outcome of walking a Maxwell or Pascal GPU's zero-based PCI Expansion ROM / `NPDE` descriptor chain
+/// (`_nv060125rm`) and scanning every `0x70` image for an `"ISBN"`/`"RI"` InfoROM partition
+/// (`_nv037083rm`).
+#[cfg(not(nv_rs_edu_guest))]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum RiLocate {
+    /// A `0x70` `"ISBN"`/`"RI"` InfoROM partition was located.
+    Found(nv_rs_core::gpu::inforom_locate::Location),
+    /// The GPU passed `admits_mount` before and after the walk and two `locate` passes confirmed
+    /// no `'R' 'I'` InfoROM partition. Pascal additionally requires every descriptor to have an
+    /// accepted image signature, in-extent metadata bound to full 8-bit checksums and stable
+    /// partition-tag reads. Maxwell validates nonzero, aligned, non-overlapping in-bounds extents,
+    /// in-extent metadata and a second walk of the chain, but deliberately skips the image payload
+    /// checksums that stock's `_nv060125rm` reads (SD-4959).
+    ConfirmedAbsent,
+    /// Unsupported architecture, lost/faulted GPU identity, unreadable/unmapped PROM, invalid
+    /// secondary image signature, bad/skipped Pascal checksum or discovery-vs-checksum metadata mismatch, out-of-extent
+    /// PCI/NPDE metadata, zero-length/malformed descriptor chain, non-zero-based `NVGI` view,
+    /// failed DCB gate (when requested), or unstable `0x70` record.
+    Refused,
+}
+
+/// Shared stock `_nv060125rm` + `_nv037083rm` VBIOS InfoROM locator for Maxwell and Pascal.
+///
+/// When `require_dcb_gate` is `true` (`mount_ri_block_fs`), enforces the stock DCB >= `0x40`
+/// SPI-setup threshold before locating and preserves stock's descriptor walk directly. For
+/// Pascal, when `false` (proving InfoROM absence for PMU I2C VRAM carving, #3753), additionally requires
+/// nonzero valid extents, in-extent PCI/NPDE metadata, verified 8-bit checksums on every
+/// discovered image (refusing checksum-skipped images such as `code_type == 3` or NPDE bit 2),
+/// and stable non-`RI` / non-all-ones `0x70` partition tags across two full locate passes. Maxwell
+/// skips eligible image payload checksums in both modes; the located JFFS header and 128-byte blocks
+/// are still validated by the mount and object reader (SD-4959).
+///
+/// # Safety
+/// Caller holds `nv_rs_rm_api_lock` (serializing `RI_INFOROM_DESCRIPTORS`) and passes a live PCI
+/// device handle.
 #[cfg(not(nv_rs_edu_guest))]
 #[inline(never)]
-pub(super) unsafe fn mount_ri_block_fs(
+pub(super) unsafe fn locate_ri_inforom(
     architecture: u32,
     implementation: u32,
-    pci_device_id: u32,
     probe_boot0: u32,
     pci: *mut core::ffi::c_void,
-    out: &mut nv_rs_core::gpu::gp100_inforom::Gp100InfoRom,
-) -> bool {
-    use nv_rs_core::gpu::inforom_locate::{admits_mount, Gates, PMC_BOOT_0, PMC_BOOT_1};
+    require_dcb_gate: bool,
+) -> RiLocate {
+    use nv_rs_core::gpu::bar0_poll::is_pri_fault_word;
+    use nv_rs_core::gpu::inforom_locate::{
+        admits_mount, gpu_lost, mounts_ri_inforom, Gates, PMC_BOOT_0, PMC_BOOT_1,
+    };
     use nv_rs_core::gpu::registers::RegisterIo;
-    if architecture != 0x130 || pci_device_id >> 16 == 0x15f8 {
-        return false;
-    }
-    // SAFETY: reads a module parameter.
-    if !unsafe { nv_rs_ri_inforom() } {
-        return false;
+    if !mounts_ri_inforom(architecture)
+        || probe_boot0 == 0
+        || is_pri_fault_word(probe_boot0)
+    {
+        return RiLocate::Refused;
     }
     let mut regs = PciPromRegs { pci };
     let Ok(boot0) = regs.read32(PMC_BOOT_0) else {
-        return false;
+        return RiLocate::Refused;
     };
     let Ok(boot1) = regs.read32(PMC_BOOT_1) else {
-        return false;
+        return RiLocate::Refused;
     };
     // Pmgr and Spi are children of every chip admitted here. The SPI flag and device are
     // stock runtime state with no nvdriver counterpart; those later allocation/object
@@ -427,7 +468,7 @@ pub(super) unsafe fn mount_ri_block_fs(
         spi_device: true,
     };
     if !admits_mount(boot0, probe_boot0, boot1, &gates) {
-        return false;
+        return RiLocate::Refused;
     }
     let runtime = nv_rs_core::gpu::RuntimeVariant::PfMonolithic;
     let Ok(selection) = nv_rs_core::gpu::rom::PromSelection::select_for_inforom(
@@ -435,43 +476,244 @@ pub(super) unsafe fn mount_ri_block_fs(
         implementation,
         runtime,
     ) else {
-        return false;
+        return RiLocate::Refused;
     };
     let mut reader = nv_rs_core::gpu::rom_prom::Reader::new(selection, &mut regs);
-    // SAFETY: mount_ri_block_fs runs only from activation under the RM API lock, which
-    // serialises every use of this scratch descriptor table.
+    // SAFETY: runs only from activation under the RM API lock, which serialises every
+    // use of this scratch descriptor table.
     let descriptors = unsafe { &mut *ptr::addr_of_mut!(RI_INFOROM_DESCRIPTORS) };
-    if reader.descriptors_into(descriptors).is_err() {
-        return false;
+    let mut audit = nv_rs_core::gpu::rom_prom::DescriptorAudit::default();
+    let maxwell = architecture == 0x110 || architecture == 0x120;
+    let descriptor_result = if maxwell {
+        reader.descriptors_into_headers(descriptors, &mut audit)
+    } else {
+        reader.descriptors_into_with_audit(descriptors, Some(&mut audit))
+    };
+    if descriptor_result.is_err() {
+        return RiLocate::Refused;
     }
-    if !descriptors.is_zero_based() {
+    if !descriptors.is_zero_based() || descriptors.entries().is_empty() {
         // The Tesla P40 dump and #1454 trace evidence only the zero-based default PROM view.
         // Until a nonzero image base is translated through both RI reads and the mount, refuse it.
-        return false;
+        return RiLocate::Refused;
     }
-    // Static stock disassembly [D]: `_nv005958rm` assigns slot +0x100 to `_nv021800rm`
-    // before its chip-tag branches, and `_nv021800rm` reads image+0x36 into OBJVBIOS+0x514;
-    // `_nv000063rm` reads image+offset, `_nv000055rm` stores the byte into +0x510/+0x17c,
-    // and `_nv000059rm` compares > 0x3f before the InfoROM SPI setup path. The helper's
-    // low-pointer floor and bounded-read errors are nvdriver fail-closed choices because
-    // stock behavior for absent, malformed, or truncated DCB data is not established.
-    let dcb_version = nv_rs_core::gpu::rom_dcb::inforom_version(&mut |offset, width| {
-        reader.read(offset, width)
-    });
-    if !matches!(dcb_version, Ok(Some(_))) {
-        return false;
+    if require_dcb_gate {
+        // Static stock disassembly [D]: `_nv005958rm` assigns slot +0x100 to `_nv021800rm`
+        // before its chip-tag branches, and `_nv021800rm` reads image+0x36 into OBJVBIOS+0x514;
+        // `_nv000063rm` reads image+offset, `_nv000055rm` stores the byte into +0x510/+0x17c,
+        // and `_nv000059rm` compares > 0x3f before the InfoROM SPI setup path. The helper's
+        // low-pointer floor and bounded-read errors are nvdriver fail-closed choices because
+        // stock behavior for absent, malformed, or truncated DCB data is not established.
+        let dcb_version = nv_rs_core::gpu::rom_dcb::inforom_version(&mut |offset, width| {
+            reader.read(offset, width)
+        });
+        if !matches!(dcb_version, Ok(Some(_))) {
+            return RiLocate::Refused;
+        }
     }
     let location = nv_rs_core::gpu::inforom_locate::locate(
         descriptors.entries(),
         &mut |offset, width| reader.read(offset, width),
     );
-    drop(reader);
-    let Ok(Some(location)) = location else {
-        return false;
+    let outcome = match location {
+        Ok(Some(location)) => RiLocate::Found(location),
+        Ok(None) if maxwell => {
+            let mut valid_chain = true;
+            let mut prev_end = 0u32;
+            for (i, d) in descriptors.entries().iter().enumerate() {
+                let Some(end) = d.relative_offset.checked_add(d.bytes) else {
+                    valid_chain = false;
+                    break;
+                };
+                if d.bytes == 0 || !d.bytes.is_multiple_of(512) || d.relative_offset < prev_end
+                    || end as usize > selection.max_bytes()
+                    || !audit.metadata_in_extent(i)
+                {
+                    valid_chain = false;
+                    break;
+                }
+                prev_end = end;
+            }
+            // Walk the chain again: one wrong read of a `last` flag must not hide the image with the record.
+            // SAFETY: under the RM API lock, like the first table; no other reference to it exists.
+            let again = unsafe { &mut *ptr::addr_of_mut!(RI_INFOROM_DESCRIPTORS_AGAIN) };
+            let mut audit_again = nv_rs_core::gpu::rom_prom::DescriptorAudit::default();
+            if valid_chain
+                && reader.descriptors_into_headers(again, &mut audit_again).is_ok()
+                && again.is_zero_based()
+                && again.entries() == descriptors.entries()
+                && audit_again == audit
+                && matches!(
+                    nv_rs_core::gpu::inforom_locate::locate(again.entries(), &mut |offset, width| {
+                        reader.read(offset, width)
+                    }),
+                    Ok(None)
+                )
+            {
+                for d in descriptors.entries().iter().filter(|d| d.code_type == 0x70) {
+                    let Some(end) = d.relative_offset.checked_add(d.bytes) else {
+                        return RiLocate::Refused;
+                    };
+                    let Some(record) = d.relative_offset.checked_add(d.extension_offset) else {
+                        return RiLocate::Refused;
+                    };
+                    if record.checked_add(12).is_none_or(|record_end| record_end > end) {
+                        // A damaged or erased record is not proof that this image has no RI area.
+                        return RiLocate::Refused;
+                    }
+                    let Ok(tag) = reader.read(record + 10, 2) else {
+                        return RiLocate::Refused;
+                    };
+                    if tag == 0xffff {
+                        return RiLocate::Refused;
+                    }
+                }
+                RiLocate::ConfirmedAbsent
+            } else {
+                RiLocate::Refused
+            }
+        }
+        Ok(None) => {
+            // Confirm absence only when every descriptor has nonzero 512-byte-aligned size,
+            // non-overlapping in-bounds extent, and in-extent PCI/NPDE metadata; at least one
+            // image passes full 8-bit checksum validation; every non-UEFI (`code_type != 3`)
+            // image passes full 8-bit checksum validation (still refusing NPDE bit-2 skipped
+            // `0x00`/`0x70` images); any UEFI GOP (`code_type == 3`) image passes direct
+            // signature/PCI/NPDE bounds verification; and a second full `locate` pass plus
+            // direct `"ISBN"` / UEFI metadata re-reads agree against transient PROM glitches.
+            let mut valid_chain = true;
+            let mut any_checksummed = false;
+            let mut prev_end = 0u32;
+            let mut kinds = [0u16; 8];
+            let last_idx = descriptors.entries().len().saturating_sub(1);
+            for (i, d) in descriptors.entries().iter().enumerate() {
+                let Some(end) = d.relative_offset.checked_add(d.bytes) else {
+                    valid_chain = false;
+                    break;
+                };
+                if i >= kinds.len()
+                    || d.bytes == 0
+                    || !d.bytes.is_multiple_of(512)
+                    || d.relative_offset < prev_end
+                    || (end as usize) > selection.max_bytes()
+                    || d.extension_offset >= d.bytes
+                    || !audit.metadata_in_extent(i)
+                {
+                    valid_chain = false;
+                    break;
+                }
+                if d.code_type == 3 {
+                    if !reader.verify_uefi_code3_descriptor(d, i == last_idx, end) {
+                        valid_chain = false;
+                        break;
+                    }
+                } else if !audit.entry_checksummed(i) {
+                    valid_chain = false;
+                    break;
+                } else {
+                    any_checksummed = true;
+                }
+                prev_end = end;
+                if d.code_type == 0x70 {
+                    let Some(csum_kind) = audit.isbn_kind(i) else {
+                        valid_chain = false;
+                        break;
+                    };
+                    let Some(rec) = d.relative_offset.checked_add(d.extension_offset) else {
+                        valid_chain = false;
+                        break;
+                    };
+                    if rec.checked_add(12).is_none_or(|r_end| r_end > end) {
+                        valid_chain = false;
+                        break;
+                    }
+                    let Ok(magic) = reader.read(rec, 4) else {
+                        valid_chain = false;
+                        break;
+                    };
+                    let Ok(kind) = reader.read(rec + 10, 2) else {
+                        valid_chain = false;
+                        break;
+                    };
+                    // Reject `"RI"` (`0x4952`), bus-loss/erased `0xffff`, or any TOCTOU mismatch
+                    // between the checksum-verified `ISBN` partition tag and live PROM reads.
+                    if magic != 0x4e42_5349
+                        || csum_kind == 0x4952
+                        || csum_kind == 0xffff
+                        || kind != u32::from(csum_kind)
+                    {
+                        valid_chain = false;
+                        break;
+                    }
+                    kinds[i] = csum_kind;
+                }
+            }
+            if valid_chain
+                && any_checksummed
+                && matches!(
+                    nv_rs_core::gpu::inforom_locate::locate(
+                        descriptors.entries(),
+                        &mut |offset, width| reader.read(offset, width),
+                    ),
+                    Ok(None)
+                )
+                && descriptors.entries().iter().enumerate().all(|(i, d)| {
+                    if d.code_type == 3 {
+                        let end = d.relative_offset.wrapping_add(d.bytes);
+                        return reader.verify_uefi_code3_descriptor(d, i == last_idx, end);
+                    }
+                    if d.code_type != 0x70 {
+                        return true;
+                    }
+                    let rec = d.relative_offset.wrapping_add(d.extension_offset);
+                    reader.read(rec, 4) == Ok(0x4e42_5349)
+                        && reader.read(rec + 10, 2) == Ok(u32::from(kinds[i]))
+                })
+            {
+                RiLocate::ConfirmedAbsent
+            } else {
+                RiLocate::Refused
+            }
+        }
+        Err(_) => RiLocate::Refused,
     };
-    if !gates.admit_device() {
+    drop(reader);
+    // Re-check NV_PMC_BOOT_0 after the walk so mid-walk GPU loss/hot-unplug fails closed.
+    let Ok(boot0_after) = regs.read32(PMC_BOOT_0) else {
+        return RiLocate::Refused;
+    };
+    if gpu_lost(boot0_after, probe_boot0) || boot0_after != boot0 {
+        return RiLocate::Refused;
+    }
+    outcome
+}
+
+#[cfg(not(nv_rs_edu_guest))]
+#[inline(never)]
+pub(super) unsafe fn mount_ri_block_fs(
+    architecture: u32,
+    implementation: u32,
+    pci_device_id: u32,
+    probe_boot0: u32,
+    pci: *mut core::ffi::c_void,
+    out: &mut nv_rs_core::gpu::gp100_inforom::Gp100InfoRom,
+    locate_out: &mut Option<RiLocate>,
+) -> bool {
+    use nv_rs_core::gpu::registers::RegisterIo;
+    if pci_device_id >> 16 == 0x15f8 {
         return false;
     }
+    // SAFETY: reads a module parameter.
+    if !unsafe { nv_rs_ri_inforom() } {
+        return false;
+    }
+    // SAFETY: caller holds `nv_rs_rm_api_lock` and passes a live PCI handle.
+    let located = unsafe { locate_ri_inforom(architecture, implementation, probe_boot0, pci, true) };
+    *locate_out = Some(located);
+    let RiLocate::Found(location) = located else {
+        return false;
+    };
+    let mut regs = PciPromRegs { pci };
     let Ok(e208) = regs.read32(nv_rs_core::gpu::inforom_locate::IFR_OFFSET_REGISTER) else {
         return false;
     };
@@ -543,12 +785,11 @@ pub(super) unsafe fn seed_legacy_inforom(
     pci: *mut core::ffi::c_void,
     try_rd: impl FnMut(u64) -> Option<u32>,
 ) -> Option<LegacyInfoRomSeed> {
-    let [arch, _, _] = facts.arch();
     let [architecture, implementation, _] = facts.arch();
     let pci_device_id = facts.pci_device_id;
     let probe_boot0 = facts.boot0;
     let is_p100 = facts.is_gp100() && pci_device_id >> 16 == 0x15f8;
-    let function = gp100_inforom_seed_function(arch, gpu_id, || {
+    let function = gp100_inforom_seed_function(architecture, gpu_id, || {
         let mut domain = 0u16;
         let mut bus = 0u8;
         let mut dev = 0u8;
@@ -592,10 +833,12 @@ pub(super) unsafe fn read_legacy_inforom(
     pci: *mut core::ffi::c_void,
     seed: Option<LegacyInfoRomSeed>,
     try_rd: impl Fn(u64) -> Option<u32> + Copy,
-) -> Result<RmapiNodeLockGuard, i32> {
+) -> Result<(RmapiNodeLockGuard, bool), i32> {
+    let mut vbios_inforom_absent = false;
+    let mut ri_locate = None;
     // SAFETY: the caller passes the held guard and the live node, and keeps no reference into it.
     // It holds the RM API lock during the read, so `node` and `pci` stay live until the worker join.
-    unsafe {
+    let guard = unsafe {
         run_without_node_lock(node_guard, node, gpu_id, || {
             let Some(LegacyInfoRomSeed {
                 architecture,
@@ -610,7 +853,7 @@ pub(super) unsafe fn read_legacy_inforom(
             };
             // Only the private InfoROM read is outside the node lock. The production slot
             // helper rechecks the facts row and PCI function before publishing its copy.
-            activate_gp100_inforom(
+            let published = activate_gp100_inforom(
                 node,
                 gpu_id,
                 function,
@@ -634,11 +877,30 @@ pub(super) unsafe fn read_legacy_inforom(
                         probe_boot0,
                         pci,
                         ir,
+                        &mut ri_locate,
                     )
                 },
             );
+            // When no InfoROM was published, run stock's finite VBIOS PCI Expansion ROM / ISBN RI
+            // locate walk to test whether this board structurally lacks an InfoROM (#3753). With
+            // the option disabled, Maxwell must retain the old window searches.
+            if !published {
+                let result = if architecture == 0x110 || architecture == 0x120 {
+                    if nv_rs_ri_inforom() {
+                        ri_locate.unwrap_or_else(|| {
+                            locate_ri_inforom(architecture, implementation, probe_boot0, pci, false)
+                        })
+                    } else {
+                        RiLocate::Refused
+                    }
+                } else {
+                    locate_ri_inforom(architecture, implementation, probe_boot0, pci, false)
+                };
+                vbios_inforom_absent = matches!(result, RiLocate::ConfirmedAbsent);
+            }
         })
-    }
+    }?;
+    Ok((guard, vbios_inforom_absent))
 }
 
 #[cfg(all(test, not(nv_rs_edu_guest)))]
@@ -1068,13 +1330,17 @@ mod gp100_inforom_lifetime_tests {
     }
 
     #[test]
-    fn seed_gate_requires_pascal_architecture_and_matching_pci_bdf() {
+    fn seed_gate_requires_an_admitted_chip_and_matching_pci_bdf() {
         use super::gp100_inforom_seed_function;
 
-        assert_eq!(gp100_inforom_seed_function(0x130, 0x123400, || Some((0x123400, 2))), Some(2));
-        assert_eq!(gp100_inforom_seed_function(0x130, 0x123400, || Some((0x123500, 2))), None);
-        assert_eq!(gp100_inforom_seed_function(0x120, 0x123400, || panic!("non-Pascal queried PCI")), None);
-        assert_eq!(gp100_inforom_seed_function(0x130, 0x123400, || None), None);
+        for architecture in [0x110, 0x120, 0x130] {
+            assert_eq!(gp100_inforom_seed_function(architecture, 0x123400, || Some((0x123400, 2))), Some(2));
+            assert_eq!(gp100_inforom_seed_function(architecture, 0x123400, || Some((0x123500, 2))), None);
+            assert_eq!(gp100_inforom_seed_function(architecture, 0x123400, || None), None);
+        }
+        for architecture in [0xf0, 0x140, 0x160] {
+            assert_eq!(gp100_inforom_seed_function(architecture, 0x123400, || panic!("queried PCI")), None);
+        }
     }
 
     #[test]

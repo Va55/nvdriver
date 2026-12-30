@@ -409,3 +409,208 @@ impl Drop for LinuxArena {
         let _ = self.close();
     }
 }
+
+#[cfg(test)]
+#[cfg(feature = "host")]
+mod tests {
+    use super::*;
+    use nv_rs_core::mmu::{Aperture, Protection};
+
+    unsafe extern "C" {
+        fn fixture_pci_create() -> *mut c_void;
+        fn fixture_pci_close(pci: *mut c_void) -> i32;
+        fn fixture_live_dma() -> u32;
+        fn fixture_fail_context_closes(count: u32);
+        fn fixture_fault_cpu_fail_alloc(fail: bool);
+        fn fixture_fault_cpu_fail_free(count: u32);
+        fn fixture_fault_cpu_live() -> u32;
+        fn fixture_event_process(value: bool);
+    }
+
+    struct FixtureReset;
+    impl Drop for FixtureReset {
+        fn drop(&mut self) {
+            // SAFETY: Restores single-threaded mock fixture toggles after each test.
+            unsafe {
+                fixture_event_process(true);
+                fixture_fault_cpu_fail_alloc(false);
+                fixture_fault_cpu_fail_free(0);
+                fixture_fail_context_closes(0);
+            }
+        }
+    }
+
+    #[test]
+    fn prepare_rejects_invalid_context_counts_oom_and_cleans_partial_workspace() {
+        let _reset = FixtureReset;
+        // SAFETY: `fixture_fault_cpu_live` reads a plain test counter.
+        let base_cpu = unsafe { fixture_fault_cpu_live() };
+        // SAFETY: `fixture_pci_create` allocates a mock PCI lease for this test.
+        let pci = unsafe { fixture_pci_create() };
+        assert!(!pci.is_null());
+
+        // Non-process context is rejected before any allocation.
+        // SAFETY: Configures single-threaded mock process-context flag.
+        unsafe { fixture_event_process(false) };
+        // SAFETY: Testing pre-allocation refusal in non-process context.
+        let fail_ctx = unsafe { LinuxArena::prepare(pci, 40, 16, Architecture::Volta, false) };
+        match fail_ctx {
+            Err(f) => {
+                assert_eq!(f.error, Error::State);
+                assert!(f.owner.is_none());
+            }
+            Ok(_) => panic!("non-process context must fail"),
+        }
+        // SAFETY: Restores mock process-context flag.
+        unsafe { fixture_event_process(true) };
+
+        // Out-of-range node counts (below 5 or above 4096) are rejected.
+        for bad_count in [0usize, 4, 4097] {
+            // SAFETY: Testing pre-allocation node-count validation.
+            let res =
+                unsafe { LinuxArena::prepare(pci, 40, bad_count, Architecture::Volta, false) };
+            match res {
+                Err(f) => {
+                    assert_eq!(f.error, Error::State);
+                    assert!(f.owner.is_none());
+                }
+                Ok(_) => panic!("count {bad_count} must fail"),
+            }
+        }
+
+        // Workspace OOM returns Error::Memory(-12) with no owner.
+        // SAFETY: Configures mock CPU allocation failure toggle.
+        unsafe { fixture_fault_cpu_fail_alloc(true) };
+        // SAFETY: Testing OOM refusal during Workspace allocation.
+        let fail_oom = unsafe { LinuxArena::prepare(pci, 40, 16, Architecture::Volta, false) };
+        match fail_oom {
+            Err(f) => {
+                assert_eq!(f.error, Error::Memory(-12));
+                assert!(f.owner.is_none());
+            }
+            Ok(_) => panic!("OOM must fail"),
+        }
+        // SAFETY: Restores mock CPU allocation toggle.
+        unsafe { fixture_fault_cpu_fail_alloc(false) };
+
+        // Null PCI fails inside build() after allocating Workspace/nodes/edits/new_nodes;
+        // explicit close() on the returned partial owner releases every allocation.
+        // SAFETY: Null PCI triggers LinuxDma::from_owned_pci(-EINVAL) without touching hardware.
+        let fail_pci = unsafe {
+            LinuxArena::prepare(core::ptr::null_mut(), 40, 16, Architecture::Volta, false)
+        };
+        let mut partial = match fail_pci {
+            Err(f) => {
+                assert_eq!(f.error, Error::Backend(BackendError(-22)));
+                f.owner.expect("partial workspace owner")
+            }
+            Ok(_) => panic!("null pci must fail"),
+        };
+        assert_eq!(partial.state(), Err(Error::State));
+        assert_eq!(partial.close(), Ok(()));
+        assert_eq!(partial.close(), Ok(()));
+
+        assert_eq!(
+            // SAFETY: `fixture_fault_cpu_live` reads a plain test counter.
+            unsafe { fixture_fault_cpu_live() },
+            base_cpu
+        );
+        assert_eq!(
+            // SAFETY: `fixture_live_dma` reads a plain test counter.
+            unsafe { fixture_live_dma() },
+            0
+        );
+        // SAFETY: `pci` was allocated by `fixture_pci_create` and has no live DMA contexts.
+        assert_eq!(unsafe { fixture_pci_close(pci) }, 0);
+    }
+
+    #[test]
+    fn arena_map_sparsify_freeze_thaw_and_close_retry_lifecycle() {
+        let _reset = FixtureReset;
+        // SAFETY: `fixture_fault_cpu_live` reads a plain test counter.
+        let base_cpu = unsafe { fixture_fault_cpu_live() };
+        // SAFETY: `fixture_pci_create` allocates a mock PCI lease for this test.
+        let pci = unsafe { fixture_pci_create() };
+        assert!(!pci.is_null());
+
+        // SAFETY: `pci` is a live mock PCI lease with 40-bit DMA mask in process context.
+        let mut arena = unsafe { LinuxArena::prepare(pci, 40, 16, Architecture::Volta, false) }
+            .ok()
+            .expect("prepare arena");
+        assert_eq!(arena.state(), Ok(arena_tables::State::Editable));
+        let root = arena.root_address().expect("root_address");
+        assert_ne!(root, 0);
+        assert_eq!(arena.table_count(), Ok(1));
+
+        let va = 0x0020_4000u64;
+        let pte = Pte {
+            address: 0x0001_0000_0000,
+            aperture: Aperture::SystemCoherent,
+            protection: Protection::ReadWrite,
+            cached: true,
+            access_counters_disabled: false,
+        };
+        assert_eq!(arena.map_4k(va, pte), Ok(()));
+        assert_eq!(arena.table_count(), Ok(5));
+
+        let entries = arena.inspect_4k(va).expect("inspect_4k mapped");
+        assert!(entries.iter().all(|&entry| entry != 0));
+        let addrs = arena.inspect_addresses_4k(va).expect("inspect_addresses_4k");
+        assert_eq!(addrs[0], root);
+        assert!(addrs.iter().all(|&addr| addr != 0));
+
+        // Transition mapped entry to sparse and verify leaf PTE changes.
+        assert_eq!(arena.restore_sparse_4k(va), Ok(()));
+        let sparse_entries = arena.inspect_4k(va).expect("inspect_4k sparse");
+        assert_ne!(sparse_entries[4], entries[4]);
+
+        // Sparsify a second VA in the same leaf table (no new table pages needed).
+        let va2 = va + 4096;
+        assert_eq!(arena.sparsify_4k(va2), Ok(()));
+        assert_eq!(arena.table_count(), Ok(5));
+        let va2_entries = arena.inspect_4k(va2).expect("inspect_4k va2");
+        assert_eq!(va2_entries[4], sparse_entries[4]);
+
+        // Freeze blocks edits and close until quiescence thaw.
+        assert_eq!(arena.freeze(), Ok(()));
+        assert_eq!(arena.state(), Ok(arena_tables::State::Frozen));
+        assert!(matches!(arena.map_4k(va, pte), Err(Error::Tree(_))));
+        assert!(matches!(arena.close(), Err(Error::Tree(_))));
+
+        // SAFETY: No hardware GPU page walker runs during this mock unit test.
+        assert_eq!(unsafe { arena.thaw_after_gpu_quiescence() }, Ok(()));
+        assert_eq!(arena.state(), Ok(arena_tables::State::Editable));
+
+        // Transient DMA context close failure leaves Workspace alive for retry.
+        // SAFETY: Configures single-threaded mock DMA close failure counter.
+        unsafe { fixture_fail_context_closes(1) };
+        assert!(matches!(arena.close(), Err(Error::Backend(_))));
+
+        // Transient CPU free failure retains remaining Workspace buffers for retry.
+        // SAFETY: Configures single-threaded mock CPU free failure counter.
+        unsafe { fixture_fault_cpu_fail_free(1) };
+        assert_eq!(arena.close(), Err(Error::Memory(-11)));
+
+        // Final close succeeds and is idempotent; post-close accessors fail with Error::State.
+        assert_eq!(arena.close(), Ok(()));
+        assert_eq!(arena.close(), Ok(()));
+        assert_eq!(arena.state(), Err(Error::State));
+        assert_eq!(arena.root_address(), Err(Error::State));
+        assert_eq!(arena.table_count(), Err(Error::State));
+        assert_eq!(arena.recover(), Err(Error::State));
+
+        assert_eq!(
+            // SAFETY: `fixture_fault_cpu_live` reads a plain test counter.
+            unsafe { fixture_fault_cpu_live() },
+            base_cpu
+        );
+        assert_eq!(
+            // SAFETY: `fixture_live_dma` reads a plain test counter.
+            unsafe { fixture_live_dma() },
+            0
+        );
+        // SAFETY: `pci` was allocated by `fixture_pci_create` and all DMA contexts are closed.
+        assert_eq!(unsafe { fixture_pci_close(pci) }, 0);
+    }
+}
+

@@ -66,13 +66,21 @@ int __wrap_close(int fd) {
 }
 
 static VkResult version(uint32_t *out) {
+    if (getenv("FAIL_VERSION")) return -1;
     *out = VK_API_VERSION_1_3;
     return VK_SUCCESS;
 }
 
+static int g_inst_creates = 0;
+static int g_inst_destroys = 0;
+static int g_dlopens = 0;
+static int g_dlcloses = 0;
+
 static VkResult create_instance(const VkInstanceCreateInfo *info, const void *alloc, VkInstance *inst) {
     (void)alloc;
     if (info->pApplicationInfo->apiVersion != VK_API_VERSION_1_3) abort();
+    if (getenv("FAIL_CREATE_INSTANCE")) return -1;
+    g_inst_creates++;
     *inst = (VkInstance)1;
     return VK_SUCCESS;
 }
@@ -173,6 +181,12 @@ static void queue_families(VkPhysicalDevice pd, uint32_t *count, VkQueueFamilyPr
     }
 }
 
+static void destroy_instance(VkInstance inst, const void *alloc) {
+    (void)alloc;
+    if (inst != (VkInstance)1) abort();
+    g_inst_destroys++;
+}
+
 static VkResult create_device(VkPhysicalDevice pd, const VkDeviceCreateInfo *info, const void *alloc, VkDevice *out) {
     if (info->queueCreateInfoCount != 1 || info->pQueueCreateInfos->queueCount != 1) abort();
     printf("QUEUE_FAMILY %u\n", info->pQueueCreateInfos->queueFamilyIndex);
@@ -185,13 +199,22 @@ static VkResult create_device(VkPhysicalDevice pd, const VkDeviceCreateInfo *inf
 void *__wrap_dlopen(const char *name, int flags) {
     (void)flags;
     if (strcmp(name, "libvulkan.so.1")) abort();
+    g_dlopens++;
     return (void *)1;
+}
+
+int __wrap_dlclose(void *handle) {
+    if (handle != (void *)1) abort();
+    if (g_inst_destroys != g_inst_creates) abort();
+    g_dlcloses++;
+    return 0;
 }
 
 void *__wrap_dlsym(void *handle, const char *name) {
     (void)handle;
     if (!strcmp(name, "vkEnumerateInstanceVersion")) return version;
     if (!strcmp(name, "vkCreateInstance")) return create_instance;
+    if (!strcmp(name, "vkDestroyInstance")) return destroy_instance;
     if (!strcmp(name, "vkEnumeratePhysicalDevices")) return mock_devices;
     if (!strcmp(name, "vkEnumerateDeviceExtensionProperties")) return enumerate_extensions;
     if (!strcmp(name, "vkGetPhysicalDeviceProperties")) return properties;
@@ -202,6 +225,24 @@ void *__wrap_dlsym(void *handle, const char *name) {
 }
 
 int main(int argc, char **argv) {
+    if (argc == 2 && strcmp(argv[1], "--check-find-mem-type") == 0) {
+        VkPhysicalDeviceMemoryProperties mp;
+        memset(&mp, 0, sizeof(mp));
+        mp.memoryTypeCount = 64u;
+        /* memoryHeapCount sits immediately after memoryTypes[31]; without the 32-entry
+         * cap, memoryTypes[32].propertyFlags reads memoryHeapCount and spuriously matches. */
+        mp.memoryHeapCount = 0xFFFFFFFFu;
+        if (find_mem_type(&mp, 0xFFFFFFFFu, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT) != UINT32_MAX) {
+            fprintf(stderr, "find_mem_type read past 32 entries\n");
+            return 1;
+        }
+        mp.memoryTypes[31].propertyFlags = VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT;
+        if (find_mem_type(&mp, 1u << 31, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT) != 31u) {
+            fprintf(stderr, "find_mem_type failed on valid index 31\n");
+            return 1;
+        }
+        return 0;
+    }
     if (argc < 2) abort();
     target_minor = atoi(argv[1]);
     device_count = argc - 2;
@@ -214,5 +255,8 @@ int main(int argc, char **argv) {
         devices[i - 2] = fixtures[j];
     }
     char *args[] = {argv[0], "/fixture/drm", NULL};
-    return smoke_main(2, args);
+    int rc = smoke_main(2, args);
+    fprintf(stderr, "MOCK_CLEANUP inst=%d/%d dl=%d/%d\n",
+            g_inst_creates, g_inst_destroys, g_dlopens, g_dlcloses);
+    return rc;
 }

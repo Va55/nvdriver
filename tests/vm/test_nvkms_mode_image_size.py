@@ -7,8 +7,10 @@ import unittest
 
 if __package__:
     from .cc_helper import cc_cmd, run_probe
+    from .test_drm_wayland_syncobj import extract_function
 else:
     from cc_helper import cc_cmd, run_probe
+    from test_drm_wayland_syncobj import extract_function
 
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -30,8 +32,9 @@ mod le;
 #[allow(dead_code)]
 mod modes;
 
+// SAFETY: this signature matches the test wrapper below.
 unsafe extern "C" {
-    fn nv_rs_modeset_encode_nv_mode_timings(dst: *mut u8, timing: &modes::NvkmsModeTiming);
+    fn encode(dst: *mut u8, timing: &modes::NvkmsModeTiming, version: *const std::ffi::c_char);
 }
 
 fn main() {
@@ -44,9 +47,12 @@ fn main() {
         assert_eq!(modes::validate_mode_index_from_edid(&data, 0, &mut mode), 0);
         mode
     };
-    let mut wire = [0xffu8; 48];
-    unsafe { nv_rs_modeset_encode_nv_mode_timings(wire.as_mut_ptr(), &timing) };
-    std::io::stdout().write_all(&wire).unwrap();
+    for version in [c"580.178.04", c"615.71.09", c"620.85.02"] {
+        let mut wire = [0xffu8; 48];
+        // SAFETY: wire covers all 48 bytes and is disjoint from the live timing and C string.
+        unsafe { encode(wire.as_mut_ptr(), &timing, version.as_ptr()) };
+        std::io::stdout().write_all(&wire).unwrap();
+    }
 }
 """
 
@@ -55,16 +61,25 @@ class DetailedTimingImageSizeTest(unittest.TestCase):
     def test_stock_wire_records(self):
         source = DRIVER.read_text()
         struct = source.index("struct nv_rs_nvkms_mode_timing {")
-        encoder = source.index("void nv_rs_modeset_encode_nv_mode_timings(")
-        # Give the production encoder external linkage so the probe can call it.
-        c = (C_TYPES + source[struct:source.index("\n};", struct) + 3] + "\n"
-             + source[encoder:source.index("\n}", encoder) + 2])
+        releases = "\n".join(line for line in source.splitlines() if line.startswith("#define NV_RS_KMS_CLIENT_"))
+        c = "\n".join([
+            C_TYPES, releases,
+            source[struct:source.index("\n};", struct) + 3],
+            extract_function(source, "static u32 nv_rs_kms_client_abi("),
+            extract_function(source, "static void nv_rs_modeset_encode_nv_mode_timings("),
+            """
+void encode(u8 dst[48], const struct nv_rs_nvkms_mode_timing *mt, const char *version)
+{
+    nv_rs_modeset_encode_nv_mode_timings(dst, mt, nv_rs_kms_client_abi(version));
+}
+""",
+        ])
         with tempfile.TemporaryDirectory() as tmp:
             tmp = Path(tmp)
             (tmp / "le.rs").symlink_to(MODES.parent.parent / "le.rs")
             (tmp / "modes.rs").symlink_to(MODES)
             (tmp / "probe.rs").write_text(RUST_PROBE)
-            subprocess.run([*cc_cmd(), "-std=c11", "-Wall", "-Werror", "-c", "-x", "c", "-",
+            subprocess.run([*cc_cmd(), "-std=c11", "-Wall", "-Werror", "-fPIC", "-c", "-x", "c", "-",
                             "-o", "encoder.o"], cwd=tmp, input=c, text=True, check=True, timeout=60)
             subprocess.run(["rustc", "--edition=2024", tmp / "probe.rs", "-C",
                             f"link-arg={tmp / 'encoder.o'}", "-o", tmp / "probe"],
@@ -82,7 +97,7 @@ class DetailedTimingImageSizeTest(unittest.TestCase):
                 with self.subTest(case=label):
                     res = run_probe(tmp / "probe", f"stock_wire_records[{label}]",
                                     input=bytes(descriptor), capture_output=True)
-                    self.assertEqual(res.stdout, bytes(expected))
+                    self.assertEqual(res.stdout, bytes(expected) * 3)
 
             for image, size_mm in [
                 ("01 00 00", "01 00 00 00"),
@@ -114,6 +129,8 @@ class DetailedTimingImageSizeTest(unittest.TestCase):
             # DisplayID Type VII has a 1 kHz clock. R580 _nv003325kms
             # computes refresh before rounding to 10 kHz. _nv000614kms
             # also preserves the exact VGA clock via _nv000578kms.
+            # NVT_TIMINGtoNvModeTimings uses the R580 units on 615.71.09
+            # and preserves the 1 kHz clock at +0 on 620.85.02.
             edid = bytearray(256)
             edid[:8] = bytes.fromhex("00 ff ff ff ff ff ff 00")
             edid[18:20] = bytes([1, 4])
@@ -121,7 +138,8 @@ class DetailedTimingImageSizeTest(unittest.TestCase):
             edid[126] = 1
             edid[127] = -sum(edid[:127]) & 255
             edid[128:136] = bytes([0x70, 0x20, 23, 0, 0, 0x22, 1, 20])
-            for clock, tail, hz, mhz in [
+            for clock, tail, hz_legacy, mhz in [
+                (1187996, "04ff0e2f02af8057006f08590007000900", 1188000000, 120000),
                 (148494, "047f07170157802b0037042c0003800400", 148490000, 59998),
                 (148495, "047f07170157802b0037042c0003800400", 148500000, 59998),
                 (25175, "047f029f000f005f00df012c0009000100", 25175000, 59940),
@@ -133,7 +151,11 @@ class DetailedTimingImageSizeTest(unittest.TestCase):
                 with self.subTest(clock=clock):
                     res = run_probe(tmp / "probe", f"displayid[{clock}]",
                                     input=bytes(edid), capture_output=True)
-                    self.assertEqual(res.stdout[:12], hz.to_bytes(8, "little") + mhz.to_bytes(4, "little"))
+                    r580, r615, r620 = res.stdout[:48], res.stdout[48:96], res.stdout[96:]
+                    self.assertEqual(r580[:12], hz_legacy.to_bytes(8, "little") + mhz.to_bytes(4, "little"))
+                    self.assertEqual(r615, r580)
+                    self.assertEqual(r620[:8], (clock * 1000).to_bytes(8, "little"))
+                    self.assertEqual(r620[8:], r580[8:])
 
 
 if __name__ == "__main__":

@@ -688,10 +688,13 @@ class FirmwareStoreTests(unittest.TestCase):
         self.assertFalse(self.dest.exists())
 
     def test_directory_target_rejected_before_any_release_is_published(self):
-        versions = ("580.178.04", "620.70.06")
-        originals = [self.archive(version) for version in versions]
+        version_archives = [
+            (version, self.archive(version))
+            for version in ("580.178.04", "620.70.06")
+        ]
+        originals = [archive for _, archive in version_archives]
         updates = []
-        for version, original in zip(versions, originals):
+        for version, original in version_archives:
             updated = self.root / ("updated-" + version)
             shutil.copytree(original, updated)
             manifest_path = updated / "manifest.json"
@@ -1004,14 +1007,21 @@ read -r signal
                 replace = installer.os.replace
                 replacements = 0
 
-                def interrupt(source, destination):
+                def interrupt(
+                    source,
+                    destination,
+                    _marker=marker,
+                    _other_marker=other_marker,
+                    _fail_at=fail_at,
+                    _replace=replace,
+                ):
                     nonlocal replacements
                     replacements += 1
-                    self.assertTrue(marker.is_file())
-                    self.assertTrue(other_marker.is_file())
-                    if replacements == fail_at:
+                    self.assertTrue(_marker.is_file())
+                    self.assertTrue(_other_marker.is_file())
+                    if replacements == _fail_at:
                         raise OSError("publication interrupted")
-                    replace(source, destination)
+                    _replace(source, destination)
 
                 with mock.patch.object(installer.os, "replace", side_effect=interrupt):
                     with self.assertRaisesRegex(OSError, "publication interrupted"):
@@ -1100,15 +1110,15 @@ read -r signal
                     before_paths = set(self.dest.rglob("*"))
                     open_file, fstat = installer.os.open, installer.os.fstat
 
-                    def failing_open(path, flags, *args, **kwargs):
-                        if Path(path) == later:
+                    def failing_open(path, flags, *args, _later=later, _open_file=open_file, **kwargs):
+                        if Path(path) == _later:
                             raise PermissionError("marker creation denied")
-                        return open_file(path, flags, *args, **kwargs)
+                        return _open_file(path, flags, *args, **kwargs)
 
-                    def failing_fstat(fd):
-                        if os.readlink(f"/proc/self/fd/{fd}") == str(later):
+                    def failing_fstat(fd, _later=later, _fstat=fstat):
+                        if os.readlink(f"/proc/self/fd/{fd}") == str(_later):
                             raise OSError("marker validation failed")
-                        return fstat(fd)
+                        return _fstat(fd)
 
                     with contextlib.ExitStack() as contexts:
                         if failure == "open":

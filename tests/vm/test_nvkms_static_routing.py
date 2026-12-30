@@ -26,7 +26,8 @@ typedef uint8_t u8;
 #define mutex_lock(l) ((void)0)
 #define mutex_unlock(l) ((void)0)
 #define nv_rs_nvkms_validate_query_dpy_static_data(...) 0
-#define static_assert _Static_assert
+#undef static_assert
+#define static_assert(expr) _Static_assert((expr), #expr)
 '''
 FIXTURE = r'''
 struct nv_rs_kms_device_slot { u32 num_disps, num_conns; struct nv_rs_kms_connector_info conns[2]; };

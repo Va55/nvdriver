@@ -1,8 +1,10 @@
 import datetime
 import importlib.util
+import json
 import time
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
 ROOT = Path(__file__).resolve().parents[2]
 _spec = importlib.util.spec_from_file_location("fingerprint", ROOT / "tools/fingerprint.py")
@@ -314,6 +316,37 @@ class RateLimit(unittest.TestCase):
     def test_old_issues_do_not_count(self):
         old = ["2026-12-16T11:59:00Z"] * 9
         self.assertTrue(fp.may_open_new(old, self.NOW))
+
+
+class IssueDedupTests(unittest.TestCase):
+    def test_existing_closed_issue_is_reopened_and_commented_once(self):
+        repo = "example/project"
+        url = "https://example.invalid/runs/42"
+        sha = "0123456789abcdef"
+        info = {"url": url, "headSha": sha, "jobs": [
+            {"name": "build", "conclusion": "failure"},
+            {"name": "lint", "conclusion": "success"},
+        ]}
+        marker = fp.fingerprint(LOG_A, ["build"])
+        issues = "\n".join(json.dumps(issue) for issue in (
+            {"number": 7, "state": "open", "body": None},
+            {"number": 8, "state": "closed", "body": f"<!-- {fp.MARKER}: {marker} -->"},
+        ))
+        expected_writes = [
+            ["issue", "reopen", "8", "-R", repo],
+            ["issue", "comment", "8", "-R", repo,
+             "--body", f"Same failure again: run {url} at `{sha[:12]}`."],
+        ]
+        for dry in (False, True):
+            with self.subTest(dry=dry), patch.object(
+                fp, "_gh", side_effect=[json.dumps(info), LOG_A, issues, "", ""],
+            ) as gh:
+                self.assertEqual(fp.run(repo, 42, dry), 0)
+                reads_and_writes = [call.args[0] for call in gh.call_args_list]
+                self.assertEqual(reads_and_writes[2][:3], [
+                    "api", "--paginate", f"repos/{repo}/issues?labels={fp.LABEL}&state=all&per_page=100",
+                ])
+                self.assertEqual(reads_and_writes[3:], [] if dry else expected_writes)
 
 
 if __name__ == "__main__":

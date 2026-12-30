@@ -25,6 +25,25 @@ source = SOURCE.read_text()
 require(MARKER in source)
 exec(compile(source[:source.index(MARKER)], str(SOURCE), "exec", optimize=0), globals())  # noqa: S102
 
+# The prefix and its hooks share this namespace with the cases below.
+ACR = globals()["ACR"]
+ACR_KEYS = globals()["ACR_KEYS"]
+FUSE_REGISTER = globals()["FUSE_REGISTER"]
+GPU = globals()["GPU"]
+PMU = globals()["PMU"]
+ROOT = globals()["ROOT"]
+answers = globals()["answers"]
+b = globals()["b"]
+begin = globals()["begin"]
+byte = globals()["byte"]
+call = globals()["call"]
+case = globals()["case"]
+d = globals()["d"]
+hashlib = globals()["hashlib"]
+hexes = globals()["hexes"]
+itertools = globals()["itertools"]
+q = globals()["q"]
+
 BYTES = (0x37b, 0x37c, 0x37f, 0x385, 0x386, 0x38b, 0x38e, 0x38f, 0x390, 0x391, 0x529)
 out_rows = []
 

@@ -2848,6 +2848,56 @@ pub const RPC_LARGE_MAX_RECORDS: usize = 4;
 /// Slots of the transport's stale ring: (function, sequence) of replies that are dropped when they come.
 pub const RPC_STALE_SLOTS: usize = 8;
 
+/// The one request per transport whose caller gave the RM API node's lock away while GSP-RM answers.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Parked {
+    #[default]
+    Free,
+    Sent {
+        ticket: u32,
+        function: u32,
+        seq: u32,
+        deadline_ns: u64,
+    },
+    /// `len` reply bytes wait in the transport's park buffer.
+    Answered {
+        ticket: u32,
+        result: u32,
+        len: usize,
+    },
+    /// A read of GSP-RM's queue failed with `errno` before the reply came.
+    Failed { ticket: u32, errno: i32 },
+}
+
+impl Parked {
+    pub fn is_reply(&self, reply_function: u32, reply_seq: u32) -> bool {
+        matches!(*self, Self::Sent { function, seq, .. } if (function, seq) == (reply_function, reply_seq))
+    }
+
+    pub fn is_sent(&self, of: u32) -> bool {
+        matches!(*self, Self::Sent { ticket, .. } if ticket == of)
+    }
+
+    /// Whether `of` still waits for its reply at `now_ns`.
+    pub fn pending(&self, of: u32, now_ns: u64) -> bool {
+        matches!(*self, Self::Sent { ticket, deadline_ns, .. } if ticket == of && now_ns < deadline_ns)
+    }
+
+    /// Takes the request `of` out; `None` when it is not here (the transport was started again).
+    pub fn take(&mut self, of: u32) -> Option<Self> {
+        match *self {
+            Self::Sent { ticket, .. }
+            | Self::Answered { ticket, .. }
+            | Self::Failed { ticket, .. }
+                if ticket == of =>
+            {
+                Some(core::mem::take(self))
+            }
+            _ => None,
+        }
+    }
+}
+
 /// What the receive of a large RPC does after reply record k of n payload bytes lands at got.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum LargeReply {
@@ -8753,6 +8803,32 @@ mod tests {
     }
 
     #[test]
+    fn a_parked_request_waits_for_its_own_reply_until_its_deadline() {
+        let sent = Parked::Sent {
+            ticket: 7,
+            function: 76,
+            seq: 5,
+            deadline_ns: 100,
+        };
+        assert!(sent.is_reply(76, 5));
+        assert!(!sent.is_reply(76, 4) && !sent.is_reply(10, 5) && !Parked::Free.is_reply(76, 5));
+        assert!(sent.pending(7, 99) && !sent.pending(7, 100) && !sent.pending(6, 99));
+        let answered = Parked::Answered {
+            ticket: 7,
+            result: 0,
+            len: 4,
+        };
+        assert!(!answered.pending(7, 0) && !answered.is_reply(76, 5));
+        for mut parked in [sent, answered] {
+            let before = parked;
+            assert_eq!(parked.take(6), None);
+            assert_eq!(parked.take(7), Some(before));
+            assert_eq!(parked, Parked::Free);
+            assert_eq!(parked.take(7), None);
+        }
+    }
+
+    #[test]
     fn ga10x_large_rpc_stale_ring_holds_the_marks() {
         let abi = GspAbiVersion::R580;
         assert_eq!(rpc_records(2 * MAX_ELEMENT_BYTES, abi), 3);
@@ -8979,8 +9055,15 @@ mod tests {
             fn read(&mut self, reg: u32) -> u32 {
                 self.0[reg as usize]
             }
-            fn write(&mut self, reg: u32, val: u32) {
+            fn write_checked(
+                &mut self,
+                reg: u32,
+                val: u32,
+                before_write: impl FnOnce(),
+            ) -> core::result::Result<(), i32> {
+                before_write();
                 self.0[reg as usize] = val;
+                Ok(())
             }
         }
         struct SimMem {
@@ -10128,11 +10211,58 @@ mod tests {
         assert!(eld.contains("pm_runtime_put_autosuspend(&hda_pdev->dev)"));
     }
 
+    fn assert_rmapi_unlock_contract(rmapi: &str) -> &'static str {
+        const DIRECT: &str = "mutex_unlock(&nv_rs_rmapi_lock);";
+        let body = c_code(glue_fn(rmapi, "void nv_rs_rmapi_node_unlock(void)\n{"));
+        // Binding paths release the mutex directly until the node publishes snapshots.
+        if body.trim() == DIRECT {
+            return DIRECT;
+        }
+        let statements = body.lines().map(str::trim).filter(|line| !line.is_empty());
+        assert!(
+            statements.eq([
+                "#ifndef NV_RS_PCI_TEST_EDU",
+                "nv_rs_rmapi_commit_client_vram();",
+                "#endif",
+                DIRECT,
+            ]),
+            "RM node unlock must publish before releasing the mutex: {body}"
+        );
+        "nv_rs_rmapi_node_unlock();"
+    }
+
+    #[test]
+    fn rmapi_unlock_contract_requires_the_wrapper_for_publication() {
+        let unlock = assert_rmapi_unlock_contract(
+            "void nv_rs_rmapi_node_unlock(void)\n{
+             #ifndef NV_RS_PCI_TEST_EDU
+             nv_rs_rmapi_commit_client_vram();
+             #endif
+             mutex_unlock(&nv_rs_rmapi_lock);
+}\n",
+        );
+        assert_eq!(unlock, "nv_rs_rmapi_node_unlock();");
+    }
+
+    #[test]
+    #[should_panic(expected = "RM node unlock must publish before releasing the mutex")]
+    fn rmapi_unlock_contract_rejects_publication_after_unlock() {
+        assert_rmapi_unlock_contract(
+            "void nv_rs_rmapi_node_unlock(void)\n{
+             mutex_unlock(&nv_rs_rmapi_lock);
+             #ifndef NV_RS_PCI_TEST_EDU
+             nv_rs_rmapi_commit_client_vram();
+             #endif
+}\n",
+        );
+    }
+
     /// The raw BAR1 export wakes the GPU through the owner it admitted under the node lock, which
     /// the unbind waits for, so it cannot wake a GPU bound later on the same PCI function.
     #[test]
     fn raw_bar1_export_wakes_only_the_binding_it_admitted() {
         let rmapi = include_str!("../../../../kernel-open/nvidia/rmapi_node.c");
+        let unlock = assert_rmapi_unlock_contract(rmapi);
         let export = c_code(glue_fn(
             rmapi,
             "static noinline int nv_rs_rmapi_export_dmabuf(",
@@ -10147,9 +10277,12 @@ mod tests {
         assert_glue_order(
             raw,
             [
+                "nv_rs_rmapi_lock_acquire();",
                 "nv_rs_gpu_slot_is_live_gen((u32)gpu, context->generation)",
+                "pci_dev_get(pdev);",
+                "owner = nv_rs_rmapi_gpu_nodes[gpu].owner;",
                 "atomic_inc(&nv_rs_rmapi_gpu_nodes[gpu].runtime_start_users);",
-                "mutex_unlock(&nv_rs_rmapi_lock);",
+                unlock,
                 "nv_rs_rmapi_owner_pm_hold(owner, &wake)",
                 "nv_rs_dmabuf_export_bar1(",
                 "nv_rs_rmapi_start_done(",
@@ -10228,12 +10361,17 @@ mod tests {
     #[test]
     fn kernel_open_and_close_stay_on_one_binding() {
         let rmapi = include_str!("../../../../kernel-open/nvidia/rmapi_node.c");
+        let unlock = assert_rmapi_unlock_contract(rmapi);
         let open = c_code(glue_fn(rmapi, "int nv_rs_rmapi_kernel_open_gpu("));
         assert_glue_order(
             &open,
             [
+                "nv_rs_rmapi_lock_acquire();",
+                "generation = nv_rs_rmapi_gpu_nodes[minor].generation;",
+                "owner = nv_rs_rmapi_gpu_nodes[minor].owner;",
                 "pci = nv_rs_gpu_owner_pci_get(owner);",
-                "mutex_unlock(&nv_rs_rmapi_lock);",
+                "atomic_inc(&nv_rs_rmapi_gpu_nodes[minor].runtime_start_users);",
+                unlock,
                 "nv_rs_pci_power_get(pci)",
                 "nv_rs_rmapi_node_is_same(node, owner, generation)",
                 "nv_rs_rmapi_gpu_open(",
@@ -10244,8 +10382,10 @@ mod tests {
         assert_glue_order(
             &close,
             [
-                "pci = nv_rs_gpu_owner_pci_get(",
-                "mutex_unlock(&nv_rs_rmapi_lock);",
+                "nv_rs_rmapi_lock_acquire();",
+                "pci = nv_rs_gpu_owner_pci_get(nv_rs_rmapi_gpu_nodes[minor].owner);",
+                "nv_rs_rmapi_gpu_release(nv_rs_rmapi_state, (u32)minor);",
+                unlock,
                 "nv_rs_pci_power_put_autosuspend(pci);",
             ],
             0,

@@ -183,6 +183,18 @@ probe,gpu_time_ms,latency_ms,blocks_paused,shortest_pause_us,longest_pause_us
 
 </details>
 
+### Classifying Xid 31 in saved logs
+
+The original [#2143 report](https://github.com/nvdriver/nvdriver/issues/2143)
+contains two `NVRM: Xid (PCI:…): 31,` records after one process exit.
+Count each such record as an Xid 31, even if its message says it stopped no
+channel. A later-format `NVRM: GPU …: another fault of a channel that its
+Xid 31 stopped` line is a follow-up diagnostic, not another Xid record.
+An `MMU_NACK` diagnostic is also separate from the Xid of the original fault.
+The [offline log fixture](../tests/offline/test_rmapi_mmu_fault_line.py)
+covers these distinctions. A fresh context succeeding is a separate outcome
+from whether the original process exit logged an Xid.
+
 ## 3. Repeat it
 
 - **Preemption:** the program source, the script and the evaluation are in [this comment on #2143](https://github.com/nvdriver/nvdriver/issues/2143#issuecomment-7988934302). Start `GPU=<index> ./preempt.sh OUTDIR`. It is about 20 s of load, and each kernel ends by itself after 3 s at most. For a run on nvdriver, obey the containment and recovery steps in that comment.

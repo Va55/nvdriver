@@ -31,6 +31,8 @@ def main(argv=None) -> None:
 
     source = find_input(args.input)
     rows = [json.loads(x) for x in source.read_text(encoding='utf-8').splitlines() if x.strip()]
+    if not rows:
+        raise SystemExit(f'input capture contains no records: {source}')
     out = bytearray()
     known = 0
     for idx, row in enumerate(rows):

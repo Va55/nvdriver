@@ -651,15 +651,6 @@ pub mod pramin;
 pub mod v2_map;
 pub mod vram;
 
-/// Element-wise copy matching `copy_from_slice`'s equal-length contract without
-/// calling `copy_from_slice`.
-pub(crate) fn copy_slice<T: Copy>(dst: &mut [T], src: &[T]) {
-    assert_eq!(dst.len(), src.len());
-    for (slot, &value) in dst.iter_mut().zip(src) {
-        *slot = value;
-    }
-}
-
 /// Element-wise fill matching `slice::fill`'s contract without lowering to `memset`.
 pub(crate) fn fill_slice<T: Copy>(dst: &mut [T], value: T) {
     for slot in dst {

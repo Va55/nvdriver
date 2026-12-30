@@ -65,7 +65,11 @@ def compare_records(original, rust):
 
     mapping = {}
     cases = []
-    for old, new in zip(orig_records, rust_records, strict=True):
+    for index, (old, new) in enumerate(zip(orig_records, rust_records, strict=True), start=1):
+        if not isinstance(old, dict):
+            raise SystemExit(f"Original capture record {index} must be a JSON object")
+        if not isinstance(new, dict):
+            raise SystemExit(f"Rust capture record {index} must be a JSON object")
         issues = []
         req = int(old["request"], 16)
         kind = req & 255
@@ -157,8 +161,9 @@ def main(argv=None):
     p.add_argument("--rust", type=Path, default=R / "reports/software-controls-rust-live.json")
     p.add_argument("--out", type=Path, default=R / "reports/software-controls-live-comparison.json")
     a = p.parse_args(argv)
-    original = json.loads(a.original.read_text())
-    rust = json.loads(a.rust.read_text())
+    captures = {path: path.read_bytes() for path in dict.fromkeys((a.original, a.rust))}
+    original = json.loads(captures[a.original].decode("utf-8"))
+    rust = json.loads(captures[a.rust].decode("utf-8"))
     cases = compare_records(original, rust)
     report = {
         "passed": all(c["passed"] for c in cases),
@@ -166,7 +171,7 @@ def main(argv=None):
         "cases": cases,
         "case_count": len(cases),
         "source_sha256": {
-            str(f): hashlib.sha256(f.read_bytes()).hexdigest() for f in (a.original, a.rust)
+            str(path): hashlib.sha256(data).hexdigest() for path, data in captures.items()
         },
         "rust_module_identity": rust.get("module_identity"),
         "normalization": [

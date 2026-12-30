@@ -4,6 +4,9 @@
 This does not imply support for a new GPU. The combined host fixture accompanies this qualification contribution. Physical
 validation remains separate.
 
+Use the [contributor map](GENERATION_CONTRIBUTOR_MAP.md) to find existing
+implementation families and the review responsibilities for each integration area.
+
 ## 1. Identify what changed
 
 Use the actual BOOT42 identity, implementation/revision, PCI device/subsystem,
@@ -26,14 +29,17 @@ a marketing name or assume that equal class IDs mean equal behavior.
 
 For an unfamiliar discrete chip, retain an extracted review-only database
 inside the checkout's ignored target directory. Use exact original-source
-identities; do not infer them from product names. Example (source tree and
-baseline commit must be supplied by the reviewer):
+identities; do not infer them from product names. Replace `EXACT_BASELINE_COMMIT`
+with the full 40-character lowercase commit SHA from this nvdriver repository.
+The commit must be available locally and contain `abi/hardware/chip-tuples.json`,
+`abi/hardware/product-matrix.json`, and `abi/hardware/pci-blacklist.json`.
+Supply the original source tree separately via `--root`:
 
 ```sh
-mkdir -p target/reference-selection
+mkdir -p target/reference-selection &&
 python3 tools/gmc_class_db.py --root /path/to/open-gpu-source \
   --review-only --chip GA102 --chip GB202 --chip GB203 --chip GB205 \
-  > target/reference-selection/class-db.json
+  > target/reference-selection/class-db.json &&
 python3 tools/generation_integration.py rank \
   --base EXACT_BASELINE_COMMIT --target 1b:3 \
   --database target/reference-selection/class-db.json
@@ -48,10 +54,29 @@ counts, missing inventory coverage, and unknown engine kinds. Baseline
 inventory membership is **not** runtime admission. Missing class coverage
 is not evidence of absent hardware.
 
+An empty `references` list means there was no other extracted identity in
+the baseline inventory to compare. `baseline_discrete_identities_not_in_database`
+counts baseline identities missing from the extraction; zero means complete
+identity coverage, even if there were no other identities to compare.
+Zeros inside a reference entry describe a comparison that actually ran:
+`shared_rows: 0` means no overlap, and zero added and removed rows mean equal
+row multisets. Neither establishes interface compatibility.
+
 Inspect the shortlist and actual firmware, register layouts, engine semantics,
 resource ownership and lifecycle evidence before choosing a reference.
 Use the existing `init`, `observe` and `check` workflow with the explicitly
-chosen reference. Ranking never fills reuse decisions, selects providers,
+chosen reference. Pass the ranking report's `baseline_commit` to `init --base`,
+the chosen entry's `reference_chip` to `init --reference`, and the report's
+`target_chip` to `init --target`. The chip fields use the full lowercase
+hexadecimal BOOT42 `ARCH:IMPL` tuple, which distinguishes implementations
+within an architecture. It does not distinguish revisions or boards that
+share the tuple; retain those details in the hardware evidence.
+Use the same class database for `observe` (compare its SHA-256 with the
+report's `evidence.sha256`). `observe` checks the plan and the database it
+receives; it does not read the ranking report or flag a different baseline
+from the one used for ranking. If the baseline or database changes, rerun
+`rank` before relying on the shortlist.
+Ranking never fills reuse decisions, selects providers,
 renders contracts, changes allowlists or permits GPU operations.
 
 In an offline trial using original source 620.73.04 (source commit
@@ -110,8 +135,9 @@ resource management and fault/rollback behavior implemented.
 
 ## 4. Reproduce the host demonstration
 
-With the qualification contribution applied, run these read-only/offline tests with build
-outputs on the development storage device:
+With the qualification contribution applied, run these offline checks from
+the repository root, with build outputs on the development storage device.
+The Python discovery path `tests/offline` is relative to that root:
 
 ```sh
 cargo fmt --all -- --check
@@ -119,8 +145,11 @@ cargo test -p nv-rs-core --test composed_future_chip --locked
 cargo test -p nv-rs-core --lib gpu::class_list_gmc::tests --locked
 cargo test -p nv-rs-core --lib gpu::engine_set::tests --locked
 cargo clippy -p nv-rs-core --lib --tests --locked -- -D warnings
-python3 -B -m unittest discover -s tests/offline -p 'test_qualify_composable_hardware.py'
+python3 -B tests/offline/test_qualify_composable_hardware.py
 ```
+
+The Python command runs the qualification test file directly so a missing
+file fails instead of reporting a successful run with zero tests.
 
 The combined fixture `src/nvidia/tests/composed_future_chip.rs` exercises the
 existing class list, manifest, EngineSet and dispatcher with simulated callbacks.

@@ -17,6 +17,15 @@ const DEFAULT: [u8; TABLE_BYTES] = [0x01, 0, 0, 0, 0x16, 0, 0, 0];
 const VP8: u32 = 1 << 2;
 const NO_VP8: u32 = 1 << 4;
 
+/// The R580 selector addresses NVDEC0..7. Larger selectors request decoder zero.
+pub const fn decoder_instance(id: u32) -> u32 {
+    if id < 8 {
+        id
+    } else {
+        0
+    }
+}
+
 /// The table of decoder `instance` of `gpu`, from its fuses, VBIOS BIT `'B'` v2 flags,
 /// `0x22408` strap bits (Pascal/GV100), and the capability register of the decoder.
 ///
@@ -31,8 +40,7 @@ pub fn table(
     if gpu.props.is_virtual || (chip.is_none() && !gpu.is_gv100()) {
         return Ok(DEFAULT);
     }
-    // Stock takes an index above 7 as 0.
-    if chip == Some(ChipId::Gm108) || matches!(instance, 1..=7) {
+    if chip == Some(ChipId::Gm108) || decoder_instance(instance) != 0 {
         return Err(status::NOT_SUPPORTED);
     }
     // Fail closed if the VBIOS BIT 'B' v2 PROM read failed and has not been recovered yet.

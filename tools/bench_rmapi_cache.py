@@ -12,6 +12,7 @@ import csv
 import io
 import hashlib
 import json
+import math
 import os
 import platform
 from pathlib import Path
@@ -96,6 +97,26 @@ def cpu_model():
     return platform.processor() or "unavailable"
 
 
+def parse_samples(raw):
+    seen = {name: set() for name in ("first", "middle", "last", "miss", "mixed")}
+    groups = {}
+    for name, rep, old, new, checksum in csv.reader(io.StringIO(raw)):
+        pair, baseline, candidate, checksum = int(rep), float(old), float(new), int(checksum)
+        if name not in seen or pair not in range(9) or pair in seen[name]:
+            raise ValueError(f"unexpected or duplicate sample: {name} pair {pair}")
+        if not all(math.isfinite(value) and value > 0 for value in (baseline, candidate)):
+            raise ValueError(f"invalid timing: {name} pair {pair}")
+        pairs = groups.setdefault(name, [])
+        if pairs and pairs[0]["checksum"] != checksum:
+            raise ValueError(f"inconsistent checksum: {name} pair {pair}")
+        pairs.append({"pair": pair, "baseline_ns": baseline,
+                      "candidate_ns": candidate, "checksum": checksum})
+        seen[name].add(pair)
+    if any(len(indices) != 9 for indices in seen.values()):
+        raise ValueError("expected nine pairs for each RMAPI cache case")
+    return groups
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("base_ref", help="Commit containing the baseline cache implementation")
@@ -139,12 +160,10 @@ def main():
             preexec_fn=pin if args.cpu is not None else None,
             timeout=BENCH_TIMEOUT,
         )
-    groups = {}
-    for name, rep, old, new, checksum in csv.reader(io.StringIO(raw)):
-        groups.setdefault(name, []).append({
-            "pair": int(rep), "baseline_ns": float(old),
-            "candidate_ns": float(new), "checksum": int(checksum)
-        })
+    try:
+        groups = parse_samples(raw)
+    except ValueError as error:
+        parser.error(str(error))
     results = {}
     for name, pairs in groups.items():
         old = statistics.median(p["baseline_ns"] for p in pairs)

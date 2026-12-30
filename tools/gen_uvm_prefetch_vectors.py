@@ -84,7 +84,7 @@ def matching_brace(text, start):
 def function(text, name, where):
     """A definition in nvidia-uvm style: `[static ]type name(` at the start of a line, then its body."""
     hits = list(re.finditer(r"^(?:static\s+)?[A-Za-z_][\w \t*]*?\b" + re.escape(name) + r"\(", text, re.M))
-    hits = [h for h in hits if text.index(";", h.end()) > text.index("{", h.end())]
+    hits = [h for h in hits if re.match(r"[^{;]*\{", text[h.end():])]
     if len(hits) != 1:
         sys.exit(f"{where}: {len(hits)} definitions of {name}, expected 1")
     start = hits[0].start()

@@ -49,6 +49,11 @@ def _all_finite(*tensors: torch.Tensor) -> bool:
     return bool(torch.stack([torch.isfinite(t.detach()).all() for t in tensors]).all().item())
 
 
+def _all_finite_with_gradients(model, *tensors: torch.Tensor) -> bool:
+    gradients = [p.grad for p in model.parameters() if p.requires_grad]
+    return all(g is not None for g in gradients) and _all_finite(*tensors, *gradients)
+
+
 def _finite_or_none(value: float) -> float | None:
     return value if math.isfinite(value) else None
 
@@ -157,8 +162,8 @@ def run_single_gpu_suite(device_idx: int = 0) -> dict:
     graph_matches_eager = torch.allclose(g_out, torch.relu(g_in @ g_w), rtol=1e-4, atol=1e-5)
 
     return {
-        "outputs_finite": None not in losses and _all_finite(
-            c32, c16, y_img, x_img.grad, _parameters(model), g_out,
+        "outputs_finite": None not in losses and _all_finite_with_gradients(
+            conv, c32, c16, y_img, x_img.grad, _parameters(model), g_out,
         ),
         "fp32_gemm_digest": tensor_digest(c32),
         "fp16_gemm_digest": tensor_digest(c16),

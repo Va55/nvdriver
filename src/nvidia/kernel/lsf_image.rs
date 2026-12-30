@@ -186,3 +186,185 @@ mod audit {
     pub static NV_RS_AUDIT_LSF_IMAGE_CLOSE: fn(&mut LsfImage) -> Result<(), Error> =
         LsfImage::close;
 }
+
+#[cfg(test)]
+#[cfg(feature = "host")]
+mod tests {
+    use super::*;
+    use nv_rs_core::gpu::{
+        gr_images::{Engine, Images, Segment},
+        gr_netlist::Region,
+        lsf_image::{Assets, Kind},
+    };
+
+    unsafe extern "C" {
+        fn fixture_fault_cpu_fail_alloc(fail: bool);
+        fn fixture_fault_cpu_fail_free(count: u32);
+        fn fixture_fault_cpu_live() -> u32;
+        fn fixture_event_process(value: bool);
+    }
+
+    struct FixtureReset;
+    impl Drop for FixtureReset {
+        fn drop(&mut self) {
+            // SAFETY: Restores single-threaded mock fixture toggles after each test.
+            unsafe {
+                fixture_event_process(true);
+                fixture_fault_cpu_fail_alloc(false);
+                fixture_fault_cpu_fail_free(0);
+            }
+        }
+    }
+
+    #[test]
+    fn prepare_assembles_image_and_signature_and_handles_errors_and_close_retry() {
+        let _reset = FixtureReset;
+        // SAFETY: `fixture_fault_cpu_live` reads a plain test counter.
+        let base_live = unsafe { fixture_fault_cpu_live() };
+
+        let mut code = [0u8; 256];
+        let mut data = [0u8; 256];
+        let mut bl = [0u8; 256];
+        for i in 0..256 {
+            code[i] = (i as u8).wrapping_add(0x11);
+            data[i] = (i as u8).wrapping_add(0x22);
+            bl[i] = (i as u8).wrapping_add(0x33);
+        }
+        let mut metadata = [0u8; 24];
+        // virtual_entry = word(0) << 8 = 0x100 >= code_bytes (256); declared bl size = 256 at +12.
+        nv_rs_core::le::idx::put_u32(&mut metadata, 0, 1);
+        nv_rs_core::le::idx::put_u32(&mut metadata, 12, 256);
+
+        let mut sig = [0u8; 192];
+        for (i, b) in sig.iter_mut().enumerate() {
+            *b = (i as u8).wrapping_mul(3);
+        }
+        // falcon_id = 2 (FECS) at +72; depcount = 0 at +84.
+        nv_rs_core::le::idx::put_u32(&mut sig, 72, 2);
+        nv_rs_core::le::idx::put_u32(&mut sig, 84, 0);
+
+        let fecs = Engine {
+            instructions: Segment {
+                region: Region {
+                    id: 1,
+                    offset: 0,
+                    bytes: &code,
+                },
+                rounded_bytes: 256,
+            },
+            data: Segment {
+                region: Region {
+                    id: 0,
+                    offset: 256,
+                    bytes: &data,
+                },
+                rounded_bytes: 256,
+            },
+        };
+        let gpccs = Engine {
+            instructions: Segment {
+                region: Region {
+                    id: 3,
+                    offset: 512,
+                    bytes: &code,
+                },
+                rounded_bytes: 256,
+            },
+            data: Segment {
+                region: Region {
+                    id: 2,
+                    offset: 768,
+                    bytes: &data,
+                },
+                rounded_bytes: 256,
+            },
+        };
+        let images = Images {
+            fecs,
+            gpccs,
+            netlist_slot: 3,
+        };
+        let plan = Plan::selected_gv100(
+            &images,
+            Kind::Fecs,
+            Assets {
+                bootloader: &bl,
+                metadata: &metadata,
+                signature: &sig,
+            },
+            1,
+            false,
+        )
+        .expect("valid GV100 FECS plan");
+        assert_eq!(plan.layout().total_bytes, 768);
+
+        // 1) Non-process context -> Error::Context.
+        // SAFETY: Configures single-threaded mock process-context flag.
+        unsafe { fixture_event_process(false) };
+        match LsfImage::prepare(&plan, 1024) {
+            Err(f) => {
+                assert_eq!(f.error, Error::Context);
+                assert_eq!(f.retained.bytes(), Err(Error::State));
+                assert_eq!(f.retained.signature(), Err(Error::State));
+                assert_eq!(f.retained.layout(), Err(Error::State));
+            }
+            Ok(_) => panic!("non-process prepare must fail"),
+        }
+        // SAFETY: Restores mock process-context flag.
+        unsafe { fixture_event_process(true) };
+
+        // 2) Bounds check (max_image_bytes < total_bytes) -> Error::Bounds.
+        match LsfImage::prepare(&plan, 512) {
+            Err(f) => assert_eq!(f.error, Error::Bounds),
+            Ok(_) => panic!("oversized plan must fail"),
+        }
+
+        // 3) OOM -> Error::Allocation.
+        // SAFETY: Configures mock CPU allocation failure toggle.
+        unsafe { fixture_fault_cpu_fail_alloc(true) };
+        match LsfImage::prepare(&plan, 1024) {
+            Err(f) => assert_eq!(f.error, Error::Allocation),
+            Ok(_) => panic!("OOM must fail"),
+        }
+        // SAFETY: Restores mock CPU allocation failure toggle.
+        unsafe { fixture_fault_cpu_fail_alloc(false) };
+
+        // 4) Happy path: assembled bytes, signature, and layout match core Plan exactly.
+        let mut expected = [0u8; 768];
+        plan.assemble(&mut expected).expect("core assemble");
+        let mut lsf = LsfImage::prepare(&plan, 768).ok().expect("prepare lsf");
+        assert_eq!(lsf.layout(), Ok(plan.layout()));
+        assert_eq!(lsf.bytes().expect("bytes"), &expected[..]);
+        assert_eq!(lsf.signature().expect("signature"), &sig[..]);
+        assert_eq!(
+            // SAFETY: `fixture_fault_cpu_live` reads a plain test counter.
+            unsafe { fixture_fault_cpu_live() },
+            base_live + 2
+        );
+
+        // Non-process close refuses without clearing complete state.
+        // SAFETY: Configures mock process-context flag.
+        unsafe { fixture_event_process(false) };
+        assert_eq!(lsf.close(), Err(Error::Context));
+        // SAFETY: Restores mock process-context flag.
+        unsafe { fixture_event_process(true) };
+        assert_eq!(lsf.layout(), Ok(plan.layout()));
+
+        // Transient free failure hides image/signature and retains buffers for retry.
+        // SAFETY: Configures single-threaded mock CPU free failure counter.
+        unsafe { fixture_fault_cpu_fail_free(1) };
+        assert_eq!(lsf.close(), Err(Error::Cleanup(-11)));
+        assert_eq!(lsf.bytes(), Err(Error::State));
+        assert_eq!(lsf.signature(), Err(Error::State));
+        assert_eq!(lsf.layout(), Err(Error::State));
+        assert_eq!(lsf.close(), Ok(()));
+        assert_eq!(lsf.close(), Ok(()));
+
+        assert_eq!(
+            // SAFETY: `fixture_fault_cpu_live` reads a plain test counter.
+            unsafe { fixture_fault_cpu_live() },
+            base_live
+        );
+    }
+}
+

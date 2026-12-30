@@ -233,15 +233,30 @@ fn build_over_fake_gsp(
 
 #[test]
 fn specs_fit_and_have_disjoint_kernel_handles() {
+    use crate::gpu::uvm_kchan;
+
     assert!(SCRUB_SPEC.geometry.fits());
     assert!(UVM_SPEC.geometry.fits());
-    assert!(kernel_client::contains(SCRUB_SPEC.handles.client));
-    assert!(kernel_client::contains(UVM_SPEC.handles.client));
-    assert!(kernel_client::contains(kernel_client::GOLDEN));
+    assert!(uvm_kchan::SPEC.geometry.fits());
+    assert!(uvm_kchan::SPEC_D2H.geometry.fits());
+
+    let clients = [
+        kernel_client::GOLDEN,
+        kernel_client::SCRUB,
+        kernel_client::UVM,
+        kernel_client::GR_SCRUBBER,
+        kernel_client::KERNEL_SPILL,
+        kernel_client::STOP,
+        kernel_client::UVM_D2H,
+    ];
+    for (i, &c) in clients.iter().enumerate() {
+        assert!(kernel_client::contains(c), "{c:#x}");
+        assert!(!clients[i + 1..].contains(&c), "{c:#x} twice");
+    }
+    assert_eq!(uvm_kchan::SPEC_D2H.handles.client, kernel_client::UVM_D2H);
     assert!(!kernel_client::contains(0xc1d0_0001));
-    assert_ne!(SCRUB_SPEC.handles.client, UVM_SPEC.handles.client);
-    assert_ne!(SCRUB_SPEC.handles.client, kernel_client::GOLDEN);
-    assert_ne!(UVM_SPEC.handles.client, kernel_client::GOLDEN);
+    assert!(!kernel_client::contains(kernel_client::FIRST - 1));
+    assert!(!kernel_client::contains(kernel_client::LAST + 1));
 }
 
 #[test]
@@ -441,17 +456,20 @@ fn rpc_order_with_and_without_extra() {
     assert_eq!(uvm_order[8], Rpc::Schedule);
 }
 
-#[test]
-fn fake_gsp_roundtrip_580_and_gmcapi_profiles() {
-    let layouts = [
+fn all_layouts() -> [(&'static str, ChannelAlloc, ChannelMemory); 4] {
+    [
         ("580", CHANNEL_ALLOC_580, MEM_580),
         ("615.71.09", layout_of(&v615_71_09::PROFILE), MEM_GMC),
         ("620.85.02", layout_of(&v620_85_02::PROFILE), MEM_GMC),
         ("621.73.03", layout_of(&v621_73_03::PROFILE), MEM_GMC),
-    ];
+    ]
+}
+
+#[test]
+fn fake_gsp_roundtrip_580_and_gmcapi_profiles() {
     let classes = Classes::AMPERE_ADA;
 
-    for (name, layout, mem) in layouts {
+    for (name, layout, mem) in all_layouts() {
         // 8-RPC scrubber spec
         let (sent8, b8) = build_over_fake_gsp(&SCRUB_SPEC, &layout, classes, CE, &mem);
         assert_eq!(sent8.len(), 8, "{name}: scrubber rpc count");
@@ -495,6 +513,129 @@ fn fake_gsp_roundtrip_580_and_gmcapi_profiles() {
             COPY_PARAMS_VERSION_1
         );
         assert_eq!(rd(&sent9[7].1, RM_ALLOC_HEADER_BYTES + 4), 0x0c);
+    }
+}
+
+#[test]
+fn fake_gsp_roundtrip_uvm_d2h_spec_580_and_gmcapi_profiles() {
+    use crate::gpu::uvm_kchan::{SPEC, SPEC_D2H};
+
+    let classes = Classes::AMPERE_ADA;
+    let ce_d2h = 2u32;
+    let d = SPEC_D2H.handles;
+    let d_extra = SPEC_D2H.extra.unwrap();
+
+    for (name, layout, base_mem) in all_layouts() {
+        let mem = ChannelMemory {
+            chid: 3,
+            tsg: 3,
+            userd: 0x0000_0001_2345_6000,
+            userd_sysmem: true,
+            ..base_mem
+        };
+        let (sent, b) = build_over_fake_gsp(&SPEC_D2H, &layout, classes, ce_d2h, &mem);
+        assert_eq!(sent.len(), 9, "{name}: d2h rpc count");
+        assert_eq!(
+            b,
+            Build {
+                client: true,
+                channel: true,
+            }
+        );
+
+        // Client, Device, Subdevice, VaSpace, ServerPdes headers use SPEC_D2H handles.
+        assert_eq!(sent[0].0, func::GSP_RM_ALLOC);
+        assert_eq!(rd(&sent[0].1, 0x00), d.client);
+        assert_eq!(rd(&sent[0].1, 0x08), d.client);
+        assert_eq!(rd(&sent[0].1, RM_ALLOC_HEADER_BYTES), d.client);
+        assert_eq!(rd(&sent[0].1, RM_ALLOC_HEADER_BYTES + 4), KERNEL_PID);
+
+        assert_eq!(sent[1].0, func::GSP_RM_ALLOC);
+        assert_eq!(rd(&sent[1].1, 0x00), d.client);
+        assert_eq!(rd(&sent[1].1, 0x08), d.device);
+        assert_eq!(rd(&sent[1].1, RM_ALLOC_HEADER_BYTES + 4), d.client);
+
+        assert_eq!(sent[2].0, func::GSP_RM_ALLOC);
+        assert_eq!(rd(&sent[2].1, 0x04), d.device);
+        assert_eq!(rd(&sent[2].1, 0x08), d.subdevice);
+
+        assert_eq!(sent[3].0, func::GSP_RM_ALLOC);
+        assert_eq!(rd(&sent[3].1, 0x04), d.device);
+        assert_eq!(rd(&sent[3].1, 0x08), d.vaspace);
+
+        assert_eq!(sent[4].0, func::GSP_RM_CONTROL);
+        assert_eq!(rd(&sent[4].1, 0x00), d.client);
+        assert_eq!(rd(&sent[4].1, 0x04), d.vaspace);
+        assert_eq!(rd(&sent[4].1, 0x08), SERVER_PDES_CMD);
+
+        // Channel alloc params carry D2H handles, UVM_OWNED, sysmem USERD, and COPY2 (0x0b).
+        assert_eq!(sent[5].0, func::GSP_RM_ALLOC);
+        assert_eq!(rd(&sent[5].1, 0x00), d.client);
+        assert_eq!(rd(&sent[5].1, 0x04), d.device);
+        assert_eq!(rd(&sent[5].1, 0x08), d.channel);
+        assert_eq!(rd(&sent[5].1, 0x0c), classes.channel);
+        assert_eq!(rd(&sent[5].1, 0x14) as usize, layout.bytes);
+        let ch = &sent[5].1[RM_ALLOC_HEADER_BYTES..];
+        assert_eq!(rd(ch, 0x00), d.error_notifier, "{name}");
+        assert_eq!(
+            rd64(ch, 0x08),
+            SPEC_D2H.geometry.pb_va + u64::from(SPEC_D2H.geometry.gpfifo_offset),
+            "{name}"
+        );
+        assert_eq!(rd(ch, 0x10), SPEC_D2H.geometry.gpfifo_entries, "{name}");
+        assert_eq!(rd(ch, 0x1c), d.vaspace, "{name}");
+        assert_eq!(rd(ch, layout.h_userd_memory), d.userd, "{name}");
+        assert_eq!(rd(ch, layout.engine_type), 0x0b, "{name} COPY2");
+        assert_eq!(rd(ch, layout.h_phys_channel_group), d.group, "{name}");
+        assert_eq!(rd64(ch, layout.userd_mem), mem.userd, "{name}");
+        assert_eq!(rd(ch, layout.userd_mem + 16), ADDR_SYSMEM, "{name}");
+        assert_eq!(rd(ch, layout.userd_mem + 20), MEMORY_CACHED, "{name}");
+        let mut want_internal = PRIVILEGE_KERNEL
+            | (ERROR_NOTIFIER_CTXDMA << 2)
+            | (ERROR_NOTIFIER_NONE << 4)
+            | INTERNAL_FLAGS_UVM_OWNED;
+        if mem.encode_internal_tsg_id {
+            want_internal |= (mem.tsg << INTERNAL_TSG_ID_SHIFT) | INTERNAL_TSG_ID_VALID;
+        }
+        assert_eq!(rd(ch, layout.internal_flags), want_internal, "{name}");
+
+        // Extra = GP100_UVM_SW with 0 parameter bytes under D2H channel.
+        assert_eq!(sent[6].0, func::GSP_RM_ALLOC);
+        assert_eq!(sent[6].1.len(), RM_ALLOC_HEADER_BYTES);
+        assert_eq!(rd(&sent[6].1, 0x00), d.client);
+        assert_eq!(rd(&sent[6].1, 0x04), d.channel);
+        assert_eq!(rd(&sent[6].1, 0x08), d_extra.handle);
+        assert_eq!(rd(&sent[6].1, 0x0c), CLASS_UVM_SW);
+        assert_eq!(rd(&sent[6].1, 0x14), 0);
+
+        // Copy object on COPY2 (0x0b).
+        assert_eq!(sent[7].0, func::GSP_RM_ALLOC);
+        assert_eq!(rd(&sent[7].1, 0x00), d.client);
+        assert_eq!(rd(&sent[7].1, 0x04), d.channel);
+        assert_eq!(rd(&sent[7].1, 0x08), d.copy);
+        assert_eq!(rd(&sent[7].1, 0x0c), classes.copy);
+        assert_eq!(rd(&sent[7].1, RM_ALLOC_HEADER_BYTES), COPY_PARAMS_VERSION_1);
+        assert_eq!(rd(&sent[7].1, RM_ALLOC_HEADER_BYTES + 4), 0x0b);
+
+        // GPFIFO schedule on D2H channel.
+        assert_eq!(sent[8].0, func::GSP_RM_CONTROL);
+        assert_eq!(rd(&sent[8].1, 0x00), d.client);
+        assert_eq!(rd(&sent[8].1, 0x04), d.channel);
+        assert_eq!(rd(&sent[8].1, 0x08), GPFIFO_SCHEDULE_CMD);
+        assert_eq!(rd(&sent[8].1, 0x10), 3);
+        assert_eq!(sent[8].1[RM_CONTROL_HEADER_BYTES], 1);
+
+        // Primary UVM SPEC and D2H SPEC_D2H never share any allocated wire handle.
+        let (sent_prim, b_prim) = build_over_fake_gsp(&SPEC, &layout, classes, CE, &base_mem);
+        assert_eq!(sent_prim.len(), 9, "{name}: primary rpc count");
+        assert_eq!(b_prim, b);
+        for (p_req, d_req) in sent_prim.iter().zip(sent.iter()) {
+            assert_eq!(p_req.0, d_req.0);
+            assert_ne!(rd(&p_req.1, 0x00), rd(&d_req.1, 0x00), "{name} client");
+            if p_req.0 == func::GSP_RM_ALLOC {
+                assert_ne!(rd(&p_req.1, 0x08), rd(&d_req.1, 0x08), "{name} object");
+            }
+        }
     }
 }
 

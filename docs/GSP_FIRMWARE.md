@@ -55,9 +55,26 @@ On `ga10x_gsp=1`, the [firmware selector](../kernel-open/nvidia/ga10x_adapter.c)
 defaults to `ga10x_gsp_rm=580`. Installing newer firmware leaves that default
 unchanged. With `ga10x_gsp_rm=auto`, the next module load selects the newest
 compiled-in [profile](DRIVER_PROFILES.md#selecting-a-profile) with both
-`gsp_ga10x.bin` and `ucodes_ga10x.bin` installed. GMCAPI profiles (including
-R620) boot only on AD10x. Keep `580` on GA106. The `gsp_abi` parameter applies
-to the separate `gsp_bringup` path.
+`nvidia/<release>/gsp_ga10x.bin` and `nvidia/<release>/ucodes_ga10x.bin`
+visible in the firmware search directories. The `nvdriver/<release>/` image
+store above is a load-time fallback; an image present only there does not
+make a profile eligible for `auto`. An incomplete pair is skipped, so an older
+complete profile can still be selected. If no compiled-in profile has both
+files, the driver logs a warning and keeps the R580 path. GMCAPI profiles (including
+R620) boot only on AD10x and GB20x. Keep `580` on every GA10x GPU. The
+`gsp_abi` parameter applies to the separate `gsp_bringup` path.
+
+On GA10x, installing only R620 firmware leaves the R580 image missing. If
+first open reports `matching release image missing` (`-ENOENT`), check the
+requested release in the firmware loader's log and install its image using the
+procedure below. For example, GA107 on the default configuration (`driver_version=auto`)
+needs an R580 image such as `nvdriver/580.178.04/gsp_ga10x.bin` or
+`nvdriver/580.196.07/gsp_ga10x.bin` when the stock copy is absent.
+
+Successful module loading and PCI/DMA setup do not establish that the image
+was found at first open. In the [RTX 3050 Ti Laptop report (#1849)](https://github.com/nvdriver/nvdriver/issues/1849),
+both steps succeeded, but first open returned `-ENOENT` after requesting
+the two R580 images on a system with only `620.85.02` firmware installed.
 
 The [RTX A2000 12GB (GA106GL) field report, #1344](https://github.com/nvdriver/nvdriver/issues/1344)
 observed a successful R580.178.04 boot, NVML telemetry and CUDA smoke test on

@@ -41,17 +41,47 @@ def provider(*exports, absolute=False):
     return "\n".join(lines) + "\n"
 
 
+class ProviderMetadataTests(unittest.TestCase):
+    def test_truncated_crc_word_is_not_a_valid_crc(self):
+        sections = "  [ 3] crc PROGBITS 00000000 000004 000008"
+        symbols = (
+            "  1: 00000000 0 NOTYPE LOCAL DEFAULT 3 __ksymtab_nv_rs_example\n"
+            "  2: 00000004 0 NOTYPE LOCAL DEFAULT 3 __crc_nv_rs_example\n"
+        )
+        with (
+            tempfile.TemporaryDirectory() as tmp,
+            mock.patch.dict(sys.modules),
+            mock.patch.object(sys, "path", [str(ROOT / "tools"), *sys.path]),
+        ):
+            import check_module_pair
+
+            path = Path(tmp) / "provider.o"
+            path.write_bytes(bytes(8) + b"\x34\x12")
+            with mock.patch.object(check_module_pair, "run", side_effect=[sections, symbols]):
+                with self.assertRaisesRegex(ValueError, "truncated CRC"):
+                    check_module_pair.provider_exports(path)
+
+
 @unittest.skipUnless(shutil.which("as") and shutil.which("readelf"), "requires GNU as and readelf")
 class ModulePairTests(unittest.TestCase):
-    def check(self, consumer_src, provider_src, *more_providers):
+    def check(self, consumer_src, provider_src, *more_providers, compression=None):
         with tempfile.TemporaryDirectory() as tmp:
             objects = []
             sources = [("consumer", consumer_src), ("provider", provider_src)]
             sources += [(f"provider{i}", src) for i, src in enumerate(more_providers, 2)]
             for name, src in sources:
                 (Path(tmp) / f"{name}.s").write_text(src)
-                subprocess.run(["as", "-o", f"{tmp}/{name}.o", f"{tmp}/{name}.s"], check=True)
-                objects.append(f"{tmp}/{name}.o")
+                obj = Path(tmp) / f"{name}.o"
+                subprocess.run(["as", "-o", str(obj), f"{tmp}/{name}.s"], check=True)
+                if compression and name in compression:
+                    suffix = compression[name]
+                    tool = {"gz": "gzip", "xz": "xz", "zst": "zstd"}[suffix]
+                    if not shutil.which(tool):
+                        self.skipTest(f"requires {tool}")
+                    packed = obj.with_suffix(f".ko.{suffix}")
+                    packed.write_bytes(subprocess.check_output([tool, "-c", str(obj)], timeout=30))
+                    obj = packed
+                objects.append(str(obj))
             return subprocess.run([sys.executable, "-I", str(TOOL), *objects],
                                   capture_output=True, text=True, timeout=30)
 
@@ -59,6 +89,40 @@ class ModulePairTests(unittest.TestCase):
         result = self.check(consumer("nv_rs_modeset_op", "printk", crcs=[("nv_rs_modeset_op", 0x1234abcd)]),
                             provider(("nv_rs_modeset_op", 0x1234abcd)))
         self.assertEqual(result.returncode, 0, result.stderr)
+
+    def test_compressed_consumer_and_providers_check_the_same_crcs(self):
+        drm = consumer("nv_rs_modeset_op", "nv_rs_kms_get_ops_v2",
+                       crcs=[("nv_rs_modeset_op", 0x1234abcd), ("nv_rs_kms_get_ops_v2", 0x0badf00d)])
+        core = provider(("nv_rs_modeset_op", 0x1234abcd))
+        modeset = provider(("nv_rs_kms_get_ops_v2", 0x0badf00d))
+        stale = provider(("nv_rs_kms_get_ops_v2", 0x12345678))
+        for compression in (
+            {"consumer": "gz"},
+            {"provider2": "gz"},
+            {"provider": "xz", "provider2": "xz"},
+            {"consumer": "zst", "provider": "zst", "provider2": "zst"},
+        ):
+            with self.subTest(compression=compression):
+                matched = self.check(drm, core, modeset, compression=compression)
+                self.assertEqual(matched.returncode, 0, matched.stderr)
+                mismatch = self.check(drm, core, stale, compression=compression)
+                self.assertEqual(mismatch.returncode, 1, mismatch.stderr)
+                self.assertIn("nv_rs_kms_get_ops_v2: imported with CRC 0x0badf00d, exported with 0x12345678",
+                              mismatch.stderr)
+
+    @unittest.skipUnless(shutil.which("gzip"), "requires gzip")
+    def test_corrupt_compressed_module_is_a_read_error_on_either_side(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            good = Path(tmp) / "plain.ko"
+            bad = Path(tmp) / "broken.ko.gz"
+            subprocess.run(["as", "-o", str(good)], input=consumer("nv_rs_op"), text=True, check=True)
+            bad.write_bytes(b"bad gzip data")
+            for paths in ((bad, good), (good, bad)):
+                with self.subTest(paths=paths):
+                    result = subprocess.run([sys.executable, "-I", str(TOOL), *map(str, paths)],
+                                            capture_output=True, text=True, timeout=30)
+                    self.assertEqual(result.returncode, 2, result.stderr)
+                    self.assertIn("cannot read the modules", result.stderr)
 
     def test_a_missing_export_is_refused(self):
         result = self.check(consumer("nv_rs_modeset_op", "nv_rs_modeset_interface"),
@@ -169,6 +233,24 @@ class ModulePairTests(unittest.TestCase):
                                     capture_output=True, text=True, timeout=30)
         self.assertEqual(result.returncode, 2, result.stderr)
         self.assertIn("cannot read the modules", result.stderr)
+
+    def test_timeout_returns_read_error_status_2(self):
+        with (
+            mock.patch.dict(sys.modules),
+            mock.patch.object(sys, "path", [str(ROOT / "tools"), *sys.path]),
+        ):
+            sys.modules.pop("check_module_pair", None)
+            import check_module_pair
+
+            with (
+                mock.patch.object(sys, "argv", ["check_module_pair.py", "a.ko", "b.ko"]),
+                mock.patch.object(
+                    check_module_pair,
+                    "pair_problems",
+                    side_effect=subprocess.TimeoutExpired(["readelf"], 60),
+                ),
+            ):
+                self.assertEqual(check_module_pair.main(), 2)
 
 
 if __name__ == "__main__":

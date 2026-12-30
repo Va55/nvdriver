@@ -25,16 +25,18 @@ def _detect_release(path: Path) -> str | None:
     if cur.is_file():
         cur = cur.parent
     for _ in range(6):
+        releases = set()
         ver_mk = cur / 'version.mk'
         if ver_mk.is_file():
-            m = re.search(r'^\s*NVIDIA_VERSION\s*[:?]?=\s*(\S+)', ver_mk.read_text(encoding='utf-8', errors='replace'), re.M)
-            if m:
-                return m.group(1).strip()
+            releases.update(re.findall(r'^\s*NVIDIA_VERSION\s*[:?]?=\s*(\S+)',
+                                       ver_mk.read_text(encoding='utf-8', errors='replace'), re.M))
         unix_ver = cur / 'src/common/sdk/nvidia/inc/nvUnixVersion.h'
         if unix_ver.is_file():
-            m = re.search(r'#define\s+NV_VERSION_STRING\s+"([^"]+)"', unix_ver.read_text(encoding='utf-8', errors='replace'))
-            if m:
-                return m.group(1).strip()
+            releases.update(version.strip() for version in re.findall(
+                r'#define\s+NV_VERSION_STRING\s+"([^"]+)"',
+                unix_ver.read_text(encoding='utf-8', errors='replace')))
+        if releases:
+            return releases.pop() if len(releases) == 1 else None
         if cur.parent == cur:
             break
         cur = cur.parent

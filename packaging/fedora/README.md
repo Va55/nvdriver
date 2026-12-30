@@ -14,8 +14,9 @@ Nobara, and RHEL-family systems (`x86_64` and `aarch64`).
   `rust-src` on `aarch64`) **available in `root`'s DKMS build environment**
   (system-wide `PATH` or `/root/.cargo` / `/root/.rustup`), because DKMS runs
   as `root` during `dnf install` and kernel-upgrade autoinstall.
-- GPU firmware provisioned separately (`nvdriver-dkms` ships kernel modules
-  only): GSP blobs under `/lib/firmware/nvidia/` (e.g. `gsp_*.bin`) or
+- GPU firmware provisioned separately (`nvdriver-dkms` ships module sources
+  for DKMS to build, not prebuilt modules): GSP blobs under
+  `/lib/firmware/nvidia/` (e.g. `gsp_*.bin`) or
   extracted pre-GSP packs under `/lib/firmware/nvidia-rs/` (see
   [docs/INSTALL.md](../../docs/INSTALL.md)).
 - Matching NVIDIA userspace libraries (`libcuda.so`, `nvidia-smi`, etc.).

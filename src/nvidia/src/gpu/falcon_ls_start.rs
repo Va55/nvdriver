@@ -44,7 +44,7 @@
 //! such a refusal or a provider failure; the inner status is what the
 //! original returns.
 use super::{
-    acr_inputs, clock_gating,
+    acr_inputs, clock_gating, falcon_dmem,
     nvdec_hs_run::{self as flcn, GpuFlags},
     wpr_blob,
 };
@@ -67,7 +67,6 @@ pub const IRQMSET: u32 = 0x10;
 pub const IRQDEST: u32 = 0x1c;
 pub const OS: u32 = 0x80;
 pub const HWCFG: u32 = 0x108;
-pub const DMEM_BOUNDARY: u32 = 0x268;
 pub const READY_STATE: u32 = 0x294;
 pub const ENGINE_RESET: u32 = 0x3c0;
 /// Written by the FECS start: Graphics+1368 with index 0 and the FECS
@@ -93,8 +92,6 @@ pub const HALT_CHECK_LINE: u32 = 0x294;
 pub const SEC2_SERVICE_STATUS: NvStatus = NvStatus(0x56);
 pub const TIMEOUT: NvStatus = NvStatus(0x65);
 pub const GENERIC: NvStatus = NvStatus(0xffff);
-const DMEM_ARGUMENT: NvStatus = NvStatus(0x1f);
-const DMEM_FAULT: NvStatus = NvStatus(0x3f);
 
 #[derive(Debug, PartialEq, Eq)]
 pub enum Error {
@@ -478,33 +475,12 @@ fn dmem_write<S: Io>(
     destination: u32,
     source: &[u8],
 ) -> Result<NvStatus, NvStatus> {
-    let bytes = source.len() as u32;
-    if bytes == 0 || destination & 3 != 0 {
-        return Ok(DMEM_ARGUMENT);
-    }
-    let Some(end) = destination.checked_add(bytes) else {
-        return Ok(DMEM_ARGUMENT);
-    };
-    let boundary = io.read32(falcon.base.wrapping_add(DMEM_BOUNDARY))? << 8;
-    if destination < boundary && boundary < end {
-        return Ok(DMEM_ARGUMENT);
-    }
-    let checked = boundary <= destination;
-    let mut control = destination & 0xfffc | 0x0100_0000;
-    if checked {
-        control |= 0x1000_0000;
-    }
-    io.write32(falcon.base.wrapping_add(flcn::DMEMC), control)?;
-    for word in source.as_chunks::<4>().0 {
-        io.write32(
-            falcon.base.wrapping_add(flcn::DMEMD),
-            crate::le::idx::u32(word, 0),
-        )?;
-        if checked && io.read32(falcon.base.wrapping_add(flcn::DMEMC))? & 0xe000_0000 != 0 {
-            return Ok(DMEM_FAULT);
-        }
-    }
-    Ok(NvStatus::OK)
+    falcon_dmem::write(
+        io,
+        falcon_dmem::Port::extended(falcon.base),
+        destination,
+        source,
+    )
 }
 
 /// `_nv028398rm` for SEC2: descriptor, MAILBOX0, CPU start, OS word.

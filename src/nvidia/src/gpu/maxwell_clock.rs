@@ -14,6 +14,7 @@ use super::hbm_clock::is_bus_error;
 use super::pmu_level::{
     CLOCK_MUX_TABLE, CLOCK_PLL_COEFFICIENT as SPPLL0_COEFF, CLOCK_PLL_CONFIG as SPPLL0_CFG,
 };
+use crate::rmapi::nvml_ctrl::VbiosVoltPwmV50;
 
 const CRYSTAL_STRAP: u32 = 0x10_1000;
 const SEL_VCO: u32 = 0x13_7100;
@@ -36,6 +37,10 @@ const PLL_CFG_LOCKED: u32 = 1 << 17;
 const PLL_CFG2_EN_SDM: u32 = 1 << 8;
 /// `NV_PTRIM_SYS_GPCPLL_DVFS1` (`0x137014`) bit 29 (`_nv021016rm` `r12d == 13`): `EN_SDM`.
 const GPCPLL_DVFS1_EN_SDM: u32 = 1 << 29;
+/// `NV_PTRIM_SYS_GPCPLL_DVFS0` (`0x137010`): bits `[6:0]` are the DFS coefficient.
+const GPCPLL_DVFS0: u32 = 0x13_7010;
+/// Calibration fuse of the GPC PLL's voltage detector (`_nv019849rm`).
+const GPCPLL_CAL_FUSE: u32 = 0x02_12ac;
 const FRACTION_SCALE: i32 = 8192;
 
 #[derive(Clone, Copy)]
@@ -129,10 +134,23 @@ pub struct MaxwellCoreClocks {
     pub nvd_khz: Option<u32>,
 }
 
+/// The part of the GPC PLL that follows the voltage: only a GM107 has it, when its VBIOS flag is on.
+/// `Unknown`: the flag or the voltage table could not be read.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum GpcVoltagePart {
+    Off,
+    On(VbiosVoltPwmV50),
+    Unknown,
+}
+
 /// Reads the live 1x `GPC`, `XBAR`, `SYS`, and `NVD` clock frequencies in kHz
 /// on `GM10x` / `GM20x`. Unreadable registers, unlocked PLLs, or unsupported
-/// sources yield `None` per domain without affecting the others.
-pub fn live_core_clocks_khz(mut read: impl FnMut(u32) -> Option<u32>) -> MaxwellCoreClocks {
+/// sources yield `None` per domain without affecting the others. An unknown
+/// GM107 voltage part yields no GPC sample while SDM is on.
+pub fn live_core_clocks_khz(
+    mut read: impl FnMut(u32) -> Option<u32>,
+    gm107_volt: GpcVoltagePart,
+) -> MaxwellCoreClocks {
     let mut rd = |reg: u32| read(reg).filter(|&v| !is_bus_error(v));
     let Some(crystal_khz) = read_crystal_khz(&mut rd) else {
         return MaxwellCoreClocks::default();
@@ -140,9 +158,30 @@ pub fn live_core_clocks_khz(mut read: impl FnMut(u32) -> Option<u32>) -> Maxwell
     let sppll0_khz = read_sppll_khz(&mut rd, crystal_khz, SPPLL0_CFG, SPPLL0_COEFF);
     let sppll1_khz = read_sppll_khz(&mut rd, crystal_khz, SPPLL1_CFG, SPPLL1_COEFF);
     MaxwellCoreClocks {
-        gpc_khz: read_2x_domain_khz(&mut rd, crystal_khz, sppll0_khz, sppll1_khz, GPC2CLK),
-        xbar_khz: read_2x_domain_khz(&mut rd, crystal_khz, sppll0_khz, sppll1_khz, XBAR2CLK),
-        sys_khz: read_2x_domain_khz(&mut rd, crystal_khz, sppll0_khz, sppll1_khz, SYS2CLK),
+        gpc_khz: read_2x_domain_khz(
+            &mut rd,
+            crystal_khz,
+            sppll0_khz,
+            sppll1_khz,
+            GPC2CLK,
+            gm107_volt,
+        ),
+        xbar_khz: read_2x_domain_khz(
+            &mut rd,
+            crystal_khz,
+            sppll0_khz,
+            sppll1_khz,
+            XBAR2CLK,
+            GpcVoltagePart::Off,
+        ),
+        sys_khz: read_2x_domain_khz(
+            &mut rd,
+            crystal_khz,
+            sppll0_khz,
+            sppll1_khz,
+            SYS2CLK,
+            GpcVoltagePart::Off,
+        ),
         nvd_khz: read_onesrc_khz(
             &mut rd,
             crystal_khz,
@@ -256,6 +295,36 @@ fn read_ldiv_khz(
     (rd(src_reg)? == word).then_some(khz)
 }
 
+/// The part of the GPC PLL's multiplier that follows the voltage, in 1/8192 (`_nv020663rm`): the
+/// DFS coefficient times the voltage in detector steps (`_nv020454rm`, `_nv020518rm`) times 128.
+/// Stock adds it in noise-aware mode, which a VBIOS flag turns on; there SDM is on too.
+/// `None` without a settled voltage or a calibration. In 64 bits, because a small slope in the fuse
+/// gives more steps than 32 bits hold after the multiplication.
+fn gm107_dfs_term(
+    rd: &mut impl FnMut(u32) -> Option<u32>,
+    dvfs1: u32,
+    volt: VbiosVoltPwmV50,
+) -> Option<i64> {
+    let coefficient = i64::from(rd(GPCPLL_DVFS0)? & 0x7f);
+    // `_nv019849rm`: slope and offset of the detector, in uV.
+    let fuse = rd(GPCPLL_CAL_FUSE)?;
+    let slope = i64::from(((fuse >> 14) & 0x3ff) + ((fuse >> 24) & 0x3f) * 1000);
+    if slope == 0 {
+        return None;
+    }
+    let mut offset = i64::from(((fuse >> 4) & 0x3ff) * 1000 + (fuse & 0xf) * 100)
+        + slope * i64::from((dvfs1 >> 8) & 0x7f);
+    if fuse >> 30 == 1 {
+        offset += 11_000; // the default of the registry value `RmNapllCalVoltOffset`
+    }
+    let uv = volt
+        .live_volt_uv(|at| rd(at as u32).unwrap_or(u32::MAX))
+        .filter(|&uv| uv != 0)?;
+    let above = i64::from(uv) - offset;
+    let steps = (above + if above < 0 { -(slope / 2) } else { slope / 2 }) / slope;
+    Some(coefficient * steps * 128)
+}
+
 /// Reads the dedicated 2x PLL (`GPCPLL`, `XBARPLL`, `SYSPLL`) output in kHz.
 fn read_2x_pll_khz(
     rd: &mut impl FnMut(u32) -> Option<u32>,
@@ -263,6 +332,7 @@ fn read_2x_pll_khz(
     sppll0_khz: Option<u32>,
     sppll1_khz: Option<u32>,
     dom: TwoXDomainRegs,
+    gm107_volt: GpcVoltagePart,
 ) -> Option<u32> {
     let ref_khz = read_onesrc_khz(
         rd,
@@ -285,9 +355,16 @@ fn read_2x_pll_khz(
     if m == 0 || n == 0 || pl == 0 {
         return None;
     }
+    let mut dfs = 0;
     let sdm_din = match dom.sdm {
         PllSdmRegs::GpcNaPll { cfg2, dvfs1 } => {
-            if (rd(dvfs1)? & GPCPLL_DVFS1_EN_SDM) != 0 {
+            let dvfs1 = rd(dvfs1)?;
+            if dvfs1 & GPCPLL_DVFS1_EN_SDM != 0 {
+                match gm107_volt {
+                    GpcVoltagePart::On(volt) => dfs = gm107_dfs_term(rd, dvfs1, volt)?,
+                    GpcVoltagePart::Unknown => return None,
+                    GpcVoltagePart::Off => {}
+                }
                 // `_nv021016rm` `0x23bd1f`: committed signed 8-bit SDM in `0x13700c[7:0] << 8`.
                 Some(i32::from((rd(cfg2)? & 0xff) as i8) << 8)
             } else {
@@ -306,11 +383,11 @@ fn read_2x_pll_khz(
         if !(-4096..=4096).contains(&sdm_din) {
             return None;
         }
-        let num = n * FRACTION_SCALE + sdm_din + FRACTION_SCALE / 2;
+        let num = i64::from(n * FRACTION_SCALE + sdm_din + FRACTION_SCALE / 2) + dfs;
         if num <= 0 {
             return None;
         }
-        u64::from(ref_khz).checked_mul(num as u64)? / (m * FRACTION_SCALE as u64)
+        u64::from(ref_khz).checked_mul(num.unsigned_abs())? / (m * FRACTION_SCALE as u64)
     } else {
         u64::from(ref_khz).checked_mul(n as u64)? / m
     };
@@ -324,6 +401,7 @@ fn read_2x_domain_khz(
     sppll0_khz: Option<u32>,
     sppll1_khz: Option<u32>,
     dom: TwoXDomainRegs,
+    gm107_volt: GpcVoltagePart,
 ) -> Option<u32> {
     let sel_vco = rd(SEL_VCO)?;
     let use_vco = (sel_vco & dom.sel_vco_bit) != 0;
@@ -334,7 +412,8 @@ fn read_2x_domain_khz(
             && input == MUX_INPUT_SPPLL1
             && (word & SYS2CLK_ALT_SRC_PLL_BIT) != 0
         {
-            let pll_khz = read_2x_pll_khz(rd, crystal_khz, sppll0_khz, sppll1_khz, dom)?;
+            let pll_khz =
+                read_2x_pll_khz(rd, crystal_khz, sppll0_khz, sppll1_khz, dom, gm107_volt)?;
             read_ldiv_khz(rd, dom.alt_src, dom.alt_ldiv, word, pll_khz, 8)?
         } else {
             read_onesrc_from_word_khz(
@@ -349,7 +428,7 @@ fn read_2x_domain_khz(
             )?
         }
     } else {
-        read_2x_pll_khz(rd, crystal_khz, sppll0_khz, sppll1_khz, dom)?
+        read_2x_pll_khz(rd, crystal_khz, sppll0_khz, sppll1_khz, dom, gm107_volt)?
     };
     let khz = out_2x_khz / 2;
     if khz == 0 {
@@ -361,6 +440,122 @@ fn read_2x_domain_khz(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn live_core_clocks_khz(read: impl FnMut(u32) -> Option<u32>) -> MaxwellCoreClocks {
+        super::live_core_clocks_khz(read, GpcVoltagePart::Off)
+    }
+
+    /// EVGA GTX 750 Ti (GM107, 10de:1380) with stock 580.178.04: the PLL registers and the voltage PWM
+    /// duty of eight steady states, and the SM clock that NVML showed in each [O]. Two sessions
+    /// (#1410): the decoder agrees with NVML to its rounding of 1 MHz.
+    #[test]
+    fn gm107_gpc_clock_follows_the_voltage_like_nvml() {
+        let volt = VbiosVoltPwmV50 {
+            min_uv: 600_000,
+            max_uv: 1_200_000,
+            base_uv: 600_000,
+            offset_scale_uv: 600_000,
+        };
+        let clock_with_fuse = |fuse, coeff, cfg2, dvfs0, duty, voltage_state: GpcVoltagePart| {
+            let regs = [
+                (CRYSTAL_STRAP, 0x8040_009a),
+                (SEL_VCO, 5),
+                (SPPLL0_CFG, 0x0103_0005),
+                (SPPLL0_COEFF, 0x0506_3c01),
+                (GPC2CLK.ref_src, 3),
+                (GPC2CLK.ref_ldiv, 0x8710_0606),
+                (GPC2CLK.pll_cfg, 0x0003_0025),
+                (GPC2CLK.pll_coeff, coeff),
+                (0x13_700c, cfg2),
+                (0x13_7010, dvfs0),
+                (0x13_7014, 0xe600_1e00),
+                (0x02_12ac, fuse),
+                (0x02_0340, 0x60),
+                (0x02_0344, duty),
+            ];
+            super::live_core_clocks_khz(|reg| lookup(&regs, reg), voltage_state).gpc_khz
+        };
+        let clock = |coeff, cfg2, dvfs0, duty, voltage_state| {
+            clock_with_fuse(0x89bc_a991, coeff, cfg2, dvfs0, duty, voltage_state)
+        };
+        for (coeff, cfg2, dvfs0, duty, nvml_mhz) in [
+            (0x1_2208, 0x0200_f3f3, 0x0720, 0x3c, 888),
+            (0x1_2208, 0x0200_f7f7, 0x091f, 0x3f, 915),
+            (0x1_2208, 0x0200_0d0d, 0x0a1d, 0x41, 941),
+            (0x1_2408, 0x0200_0808, 0x0e19, 0x48, 1019),
+            (0x1_2408, 0x0200_0505, 0x1018, 0x4a, 1032),
+            (0x1_2508, 0x0200_fbfb, 0x1216, 0x4d, 1058),
+            (0x1_2708, 0x0200_fdfd, 0x1910, 0x58, 1124),
+            (0x1_2908, 0x0200_f4f4, 0x1e0b, 0x60, 1150),
+        ] {
+            let khz = clock(coeff, cfg2, dvfs0, duty, GpcVoltagePart::On(volt)).unwrap();
+            assert_eq!((khz + 500) / 1000, nvml_mhz, "{khz} kHz");
+        }
+        // While a new voltage is pending, or with no valid PWM, there is no sample.
+        for duty in [0x8000_0060, 0x61, 0xbadf_5040] {
+            assert_eq!(
+                clock(
+                    0x1_2908,
+                    0x0200_f4f4,
+                    0x1e0b,
+                    duty,
+                    GpcVoltagePart::On(volt)
+                ),
+                None
+            );
+        }
+        // The VBIOS flag being off leaves the voltage part out.
+        assert_eq!(
+            clock(0x1_2908, 0x0200_f4f4, 0x1e0b, 0x60, GpcVoltagePart::Off),
+            Some(1_040_976)
+        );
+        assert_eq!(
+            clock(0x1_2908, 0x0200_f4f4, 0x1e0b, 0x60, GpcVoltagePart::Unknown),
+            None
+        );
+        // Other fuses and a low voltage, with the steps that stock's `_nv019849rm` and
+        // `_nv020454rm` give for them offline: 25, 24 (fuse mode 1), -26 and -28.
+        for (fuse, duty, khz) in [
+            (0x89bc_a991, 0x60, 1_149_741),
+            (0x49bc_a991, 0x60, 1_145_390),
+            (0x89bc_a991, 0x10, 927_861),
+            (0x49bc_a991, 0x10, 919_160),
+        ] {
+            assert_eq!(
+                clock_with_fuse(
+                    fuse,
+                    0x1_2908,
+                    0x0200_f4f4,
+                    0x1e0b,
+                    duty,
+                    GpcVoltagePart::On(volt)
+                ),
+                Some(khz),
+                "{fuse:#x} {duty:#x}"
+            );
+        }
+        // No slope in the fuse: no sample. With a slope of 1 (1,199,970 steps) or 9 (133,303 steps)
+        // the voltage part is past the signed 32-bit range; with the last fuse only the sum is.
+        for (fuse, dvfs0, duty) in [
+            (0x8000_2991, 0x1e0b, 0x60),
+            (0x0000_4000, 0x1e20, 0x60),
+            (0x0002_4000, 0x1e7f, 0x60),
+            (0x0002_4047, 0x1e7f, 0x5f),
+        ] {
+            assert_eq!(
+                clock_with_fuse(
+                    fuse,
+                    0x1_2908,
+                    0x0200_f4f4,
+                    dvfs0,
+                    duty,
+                    GpcVoltagePart::On(volt)
+                ),
+                None,
+                "{fuse:#x}"
+            );
+        }
+    }
 
     /// Physical MSI GeForce GTX 980 Ti (GM200, 10de:17c8 / 1462:3232, VBIOS 84.00.36.00.07)
     /// idle P8 BAR0 register snapshot: all 2x domains on SPPLL0 (1620 MHz) / 2 = 810 MHz (405 MHz 1x),
@@ -464,7 +659,7 @@ mod tests {
         // (`0x137004 = 0x12908`, `0x13700c = 0x0200_f4f4`, `0x137014 = 0xe600_1e00`, `0x137100 = 5`):
         // M=8, N=41, P=1, SDM=-12<<8=-3072 -> N_eff = 41 + 0.5 - 0.375 = 41.125 ->
         // 405_000 * 41.125 / 8 = 2_081_953 kHz (2x) -> 1_040_976 kHz (1x) base PLL+SDM frequency
-        // prior to dynamic NAPLL DFS droop compensation.
+        // without the part that follows the voltage (`gm107_dfs_term`).
         let state_b = [
             (CRYSTAL_STRAP, 0x8040_009a),
             (SEL_VCO, 0x0000_0005),

@@ -242,6 +242,15 @@ pub fn patch_bus_info_list(
     }
 }
 
+/// Mask for `NV2080_CTRL_GPU_INFO_INDEX_INDEX` (bits `23:0`, `ctrl2080gpu.h:65`).
+pub const GPU_INFO_INDEX_MASK: u32 = 0x00ff_ffff;
+
+/// Extracts the 24-bit base index from a `GPU_GET_INFO_V2` entry's raw index word.
+#[inline]
+pub const fn gpu_info_base_index(raw: u32) -> u32 {
+    raw & GPU_INFO_INDEX_MASK
+}
+
 /// As [`patch_bus_info_list`] for `NV2080_CTRL_CMD_GPU_GET_INFO_V2`.
 pub fn patch_gpu_info_list(list: &mut [u8], at: usize, count: usize, family: Option<ArchFamily>) {
     for i in 0..count {
@@ -254,7 +263,7 @@ pub fn patch_gpu_info_list(list: &mut [u8], at: usize, count: usize, family: Opt
         if entry.len() < 8 {
             return;
         }
-        let index = crate::le::idx::u32(entry, 0);
+        let index = gpu_info_base_index(crate::le::idx::u32(entry, 0));
         if let Some(v) = gpu_info(index, family) {
             put(entry, v);
         }

@@ -1,4 +1,3 @@
-#!/usr/bin/env python3
 """Host C unit tests for kernel-open/nvidia/gpu_owner.c.
 
 Compiles the real, unmodified kernel-open/nvidia/gpu_owner.c against the real
@@ -22,6 +21,8 @@ a POSIX-threaded mock Linux kernel layer, then exercises:
   nv_rs_runtime_park_wait readiness & PM unpin, GR reset round-trip /
   unstarted -ETIMEDOUT cancel / in-flight -EINPROGRESS drain, HSHUB update
   round-trip & stop refusal, bounded stop timeout + reclaim on next start)
+- hwmon startup staging, readiness publication, and retirement on failed
+  startup, suspend revocation, stop, and AER
 """
 
 from __future__ import annotations
@@ -38,7 +39,7 @@ NVIDIA_INC = ROOT / "kernel-open" / "nvidia"
 COMMON_INC = ROOT / "kernel-open" / "common"
 
 sys.path.insert(0, str(ROOT / "tests" / "vm"))
-from cc_helper import cc_cmd, run_probe  # noqa: E402
+from cc_helper import cc_cmd, run_probe
 
 MOCK_TYPES_H = """\
 #ifndef _MOCK_LINUX_TYPES_H
@@ -61,6 +62,20 @@ typedef int8_t s8;
 typedef int16_t s16;
 typedef int32_t s32;
 typedef int64_t s64;
+/* Use the host UAPI when available. Equal-width stdint types can conflict
+ * with the long long aliases pulled in by the scheduler headers. */
+#if __has_include_next(<linux/types.h>)
+#include_next <linux/types.h>
+#elif __has_include(<asm/types.h>)
+#include <asm/types.h>
+#else
+typedef uint32_t __u32;
+typedef uint64_t __u64;
+typedef int32_t __s32;
+typedef int64_t __s64;
+#endif
+_Static_assert(sizeof(__u32) == 4 && sizeof(__s32) == 4 && sizeof(__u64) == 8,
+               "linux/types.h must preserve the scheduler ABI");
 typedef uint64_t dma_addr_t;
 typedef uint64_t phys_addr_t;
 typedef uint64_t resource_size_t;
@@ -569,7 +584,9 @@ MOCK_EMPTY_H = """\
 """
 
 HARNESS_C = r"""
+#ifndef _GNU_SOURCE
 #define _GNU_SOURCE
+#endif
 #include <assert.h>
 #include <errno.h>
 #include <pthread.h>
@@ -606,6 +623,7 @@ HARNESS_C = r"""
 #include "clock_store_adapter.h"
 #include "pci_adapter.h"
 #include "gpu_owner.h"
+#include "hwmon_adapter.h"
 
 /* Parameter accessors emitted by our mock module_param / module_param_cb macros */
 extern void *mock_param_allow_laptop_tgp_override(void);
@@ -649,6 +667,12 @@ static struct task_struct g_main_task;
 struct task_struct *mock_get_current(void) {
     return tls_current ? tls_current : &g_main_task;
 }
+
+enum mock_hwmon_state {
+    MOCK_HWMON_RETIRED,
+    MOCK_HWMON_STAGED,
+    MOCK_HWMON_READY,
+};
 
 /* Global mock state */
 static struct {
@@ -710,6 +734,11 @@ static struct {
     int (*saved_lock)(void *);
     void (*saved_unlock)(void *);
     struct nv_rs_pci *active_pci;
+    struct nv_rs_gpu_owner *worker_state_owner;
+    enum mock_hwmon_state hwmon_state;
+    bool stop_before_runtime_ready;
+    struct nv_rs_gpu_owner *aer_before_runtime_ready;
+    enum mock_hwmon_state aer_hwmon_state;
 } M;
 
 static void reset_mock(void)
@@ -752,6 +781,11 @@ static void reset_mock(void)
     M.misc_reg_calls = 0;
     M.misc_dereg_calls = 0;
     M.pm_hold_acquire_ret = 0;
+    M.worker_state_owner = NULL;
+    M.active_pci = NULL;
+    __atomic_store_n(&M.hwmon_state, MOCK_HWMON_RETIRED, __ATOMIC_RELEASE);
+    M.stop_before_runtime_ready = false;
+    M.aer_before_runtime_ready = NULL;
 }
 
 /* Time / completion / kthread / kernel primitive implementations */
@@ -1096,6 +1130,26 @@ bool nv_rs_ga10x_sync_clock_overrides(void) { return M.gsp_clk_sync_ok; }
 u32 nv_rs_ga10x_sync_laptop_tgp_overrides(void) { return M.laptop_tgp_sync_res; }
 
 struct device *nv_rs_pci_device(struct nv_rs_pci *pci) { return pci ? pci->dev : NULL; }
+static enum mock_hwmon_state mock_hwmon_state(void) {
+    return __atomic_load_n(&M.hwmon_state, __ATOMIC_ACQUIRE);
+}
+static void set_mock_hwmon_state(struct device *dev, enum mock_hwmon_state state) {
+    if (M.active_pci && dev == M.active_pci->dev)
+        __atomic_store_n(&M.hwmon_state, state, __ATOMIC_RELEASE);
+}
+void nv_rs_hwmon_worker_session_open(struct device *dev) {
+    set_mock_hwmon_state(dev, MOCK_HWMON_STAGED);
+}
+void nv_rs_hwmon_worker_stop(struct device *dev) {
+    set_mock_hwmon_state(dev, MOCK_HWMON_RETIRED);
+}
+void nv_rs_hwmon_worker_ready(struct device *dev) {
+    enum mock_hwmon_state staged = MOCK_HWMON_STAGED;
+
+    if (M.active_pci && dev == M.active_pci->dev)
+        __atomic_compare_exchange_n(&M.hwmon_state, &staged, MOCK_HWMON_READY,
+                                    false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE);
+}
 bool nv_rs_pci_get(struct nv_rs_pci *pci) {
     if (!pci) return false;
     __atomic_add_fetch(&pci->refcount, 1, __ATOMIC_SEQ_CST);
@@ -1140,6 +1194,11 @@ void nv_rs_pci_pm_hold_release(struct nv_rs_pci_pm_hold *hold) {
 int nv_rs_pci_call_unless_suspend_revoked(struct nv_rs_pci *pci, void (*fn)(void *), void *ctx) {
     if (pci->suspend_revoked)
         return -EIO;
+    if (fn && M.aer_before_runtime_ready && mock_hwmon_state() == M.aer_hwmon_state) {
+        nv_rs_gpu_owner_set_aer_recovering(M.aer_before_runtime_ready, true);
+        assert(mock_hwmon_state() == MOCK_HWMON_RETIRED);
+        M.aer_before_runtime_ready = NULL;
+    }
     if (fn)
         fn(ctx);
     return 0;
@@ -1148,6 +1207,13 @@ int nv_rs_pci_call_unless_suspend_revoked(struct nv_rs_pci *pci, void (*fn)(void
 bool nv_rs_gpu_pm_is_suspended(const void *storage) { (void)storage; return M.pm_is_suspended; }
 bool nv_rs_gpu_pm_is_runtime_suspended(const void *storage) { (void)storage; return M.pm_is_runtime_suspended; }
 bool nv_rs_gpu_pm_has_resume_failed(const void *storage) { (void)storage; return M.pm_has_resume_failed; }
+int nv_rs_gpu_pm_verify_alive(void *storage) { (void)storage; return 0; }
+u32 nv_rs_gpu_pm_quarantine_state(u32 gpu_id) { (void)gpu_id; return 0; }
+bool nv_rs_rmapi_pm_lost_latched(u32 gpu_id) { (void)gpu_id; return false; }
+u64 nv_rs_rmapi_pm_bar1_gen(u32 gpu_id) { (void)gpu_id; return 0; }
+bool nv_rs_rmapi_runtime_userd_ready_pm_gen(u32 gpu_id, u64 expected_pm_gen) { (void)gpu_id; (void)expected_pm_gen; return true; }
+u64 nv_rs_rmapi_runtime_bar1_seq(u32 gpu_id) { (void)gpu_id; return 0; }
+void nv_rs_rmapi_restore_runtime_bar1_seq(u32 gpu_id, u64 expected_seq) { (void)gpu_id; (void)expected_seq; }
 bool nv_rs_gpu_pm_retry_dma_leases(u32 gpu_id) {
     (void)gpu_id;
     M.retry_dma_leases_calls++;
@@ -1204,6 +1270,18 @@ int nv_rs_gpu_retry_gv100_p0_restore(void *storage) { (void)storage; M.p0_restor
 int nv_rs_gpu_first_open(const struct nv_rs_gpu_key *key) {
     (void)key;
     __atomic_add_fetch(&M.first_open_calls, 1, __ATOMIC_SEQ_CST);
+    if (M.worker_state_owner) {
+        bool staging_blocked = M.active_pci->suspend_revoked ||
+            nv_rs_gpu_owner_aer_recovering(M.worker_state_owner);
+
+        assert(strcmp(nv_rs_gpu_owner_worker_state(M.worker_state_owner), "starting") == 0);
+        assert(mock_hwmon_state() == (staging_blocked ? MOCK_HWMON_RETIRED : MOCK_HWMON_STAGED));
+        if (M.stop_before_runtime_ready) {
+            /* The start caller owns runtime_lock while it waits for first open. */
+            assert(!nv_rs_gpu_owner_runtime_stop_bounded(M.worker_state_owner, 0));
+            assert(mock_hwmon_state() == MOCK_HWMON_STAGED);
+        }
+    }
     if (!M.first_open_runs_runtime_loop)
         return M.first_open_ret;
 
@@ -1557,9 +1635,14 @@ static void test_runtime_kthread_and_requests(void)
     assert(nv_rs_gpu_owner_queue_init() == 0);
     assert(nv_rs_gpu_owner_create(&pci, &info, &owner) == 0);
     M.active_pci = &pci;
+    M.worker_state_owner = owner;
     init_completion(&M.worker_gr_claimed);
     init_completion(&M.worker_allow_gr_done);
     init_completion(&M.worker_allow_exit);
+
+    assert(strcmp(nv_rs_gpu_owner_worker_state(owner), "stopped") == 0);
+    assert(!nv_rs_gpu_owner_aer_recovering(NULL));
+    assert(M.first_open_calls == 0 && pci.power_refs == 0);
 
     /* AER recovering blocks runtime_start with -EAGAIN; suspended blocks with -EIO. */
     nv_rs_gpu_owner_set_aer_recovering(owner, true);
@@ -1568,6 +1651,7 @@ static void test_runtime_kthread_and_requests(void)
     pci.suspended = true;
     assert(nv_rs_gpu_owner_runtime_start(owner) == -EIO);
     pci.suspended = false;
+    assert(strcmp(nv_rs_gpu_owner_worker_state(owner), "stopped") == 0);
 
     /* Requests fail with -ENODEV before runtime worker is parked. */
     assert(nv_rs_runtime_request_gr_reset(&pci) == -ENODEV);
@@ -1576,7 +1660,9 @@ static void test_runtime_kthread_and_requests(void)
     /* Start live runtime worker thread */
     M.first_open_runs_runtime_loop = true;
     assert(nv_rs_gpu_owner_runtime_start(owner) == 0);
+    assert(strcmp(nv_rs_gpu_owner_worker_state(owner), "started") == 0);
     assert(nv_rs_gpu_owner_runtime_active(owner) == true);
+    assert(mock_hwmon_state() == MOCK_HWMON_READY);
     assert(nv_rs_is_runtime_kthread() == false);
 
     /* Normal GR reset round-trip */
@@ -1607,8 +1693,11 @@ static void test_runtime_kthread_and_requests(void)
      * until worker exits, then reclaims cleanly and restarts! */
     __atomic_store_n(&M.first_open_ignore_stop_once, true, __ATOMIC_RELEASE);
     assert(nv_rs_gpu_owner_runtime_stop_bounded(owner, 25) == false);
+    assert(strcmp(nv_rs_gpu_owner_worker_state(owner), "stopping") == 0);
+    assert(mock_hwmon_state() == MOCK_HWMON_RETIRED);
     assert(nv_rs_gpu_owner_runtime_active(owner) == true);
     assert(nv_rs_gpu_owner_runtime_start(owner) == -EBUSY);
+    assert(strcmp(nv_rs_gpu_owner_worker_state(owner), "stopping") == 0);
 
     /* Allow deferred worker to exit, wait briefly, then start reclaims and spawns fresh worker. */
     complete(&M.worker_allow_exit);
@@ -1620,8 +1709,59 @@ static void test_runtime_kthread_and_requests(void)
         usleep(5000);
     }
     assert(restart_rc == 0);
+    assert(strcmp(nv_rs_gpu_owner_worker_state(owner), "started") == 0);
+    assert(mock_hwmon_state() == MOCK_HWMON_READY);
+    nv_rs_gpu_owner_set_aer_recovering(owner, true);
+    assert(mock_hwmon_state() == MOCK_HWMON_RETIRED);
+    nv_rs_gpu_owner_set_aer_recovering(owner, false);
+    assert(mock_hwmon_state() == MOCK_HWMON_RETIRED);
     assert(nv_rs_gpu_owner_runtime_stop(owner) == 0);
     assert(nv_rs_gpu_owner_runtime_active(owner) == false);
+    assert(strcmp(nv_rs_gpu_owner_worker_state(owner), "stopped") == 0);
+
+    /* PM resume may enter the start path while the GPU is still suspended.
+     * Revocation before readiness must leave hwmon retired. */
+    M.pm_is_suspended = true;
+    pci.pm_resume_caller = true;
+    pci.suspend_revoked = true;
+    assert(nv_rs_gpu_owner_runtime_start(owner) == -EIO);
+    assert(!nv_rs_gpu_owner_runtime_active(owner));
+    assert(strcmp(nv_rs_gpu_owner_worker_state(owner), "stopped") == 0);
+    assert(mock_hwmon_state() == MOCK_HWMON_RETIRED);
+
+    pci.suspend_revoked = false;
+    pci.pm_resume_caller = false;
+    M.pm_is_suspended = false;
+
+    /* A failed first open retires the hidden session as the worker exits. */
+    M.stop_before_runtime_ready = true;
+    M.first_open_runs_runtime_loop = false;
+    M.first_open_ret = -EIO;
+    assert(nv_rs_gpu_owner_runtime_start(owner) == -EIO);
+    assert(!nv_rs_gpu_owner_runtime_active(owner));
+    assert(strcmp(nv_rs_gpu_owner_worker_state(owner), "stopped") == 0);
+    assert(mock_hwmon_state() == MOCK_HWMON_RETIRED);
+    M.stop_before_runtime_ready = false;
+    M.first_open_ret = 0;
+    M.first_open_runs_runtime_loop = true;
+
+    /* Inject AER before preparation and again between staging and readiness. */
+    const enum mock_hwmon_state aer_states[] = { MOCK_HWMON_RETIRED, MOCK_HWMON_STAGED };
+    for (size_t i = 0; i < ARRAY_SIZE(aer_states); i++) {
+        M.aer_hwmon_state = aer_states[i];
+        M.aer_before_runtime_ready = owner;
+        assert(nv_rs_gpu_owner_runtime_start(owner) == 0);
+        assert(M.aer_before_runtime_ready == NULL);
+        assert(strcmp(nv_rs_gpu_owner_worker_state(owner), "started") == 0);
+        assert(mock_hwmon_state() == MOCK_HWMON_RETIRED);
+        nv_rs_gpu_owner_set_aer_recovering(owner, false);
+        assert(mock_hwmon_state() == MOCK_HWMON_RETIRED);
+        assert(nv_rs_gpu_owner_runtime_stop(owner) == 0);
+    }
+    assert(nv_rs_gpu_owner_runtime_start(owner) == 0);
+    assert(mock_hwmon_state() == MOCK_HWMON_READY);
+    assert(nv_rs_gpu_owner_runtime_stop(owner) == 0);
+    assert(mock_hwmon_state() == MOCK_HWMON_RETIRED);
     assert(__atomic_load_n(&pci.power_refs, __ATOMIC_SEQ_CST) == 0);
 
     nv_rs_gpu_owner_remove(owner);

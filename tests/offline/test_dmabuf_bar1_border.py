@@ -42,8 +42,10 @@ struct pci_dev { u64 bar1; };
 #define GFP_KERNEL 0
 #define U32_MAX UINT32_MAX
 #define HZ 1
+static unsigned long jiffies = 1;
 #define MAX_SCHEDULE_TIMEOUT 0
 #define READ_ONCE(x) (x)
+#define WRITE_ONCE(x, v) ((x) = (v))
 #define WARN_ON_ONCE(x) (assert(!(x)), false)
 #define pr_warn(...) abort()
 #define kvmalloc_array(n, size, gfp) malloc((n) * (size))
@@ -130,6 +132,8 @@ static void nv_rs_dmabuf_unpin_pins_locked(const struct nv_rs_dmabuf_pin *pins, 
 }
 static void nv_rs_dmabuf_pm_drop(struct nv_rs_dmabuf_priv *priv) { priv->pm_held = false; }
 static bool nv_rs_dmabuf_try_get(struct dma_buf *d) { return d->file->refs ? ++d->file->refs : false; }
+static bool nv_rs_dmabuf_resv_lock_until(struct dma_resv *r, unsigned long deadline) { (void)deadline; return dma_resv_trylock(r) != 0; }
+static long nv_rs_dmabuf_resv_wait(struct dma_buf *d, long timeout) { (void)d; (void)timeout; return 1; }
 static void dma_buf_put(struct dma_buf *d) { d->file->refs--; }
 static void nv_rs_dmabuf_bar1_put_locked(struct nv_rs_dmabuf_priv *priv);
 /* An importer stops and unmaps when it is told: nv_rs_dmabuf_unmap() without the scatterlist. */
@@ -156,6 +160,7 @@ FUNCTIONS = [
     "static void nv_rs_dmabuf_bar1_put_locked(",
     "static bool nv_rs_dmabuf_bar1_above_locked(",
     "static bool nv_rs_dmabuf_matches_revoke(",
+    "static void nv_rs_dmabuf_zap_cpu_mappings(",
     "static void nv_rs_dmabuf_wait_idle(",
     "static bool nv_rs_dmabuf_pdev_listed(",
     "static void nv_rs_dmabuf_revoke_all(",

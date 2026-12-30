@@ -1400,6 +1400,20 @@ class CombinedTableTest(unittest.TestCase):
                 run("nvidia_rs", candidate_persistence, 10, 51, candidate_version)]
         return [(Path("ada/test.json"), runs, 5, None)]
 
+    def test_combined_lists_unpaired_comparisons_without_losing_valid_pairs(self):
+        bundles = self.pair("enabled", "enabled")
+        _, runs, effect, context = bundles[0]
+        bundles.extend([
+            (Path("ada/same driver.json"), [runs[0], runs[0]], effect, context),
+            (Path("ada/single.json"), runs[:1], effect, context),
+        ])
+        text = results_table.render_combined(bundles)
+        self.assertIn('href="ada/test.json"', text)
+        self.assertEqual(text.count('<th colspan="3">'), 1)
+        self.assertIn('<a href="ada/same%20driver.json">ada/same driver.json</a>', text)
+        self.assertNotIn("single.json", text)
+        self.assertIn("ada/same%20driver.json", results_table.render_combined(bundles[1:]))
+
     def test_result_links_encode_reserved_characters(self):
         _, *data = self.pair("enabled", "enabled")[0]
         bundles = [(Path("ada/capture #1(2).json"), *data)]

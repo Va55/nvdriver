@@ -48,8 +48,11 @@ def main(argv=None) -> None:
     rel_h = sections[by_name['.rela.rodata']][1]
     rel_entsize = rel_h[9] or 24
     relocs = {}
+    duplicate_offsets = set()
     for i in range(rel_h[5] // rel_entsize):
         r_offset, r_info, r_addend = struct.unpack_from('<QQq', raw, rel_h[4] + i * rel_entsize)
+        if r_offset in relocs:
+            duplicate_offsets.add(r_offset)
         relocs[r_offset] = (r_info >> 32, r_addend)
 
     ro_h = sections[by_name['.rodata']][1]
@@ -63,6 +66,8 @@ def main(argv=None) -> None:
 
     def pointer(address: int) -> int:
         offset = address - 0x0111D660
+        if offset in duplicate_offsets:
+            raise SystemExit(f'duplicate HAL relocation at .rodata offset {offset:#x}')
         r = relocs.get(offset)
         if r is None:
             return struct.unpack_from('<Q', rodata, offset)[0]

@@ -44,7 +44,7 @@ def render_init(testcase: unittest.TestCase, driver: str, guest_cmd: str = "true
     td = tempfile.mkdtemp()
     testcase.addCleanup(shutil.rmtree, td, True)
     out = Path(td)
-    stock = {"source": "default", "dir": "d", "modules": {"nvidia.ko": "x"}, "uvm_loaded": True, "version": "580.1"}
+    stock = {"source": "default", "dir": "d", "modules": {"nvidia.ko": "x"}, "uvm_staged": True, "uvm_loaded": None, "version": "580.1"}
     with mock.patch.object(vfio, "sh"), mock.patch.object(vfio, "stage_busybox"), \
             mock.patch.object(vfio.shutil, "copy2"), mock.patch.object(vfio.shutil, "copyfile"), \
             mock.patch.object(vfio.shutil, "which", lambda n: "/usr/bin/" + n), \
@@ -235,6 +235,39 @@ class TestVfioGuestHelpers(unittest.TestCase):
                     vfio.check_no_active_gpu_clients(
                         "0000:01:00.0", dev_root=dev, proc_root=proc, sys_root=sysfs
                     )
+
+    def test_unresolved_device_minor_checks_every_nvidia_node(self) -> None:
+        """Without the target's minor number, a client on any /dev/nvidia* node must refuse the unbind."""
+        bdf = "0000:01:00.0"
+        for info in (None, "Model: GPU0\n"):
+            for gpus in ([bdf], [bdf, "0000:02:00.0"]):
+                for drm in (False, True):
+                    with self.subTest(info=info, gpus=len(gpus), drm=drm), tempfile.TemporaryDirectory() as td:
+                        root = Path(td)
+                        dev, proc, sysfs = root / "dev", root / "proc", root / "sys"
+                        (dev / "dri").mkdir(parents=True)
+                        for name in ("nvidia0", "nvidia1", "nvidiactl", "dri/card0"):
+                            (dev / name).write_bytes(b"")
+                        for gpu in gpus:
+                            (proc / "driver/nvidia/gpus" / gpu).mkdir(parents=True)
+                        if info is not None:
+                            (proc / "driver/nvidia/gpus" / bdf / "information").write_text(info)
+                        if drm:
+                            (sysfs / "bus/pci/devices" / bdf / "drm/card0").mkdir(parents=True)
+                        held = {str((dev / "nvidia0").resolve())}
+
+                        def fake_fuser(cmd, held=held, **_kwargs):
+                            busy = [n for n in shlex.split(cmd)[2:] if n in held]
+                            return subprocess.CompletedProcess(cmd, 0 if busy else 1, "", " ".join(busy))
+
+                        with mock.patch.object(vfio, "sh", side_effect=fake_fuser):
+                            with self.assertRaisesRegex(RuntimeError, "refusing to unbind"):
+                                vfio.check_no_active_gpu_clients(
+                                    bdf, dev_root=dev, proc_root=proc, sys_root=sysfs)
+                            # Nobody holds a node: the unbind may go on.
+                            held.clear()
+                            vfio.check_no_active_gpu_clients(
+                                bdf, dev_root=dev, proc_root=proc, sys_root=sysfs)
 
     def test_non_utf8_process_name_in_fuser_output_still_refuses_with_the_detail(self) -> None:
         with tempfile.TemporaryDirectory() as td:
@@ -924,7 +957,8 @@ class AcpiPr3AndStockKmodsTests(unittest.TestCase):
                 rec = vfio.stage_stock_modules(src_dir, "x", dst_dir)
             self.assertEqual((dst_dir / "nvidia.ko").read_bytes(), b"NVKO")
             self.assertEqual((dst_dir / "nvidia-uvm.ko").read_bytes(), b"UVMKO")
-            self.assertEqual(rec, {"source": "override", "dir": str(src_dir), "version": "580.1", "uvm_loaded": True,
+            self.assertEqual(rec, {"source": "override", "dir": str(src_dir), "version": "580.1",
+                                   "uvm_staged": True, "uvm_loaded": None,
                                    "modules": {"nvidia.ko": hashlib.sha256(b"NVKO").hexdigest(),
                                                "nvidia-uvm.ko": hashlib.sha256(b"UVMKO").hexdigest()}})
     def test_unreadable_staged_stock_module_is_refused(self) -> None:
@@ -2290,6 +2324,54 @@ class StockLoadBlockTests(unittest.TestCase):
         # A hard `insmod ... &&` chain aborts the arm where CONFIG_DRM is built in (PVE).
         self.assertNotIn("&&", line)
 
+    def test_staged_drm_preload_uses_kmods_and_is_best_effort(self) -> None:
+        line = vfio.stock_drm_preload_line("7.2.15+kali-amd64", staged=True)
+        self.assertEqual(line, "insmod /kmods/drm.ko 2>/dev/null || true")
+        self.assertNotIn("&&", line)
+
+    def test_build_initramfs_stages_compressed_drm_for_stock_only(self) -> None:
+        import lzma
+
+        payload = b"\x7fELFfake-drm-module-payload"
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            drm_xz = root / "drm.ko.xz"
+            drm_xz.write_bytes(lzma.compress(payload))
+            stock = {"source": "default", "dir": "d", "modules": {"nvidia.ko": "x"}, "uvm_loaded": True, "version": "620.70.06"}
+
+            def fake_resolve(kbase: Path, rel: str, builtin_lines=None):
+                if rel == "kernel/drivers/gpu/drm/drm.ko":
+                    return ("xz", drm_xz)
+                return ("builtin", None)
+
+            out_stock = root / "stock_run"
+            with mock.patch.object(vfio, "sh"), mock.patch.object(vfio, "stage_busybox"), \
+                    mock.patch.object(vfio.shutil, "copy2"), mock.patch.object(vfio.shutil, "copyfile"), \
+                    mock.patch.object(vfio.shutil, "which", lambda n: "/usr/bin/" + n), \
+                    mock.patch.object(vfio, "stage_stock_modules", lambda *a, **k: stock), \
+                    mock.patch.object(vfio, "stage_guest_kernel"), \
+                    mock.patch.object(vfio, "resolve_host_kmod_kind", side_effect=fake_resolve):
+                vfio.build_initramfs("true", "", "stock", out_stock, out_stock / "i.gz", out_stock / "vmlinuz")
+
+            staged_drm = out_stock / "root/kmods/drm.ko"
+            self.assertTrue(staged_drm.is_file())
+            self.assertEqual(staged_drm.read_bytes(), payload)
+            init_text = (out_stock / "root/init").read_text()
+            self.assertIn("insmod /kmods/drm.ko 2>/dev/null || true", init_text)
+            self.assertNotIn("\ninsmod /kmods/drm.ko\n", init_text)
+
+            # Rust arm must not stage stock drm.ko.
+            out_rust = root / "rust_run"
+            ko = root / "nvidia_rs.ko"
+            ko.write_bytes(b"KO")
+            with mock.patch.object(vfio, "sh"), mock.patch.object(vfio, "stage_busybox"), \
+                    mock.patch.object(vfio.shutil, "copy2"), mock.patch.object(vfio.shutil, "copyfile"), \
+                    mock.patch.object(vfio.shutil, "which", lambda n: "/usr/bin/" + n), \
+                    mock.patch.object(vfio, "stage_guest_kernel"), \
+                    mock.patch.object(vfio, "resolve_host_kmod_kind", side_effect=fake_resolve):
+                vfio.build_initramfs("true", "", "rust", out_rust, out_rust / "i.gz", out_rust / "vmlinuz", rust_ko=ko)
+            self.assertFalse((out_rust / "root/kmods/drm.ko").exists())
+
 
 class StageBusyboxTests(unittest.TestCase):
     """A dynamically linked busybox must bring its interpreter and libraries.
@@ -2861,7 +2943,7 @@ class MainEndToEndTests(unittest.TestCase):
 
     def _run(self, *, fail_bind: str = "", signal_on_bind: str = "", bdfs=BDFS, stub: str = "", timeout: str = "30",
              signal_after: float = 0.0, trees=None, extra_argv=(), stock_module: bool = False, stock_version="580.1",
-             ram_mb: str = "", cpu: str = "host",
+             stock_uvm_staged: bool = True, ram_mb: str = "", cpu: str = "host",
              taint: str = "0", taint_after_build: str = "", userspace=None,
              taint_on_bind: str = "", with_audio: bool = False, audio_in_group: bool = False, taint_after_qemu: str = "",
              through_main: bool = False, real_devices: bool = False, with_default_suite: bool = True):
@@ -2934,7 +3016,9 @@ class MainEndToEndTests(unittest.TestCase):
                 (td / "taint").write_text(taint_after_build + "\n")
             if driver == "rust" and not (rust_ko is not None and rust_ko.read_bytes() == b"KO"):
                 raise AssertionError("the Rust driver must be staged from the copied module")  # not `assert`: survives -O
-            return {"source": "default", "dir": "d", "modules": {}, "uvm_loaded": True, "version": stock_version} if driver == "stock" else None
+            return ({"source": "default", "dir": "d", "modules": {}, "uvm_staged": stock_uvm_staged,
+                     "uvm_loaded": False if not stock_uvm_staged else None, "version": stock_version}
+                    if driver == "stock" else None)
 
         stub = stub or self.STUB_OK
         if taint_after_qemu:  # the guest's run is over and the host has oopsed meanwhile
@@ -4150,7 +4234,7 @@ class SignalPolicyTests(unittest.TestCase):
                 "time.sleep(60)\n"
             )
             started = []
-            self.addCleanup(lambda: [self._reap(x) for x in started])
+            real_popen, track_popen = self._track_popen()
             real_fdopen = vfio.os.fdopen
             late_writes = []
 
@@ -4161,7 +4245,8 @@ class SignalPolicyTests(unittest.TestCase):
 
             with mock.patch.object(vfio, "QEMU_TERM_WAIT_S", 0.25), \
                     mock.patch.object(vfio, "QEMU_KILL_WAIT_S", 0.1), \
-                    mock.patch.object(vfio.subprocess.Popen, "kill", lambda self_: None), \
+                    mock.patch.object(vfio.subprocess, "Popen", track_popen), \
+                    mock.patch.object(real_popen, "kill", lambda self_: None), \
                     mock.patch.object(vfio.os, "fdopen", lambda fd, *a, **k: SpyFile(real_fdopen(fd, *a, **k))):
                 with self.assertRaises(vfio.QemuStillRunning):
                     vfio.run_qemu_streaming(
@@ -4662,6 +4747,7 @@ class RunDirectoryDesignTests(unittest.TestCase):
                 with self.assertRaisesRegex(ValueError, "nvidia-uvm.ko"):  # explicit source, suite needs UVM
                     vfio.stage_stock_modules(ov, "k", root / "dst2", require_uvm=True)
                 rec = vfio.stage_stock_modules(ov, "k", root / "dst3")  # explicit source, custom command
+            self.assertIs(rec["uvm_staged"], False)
             self.assertIs(rec["uvm_loaded"], False)
             self.assertEqual(list(rec["modules"]), ["nvidia.ko"])
 
@@ -5371,6 +5457,37 @@ class LastRoundMainTests(unittest.TestCase):
                            (("--driver", "stock", "--cmd", "true"), False)):
             self._run(stock_module=True, extra_argv=argv)
             self.assertIs(self.calls["initramfs"]["require_uvm"], want, argv)
+
+    def test_stock_uvm_loaded_requires_guest_marker_and_staged_module(self) -> None:
+        init = render_init(self, "stock")
+        self.assertIn('insmod "$STOCK_DIR/nvidia-uvm.ko" && mark "NV_RS_VFIO_UVM_LOADED"', init)
+        self.assertIn('mark "NV_RS_VFIO_UVM_ABSENT"', init)
+
+        with_marker = self.STUB_HEAD + "print('NV_RS_VFIO_UVM_LOADED'); print('NV_RS_VFIO_RUN_END rc=0'); print('NV_RS_VFIO_RMMOD_OK')"
+        rc, rep, *_ = self._run(extra_argv=("--driver", "stock"), stub=with_marker, stock_uvm_staged=True)
+        self.assertEqual(rc, 0)
+        self.assertIs(rep["stock"]["uvm_staged"], True)
+        self.assertIs(rep["stock"]["uvm_loaded"], True)
+
+        # Staged on host, but guest never emitted NV_RS_VFIO_UVM_LOADED -> uvm_loaded must be False
+        rc, rep, *_ = self._run(extra_argv=("--driver", "stock"), stub=self.STUB_OK, stock_uvm_staged=True)
+        self.assertEqual(rc, 0)
+        self.assertIs(rep["stock"]["uvm_staged"], True)
+        self.assertIs(rep["stock"]["uvm_loaded"], False)
+
+        # A printk-timestamped marker counts; an embedded one or one printed by the workload does not
+        self.assertTrue(vfio.guest_loaded_uvm("[    3.210000] NV_RS_VFIO_UVM_LOADED\r\n[    3.3] NV_RS_VFIO_RUN_START"))
+        # The start token inside a mkdir diagnostic is not the start line
+        self.assertTrue(vfio.guest_loaded_uvm("mkdir: /proc/NV_RS_VFIO_RUN_START: No such file\nNV_RS_VFIO_UVM_LOADED"))
+        for log in ("NV_RS_VFIO_UVM_LOADED_FAILED", "echo NV_RS_VFIO_UVM_LOADED",
+                    "NV_RS_VFIO_RUN_START\nNV_RS_VFIO_UVM_LOADED"):
+            self.assertFalse(vfio.guest_loaded_uvm(log), log)
+
+        # Not staged on host -> uvm_loaded stays False even if a workload prints the marker string
+        rc, rep, *_ = self._run(extra_argv=("--driver", "stock"), stub=with_marker, stock_uvm_staged=False)
+        self.assertEqual(rc, 0)
+        self.assertIs(rep["stock"]["uvm_staged"], False)
+        self.assertIs(rep["stock"]["uvm_loaded"], False)
 
     def test_the_home_mount_is_resolved_once_and_that_path_is_exported(self) -> None:
         base = Path(tempfile.mkdtemp())

@@ -149,20 +149,24 @@ def check_rust(n5, n6, l6, profile: str) -> int:
     if not prof_path.is_file():
         raise SystemExit(f"{prof_path}: no driver profile {profile}")
     prof = prof_path.read_text()
-    r615 = {int(c, 16): (nm, int(a, 0), int(b, 0)) for c, nm, a, b in ROUTE.findall(table(prof, "UVM_ROUTES"))}
-    r580, ext = {}, set()
-    for t in ("ROUTES", "EXT_ROUTES"):
-        for c, nm, a, b in ROUTE.findall(table(rs, t)):
-            r580[int(c, 16)] = (nm, int(a, 0), int(b, 0))
-            if t == "EXT_ROUTES":
-                ext.add(int(c, 16))
+    r615, r580, ext = {}, {}, set()
+    errors = []
+    for text, table_name, routes in ((prof, "UVM_ROUTES", r615), (rs, "ROUTES", r580),
+                                     (rs, "EXT_ROUTES", r580)):
+        for c, nm, a, b in ROUTE.findall(table(text, table_name)):
+            cmd = int(c, 16)
+            if cmd in routes:
+                errors.append(f"{table_name}: duplicate route {cmd:#x}: {routes[cmd][0]} and {nm}")
+                continue
+            routes[cmd] = (nm, int(a, 0), int(b, 0))
+            if table_name == "EXT_ROUTES":
+                ext.add(cmd)
     m = re.search(r"removed:\s*&\[([^\]]*)\]", prof)
     if not m:
         raise SystemExit(f"{prof_path}: uvm.removed not found")
     removed = {int(x, 16) for x in re.findall(r"0x[0-9a-fA-F]+", m.group(1))}
     # removed is about command numbers: a name kept or reused on another number says nothing about the number
     want_removed = {int(v) for v in n5.values()} - {int(v) for v in n6.values()}
-    errors = []
     if removed != want_removed:
         errors.append(f"REMOVED_615 {sorted(map(hex, removed))} != 615 drops {sorted(map(hex, want_removed))}")
     by_number = {int(v): k for k, v in n6.items()}

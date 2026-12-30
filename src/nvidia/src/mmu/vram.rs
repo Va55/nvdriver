@@ -857,13 +857,15 @@ fn the_refusal_names_the_cold_post_option_only_where_it_can_help() {
     let names = |chip, device, on| has(chip, device, on, "pascal_cold_post_unverified");
     assert!(names(Gp107, 0x1c81, false));
     assert!(names(Gp106, 0x1c20, false));
-    assert!(names(Gp102, 0x1b38, false)); // Tesla P40: unverified GP102 opt-in
-    assert!(!names(Gp102, 0x1b38, true)); // already on
+    assert!(names(Gp102, 0x1b07, false)); // P102-100: unverified GP102 opt-in
+    assert!(!names(Gp102, 0x1b07, true)); // already on
     assert!(!names(Gp107, 0x1c81, true)); // already on
     assert!(!names(Gp104, 0x1b80, false)); // GTX 1080: refused with the option too
     assert!(!names(Gp102, 0x1b06, false)); // GTX 1080 Ti: verified by default
+    assert!(!names(Gp102, 0x1b38, false)); // Tesla P40: verified by default
     assert!(!names(Gp104, 0x1b81, false)); // GTX 1070: verified by default
     assert!(!names(Gp104, 0x1b06, false)); // mismatched verified device: refused with opt-in too
+    assert!(!names(Gp104, 0x1b38, false)); // mismatched verified device: refused with opt-in too
     assert!(!names(Gp102, 0x1b81, false)); // mismatched verified device: refused with opt-in too
     assert!(!names(Gp100, 0x15f8, false));
     let p100 = |chip, device, on| has(chip, device, on, "gp100_cold_post");

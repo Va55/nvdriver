@@ -31,7 +31,7 @@ class LlvmToolsTests(unittest.TestCase):
                     for name in ("LD", "AR", "NM", "OBJCOPY"):
                         env.pop(name, None)
                     result = subprocess.run(["make", "-s", "-f", str(makefile), f"LLVM={mode}", "tools"],
-                                            cwd=tree, env=env, capture_output=True, text=True, check=True)
+                                            cwd=tree, env=env, capture_output=True, text=True, check=True, timeout=60)
                     resolved = [shutil.which(tool, path=env["PATH"]) for tool in result.stdout.splitlines()]
                     self.assertEqual(resolved, [str(tool) for tool in tools])
 

@@ -3,6 +3,11 @@
 How to run the display stack on `nvidia_rs.ko`, and how to go back to the stock driver. Moved from the README.
 Install the driver first: [INSTALL.md](INSTALL.md).
 
+Seamless GPU reset and driver replacement while a desktop session keeps
+running are tracked in [#2273](https://github.com/nvdriver/nvdriver/issues/2273).
+The opt-in CUDA suspend and hibernation results in #2647 and #2663 do not
+validate either operation.
+
 ## Stage 1 and Stage 2
 
 - **Stage 1:** `nvidia_rs.ko` + modeset bridge + the stock `nvidia-modeset.ko`/`nvidia-drm.ko`.
@@ -43,3 +48,25 @@ Each build is checked against the stock symbol versions (`tools/check_modeset_sy
 `tools/check_uvm_symbol_conformance.py`). Without a target ABI the exact stock symbol/CRC check is skipped when the
 installed `nvidia.ko` is not the reference release (`580.178.04`); set `TARGET_STOCK_ABI=580|620|<release>` to make
 it mandatory ([docs/KERNEL_COMPAT.md](KERNEL_COMPAT.md)).
+
+## Missing render node with `modeset=0`
+
+Check PCI presence and driver binding separately from DRM registration. A
+missing render node or an `ENODEV` error does not by itself establish that the
+GPU disappeared. [#1744](https://github.com/nvdriver/nvdriver/issues/1744)
+describes that ambiguity in an earlier revision of #1023, not a hardware
+reproduction on `master`. The open PR records a fix for that case.
+
+## SteamVR direct-mode troubleshooting
+
+The [RTX 5090 field report (#3246)](https://github.com/nvdriver/nvdriver/issues/3246) tested a Valve Index
+with Hyprland and Stage 1 on `620.85.02`. It records two distinct symptoms:
+
+- **`VRInitError_Compositor_CannotDRMLeaseDisplay`:** on the reporter's dual-GPU setup, `DRI_PRIME=1`
+  selected the iGPU after the DRM card order changed. Select the GPU connected to the headset by PCI
+  address instead: `DRI_PRIME=pci-0000_01_00_0` worked for their `0000:01:00.0` GPU. Substitute your
+  headset GPU's address.
+- **Lease succeeds, but SteamVR runs at about 1 FPS:** the reporter saw 90 Hz vblank notifications
+  while `GET_VBLANK_COUNTER` stayed fixed, with `Aborting WaitForPresent after 1 s` in SteamVR.
+  The reporter recovered 90 Hz with the [vblank counter patch (#3245)](https://github.com/nvdriver/nvdriver/pull/3245)
+  applied. Check whether your build includes that fix.

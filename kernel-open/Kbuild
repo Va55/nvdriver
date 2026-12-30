@@ -1,9 +1,10 @@
 # Diagnostic module only. Deliberately does not produce NVIDIA driver names.
 include $(src)/compat_probes.mk
-obj-m += nvidia_rs.o nvidia_rs_modeset.o nvidia_rs_peermem.o
+obj-m += nvidia_rs.o nvidia_rs_dma_retention.o nvidia_rs_modeset.o nvidia_rs_peermem.o
 ifneq ($(CONFIG_DRM),)
 obj-m += nvidia_rs_drm.o
 endif
+nvidia_rs_dma_retention-y := nvidia/pci_dma_retention.o
 nvidia_rs_modeset-y := nvidia-modeset/nvidia_rs_modeset.o
 nvidia_rs_drm-y := nvidia-drm/nvidia_rs_drm.o
 CFLAGS_nvidia-drm/nvidia_rs_drm.o := -I$(src)/nvidia-modeset

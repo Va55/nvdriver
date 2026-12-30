@@ -74,7 +74,8 @@ def probe(x, gl):
         clear = bind(gl, "glClear", None, c_uint)
         read = bind(gl, "glReadPixels", None, c_int, c_int, c_int, c_int, c_uint, c_uint, ptr)
         error = bind(gl, "glGetError", c_uint)
-        for color in ((0, 1, 0, 1), (1, 0, 1, 1)):
+        # Isolate each channel so a red/blue swap cannot pass readback.
+        for color in ((0, 1, 0, 1), (1, 0, 0, 1), (0, 0, 1, 1)):
             clear_color(*color)
             clear(GL_COLOR_BUFFER_BIT)
             pixel = (c_ubyte * 4)()

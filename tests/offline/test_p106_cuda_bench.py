@@ -82,14 +82,24 @@ def fake_cuda(cc: tuple[int, int] | None, loaded: list[bytes]) -> types.SimpleNa
 
 
 class P106CudaBenchTests(unittest.TestCase):
-    def run_bench(self, cc):
+    def run_bench(self, cc, *, context_status=0):
         loaded = []
         out = io.StringIO()
-        with mock.patch.object(bench, "load_cuda", return_value=fake_cuda(cc, loaded)), \
+        cuda = fake_cuda(cc, loaded)
+        cuda.cuCtxCreate_v2 = mock.Mock(return_value=context_status)
+        with mock.patch.object(bench, "load_cuda", return_value=cuda), \
+                mock.patch.object(bench, "STAGE", "start"), \
                 contextlib.redirect_stdout(out), contextlib.redirect_stderr(io.StringIO()):
             rc = bench.main(["--size-mib", "1", "--runs", "1", "--blocks", "2", "--threads", "8", "--iters", "1",
                              "--json"])
         return rc, json.loads(out.getvalue().splitlines()[-1]), loaded
+
+    def test_context_creation_failure_is_reported_before_benchmarking(self):
+        rc, result, loaded = self.run_bench((6, 1), context_status=999)
+        self.assertEqual((rc, result["passed"]), (1, False), result)
+        self.assertIn("cuCtxCreate_v2 failed with CUDA status 999", result["error"])
+        self.assertFalse(result["d2d_verified"])
+        self.assertEqual(loaded, [])
 
     def test_the_kernel_suits_the_gpu(self):
         for cc, target in (((5, 2), b"sm_52"), ((6, 0), b"sm_60"), ((6, 1), b"sm_61"), ((7, 0), b"sm_61"),

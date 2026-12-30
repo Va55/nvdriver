@@ -1838,12 +1838,29 @@ fn failed_zero_of_a_scattered_free_keeps_the_pinned_piece_pinned() {
 fn heap_stats_count_a_pinned_span_after_the_pin_retires() {
     let (mut table, mut engine) = armed();
     engine.pins.push((0, PAGE_64K));
-    free_frame(&mut table, &mut engine);
-    engine.pins.clear();
     let heap = memory::Extent {
         base: 0,
         last: 4 * PAGE_64K - 1,
     };
+    let expected = memory::ClientVramBytes {
+        effective_total: 4 * PAGE_64K,
+        heap_total: 4 * PAGE_64K,
+        heap_free: 3 * PAGE_64K,
+        largest_free: 3 * PAGE_64K,
+    };
+    engine.unpin_on_retry = true;
+    assert_eq!(
+        table.client_vram_bytes(&engine, 7, 4 * PAGE_64K, heap),
+        Some(expected)
+    );
+    assert_eq!(engine.pins.len(), 1);
+    engine.unpin_on_retry = false;
+    free_frame(&mut table, &mut engine);
+    engine.pins.clear();
+    assert_eq!(
+        table.client_vram_bytes(&engine, 7, 4 * PAGE_64K, heap),
+        Some(expected)
+    );
     assert_eq!(
         table.video_heap_stats_with_base_and_engine(&mut engine, 7, heap),
         Ok((PAGE_64K, 3 * PAGE_64K, PAGE_64K))
@@ -2106,4 +2123,131 @@ fn a_sleep_zeroes_the_free_heap_again() {
     let g = grant(&mut table, &mut engine).unwrap();
     assert_clean_at(g, 0);
     assert_eq!(engine.waits[waits..], [last]);
+}
+
+#[test]
+fn vf_video_region_free_rejects_pending_bar1_unmap_and_scrub_spans() {
+    let (mut table, mut engine) = armed();
+    let full = memory::Extent {
+        base: 0,
+        last: 4 * PAGE_64K - 1,
+    };
+    let upper = memory::Extent {
+        base: 2 * PAGE_64K,
+        last: 4 * PAGE_64K - 1,
+    };
+    assert!(table.video_region_free_for_vf(&mut engine, 7, full));
+
+    // Quarantined/pending BAR1 unmap overlapping [PAGE_64K, 2 * PAGE_64K - 1] blocks VF admission.
+    engine.pins.push((PAGE_64K, PAGE_64K));
+    assert!(!table.video_region_free_for_vf(&mut engine, 7, full));
+    assert!(table.video_region_free_for_vf(&mut engine, 7, upper));
+    engine.pins.clear();
+    assert!(table.video_region_free_for_vf(&mut engine, 7, full));
+
+    // Queued (unpinned) CE scrub span at [0, PAGE_64K - 1] blocks VF admission until retired.
+    free_frame(&mut table, &mut engine);
+    assert!(!table.video_region_free_for_vf(&mut engine, 7, full));
+    assert!(table.video_region_free_for_vf(&mut engine, 7, upper));
+    table.collect_scrubbed(7, 1);
+    assert!(table.video_region_free_for_vf(&mut engine, 7, full));
+
+    // Pinned scrub span stays occupied even after the BAR1 pin itself retires.
+    engine.pins.push((0, PAGE_64K));
+    free_frame(&mut table, &mut engine);
+    engine.pins.clear();
+    assert!(!table.video_region_free_for_vf(&mut engine, 7, full));
+    assert!(table.video_region_free_for_vf(&mut engine, 7, upper));
+
+    // Unsettled active video hold fails closed for any region on that GPU.
+    engine.unclean = true;
+    assert!(table.hold_video(7));
+    assert!(!table.video_region_free_for_vf(&mut engine, 7, upper));
+}
+
+#[test]
+fn vf_video_region_free_collects_completed_scrub_without_manual_collect() {
+    let (mut table, mut engine) = armed();
+    let full = memory::Extent {
+        base: 0,
+        last: 4 * PAGE_64K - 1,
+    };
+
+    // Queued CE scrub span at [0, PAGE_64K - 1] with seq 1 blocks while fence is unreached.
+    free_frame(&mut table, &mut engine);
+    assert_eq!(engine.sem, 0);
+    assert!(!table.video_region_free_for_vf(&mut engine, 7, full));
+    assert_eq!(table.scrub_pending(7), 1);
+
+    // Completing the scrub fence alone (without manually calling `collect_scrubbed`)
+    // lets VF admission collect the reached span and succeed.
+    engine.sem = 1;
+    assert!(table.video_region_free_for_vf(&mut engine, 7, full));
+    assert_eq!(table.scrub_pending(7), 0);
+
+    // Unclean scrub fault settles before sampling, holds the GPU, and does not drop
+    // the pending span even if the semaphore appears advanced.
+    free_frame(&mut table, &mut engine);
+    engine.fault = Some(false);
+    engine.sem = 2;
+    assert!(!table.video_region_free_for_vf(&mut engine, 7, full));
+    assert!(table.video_held(7));
+    assert_eq!(table.scrub_pending(7), 1);
+
+    // Parked span that cannot be sync-zeroed keeps blocking even with an advanced fence.
+    let (mut table, mut engine) = armed();
+    assert!(table.mark_parked(7, 0, PAGE_64K));
+    engine.fail_zeros = 1;
+    engine.sem = 10;
+    assert!(!table.video_region_free_for_vf(&mut engine, 7, full));
+    assert!(table.has_parked(7));
+
+    // Pinned span keeps blocking even after the BAR1 pin clears and the fence advances.
+    let (mut table, mut engine) = armed();
+    engine.pins.push((0, PAGE_64K));
+    free_frame(&mut table, &mut engine);
+    engine.pins.clear();
+    engine.sem = 10;
+    assert!(!table.video_region_free_for_vf(&mut engine, 7, full));
+    assert!(table.has_pinned(7));
+}
+
+#[test]
+fn vf_video_region_free_completes_partial_scrub_recovery() {
+    let (mut table, mut engine) = armed();
+    let total = 2 * channel::RECOVERY_ZERO_BYTES + PAGE_64K;
+    assert!(table.mark_scrubbing(7, 0, total, 1));
+    engine.active = false;
+    engine.fault = Some(true);
+
+    let full = memory::Extent {
+        base: 0,
+        last: total - 1,
+    };
+    let mut calls = 0;
+    loop {
+        let before = engine.zeros.len();
+        let free = table.video_region_free_for_vf(&mut engine, 7, full);
+        let bytes: u64 = engine.zeros[before..].iter().map(|&(_, l)| l).sum();
+        assert!(
+            bytes <= channel::RECOVERY_ZERO_BYTES,
+            "call {calls} zeroed {bytes:#x} bytes"
+        );
+        calls += 1;
+        if free {
+            break;
+        }
+        assert!(table.video_held(7));
+        assert!(calls < 8, "partial scrub recovery did not finish");
+    }
+    assert_eq!(calls, 3);
+    assert!(!table.video_held(7));
+    assert_eq!(table.scrub_pending(7), 0);
+    let mut next = 0;
+    for &(base, len) in &engine.zeros {
+        assert_eq!(base, next, "zeros={:?}", engine.zeros);
+        next = base + len;
+    }
+    assert_eq!(next, total);
+    assert_eq!(engine.rearms, 1);
 }

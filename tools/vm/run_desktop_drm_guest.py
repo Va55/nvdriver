@@ -48,19 +48,23 @@ def decompress_ko(src: Path, dst: Path) -> None:
         shutil.copy2(src, dst)
 
 
+class ModuleDependencyError(RuntimeError):
+    """The guest's module dependencies could not be resolved."""
+
+
 def find_kernel_mod(name: str, krel: str | None = None) -> Path | None:
     cmd = ["modinfo"]
     if krel:
         cmd.extend(["-k", krel])
     cmd.extend(["-n", name])
     p = subprocess.run(cmd, capture_output=True, text=True, check=False, timeout=TOOL_TIMEOUT)
-    if p.returncode != 0:
-        return None
     out = p.stdout.strip()
-    if not out or out == "(builtin)":
+    if p.returncode == 0 and out == "(builtin)":
         return None
-    path = Path(out)
-    return path if path.is_file() else None
+    if p.returncode != 0 or not out or not Path(out).is_file():
+        detail = p.stderr.strip() or out or "no module path"
+        raise ModuleDependencyError(f"cannot resolve {name}: {detail}")
+    return Path(out)
 
 
 def query_mod_depends(target: str | Path, krel: str | None = None) -> list[str]:
@@ -70,7 +74,7 @@ def query_mod_depends(target: str | Path, krel: str | None = None) -> list[str]:
     cmd.extend(["-F", "depends", str(target)])
     p = subprocess.run(cmd, capture_output=True, text=True, check=False, timeout=TOOL_TIMEOUT)
     if p.returncode != 0:
-        return []
+        raise ModuleDependencyError(f"cannot read dependencies of {target}: {p.stderr.strip()}")
     deps: list[str] = []
     for line in p.stdout.splitlines():
         for tok in line.split(","):
@@ -95,22 +99,32 @@ def resolve_kernel_dep_closure(krel: str, project_ko_paths: list[Path]) -> list[
             visited.add(norm)
             return
         visiting.add(norm)
-        for dep in query_mod_depends(mod_path):
-            visit(dep)
-        visiting.remove(norm)
+        try:
+            for dep in query_mod_depends(mod_path):
+                visit(dep)
+        finally:
+            visiting.remove(norm)
         visited.add(norm)
         ordered.append((norm, mod_path))
 
-    # First collect dependencies of project modules (excluding ttm/drm_ttm_helper so
-    # all prerequisites are resolved cleanly, then ensure ttm and drm_ttm_helper follow).
-    root_deps: list[str] = []
-    for ko_path in project_ko_paths:
-        for dep in query_mod_depends(ko_path):
-            if dep not in PROJECT_MODULE_NAMES and dep not in ("ttm", "drm_ttm_helper"):
-                root_deps.append(dep)
-    root_deps.extend(["ttm", "drm_ttm_helper"])
-    for dep in root_deps:
-        visit(dep)
+    # Keep TTM last, but only treat these extra lookups as optional if the
+    # project modules do not declare them. A required parent also visits its
+    # own dependencies, even if an earlier optional lookup failed.
+    extras = ("ttm", "drm_ttm_helper")
+    roots = [dep for ko in project_ko_paths for dep in query_mod_depends(ko)]
+    for dep in roots:
+        if dep not in extras:
+            visit(dep)
+    for dep in extras:
+        start = len(ordered)
+        try:
+            visit(dep)
+        except ModuleDependencyError:
+            if dep in roots:
+                raise
+            # Skip prerequisites needed only by the missing optional module.
+            while len(ordered) > start:
+                visited.remove(ordered.pop()[0])
     return ordered
 
 
@@ -214,6 +228,13 @@ def main() -> int:
             print(f"ERROR: missing kernel-open/{ko}; run 'make modules' first", file=sys.stderr)
             return 2
 
+    project_ko_paths = [ROOT / "kernel-open" / ko for ko in PROJECT_MODULES]
+    try:
+        dependencies = resolve_kernel_dep_closure(krel, project_ko_paths)
+    except (ModuleDependencyError, OSError, subprocess.TimeoutExpired) as exc:
+        print(f"ERROR: cannot prepare modules for {krel}: {exc}", file=sys.stderr)
+        return 2
+
     with tempfile.TemporaryDirectory(prefix="nvrs-desktop-initramfs-") as tmp:
         fs = Path(tmp)
         for d in ("bin", "dev", "proc", "sys", "tmp", "mods"):
@@ -221,9 +242,8 @@ def main() -> int:
         stage_busybox(fs)
         shutil.copy2(smoke_bin, fs / "desktop-drm-smoke")
 
-        project_ko_paths = [ROOT / "kernel-open" / ko for ko in PROJECT_MODULES]
         load_deps: list[str] = []
-        for dep_name, dep_path in resolve_kernel_dep_closure(krel, project_ko_paths):
+        for dep_name, dep_path in dependencies:
             decompress_ko(dep_path, fs / "mods" / f"{dep_name}.ko")
             load_deps.append(f"/mods/{dep_name}.ko")
 
@@ -380,10 +400,18 @@ def read_smoke_result(
     serial: str, errors: list[str], expected_heads: int | None = None,
 ) -> dict | None:
     prefix = "NV_RS_DESKTOP_JSON "
-    lines = [line.strip() for line in guest_console_text(serial).splitlines()]
+    start = "NV_RS_DESKTOP_VM_START"
+    records = (prefix, "NV_RS_DESKTOP_OUTPUT ", "NV_RS_DESKTOP_ROUTE ")
+    lines = [line for line in map(str.strip, guest_console_text(serial).splitlines())
+             if line == start or line.startswith(records)]
     payloads = [line[len(prefix):] for line in lines if line.startswith(prefix)]
     if len(payloads) != 1:
         errors.append(f"expected exactly one desktop smoke result, found {len(payloads)}")
+        return None
+    # A second boot can end before writing its own JSON. A start marker must
+    # precede all probe records and occur only once. Standalone snippets omit it.
+    if start in lines[1:]:
+        errors.append("desktop smoke records must belong to one guest boot")
         return None
     try:
         result = json.loads(payloads[0])
@@ -417,6 +445,8 @@ def read_smoke_result(
             errors.append(f"expected {expected_heads} virtual outputs, got {len(outputs)}")
         if expected_heads > 1:
             result["per_connector_drm"] = read_connector_probes(lines, outputs, errors)
+    if result["passed"] and result.get("nvkms_skipped") is True:
+        errors.append("desktop smoke result cannot pass with nvkms_skipped=true")
     return result
 
 

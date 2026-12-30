@@ -16,11 +16,11 @@ per-card status, and this guide is limited to behaviour verified on real hardwar
 
 | Die family | Representative cards | Verified status |
 |---|---|---|
-| **TU117** | GeForce GTX 1650, GTX 1630 (also MX450/MX550 laptops) | GTX 1650 (`10de:1f82`, 4 GiB, 256 MiB BAR1) in a VFIO guest on GSP-RM `580.178.04` and `580.196.07`: cold boot, `nvidia-smi`, `hwmon`, 10/10 warm reloads, hard-stop/FLR recovery, 25/25 CUDA parity digests equal to stock on the same VM, H.264/HEVC NVENC/NVDEC bitstream parity, and a 30-minute mixed soak. See [the TU117 field report](FIELD-REPORT-gtx1650-tu117-vfio.md). |
+| **TU117** | GeForce GTX 1650, GTX 1630 (also MX450/MX550 laptops) | GTX 1650 (`10de:1f82`, 4 GiB, 256 MiB BAR1) in a VFIO guest on GSP-RM `580.178.04` and `580.196.07`: cold boot, `nvidia-smi`, `hwmon`, 10/10 warm reloads, hard-stop/FLR recovery, 25/25 CUDA parity digests equal to stock on the same VM, H.264/HEVC NVENC/NVDEC functional passes, and a 30-minute mixed soak. See [the TU117 field report](FIELD-REPORT-gtx1650-tu117-vfio.md). |
 | **TU116** | GeForce GTX 1660 / 1660 SUPER / 1660 Ti, GTX 1650 SUPER, Turing mining parts | GTX 1660 SUPER (`10de:21c4`) reported GSP-RM boot, native CUDA kernel checks and clean unload in a VFIO guest in [#845](https://github.com/nvdriver/nvdriver/pull/845). |
 | **TU106** | GeForce RTX 2060 / 2070, Quadro RTX 3000 | RTX 2060 reported GSP-RM boot and CUDA parity checks (25/25 equal digests) in [#436](https://github.com/nvdriver/nvdriver/issues/436). Separate RTX 2070 field reports cover compute, media and display on stacked integration branches, not bare `master`: [compute/display](FIELD-REPORT-rtx-2070-tu106-580-display-compute.md), [R13.2 follow-up](FIELD-REPORT-rtx-2070-tu106-580-r13-2.md). |
 | **TU102** | Quadro RTX 6000 / 8000, TITAN RTX, RTX 2080 Ti | Quadro RTX 6000 (`10de:1e30`, 24 GiB, 256 MiB BAR1) in a VFIO guest on bare `master` with GSP-RM `580.178.04`: first open through the Turing FWSEC-FRTS / SEC2 booter / GSP-RM sequence, full 24 GiB and 256 MiB BAR1 visible, `nvidia-smi`/`-q` enumeration, CUDA context and kernel execution, read/copy bandwidth equal to stock `580.178.04` on the same guest, clean unload and stock restore without a reboot. In the matched `580.178.04` userspace arm, `nvidia-smi -q` reported no `Invalid Argument` fields (the earlier 620-userspace arm had 14, alongside rejected optional-query controls). Evidence is in the [TU102 field report](FIELD-REPORT-quadro-rtx6000-tu102-vfio.md). |
-| **TU104** | GeForce RTX 2080, Tesla T4, Quadro RTX 4000 / 5000 | Bring-up only in this project's current reports (see the [GPU support matrix](GPU_SUPPORT_MATRIX.md), #3 and #544); no CUDA parity result is claimed in this guide. |
+| **TU104** | GeForce RTX 2080, Tesla T4, Quadro RTX 4000 / 5000 | Quadro RTX 4000 (`10de:1eb1`) in a VFIO guest with GSP-RM `580.178.04`: `nvidia-smi`, 37/37 CUDA parity with digests equal to stock, and a two-GPU `llama.cpp` soak, on `28e7f956` plus the change merged as [#1135](https://github.com/nvdriver/nvdriver/pull/1135) ([#1133](https://github.com/nvdriver/nvdriver/issues/1133), [#1152](https://github.com/nvdriver/nvdriver/issues/1152)). The mobile card has a [field report](FIELD-REPORT-quadro-rtx4000-tu104glm-nixos.md). Tesla T4 is bring-up only (#3). Bare-metal `620.73.04` results come from a development tree; see the [GPU support matrix](GPU_SUPPORT_MATRIX.md#hardware-results-from-open-pull-requests). |
 | **Turing mining** | CMP 50HX / 40HX / 30HX | Admitted in the unlocked product list with the Turing booters; the CMP 50HX has live runs, see its [field report](FIELD-REPORT-cmp-50hx-tu102.md); the others have offline coverage only. |
 
 Notes:
@@ -28,9 +28,22 @@ Notes:
 - The **580.178.04** GSP-RM path is the primary, hardware-verified baseline. **580.196.07** is selected on the
   same R580 path with `driver_version=580.196.07`; it was compared against stock on the TU117 card above.
   On TU102 the field-report arm tested `580.178.04` only.
-- Laptop and MX Turing parts may hit open issue [#1252](https://github.com/nvdriver/nvdriver/issues/1252)
-  (cold `booter-load` halting with `mbox0 = 0xb`, reported on TU117M/TU116/TU106M); the desktop GTX 1650 in
-  the TU117 report boots cold.
+- Open issue [#1252](https://github.com/nvdriver/nvdriver/issues/1252) tracks `booter-load` halting
+  with `mbox0 = 0xb` on TU117M and TU106M laptops and on a
+  [desktop TU116 GTX 1650 (`10de:2188`)](https://github.com/nvdriver/nvdriver/issues/1252#issuecomment-7639335133).
+  The separate desktop GTX 1650 in the TU117 report booted cold.
+- **Quadro RTX 5000 Mobile** (TU104, `10de:1eb5`, 16 GiB), user report [#2142](https://github.com/nvdriver/nvdriver/issues/2142): on `master`
+  `87e819b4` with `580.178.04` firmware and `620.85.02` userspace, on a bare-metal laptop whose Intel iGPU
+  drives the display. First open, `nvidia-smi -L`, a 64-byte CUDA copy check and `qwen2.5:14b` inference
+  with all 49 layers on the GPU worked. Pinned copy bandwidth was within about 1% of stock `620.85.02`, and
+  cold-start inference was similar (22–24 tok/s). The CUDA parity suite was not run.
+  - **Sustained load:** inference fell from about 22 to 16 tok/s over repeated runs while `SW Power Cap` stayed
+    active. The cause is not established: one laptop fan was dead, and the
+    [planned retest with controlled cooling](https://github.com/nvdriver/nvdriver/issues/2142#issuecomment-7903799187) has not been reported.
+  - **Power controls:** `nvidia-smi` showed power as `ERR!`, `nvidia-smi -pl` was refused as unsupported, and
+    `-lgc` was accepted but did not restore throughput. The report does not say whether stock accepts `-pl` on
+    this laptop, and its userspace did not match the GSP-RM release (see
+    [3.1](#31-match-the-nvidia-userspace-release-to-the-gsp-rm-release)).
 - Display, graphics and full desktop use are **not** covered by this guide; see the [GPU support matrix](GPU_SUPPORT_MATRIX.md) for the
   verified graphics/display state of each Turing row.
 
@@ -317,6 +330,15 @@ A healthy first open logs, in order:
   (for example `b c5b5 8 80008` on the tested Turing cards)
 - `ga10x: RUSD buffer linked ...`
 
+If `GSP-RM up` appears but the `BAR1 check` words differ from `6a102b1a 51de0ba1`,
+first open failed the BAR1 read/write check even though firmware started. The
+first word is the read through BAR1 after a BAR0-window write; the second is
+the read through the BAR0 window after a BAR1 write. In [#731](https://github.com/nvdriver/nvdriver/issues/731),
+the words were `bad0acba 0` and setup stopped with `-5` (`EIO`). Those values do
+not identify why the mapping failed. Include both words and the kernel log
+from GSP startup through setup failure or teardown, along with the driver
+commit, kernel version, and whether the card was the boot display.
+
 A clean teardown logs `fwsec-sb: result, status 0 0 0 0` and `booter-unload: result, WPR2 lo, hi 0 ... 0 0`.
 `ga10x: gsp_ga10x.bin` on Turing was a cosmetic label in older trees (fixed by the log-label change); the
 loaded image is `gsp_tu10x.bin` for the selected release.
@@ -335,14 +357,10 @@ fields with no `Invalid Argument` entries. With matched `580.178.04` userspace, 
 (verify with `nvidia-smi -q -d POWER`),
 and NVML fan control (`nvmlDeviceSetFanSpeed_v2`) works.
 
-Native `hwmon` telemetry works without NVML:
-
-```sh
-for h in /sys/class/hwmon/hwmon*; do
-  [ "$(cat "$h/name" 2>/dev/null)" = "nvdriver" ] && \
-    echo "$h: $(( $(cat $h/temp1_input)/1000 ))C $(( $(cat $h/power1_average)/1000000 ))W gpc=$(cat $h/gpc_clock_mhz)MHz mem=$(cat $h/mem_clock_mhz)MHz util=$(cat $h/gpu_util_pct)% memutil=$(cat $h/mem_util_pct)%"
-done
-```
+Native `hwmon` telemetry works without NVML. The sensor directory also provides `temp1_input` in
+millidegrees Celsius, `gpc_clock_mhz` and `mem_clock_mhz` in MHz, and `gpu_util_pct` and `mem_util_pct`
+in percent. The board-power example handles both the newer and legacy filenames.
+[Read board power through hwmon](MODULE_PARAMETERS.md#live-sysclasshwmon-telemetry--runtime-clock-tuning)
 
 ### 6.3 CUDA smoke checks
 
@@ -509,7 +527,7 @@ reaches P8, look at the GSP-RM boot parameters and the forwarded perf/power cont
 | `rmmod nvidia_rs` reports the module is in use | A process still holds `/dev/nvidia*` (CUDA, `nvidia-smi`, containers, or a session node). A loaded companion module (`nvidia_rs_drm`, `nvidia_rs_modeset`, a bridge) also holds it. Stop the processes, then follow the unload order in Section 4: device aliases, companion modules, GPU unbind, `rmmod nvidia_rs`. |
 | First open with `ga10x_gsp=0 gsp_abi=620` stops after stage 2 with `ETIMEDOUT`; or `ga10x_gsp_rm=615` is refused | The `gsp_bringup` 620 arm is not wired and GMCAPI profiles are AD10x-only on `master`. Use the default `ga10x_gsp=1 ga10x_gsp_rm=580` with a 580 GSP-RM image; the unmerged #1818 stack uses `ga10x_gsp=1 ga10x_gsp_rm=620.73.04` instead (Section 2). |
 | `RM_MAP_MEMORY ... status=0x1f` during a second context or concurrent encoder | On earlier trees a video object was placed above the 256 MiB static BAR1 window. Current `master` enables hybrid dynamic BAR1 on non-ReBAR MMU v2 GSP-RM GPUs ([#1913](https://github.com/nvdriver/nvdriver/pull/1913)); check dmesg for a BAR1 fallback, and note that one context per process works. See Section 8. |
-| Cold boot halts with `booter-load ... mbox0 = 0xb` on a laptop/MX Turing part | Open issue [#1252](https://github.com/nvdriver/nvdriver/issues/1252) (reported on TU117M/TU116/TU106M). Desktop cards did not show it in the TU117 report. |
+| Turing boot halts with `booter-load ... mbox0 = 0xb` | See [#1252](https://github.com/nvdriver/nvdriver/issues/1252) for reports on TU117M and TU106M laptops and a desktop TU116 GTX 1650 (`10de:2188`). |
 | Any `Xid`, `Oops`, `BUG:` or hang | Stop the load, save `dmesg`, unload or reboot the guest, and report with the details from [docs/GPU_BRINGUP_GUIDE.md](GPU_BRINGUP_GUIDE.md) Section 6 (GPU PCI ID, kernel, userspace version, driver commit, logs). |
 
 ---

@@ -87,3 +87,133 @@ impl ClockLog {
         status::OK
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::le::idx::{u32 as get_u32, u64 as get_u64};
+
+    const REPLY_BYTES: usize = 8 + RECORDS * RECORD_BYTES;
+
+    #[test]
+    fn note_deduplicates_lazily_handles_missing_time_and_clear() {
+        let mut log = ClockLog::EMPTY;
+        let mut now_calls = 0usize;
+
+        // First note of (0, 0) must still record even though EMPTY records are zeroed.
+        log.note(0, 0, || {
+            now_calls += 1;
+            Some(100)
+        });
+        assert_eq!(now_calls, 1);
+
+        // Identical clocks do not invoke `now` and do not advance the ring.
+        log.note(0, 0, || {
+            now_calls += 1;
+            Some(200)
+        });
+        assert_eq!(now_calls, 1);
+
+        // Missing timestamp drops the sample without suppressing a later retry of the same clocks.
+        log.note(1_200_000, 877_000, || {
+            now_calls += 1;
+            None
+        });
+        assert_eq!(now_calls, 2);
+        log.note(1_200_000, 877_000, || {
+            now_calls += 1;
+            Some(300)
+        });
+        assert_eq!(now_calls, 3);
+
+        // Verify reply preserves header word +0, writes place at +4, and encodes both records.
+        let mut buf = [0xaau8; REPLY_BYTES];
+        put_u32(&mut buf, 0, 0x1234_5678);
+        assert_eq!(log.reply(0x01, 2, &mut buf), status::OK);
+        assert_eq!(get_u32(&buf, 0), 0x1234_5678);
+        assert_eq!(get_u32(&buf, 4), (2 * RECORD_BYTES) as u32);
+        assert_eq!(get_u64(&buf, 8), 100);
+        assert_eq!(get_u32(&buf, 8 + 0x0c), 0x01);
+        assert_eq!(get_u32(&buf, 8 + 0x10), 0);
+        assert_eq!(get_u32(&buf, 8 + 0x20), MCLK_DOMAIN);
+
+        let r1 = 8 + RECORD_BYTES;
+        assert_eq!(get_u64(&buf, r1), 300);
+        assert_eq!(get_u32(&buf, r1 + 0x0c), 0x01);
+        assert_eq!(get_u32(&buf, r1 + 0x10), 2_400_000);
+        assert_eq!(get_u32(&buf, r1 + 0x14), 2_400_000);
+        assert_eq!(get_u32(&buf, r1 + 0x20), MCLK_DOMAIN);
+        assert_eq!(get_u32(&buf, r1 + 0x24), 877_000);
+        assert_eq!(get_u32(&buf, r1 + 0x28), 877_000);
+        // Unused records are zeroed.
+        assert!(buf[8 + 2 * RECORD_BYTES..].iter().all(|&b| b == 0));
+
+        // Clear resets place and used, allowing identical clocks to be recorded again.
+        log.clear();
+        log.note(1_200_000, 877_000, || {
+            now_calls += 1;
+            Some(400)
+        });
+        assert_eq!(now_calls, 4);
+        assert_eq!(log.reply(0x01, 1, &mut buf), status::OK);
+        assert_eq!(get_u32(&buf, 4), RECORD_BYTES as u32);
+        assert_eq!(get_u64(&buf, 8), 400);
+        assert!(buf[8 + RECORD_BYTES..].iter().all(|&b| b == 0));
+    }
+
+    #[test]
+    fn reply_rejects_wrong_size_saturates_gpc_scale_and_wraps_ring() {
+        let mut log = ClockLog::EMPTY;
+        let mut short = [0x55u8; REPLY_BYTES - 1];
+        assert_eq!(log.reply(1, 1, &mut short), status::INVALID_PARAM_STRUCT);
+        assert!(short.iter().all(|&b| b == 0x55));
+
+        let mut long = [0x55u8; REPLY_BYTES + 1];
+        assert_eq!(log.reply(1, 1, &mut long), status::INVALID_PARAM_STRUCT);
+        assert!(long.iter().all(|&b| b == 0x55));
+
+        // Insert 100 distinct samples so the cursor wraps to place=0 while previous sample is slot 99.
+        for i in 0..100u32 {
+            log.note(1_000 + i, 500 + i, || Some(u64::from(i) * 10 + 1));
+        }
+        let mut wrap_dup_called = false;
+        log.note(1_099, 599, || {
+            wrap_dup_called = true;
+            Some(888_888)
+        });
+        assert!(!wrap_dup_called);
+        let mut buf = [0u8; REPLY_BYTES];
+        assert_eq!(log.reply(0x20, 2, &mut buf), status::OK);
+        assert_eq!(get_u32(&buf, 4), 0);
+
+        // Insert 2 more distinct samples (100 and 101): advances to place=2, overwriting slots 0 and 1.
+        for i in 100..102u32 {
+            let gpc = if i == 101 { u32::MAX - 10 } else { 1_000 + i };
+            log.note(gpc, 500 + i, || Some(u64::from(i) * 10 + 1));
+        }
+        // Duplicate of slot 1 (the last inserted sample) is ignored after overwriting.
+        let mut dup_called = false;
+        log.note(u32::MAX - 10, 601, || {
+            dup_called = true;
+            Some(999_999)
+        });
+        assert!(!dup_called);
+
+        assert_eq!(log.reply(0x20, 2, &mut buf), status::OK);
+        assert_eq!(get_u32(&buf, 4), (2 * RECORD_BYTES) as u32);
+        // Slot 0 now holds sample 100.
+        assert_eq!(get_u64(&buf, 8), 1001);
+        assert_eq!(get_u32(&buf, 8 + 0x10), 2_200);
+        assert_eq!(get_u32(&buf, 8 + 0x24), 600);
+        // Slot 1 holds sample 101 with gpc_scale saturating at u32::MAX.
+        let s1 = 8 + RECORD_BYTES;
+        assert_eq!(get_u64(&buf, s1), 1011);
+        assert_eq!(get_u32(&buf, s1 + 0x10), u32::MAX);
+        assert_eq!(get_u32(&buf, s1 + 0x14), u32::MAX);
+        assert_eq!(get_u32(&buf, s1 + 0x24), 601);
+        // Slot 2 still holds sample 2 (oldest remaining entry).
+        let s2 = 8 + 2 * RECORD_BYTES;
+        assert_eq!(get_u64(&buf, s2), 21);
+        assert_eq!(get_u32(&buf, s2 + 0x10), 2_004);
+    }
+}

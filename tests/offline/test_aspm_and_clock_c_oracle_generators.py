@@ -1,9 +1,13 @@
 import importlib.util
-import subprocess
 import sys
 import tempfile
 import unittest
 from pathlib import Path
+
+try:
+    from ._process_group import run_process_group
+except ImportError:
+    from _process_group import run_process_group
 
 ROOT = Path(__file__).resolve().parents[2]
 
@@ -58,8 +62,9 @@ class TestAspmAndClockCOracleGenerators(unittest.TestCase):
 
     def test_all_seven_generators_pass_check_under_python_O(self):
         for rel in SCRIPTS:
-            proc = subprocess.run(
+            proc = run_process_group(
                 [sys.executable, "-O", str(ROOT / rel), "--check"],
+                timeout=120,
                 capture_output=True,
                 text=True,
             )

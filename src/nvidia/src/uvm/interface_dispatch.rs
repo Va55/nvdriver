@@ -114,6 +114,7 @@ impl UvmGpuDescriptor {
             0x1db6 => b"Tesla V100-PCIE-32GB",
             0x1db8 => b"Tesla V100-SXM3-32GB",
             0x1dba => b"Quadro GV100\0\0\0\0\0\0\0\0",
+            0x1df0 => b"Tesla PG500-216\0\0\0\0\0",
             _ if fb_size_bytes <= 16 * 1024 * 1024 * 1024 => b"Tesla V100-SXM2-16GB",
             _ => b"Tesla V100-SXM2-32GB",
         };
@@ -1016,6 +1017,8 @@ struct RetainedChannelSlot {
     va_space_handle: u64,
     user_client: u32,
     user_channel: u32,
+    gpu_id: Option<u32>,
+    instance_id: u64,
     owner: BridgeOwner,
     stopped: bool,
     bound_resources: u32,
@@ -2802,6 +2805,37 @@ impl<S: PmaStorage> UvmInterfaceRegistry<S> {
         )
     }
 
+    fn retained_channel_index(&self, retained_channel: u64) -> Option<usize> {
+        self.retained_channels
+            .iter()
+            .position(|slot| slot.is_some_and(|c| c.handle == retained_channel))
+    }
+
+    /// Records the resolved `(gpu_id, instance_id)` identity for a retained user channel.
+    pub fn set_retained_channel_identity(
+        &mut self,
+        retained_channel: u64,
+        gpu_id: Option<u32>,
+        instance_id: u64,
+    ) {
+        if let Some(idx) = self.retained_channel_index(retained_channel)
+            && let Some(slot) = self.retained_channels[idx].as_mut()
+        {
+            slot.gpu_id = gpu_id;
+            slot.instance_id = instance_id;
+        }
+    }
+
+    /// Returns `(user_client, user_channel, gpu_id, instance_id)` for a retained user channel.
+    pub fn retained_channel_stop_info(
+        &self,
+        retained_channel: u64,
+    ) -> Option<(u32, u32, Option<u32>, u64)> {
+        let idx = self.retained_channel_index(retained_channel)?;
+        let c = self.retained_channels[idx]?;
+        Some((c.user_client, c.user_channel, c.gpu_id, c.instance_id))
+    }
+
     /// Returns the 16-byte GPU UUID for a UVM device handle.
     pub fn device_uuid(&self, device: u64) -> Option<[u8; 16]> {
         self.device_gpu(device).ok().map(|g| g.uuid)
@@ -2940,6 +2974,8 @@ impl<S: PmaStorage> UvmInterfaceRegistry<S> {
                     va_space_handle: va_space,
                     user_client,
                     user_channel,
+                    gpu_id: None,
+                    instance_id: 0,
                     owner,
                     stopped: false,
                     bound_resources: 0,
@@ -5443,6 +5479,8 @@ mod tests {
         assert!(d16.name.starts_with(b"Tesla V100-SXM2-16GB\0"));
         assert_eq!(d32.fb_size_bytes, 32 * 1024 * 1024 * 1024);
         assert!(d32.name.starts_with(b"Tesla V100-SXM2-32GB\0"));
+        let pg500 = UvmGpuDescriptor::tesla_v100(uuid32, 0x1df0 << 16, 32 * 1024 * 1024 * 1024);
+        assert!(pg500.name.starts_with(b"Tesla PG500-216\0"));
 
         // Sub-1 GiB clamped VRAM limits must be preserved (never expanded to 32 GiB), while
         // fb_size_bytes == 0 retains the 32 GiB unknown-size fallback.
@@ -6689,5 +6727,30 @@ mod tests {
         assert_eq!(lower, [8 * GIB]);
         assert_eq!(reg.pma_free_pages(device, &lower, GIB), NvStatus::OK);
         assert_eq!(reg.pma_free_pages(device, &upper, PAGE_2M), NvStatus::OK);
+    }
+
+    #[test]
+    fn retained_channel_identity_round_trips_through_stop_info() {
+        let mut reg = UvmInterfaceRegistry::new(false, false);
+        let uuid = [0x91; 16];
+        reg.add_probed_gpu(UvmGpuDescriptor::tesla_v100(uuid, 0x1db1 << 16, 16 << 30))
+            .unwrap();
+        let (session, _) = reg.session_create().unwrap();
+        let device = reg.device_create(session, &uuid).unwrap();
+        let (vas, _) = reg.address_space_create(device, 0, 1 << 40, false).unwrap();
+        let rch = reg
+            .retain_channel(vas, 0xc1d0_1111, 0xaaaa_2222, BridgeOwner::default())
+            .unwrap();
+        assert_eq!(
+            reg.retained_channel_stop_info(rch),
+            Some((0xc1d0_1111, 0xaaaa_2222, None, 0))
+        );
+        reg.set_retained_channel_identity(rch, Some(3), 42);
+        assert_eq!(
+            reg.retained_channel_stop_info(rch),
+            Some((0xc1d0_1111, 0xaaaa_2222, Some(3), 42))
+        );
+        assert_eq!(reg.release_channel(rch), NvStatus::OK);
+        assert_eq!(reg.retained_channel_stop_info(rch), None);
     }
 }

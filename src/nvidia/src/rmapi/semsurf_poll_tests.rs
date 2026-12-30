@@ -710,6 +710,9 @@ impl World {
             }
             Op::Recreate => {
                 let id = self.scan.surfaces[ALIAS].id;
+                // as the free of the last handle does
+                self.classes
+                    .remove_client_semsurf_waiters(CLIENT, id, &mut self.pages);
                 self.classes
                     .release_semsurf_ref(id, &mut self.pages, &mut NoEngine);
                 for model in [&mut self.scan, &mut self.indexed] {
@@ -944,4 +947,114 @@ fn without_any_one_rule_a_ready_waiter_is_missed() {
         assert!(!world.run(trace), "{trace:?}");
         assert!(world.indexed.waiters.len() > world.scan.waiters.len());
     }
+}
+
+/// A GPU's teardown at a suspend drops the entries of the programs in one sweep. The next close of a file frees a surface
+/// that no entry names any more, and its pin with it, so the program's own free of the memory gives the page back.
+#[test]
+fn a_close_frees_the_surfaces_that_a_gpu_teardown_left() {
+    const GPU: u32 = 0x100;
+    let mut node = crate::rmapi::node::ControlNode::<0, 0>::new();
+    let classes = &mut node.classes;
+    let mut os = memory::NoOs;
+    let page = memory::Backing::System {
+        pages: 7,
+        contiguous: false,
+        cache: 0,
+        gpu_cacheable: false,
+        kernel_mapped: false,
+        shared: false,
+        pte_kind: 0,
+        spilled: false,
+    };
+    let pin = 0x8000_0001;
+    classes
+        .memory
+        .insert(memory::Object {
+            client: 0,
+            handle: pin,
+            gpu: GPU,
+            size: 0x1000,
+            backing: page,
+            p2p: 0,
+            device_read_only: false,
+            duped: true,
+        })
+        .unwrap();
+    // one reference for each of the two clients
+    let rec = SemSurfEntry {
+        id: 1,
+        memory_id: 1,
+        refcount: 2,
+        gpu: GPU,
+        sem_pin: pin,
+        max_pin: 0,
+        same_as_sem: true,
+        is_64bit: true,
+        monitored_fence: false,
+    };
+    classes.semsurfs.insert(rec).unwrap();
+    for client in [1, 2] {
+        let entry = Entry {
+            client,
+            handle: 0x104,
+            parent: 0x102,
+            kind: Kind::SemaphoreSurface,
+            gpu_id: GPU,
+            instance: rec.id,
+            cache_instance: None,
+            watchdog: Requests::default(),
+            resource_locks: [0; 3],
+            va_mode: 0,
+            va_plain: false,
+            default_va_geometry: false,
+            dma_offset: 0,
+            dma_limit: 0,
+            default_pdb: None,
+            default_space_id: 0,
+            ctxdma_flags: 0,
+            ctxdma_offset: 0,
+            ctxdma_limit: 0,
+            ctxdma_memory_id: 0,
+            is_notifier: false,
+        };
+        assert_eq!(classes.insert(entry), status::OK);
+    }
+
+    let waiter = SemSurfWaiter {
+        semsurf_id: rec.id,
+        gpu: GPU,
+        client: 1,
+        handle: 0x104,
+        index: 0,
+        wait_val: 5,
+        new_val: 0,
+        notify_handle: 0,
+        callback_fn: CALLBACK,
+        callback_arg: 0,
+        os_record: 0,
+        order: 0,
+        threshold_pending: false,
+    };
+    assert!(classes.add_semsurf_waiter(waiter).is_some());
+
+    // client 2 is pinned: its entry keeps the surface, with the one reference it has
+    classes.remove_gpu_except(GPU, |client| client == 2);
+    node.close_full(&mut os, &mut NoEngine, 99);
+    let refs = |node: &crate::rmapi::node::ControlNode<0, 0>| {
+        node.classes.find_semsurf(rec.id).map(|s| s.refcount)
+    };
+    assert_eq!(refs(&node), Some(1));
+
+    // then only the kernel callback of client 1 waits on it
+    node.classes.remove_gpu(GPU);
+    node.close_full(&mut os, &mut NoEngine, 99);
+    assert!(node.classes.find_semsurf(rec.id).is_some());
+    assert!(node.classes.memory.has_backing_ref(GPU, page));
+
+    let classes = &mut node.classes;
+    classes.drop_semsurf_callback_waiters(1, 0x104, &mut os);
+    node.close_full(&mut os, &mut NoEngine, 99);
+    assert!(node.classes.find_semsurf(rec.id).is_none());
+    assert!(!node.classes.memory.has_backing_ref(GPU, page));
 }

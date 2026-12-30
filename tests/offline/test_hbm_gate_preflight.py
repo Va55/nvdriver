@@ -2,6 +2,7 @@
 """Test HBM gate preflight and restoration without touching a live GPU."""
 
 import contextlib
+from dataclasses import asdict
 import io
 import json
 from pathlib import Path
@@ -65,6 +66,8 @@ class HbmPrewriteTests(unittest.TestCase):
                 self.assertEqual(events, ["telemetry", "telemetry"])
                 report = json.loads(stdout)
                 self.assertEqual(report["history"][0]["verdict"], verdict)
+                self.assertIsNone(report["history"][0]["sec_delta"])
+                self.assertIsNone(report["history"][0]["ded_delta"])
                 self.assertIsNone(report["restore_ok"])
 
     def test_read_only_probe_does_not_report_restoration(self):
@@ -73,6 +76,29 @@ class HbmPrewriteTests(unittest.TestCase):
         self.assertEqual(rc, 1)
         self.assertEqual(events, ["telemetry"])
         self.assertIsNone(json.loads(stdout)["restore_ok"])
+
+    def test_volatile_ecc_deltas_cover_the_whole_observation(self):
+        baseline = "10, 2, 50, 55, 877"
+        increased = "11, 4, 50, 55, 877"
+        for mid, after, verdict, deltas in (
+            (increased, "12, 5, 50, 55, 877", "FAIL_ECC_DELTA", (2, 3)),
+            (baseline, baseline, "PASS", (0, 0)),
+            ("[N/A], 4, 50, 55, 877", increased, "FAIL_TELEMETRY_UNAVAILABLE", (None, None)),
+            (increased, "[N/A], [N/A], 50, 55, 877", "FAIL_TELEMETRY_UNAVAILABLE", (None, None)),
+            (baseline, None, "FAIL_TELEMETRY_UNAVAILABLE", (None, None)),
+            # The final totals exceed the baseline, but the corrected counter decreased mid-soak.
+            ("12, 4, 50, 55, 877", "11, 5, 50, 55, 877", "FAIL_TELEMETRY_UNAVAILABLE", (None, None)),
+        ):
+            with self.subTest(mid=mid, after=after):
+                outcome = hbm_gate.evaluate_gate(
+                    arch="gv100", ndiv=None, sweeps=1, max_temp_c=85, byte_mismatches=0,
+                    ecc_before=hbm_gate.parse_nvidia_smi_csv(baseline),
+                    extra_samples=[hbm_gate.parse_nvidia_smi_csv(mid)],
+                    ecc_after=hbm_gate.parse_nvidia_smi_csv(after) if after is not None else None,
+                )
+                report = json.loads(json.dumps(asdict(outcome), allow_nan=False))
+                self.assertEqual(report["verdict"], verdict)
+                self.assertEqual((report["sec_delta"], report["ded_delta"]), deltas)
 
     def test_baseline_clock_is_required_before_trying_a_rung(self):
         baseline = hbm_gate.EccSample(sec_total=0, ded_total=0, gpu_temp_c=50)

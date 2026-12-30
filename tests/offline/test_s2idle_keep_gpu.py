@@ -70,6 +70,10 @@ static int power_supply_is_system_supplied(void) { return supplied; }
 static u32 nv_rs_pdev_gpu_id(struct pci_dev *p) { (void)p; return 0x100; }
 static int sleep_save_vram;
 static int system_freezable_wq, nv_rs_pm_restart_work, queued;
+static int nv_rs_pm_wq_lock;
+static bool nv_rs_pm_wq_stopping;
+#define spin_lock_irqsave(l, flags) ((flags) = 0, (void)(l))
+#define spin_unlock_irqrestore(l, flags) ((void)(flags), (void)(l))
 #define msecs_to_jiffies(ms) (ms)
 #define queue_delayed_work(q, w, d) ((void)(q), (void)(w), (void)(d), ++queued)
 static bool nv_rs_uvm_gpu_in_use(u32 id) { assert(id == 0x100 && (gate_closed || sleep_save_vram)); return in_use; }

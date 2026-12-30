@@ -8993,6 +8993,249 @@ mod policy_tests {
         assert!(spy.changes.is_empty());
         assert!(spy.prefetches.is_empty());
     }
+
+    #[test]
+    fn managed_policy_forget_gpu_clears_departed_gpu_and_preserves_others() {
+        let mut policy = ManagedPolicy {
+            read_duplication: ReadDuplicationPolicy::Enabled,
+            preferred_location: Some(ProcessorId::Gpu(1)),
+            // Never stored for a GPU by the ioctl path; non-default here so the reset to -1 is visible.
+            preferred_nid: 3,
+            accessed_by_cpu: true,
+            accessed_by_gpus: 0,
+            range_group_id: 42,
+            last_prefetch: Some(ProcessorId::Gpu(1)),
+        };
+        policy.set_accessed_by(ProcessorId::Gpu(0), true);
+        policy.set_accessed_by(ProcessorId::Gpu(1), true);
+        policy.set_accessed_by(ProcessorId::Gpu(31), true);
+
+        // Departed GPU 1: clears preferred_location (+ resets preferred_nid), accessed_by bit,
+        // and last_prefetch while preserving other GPUs, CPU, and range-wide policies.
+        policy.forget_gpu(1);
+        assert_eq!(policy.preferred_location, None);
+        assert_eq!(policy.preferred_nid, -1);
+        assert!(!policy.is_accessed_by(ProcessorId::Gpu(1)));
+        assert!(policy.is_accessed_by(ProcessorId::Gpu(0)));
+        assert!(policy.is_accessed_by(ProcessorId::Gpu(31)));
+        assert!(policy.is_accessed_by(ProcessorId::Cpu));
+        assert_eq!(policy.last_prefetch, None);
+        assert_eq!(policy.read_duplication, ReadDuplicationPolicy::Enabled);
+        assert_eq!(policy.range_group_id, 42);
+
+        // Departed GPU 0 while CPU is preferred (with NUMA nid) and GPU 31 was last prefetched:
+        // only GPU 0's accessed_by bit clears; CPU preference, nid, last_prefetch, and
+        // read_duplication stay intact.
+        policy.read_duplication = ReadDuplicationPolicy::Disabled;
+        policy.preferred_location = Some(ProcessorId::Cpu);
+        policy.preferred_nid = 2;
+        policy.last_prefetch = Some(ProcessorId::Gpu(31));
+        policy.forget_gpu(0);
+        assert_eq!(policy.preferred_location, Some(ProcessorId::Cpu));
+        assert_eq!(policy.preferred_nid, 2);
+        assert!(!policy.is_accessed_by(ProcessorId::Gpu(0)));
+        assert!(policy.is_accessed_by(ProcessorId::Gpu(31)));
+        assert!(policy.is_accessed_by(ProcessorId::Cpu));
+        assert_eq!(policy.last_prefetch, Some(ProcessorId::Gpu(31)));
+        assert_eq!(policy.read_duplication, ReadDuplicationPolicy::Disabled);
+
+        // Departed GPU 2 while GPU 31 is preferred and CPU was last prefetched: neither is cleared.
+        policy.set_accessed_by(ProcessorId::Gpu(0), true);
+        policy.set_accessed_by(ProcessorId::Gpu(2), true);
+        policy.preferred_location = Some(ProcessorId::Gpu(31));
+        policy.preferred_nid = 0;
+        policy.last_prefetch = Some(ProcessorId::Cpu);
+        policy.forget_gpu(2);
+        assert_eq!(policy.preferred_location, Some(ProcessorId::Gpu(31)));
+        assert_eq!(policy.preferred_nid, 0);
+        assert!(!policy.is_accessed_by(ProcessorId::Gpu(2)));
+        assert!(policy.is_accessed_by(ProcessorId::Gpu(0)));
+        assert!(policy.is_accessed_by(ProcessorId::Gpu(31)));
+        assert!(policy.is_accessed_by(ProcessorId::Cpu));
+        assert_eq!(policy.last_prefetch, Some(ProcessorId::Cpu));
+
+        // Out-of-range GPU ids must neither panic nor wrap-clear valid GPU bits (e.g. 32 -> bit 0).
+        policy.forget_gpu(MAX_GPUS as u8);
+        policy.forget_gpu(u8::MAX);
+        assert!(policy.is_accessed_by(ProcessorId::Gpu(0)));
+        assert!(policy.is_accessed_by(ProcessorId::Gpu(31)));
+        assert!(policy.is_accessed_by(ProcessorId::Cpu));
+        assert_eq!(policy.preferred_location, Some(ProcessorId::Gpu(31)));
+        assert_eq!(policy.preferred_nid, 0);
+
+        // Highest valid GPU slot (31) clears cleanly without touching GPU 0 or CPU.
+        policy.forget_gpu((MAX_GPUS - 1) as u8);
+        assert_eq!(policy.preferred_location, None);
+        assert_eq!(policy.preferred_nid, -1);
+        assert!(!policy.is_accessed_by(ProcessorId::Gpu(31)));
+        assert!(policy.is_accessed_by(ProcessorId::Gpu(0)));
+        assert!(policy.is_accessed_by(ProcessorId::Cpu));
+    }
+
+    #[test]
+    fn unregister_gpu_forgets_departed_gpu_policy_and_preserves_other_gpu_and_cpu() {
+        let (mut file, mut mock) = ready();
+        assert_eq!(register_gpu(&mut file, &mut mock, &UUID_B).0, 0);
+        assert_eq!(register_va_space(&mut file, &mut mock, &UUID_B), 0);
+
+        let base = 0x4000_0000u64;
+        let part = 0x1_0000u64;
+        let vma = Vma {
+            start: base,
+            end: base + 3 * part,
+            offset: base,
+            shared_rw: true,
+            same_mm: true,
+        };
+        assert_eq!(file.mmap(&ENV, &mut mock, &vma).unwrap(), 0);
+        let _ = mock.taken();
+
+        let run_range_ioctl = |file: &mut TestFile,
+                               mock: &mut Mock,
+                               cmd: u32,
+                               len: usize,
+                               start: u64,
+                               uuid: Option<&[u8; 16]>,
+                               neg1_off: Option<usize>| {
+            let mut block = vec![0u8; len];
+            put64(&mut block, 0, start);
+            put64(&mut block, 8, part);
+            if let Some(u) = uuid {
+                block[16..32].copy_from_slice(u);
+            }
+            if let Some(off) = neg1_off {
+                put32(&mut block, off, (-1i32) as u32);
+            }
+            assert_eq!(run_uvm_ioctl(file, mock, cmd, &mut block), 0);
+        };
+        let set_pref = |file: &mut TestFile, mock: &mut Mock, start: u64, uuid: &[u8; 16]| {
+            run_range_ioctl(
+                file,
+                mock,
+                ioctl::UVM_SET_PREFERRED_LOCATION,
+                0x28,
+                start,
+                Some(uuid),
+                Some(32),
+            );
+        };
+        let set_acc = |file: &mut TestFile, mock: &mut Mock, start: u64, uuid: &[u8; 16]| {
+            run_range_ioctl(
+                file,
+                mock,
+                ioctl::UVM_SET_ACCESSED_BY,
+                0x28,
+                start,
+                Some(uuid),
+                None,
+            );
+        };
+        let migrate = |file: &mut TestFile, mock: &mut Mock, start: u64, uuid: &[u8; 16]| {
+            run_range_ioctl(
+                file,
+                mock,
+                ioctl::UVM_MIGRATE,
+                0x50,
+                start,
+                Some(uuid),
+                Some(52),
+            );
+        };
+        let set_rdup = |file: &mut TestFile, mock: &mut Mock, start: u64, cmd: u32| {
+            run_range_ioctl(file, mock, cmd, 0x18, start, None, None);
+        };
+
+        // Part 0: preferred=GPU A, accessed_by={GPU A, GPU B, CPU}, read_dup=Enabled, last_prefetch=GPU A.
+        set_pref(&mut file, &mut mock, base, &UUID_A);
+        set_acc(&mut file, &mut mock, base, &UUID_A);
+        set_acc(&mut file, &mut mock, base, &UUID_B);
+        set_acc(&mut file, &mut mock, base, &CPU_UUID);
+        set_rdup(
+            &mut file,
+            &mut mock,
+            base,
+            ioctl::UVM_ENABLE_READ_DUPLICATION,
+        );
+        migrate(&mut file, &mut mock, base, &UUID_A);
+
+        // Part 1: preferred=GPU B, accessed_by={GPU A, GPU B, CPU}, read_dup=Disabled, last_prefetch=GPU B.
+        set_pref(&mut file, &mut mock, base + part, &UUID_B);
+        set_acc(&mut file, &mut mock, base + part, &UUID_A);
+        set_acc(&mut file, &mut mock, base + part, &UUID_B);
+        set_acc(&mut file, &mut mock, base + part, &CPU_UUID);
+        set_rdup(
+            &mut file,
+            &mut mock,
+            base + part,
+            ioctl::UVM_DISABLE_READ_DUPLICATION,
+        );
+        migrate(&mut file, &mut mock, base + part, &UUID_B);
+
+        // Part 2: preferred=CPU, accessed_by={GPU A, CPU}, read_dup=Unset, last_prefetch=CPU.
+        set_pref(&mut file, &mut mock, base + 2 * part, &CPU_UUID);
+        set_acc(&mut file, &mut mock, base + 2 * part, &UUID_A);
+        set_acc(&mut file, &mut mock, base + 2 * part, &CPU_UUID);
+        migrate(&mut file, &mut mock, base + 2 * part, &CPU_UUID);
+
+        // Unregister GPU A (id 0).
+        let mut unreg_a = vec![0u8; 0x14];
+        unreg_a[..16].copy_from_slice(&UUID_A);
+        assert_eq!(
+            run_uvm_ioctl(
+                &mut file,
+                &mut mock,
+                ioctl::UVM_UNREGISTER_GPU,
+                &mut unreg_a
+            ),
+            0
+        );
+
+        let managed: Vec<(u64, ManagedPolicy)> = file
+            .va_space()
+            .unwrap()
+            .ranges()
+            .filter_map(|r| match r.kind {
+                RangeKind::Managed { policy, .. } => Some((r.start, policy)),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(managed.len(), 3);
+
+        // Part 0: GPU A references cleared; GPU B, CPU, and read_duplication preserved.
+        assert_eq!(managed[0].0, base);
+        assert_eq!(managed[0].1.preferred_location, None);
+        assert_eq!(managed[0].1.preferred_nid, -1);
+        assert!(!managed[0].1.is_accessed_by(ProcessorId::Gpu(0)));
+        assert!(managed[0].1.is_accessed_by(ProcessorId::Gpu(1)));
+        assert!(managed[0].1.is_accessed_by(ProcessorId::Cpu));
+        assert_eq!(managed[0].1.last_prefetch, None);
+        assert_eq!(
+            managed[0].1.read_duplication,
+            ReadDuplicationPolicy::Enabled
+        );
+
+        // Part 1: GPU A cleared from accessed_by; GPU B preference/prefetch/accessed_by, CPU,
+        // and read_duplication preserved.
+        assert_eq!(managed[1].0, base + part);
+        assert_eq!(managed[1].1.preferred_location, Some(ProcessorId::Gpu(1)));
+        assert!(!managed[1].1.is_accessed_by(ProcessorId::Gpu(0)));
+        assert!(managed[1].1.is_accessed_by(ProcessorId::Gpu(1)));
+        assert!(managed[1].1.is_accessed_by(ProcessorId::Cpu));
+        assert_eq!(managed[1].1.last_prefetch, Some(ProcessorId::Gpu(1)));
+        assert_eq!(
+            managed[1].1.read_duplication,
+            ReadDuplicationPolicy::Disabled
+        );
+
+        // Part 2: GPU A cleared from accessed_by; CPU preference/prefetch/accessed_by preserved.
+        assert_eq!(managed[2].0, base + 2 * part);
+        assert_eq!(managed[2].1.preferred_location, Some(ProcessorId::Cpu));
+        assert!(!managed[2].1.is_accessed_by(ProcessorId::Gpu(0)));
+        assert!(!managed[2].1.is_accessed_by(ProcessorId::Gpu(1)));
+        assert!(managed[2].1.is_accessed_by(ProcessorId::Cpu));
+        assert_eq!(managed[2].1.last_prefetch, Some(ProcessorId::Cpu));
+        assert_eq!(managed[2].1.read_duplication, ReadDuplicationPolicy::Unset);
+    }
 }
 
 fn run_uvm_ioctl<const R: usize, const C: usize>(

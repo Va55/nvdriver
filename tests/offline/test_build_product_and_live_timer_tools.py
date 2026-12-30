@@ -168,6 +168,24 @@ class BuildProductAndLiveTimerToolsTest(unittest.TestCase):
             self.assertTrue(any("default sample" in r for r in val["rejected"]))
             self.assertTrue(any("config sample" in r for r in val["rejected"]))
 
+    def test_extract_modinfo_version_uses_only_exact_key_inside_section(self):
+        mod = _load("gpu_engine_dispatch_sites", "tools/gpu_engine_dispatch_sites.py")
+        prefix = b"version=outside-before\x00"
+        suffix = b"version=outside-after\x00"
+        for blob, expected in (
+            (b"srcversion=build-id\x00version= test-1.2 \x00", "test-1.2"),
+            (b"srcversion=build-id\x00description=version=embedded\x00", None),
+            (b"", None),
+        ):
+            with self.subTest(blob=blob):
+                raw = prefix + blob + suffix
+                sections = [(".modinfo", (0, 0, 0, 0, len(prefix), len(blob), 0, 0, 0, 0))]
+                self.assertEqual(mod.extract_modinfo_version(raw, sections, {".modinfo": 0}), expected)
+
+    def test_extract_modinfo_version_returns_none_without_section(self):
+        mod = _load("gpu_engine_dispatch_sites", "tools/gpu_engine_dispatch_sites.py")
+        self.assertIsNone(mod.extract_modinfo_version(b"version=outside\x00", [], {}))
+
     def test_gpu_engine_dispatch_sites_rejects_mismatched_driver_version_or_offsets(self):
         mod = _load("gpu_engine_dispatch_sites", "tools/gpu_engine_dispatch_sites.py")
         raw_620 = b"version=620.70.06\x00"

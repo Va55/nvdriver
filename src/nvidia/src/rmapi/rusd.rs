@@ -858,25 +858,81 @@ impl<A: RmAlloc> Table<A> {
     /// only logged), once per GPU an object left.
     /// A failed update stays pending for the GPU (up to [`RECONCILE_RETRIES`] in a row): the objects' owners have
     /// let go of them, so no later request of theirs would repair GSP-RM's poll state.
-    pub fn reconcile(&mut self, mut send: impl FnMut(u32, PollRequest) -> NvStatus) {
-        for i in 0..self.buffers.len() {
-            let gpu = match self.buffers.as_mut_slice()[i].as_mut() {
-                Some(b) if b.dirty => {
-                    b.dirty = false;
-                    b.gpu
-                }
-                _ => continue,
-            };
-            let st = self.helper(gpu, &mut send);
-            if let Some(b) = self.buffers.as_mut_slice()[i].as_mut() {
-                if st == status::OK {
-                    b.reconcile_failures = 0;
-                } else {
-                    b.reconcile_failures = b.reconcile_failures.saturating_add(1);
-                    b.dirty = b.reconcile_failures < RECONCILE_RETRIES;
-                }
+    pub fn reconcile(&mut self, send: impl FnMut(u32, PollRequest) -> NvStatus) {
+        self.reconcile_except(&[], send);
+    }
+
+    fn reconcile_buffer_at(
+        &mut self,
+        i: usize,
+        gpu: u32,
+        consume_budget: bool,
+        send: &mut impl FnMut(u32, PollRequest) -> NvStatus,
+    ) {
+        if let Some(b) = self.buffers.as_mut_slice()[i].as_mut() {
+            b.dirty = false;
+        }
+        let st = self.helper(gpu, send);
+        if let Some(b) = self.buffers.as_mut_slice()[i].as_mut() {
+            if st == status::OK {
+                b.reconcile_failures = 0;
+            } else if consume_budget {
+                b.reconcile_failures = b.reconcile_failures.saturating_add(1);
+                b.dirty = b.reconcile_failures < RECONCILE_RETRIES;
+            } else {
+                // Deferred attempts track their own bounded worker budget; keep the buffer
+                // eligible for foreground reconciliation until a poll is confirmed.
+                b.dirty = true;
             }
         }
+    }
+
+    /// Same as [`Self::reconcile`], except any dirty buffer whose `gpu` is in `skip_gpus` is left
+    /// dirty and untouched so a later close can retry it without sending another synchronous RPC
+    /// to a GPU that already timed out during this close.
+    pub fn reconcile_except(
+        &mut self,
+        skip_gpus: &[u32],
+        mut send: impl FnMut(u32, PollRequest) -> NvStatus,
+    ) {
+        for i in 0..self.buffers.len() {
+            let gpu = match self.buffers.as_slice()[i] {
+                Some(b) if b.dirty && !skip_gpus.contains(&b.gpu) => b.gpu,
+                _ => continue,
+            };
+            self.reconcile_buffer_at(i, gpu, true, &mut send);
+        }
+    }
+
+    fn reconcile_gpu_inner(
+        &mut self,
+        gpu: u32,
+        consume_budget: bool,
+        mut send: impl FnMut(u32, PollRequest) -> NvStatus,
+    ) {
+        for i in 0..self.buffers.len() {
+            if matches!(self.buffers.as_slice()[i], Some(b) if b.dirty && b.gpu == gpu) {
+                self.reconcile_buffer_at(i, gpu, consume_budget, &mut send);
+                break;
+            }
+        }
+    }
+
+    /// Reconciles only `gpu`'s dirty buffer, leaving other GPUs' dirty buffers untouched.
+    pub fn reconcile_gpu(&mut self, gpu: u32, send: impl FnMut(u32, PollRequest) -> NvStatus) {
+        self.reconcile_gpu_inner(gpu, true, send);
+    }
+
+    /// Reconciles only `gpu`'s dirty buffer on behalf of a deferred worker without consuming the
+    /// foreground [`RECONCILE_RETRIES`] budget. A confirmed poll still clears `dirty` and resets
+    /// failure accounting; an unconfirmed/failed poll leaves the buffer dirty for foreground
+    /// escapes even if the caller's deferred retry budget expires.
+    pub fn reconcile_gpu_deferred(
+        &mut self,
+        gpu: u32,
+        send: impl FnMut(u32, PollRequest) -> NvStatus,
+    ) {
+        self.reconcile_gpu_inner(gpu, false, send);
     }
 
     /// nvdriver's kernel side needs `mask` polled on `gpu` (hwmon in GMCAPI mode), recorded without a request: the
@@ -906,6 +962,14 @@ impl<A: RmAlloc> Table<A> {
     /// Whether [`Self::reconcile`] has work.
     pub fn needs_reconcile(&self) -> bool {
         self.buffers.iter().flatten().any(|b| b.dirty)
+    }
+
+    /// Whether [`Self::reconcile_gpu`] has work for `gpu`.
+    pub fn needs_reconcile_gpu(&self, gpu: u32) -> bool {
+        self.buffers
+            .iter()
+            .flatten()
+            .any(|b| b.gpu == gpu && b.dirty)
     }
 
     /// `_handlePollMaskHelper`: the union of the objects' masks and the minimum of their intervals, starting from the

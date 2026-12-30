@@ -191,7 +191,8 @@ MOCK_ERRNO_H = r"""
 MOCK_BUILD_BUG_H = r"""
 #ifndef _MOCK_LINUX_BUILD_BUG_H
 #define _MOCK_LINUX_BUILD_BUG_H
-#define static_assert _Static_assert
+#define static_assert(expr, ...) mock_static_assert(expr, ##__VA_ARGS__, #expr)
+#define mock_static_assert(expr, msg, ...) _Static_assert(expr, msg)
 #endif
 """
 

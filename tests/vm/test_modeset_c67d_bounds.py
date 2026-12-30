@@ -40,7 +40,7 @@ class CoreBoundsTests(unittest.TestCase):
         source = SOURCE.read_text()
         defines = "\n".join(line for line in source.splitlines() if line.startswith("#define NVDISP_"))
         cursor = function(source, "static void kms_hw_push_cursor_core(")
-        detach = function(source, "static int kms_hw_detach_head_core(struct nv_rs_kms_device *dev, u32 head)\n{")
+        detach = function(source, "static int kms_hw_detach_head_core(struct nv_rs_kms_device *dev, u32 head, bool audio_returns)\n{")
         commit = function(source, "static int kms_hw_commit_head(")
         # Keep the actual selection and method calls. Other methods in the commit
         # depend on the display channel and do not affect these payloads.

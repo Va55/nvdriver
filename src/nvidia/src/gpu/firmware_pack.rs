@@ -13,6 +13,131 @@ const RECORD: usize = 64;
 /// Upper bound on records; the GV100 container has 81.
 pub const MAX_RECORDS: u32 = 4096;
 
+/// GP104 (`chip HAL 0x1f`, `OBJBSP+0x260` / `_nv018229rm`) NVDEC HS bundle address.
+///
+/// `OBJBSP+0x268` (`_nv018227rm`) and `OBJBSP+0x270` (`_nv018225rm`) return `NULL`
+/// on GP104, and `MemorySystem+0xdc8` is `_nv044494rm` (no-op; `0x1180fc` is not read),
+/// so GP104 uses this single bundle unconditionally.
+pub const GP104_NVDEC_HS_BUNDLE: u32 = 0x114_6f18;
+
+/// Expected 9-dword layout header (`tag 0x18`, descriptor `0x114_b330`) of [`GP104_NVDEC_HS_BUNDLE`].
+///
+/// Words `[0..9]` encode `[code, code_bytes, data, data_bytes, _, secure, secure_bytes, _, _]`.
+pub const GP104_NVDEC_HS_LAYOUT: [u32; 9] =
+    [0x0, 0x100, 0xd00, 0x100, 0x1, 0x100, 0xc00, 0x100, 0x0];
+
+/// Expected patch location (`tag 0x31`, descriptor `0x114_b348`) and patch index (`tag 0x32`,
+/// descriptor `0x114_b360`) values in [`GP104_NVDEC_HS_BUNDLE`].
+pub const GP104_NVDEC_HS_PATCH_LOCATION: u32 = 0xd00;
+pub const GP104_NVDEC_HS_PATCH_INDEX: u32 = 0x0;
+
+/// Expected descriptor metadata for one tagged entry in [`GP104_NVDEC_HS_BUNDLE`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Gp104NvdecHsEntrySpec {
+    pub tag: u32,
+    pub descriptor: u32,
+    pub decoded_size: u32,
+    pub flags: u32,
+}
+
+/// Exact 6-descriptor specification of the GP104 NVDEC HS bundle (`0x114_6f18`).
+pub const GP104_NVDEC_HS_ENTRIES: [Gp104NvdecHsEntrySpec; 6] = [
+    Gp104NvdecHsEntrySpec {
+        tag: 0x23,
+        descriptor: 0x114_b318,
+        decoded_size: 3584,
+        flags: 0xb,
+    },
+    Gp104NvdecHsEntrySpec {
+        tag: 0x18,
+        descriptor: 0x114_b330,
+        decoded_size: 36,
+        flags: 0xb,
+    },
+    Gp104NvdecHsEntrySpec {
+        tag: 0x31,
+        descriptor: 0x114_b348,
+        decoded_size: 4,
+        flags: 0xa,
+    },
+    Gp104NvdecHsEntrySpec {
+        tag: 0x32,
+        descriptor: 0x114_b360,
+        decoded_size: 4,
+        flags: 0xa,
+    },
+    Gp104NvdecHsEntrySpec {
+        tag: 0x0d,
+        descriptor: 0x114_b378,
+        decoded_size: 16,
+        flags: 0xa,
+    },
+    Gp104NvdecHsEntrySpec {
+        tag: 0x0e,
+        descriptor: 0x114_b390,
+        decoded_size: 16,
+        flags: 0xa,
+    },
+];
+
+/// Validation failure when resolving an NVDEC HS bundle from [`Pack`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum NvdecHsBundleError {
+    MissingTag(u32),
+    DescriptorMismatch {
+        tag: u32,
+        expected: u32,
+        actual: u32,
+    },
+    DecodedSizeMismatch {
+        tag: u32,
+        expected: u32,
+        actual: u32,
+    },
+    FlagsMismatch {
+        tag: u32,
+        expected: u32,
+        actual: u32,
+    },
+}
+
+/// Validated 6-descriptor GP104 NVDEC HS bundle (`0x114_6f18`).
+#[derive(Clone, Copy)]
+pub struct Gp104NvdecHsBundle<'a> {
+    pub image: Record<'a>,
+    pub layout: Record<'a>,
+    pub patch_location: Record<'a>,
+    pub patch_index: Record<'a>,
+    pub debug_signature: Record<'a>,
+    pub production_signature: Record<'a>,
+}
+
+impl<'a> Gp104NvdecHsBundle<'a> {
+    /// Validate and select the 6-record GP104 NVDEC HS bundle from `pack`.
+    pub fn select(pack: &Pack<'a>) -> Result<Self, NvdecHsBundleError> {
+        pack.gp104_nvdec_hs_bundle()
+    }
+
+    /// Check whether a decoded 9-dword layout header matches GP104's contiguous
+    /// `[code | secure | data]` image layout and patch location.
+    pub fn is_valid_layout_header(words: [u32; 9]) -> bool {
+        let [code, code_bytes, data, data_bytes, count, secure, secure_bytes, app_bytes, tail] =
+            words;
+        let expected_image_bytes = GP104_NVDEC_HS_ENTRIES[0].decoded_size;
+        code == GP104_NVDEC_HS_LAYOUT[0]
+            && code_bytes == GP104_NVDEC_HS_LAYOUT[1]
+            && data == GP104_NVDEC_HS_PATCH_LOCATION
+            && data_bytes == GP104_NVDEC_HS_LAYOUT[3]
+            && count == GP104_NVDEC_HS_LAYOUT[4]
+            && secure == code + code_bytes
+            && secure_bytes == GP104_NVDEC_HS_LAYOUT[6]
+            && data == secure + secure_bytes
+            && data + data_bytes == expected_image_bytes
+            && app_bytes == GP104_NVDEC_HS_LAYOUT[7]
+            && tail == GP104_NVDEC_HS_LAYOUT[8]
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Error {
     Truncated,
@@ -145,6 +270,56 @@ impl<'a> Pack<'a> {
         self.records()
             .find(|record| record.bundle == bundle && record.tag == tag)
     }
+
+    /// Resolve and validate all 6 records of the GP104 NVDEC HS bundle (`0x114_6f18`).
+    pub fn gp104_nvdec_hs_bundle(&self) -> Result<Gp104NvdecHsBundle<'a>, NvdecHsBundleError> {
+        let [image, layout, patch_location, patch_index, debug_signature, production_signature] =
+            GP104_NVDEC_HS_ENTRIES;
+        Ok(Gp104NvdecHsBundle {
+            image: validate_entry(self, image)?,
+            layout: validate_entry(self, layout)?,
+            patch_location: validate_entry(self, patch_location)?,
+            patch_index: validate_entry(self, patch_index)?,
+            debug_signature: validate_entry(self, debug_signature)?,
+            production_signature: validate_entry(self, production_signature)?,
+        })
+    }
+
+    /// Return whether `self` carries a complete, matching GP104 NVDEC HS bundle.
+    pub fn has_gp104_nvdec_hs_bundle(&self) -> bool {
+        self.gp104_nvdec_hs_bundle().is_ok()
+    }
+}
+
+fn validate_entry<'a>(
+    pack: &Pack<'a>,
+    spec: Gp104NvdecHsEntrySpec,
+) -> Result<Record<'a>, NvdecHsBundleError> {
+    let record = pack
+        .tagged(GP104_NVDEC_HS_BUNDLE, spec.tag)
+        .ok_or(NvdecHsBundleError::MissingTag(spec.tag))?;
+    if record.descriptor != spec.descriptor {
+        return Err(NvdecHsBundleError::DescriptorMismatch {
+            tag: spec.tag,
+            expected: spec.descriptor,
+            actual: record.descriptor,
+        });
+    }
+    if record.header.decoded_size != spec.decoded_size {
+        return Err(NvdecHsBundleError::DecodedSizeMismatch {
+            tag: spec.tag,
+            expected: spec.decoded_size,
+            actual: record.header.decoded_size,
+        });
+    }
+    if record.header.flags != spec.flags {
+        return Err(NvdecHsBundleError::FlagsMismatch {
+            tag: spec.tag,
+            expected: spec.flags,
+            actual: record.header.flags,
+        });
+    }
+    Ok(record)
 }
 
 #[cfg(test)]
@@ -317,5 +492,195 @@ pub(crate) mod tests {
             assert_eq!((record.bundle, record.tag), (0, 0));
             assert_eq!(record.header.decoded_size, size);
         }
+    }
+
+    fn gp104_nvdec_hs_test_rows() -> [Row<'static>; 6] {
+        [
+            (
+                0x114_b318,
+                GP104_NVDEC_HS_BUNDLE,
+                0x23,
+                3584,
+                0xb,
+                &[0x11; 16],
+            ),
+            (0x114_b330, GP104_NVDEC_HS_BUNDLE, 0x18, 36, 0xb, &[0x22; 8]),
+            (
+                0x114_b348,
+                GP104_NVDEC_HS_BUNDLE,
+                0x31,
+                4,
+                0xa,
+                &[0x00, 0x0d, 0x00, 0x00],
+            ),
+            (0x114_b360, GP104_NVDEC_HS_BUNDLE, 0x32, 4, 0xa, &[0x00; 4]),
+            (
+                0x114_b378,
+                GP104_NVDEC_HS_BUNDLE,
+                0x0d,
+                16,
+                0xa,
+                &[0xdd; 16],
+            ),
+            (
+                0x114_b390,
+                GP104_NVDEC_HS_BUNDLE,
+                0x0e,
+                16,
+                0xa,
+                &[0xee; 16],
+            ),
+        ]
+    }
+
+    #[test]
+    fn gp104_nvdec_hs_bundle_resolves_all_six_descriptors() {
+        let rows = gp104_nvdec_hs_test_rows();
+        let bytes = build(&rows);
+        let pack = Pack::parse(&bytes).unwrap();
+        assert!(pack.has_gp104_nvdec_hs_bundle());
+
+        let bundle = pack.gp104_nvdec_hs_bundle().unwrap();
+        let via_select = Gp104NvdecHsBundle::select(&pack).unwrap();
+        let selected = [
+            (bundle.image, via_select.image),
+            (bundle.layout, via_select.layout),
+            (bundle.patch_location, via_select.patch_location),
+            (bundle.patch_index, via_select.patch_index),
+            (bundle.debug_signature, via_select.debug_signature),
+            (bundle.production_signature, via_select.production_signature),
+        ];
+        for ((rec, sel), spec) in selected.into_iter().zip(GP104_NVDEC_HS_ENTRIES) {
+            assert_eq!(rec.bundle, GP104_NVDEC_HS_BUNDLE);
+            assert_eq!(rec.tag, spec.tag);
+            assert_eq!(rec.descriptor, spec.descriptor);
+            assert_eq!(rec.header.decoded_size, spec.decoded_size);
+            assert_eq!(rec.header.flags, spec.flags);
+            assert_eq!(sel.descriptor, rec.descriptor);
+        }
+        assert_eq!(
+            crate::le::idx::u32(bundle.patch_location.stored, 0),
+            GP104_NVDEC_HS_PATCH_LOCATION
+        );
+        assert_eq!(
+            crate::le::idx::u32(bundle.patch_index.stored, 0),
+            GP104_NVDEC_HS_PATCH_INDEX
+        );
+        assert!(Gp104NvdecHsBundle::is_valid_layout_header(
+            GP104_NVDEC_HS_LAYOUT
+        ));
+        for idx in 0..GP104_NVDEC_HS_LAYOUT.len() {
+            let mut bad = GP104_NVDEC_HS_LAYOUT;
+            bad[idx] ^= 0x10;
+            assert!(!Gp104NvdecHsBundle::is_valid_layout_header(bad));
+        }
+    }
+
+    #[test]
+    fn gp104_nvdec_hs_bundle_rejects_missing_or_mismatched_records() {
+        let base = gp104_nvdec_hs_test_rows();
+        for missing_idx in 0..base.len() {
+            let mut rows = Vec::new();
+            for (idx, row) in base.iter().enumerate() {
+                if idx != missing_idx {
+                    rows.push(*row);
+                }
+            }
+            let bytes = build(&rows);
+            let pack = Pack::parse(&bytes).unwrap();
+            assert!(!pack.has_gp104_nvdec_hs_bundle());
+            assert_eq!(
+                pack.gp104_nvdec_hs_bundle().err(),
+                Some(NvdecHsBundleError::MissingTag(base[missing_idx].2))
+            );
+        }
+
+        for (idx, spec) in GP104_NVDEC_HS_ENTRIES.into_iter().enumerate() {
+            let mut rows = base;
+            rows[idx].0 ^= 0x4;
+            let bytes = build(&rows);
+            let pack = Pack::parse(&bytes).unwrap();
+            assert!(!pack.has_gp104_nvdec_hs_bundle());
+            assert_eq!(
+                pack.gp104_nvdec_hs_bundle().err(),
+                Some(NvdecHsBundleError::DescriptorMismatch {
+                    tag: spec.tag,
+                    expected: spec.descriptor,
+                    actual: rows[idx].0,
+                })
+            );
+
+            let mut rows = base;
+            let bad_size = spec.decoded_size + 4;
+            let bad_stored = [0x77; 20];
+            rows[idx].3 = bad_size;
+            if spec.flags & 1 == 0 {
+                rows[idx].5 = &bad_stored[..bad_size as usize];
+            }
+            let bytes = build(&rows);
+            let pack = Pack::parse(&bytes).unwrap();
+            assert_eq!(
+                pack.gp104_nvdec_hs_bundle().err(),
+                Some(NvdecHsBundleError::DecodedSizeMismatch {
+                    tag: spec.tag,
+                    expected: spec.decoded_size,
+                    actual: bad_size,
+                })
+            );
+
+            let mut rows = base;
+            let bad_flags = spec.flags | 0x4;
+            rows[idx].4 = bad_flags;
+            let bytes = build(&rows);
+            let pack = Pack::parse(&bytes).unwrap();
+            assert_eq!(
+                pack.gp104_nvdec_hs_bundle().err(),
+                Some(NvdecHsBundleError::FlagsMismatch {
+                    tag: spec.tag,
+                    expected: spec.flags,
+                    actual: bad_flags,
+                })
+            );
+        }
+    }
+
+    #[test]
+    fn gp104_nvdec_hs_bundle_ignores_other_bundles_in_pack() {
+        let gv100_only = build(&[
+            (0x114_b3a8, 0x114_6eb0, 0x23, 3840, 0xb, &[1; 8]),
+            (0x114_b3c0, 0x114_6eb0, 0x18, 36, 0xb, &[2; 8]),
+            (0x114_b3d8, 0x114_6eb0, 0x31, 4, 0xa, &[0, 0xe, 0, 0]),
+            (0x114_b3f0, 0x114_6eb0, 0x32, 4, 0xa, &[0; 4]),
+            (0x114_b408, 0x114_6eb0, 0x0d, 16, 0xa, &[3; 16]),
+            (0x114_b420, 0x114_6eb0, 0x0e, 16, 0xa, &[4; 16]),
+            (0x114_b798, 0x114_6be8, 0x23, 3584, 0xb, &[5; 8]),
+            (0x114_b7b0, 0x114_6be8, 0x18, 36, 0xb, &[6; 8]),
+            (0x114_b7c8, 0x114_6be8, 0x31, 4, 0xa, &[0, 0xd, 0, 0]),
+            (0x114_b7e0, 0x114_6be8, 0x32, 4, 0xa, &[0; 4]),
+            (0x114_b7f8, 0x114_6be8, 0x0d, 16, 0xa, &[7; 16]),
+            (0x114_b810, 0x114_6be8, 0x0e, 16, 0xa, &[8; 16]),
+        ]);
+        let pack = Pack::parse(&gv100_only).unwrap();
+        assert!(!pack.has_gp104_nvdec_hs_bundle());
+        assert_eq!(
+            pack.gp104_nvdec_hs_bundle().err(),
+            Some(NvdecHsBundleError::MissingTag(0x23))
+        );
+
+        let mut mixed_rows = Vec::from([
+            (0x114_b3a8, 0x114_6eb0, 0x23, 3840, 0xb, &[1u8; 8][..]),
+            (0x114_b798, 0x114_6be8, 0x23, 3584, 0xb, &[5u8; 8][..]),
+            (0x114_7220, 0, 0, 4, 0xa, &[9u8; 4][..]),
+        ]);
+        mixed_rows.extend_from_slice(&gp104_nvdec_hs_test_rows());
+        let mixed = build(&mixed_rows);
+        let pack = Pack::parse(&mixed).unwrap();
+        let bundle = pack.gp104_nvdec_hs_bundle().unwrap();
+        assert_eq!(bundle.image.descriptor, 0x114_b318);
+        assert_eq!(bundle.layout.descriptor, 0x114_b330);
+        assert_eq!(bundle.patch_location.descriptor, 0x114_b348);
+        assert_eq!(bundle.patch_index.descriptor, 0x114_b360);
+        assert_eq!(bundle.debug_signature.descriptor, 0x114_b378);
+        assert_eq!(bundle.production_signature.descriptor, 0x114_b390);
     }
 }

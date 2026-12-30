@@ -116,6 +116,10 @@ GP104_WPR_DESCRIPTORS = (
     0x114f698, 0x114f680, 0x114b120,  # PMU image, layout, signature
     0x1153af0, 0x1153b08, 0x1153b20,  # SEC2
 )
+# GP104 OBJMSENC (NVENC0..1) non-LS Falcon firmware (OBJMSENC+0x218 / +0x230):
+#   0x114aca0  _nv046336rm: NVENC ucode image (110,336 B decoded / 59,606 B stored)
+#   0x114add8  _nv046326rm: NVENC segment header (236 B decoded / 79 B stored)
+GP104_NVENC_DESCRIPTORS = (0x114aca0, 0x114add8)
 # Direct descriptors for the GP100 protected-region image. The addresses are GP100_WPR_DIRECT of the
 # P100 diagnostic patch published with PR #382
 # (docs/pascal-validation-2026-12-03/p100-runtime-diagnostic.patch). The roles follow the order of the
@@ -132,7 +136,7 @@ GP100_WPR_DESCRIPTORS = (
 FAMILY_DESCRIPTORS = {
     "gm20x": GM107_GR_DESCRIPTORS,
     "gp100": GP100_WPR_DESCRIPTORS,
-    "gp104-runtime": GP104_WPR_DESCRIPTORS,
+    "gp104-runtime": GP104_WPR_DESCRIPTORS + GP104_NVENC_DESCRIPTORS,
 }
 # Bundle-carried descriptors looked up directly by Pack::descriptor() on GV100
 # (wpr_blob.rs / pmu_level.rs for PMU+SEC2 LS, pmu_bringup.rs for MINION).

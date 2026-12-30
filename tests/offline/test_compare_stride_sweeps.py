@@ -92,6 +92,23 @@ class CompareTests(unittest.TestCase):
                 self.assertIn("error:", done.stderr)
                 self.assertNotIn("Traceback", done.stderr)
 
+    def test_declared_repetitions_must_be_complete_and_unique(self):
+        with TemporaryDirectory() as tmp:
+            a, b = Path(tmp) / "a.csv", Path(tmp) / "b.csv"
+            lines = ("# reps=3\n" + sweep("a", 400, 400, [100, 200])).splitlines()
+            rows = [i for i, line in enumerate(lines) if line.startswith("sweep,")]
+            a.write_text("\n".join(lines))
+            for name, candidate in (
+                ("reordered", [lines[i] for i in range(rows[0])]
+                 + [lines[i] for i in reversed(rows)] + lines[rows[-1] + 1:]),
+                ("missing", lines[:rows[0]] + lines[rows[0] + 1:]),
+                ("duplicate", lines[:rows[0]] + [lines[rows[1]]] + lines[rows[0] + 1:]),
+            ):
+                with self.subTest(name=name):
+                    b.write_text("\n".join(candidate))
+                    done = self.run_tool(a, b, "--expect-min-ratio", "0.9")
+                    self.assertEqual(done.returncode, 0 if name == "reordered" else 2, done)
+
     def test_csv_output_never_replaces_an_input(self):
         with TemporaryDirectory() as tmp:
             tmp = Path(tmp)

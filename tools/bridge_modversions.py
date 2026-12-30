@@ -30,12 +30,15 @@ _NAME_SECTION = "__version_ext_names"
 _SECTION_ROW = re.compile(r"^\s*\[\s*\d+\]\s+(\S+)\s+\S+\s+\S+\s+([0-9a-fA-F]+)\s+([0-9a-fA-F]+)")
 
 
+TOOL_TIMEOUT = 60
+
+
 def find_tool(name: str) -> str:
     return shutil.which(name) or f"/sbin/{name}"
 
 
 def run(*args: str) -> str:
-    return subprocess.check_output(args, text=True)
+    return subprocess.check_output(args, text=True, timeout=TOOL_TIMEOUT)
 
 
 @contextmanager
@@ -47,7 +50,7 @@ def uncompressed_ko(path: Path) -> Iterator[Path]:
     cmd = {".zst": ["zstd", "-dc"], ".xz": ["xz", "-dc"], ".gz": ["gzip", "-dc"]}[suffix]
     with tempfile.TemporaryDirectory(prefix="nvrs-ko-") as tmpdir:
         out = Path(tmpdir) / path.stem
-        out.write_bytes(subprocess.check_output(cmd + [str(path)]))
+        out.write_bytes(subprocess.check_output(cmd + [str(path)], timeout=TOOL_TIMEOUT))
         yield out
 
 
@@ -189,6 +192,8 @@ def parse_modversions(
             [modprobe_bin, "--dump-modversions", str(ko)],
             capture_output=True,
             text=True,
+            check=False,
+            timeout=TOOL_TIMEOUT,
         )
         if proc.returncode != 0:
             if not has_mv(ko):
@@ -210,7 +215,7 @@ def parse_modversions(
 
 
 def _section_offsets(path: Path):
-    listing = subprocess.check_output(["readelf", "-SW", str(path)], text=True)
+    listing = subprocess.check_output(["readelf", "-SW", str(path)], text=True, timeout=TOOL_TIMEOUT)
     for line in listing.splitlines():
         match = _SECTION_ROW.match(line)
         if match:

@@ -97,6 +97,13 @@ equal to stock. The GPU kept its power throughout, so this does not show a syste
 the second value: GSP-RM freed an object that was made before the save, so it had restored its objects. With 615 the
 static info (the first value) comes from the driver's own copy both times.
 
+In the separate copy self-test, `0` is the mismatch count after the round trip
+through VRAM. `2000000` is the hexadecimal count before the copy: the
+destination was deliberately filled with a different pattern, so those
+mismatches are expected. This verifies the copy path on a free VRAM range;
+it does not verify that application VRAM survives power loss or that a
+desktop session survives a reset or driver swap ([#2273](https://github.com/nvdriver/nvdriver/issues/2273)).
+
 ### 3. Stage 1 desktop
 
 `tools/reload_stage1.sh`, then an unattended test suite (3.5 minutes): 25 checks passed, none failed.

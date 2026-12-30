@@ -8,8 +8,9 @@ import re
 
 PREFIX = re.compile(r"\bnvidia_rs\s+([0-9a-f]{4}:[0-9a-f]{2}:[0-9a-f]{2}\.[0-7]):\s+(?:ga10x: )?provenance v([12]) (.+)$")
 BEGIN = re.compile(r"begin attempt=([0-9]+) generation=([0-9]+)")
-STAGED = re.compile(r"staged attempt=([0-9]+) role=([01]) version=([0-9]+\.[0-9]+\.[0-9]+) size=([0-9]+) (?:sha256=([0-9a-fA-F]{64})|digest_error=(-[0-9]+))")
-AUX = re.compile(r"auxiliary attempt=([0-9]+) role=([0-3]) source=([0-2]) size=([0-9]+) (?:sha256=([0-9a-fA-F]{64})|digest_error=(-[0-9]+))")
+DIGEST = r"(?:sha256=([0-9a-fA-F]{64})|digest_error=(-[1-9][0-9]*))"
+STAGED = re.compile(r"staged attempt=([0-9]+) role=([01]) version=([0-9]+\.[0-9]+\.[0-9]+) size=([0-9]+) " + DIGEST)
+AUX = re.compile(r"auxiliary attempt=([0-9]+) role=([0-3]) source=([0-2]) size=([0-9]+) " + DIGEST)
 AUX_SET = re.compile(r"auxiliary set \(attempt, required roles, reserved, reserved\) ([0-9a-f]{1,16}) ([0-9a-f]{1,16}) 0 0")
 FIELDS = {
     "identity (attempt, chip, product, subsystem)": "identity",

@@ -1003,6 +1003,16 @@ impl ModesetRegistry {
         None
     }
 
+    /// The registration of `gpu_id` if it is bound: registered and its removal has not begun.
+    pub fn bound_gpu_info(&self, gpu_id: u32) -> Option<NvGpuInfo> {
+        let i = self.index_of(gpu_id)?;
+        if self.removing[i] {
+            None
+        } else {
+            Some(self.gpus[i])
+        }
+    }
+
     pub fn validate_version(version: &str) -> bool {
         version == NV_MODESET_VERSION_STRING
     }
@@ -1278,6 +1288,7 @@ mod tests {
             ..NvGpuInfo::zeroed()
         };
         assert!(reg.register_gpu(gpu));
+        assert!(reg.bound_gpu_info(0x0000_b300).is_some());
         // an open holds the registration before the RM API node is opened; a failed node open gives it back
         assert_eq!(reg.open_gpu(0x0000_b300), Ok(1));
         reg.cancel_open(0x0000_b300);
@@ -1287,6 +1298,9 @@ mod tests {
         // the removal refuses new opens and waits for the two held ones
         assert!(reg.begin_remove(0x0000_b300));
         assert!(!reg.begin_remove(0x0000_b400));
+        // the registration is still listed, but is no longer bound
+        assert!(reg.gpu_info(0x0000_b300).is_some());
+        assert!(reg.bound_gpu_info(0x0000_b300).is_none());
         assert_eq!(reg.open_gpu(0x0000_b300), Err(-19));
         assert!(reg.in_use(0x0000_b300));
         assert_eq!(reg.close_gpu(0x0000_b300), Ok(1));
@@ -1302,6 +1316,7 @@ mod tests {
         // a reprobe at the same address starts clean and takes opens again
         assert!(reg.register_gpu(gpu));
         assert!(!reg.in_use(0x0000_b300));
+        assert!(reg.bound_gpu_info(0x0000_b300).is_some());
         assert_eq!(reg.open_gpu(0x0000_b300), Ok(1));
     }
 

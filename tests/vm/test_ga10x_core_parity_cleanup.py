@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Offline checks for GA10x parity verdicts and cleanup with fake CUDA, NVML and guest files."""
 import ctypes, importlib.util, os
+from types import SimpleNamespace
 
 spec = importlib.util.spec_from_file_location(
     "ga10x", os.path.join(os.path.dirname(__file__), "..", "..", "tools", "vm", "ga10x_core_parity.py"))
@@ -689,25 +690,47 @@ def child_result_cases():
 
 
 def hwmon_value_cases():
+    import errno
     import tempfile
+    from unittest.mock import patch
+
     base = {"temp1_input": 40000, "temp1_max": 90000, "temp1_crit": 95000, "power1_average": 1, "power1_cap": 2,
             "in0_input": 1, "gpc_clock_mhz": 1, "mem_clock_mhz": 1, "gpu_util_pct": 1, "mem_util_pct": 1, "pstate": "P8"}
     orig_find = m.find_hwmon
     with tempfile.TemporaryDirectory() as t:
         m.find_hwmon = lambda bdf="": t
         try:
-            def run(**over):
+            def run(nv=SimpleNamespace(uint=lambda *args: 40), **over):
                 for k, v in {**base, **over}.items():
-                    with open(os.path.join(t, k), "w") as handle:
+                    path = os.path.join(t, k)
+                    if v is None:
+                        if os.path.exists(path):
+                            os.unlink(path)
+                        continue
+                    with open(path, "w") as handle:
                         handle.write(f"{v}\n")
-                return m.check_hwmon(None, {})
-            must("pstate=P8" in run(), "valid node rejected")
+                return m.check_hwmon(nv, {})
+            legacy = run()
+            must("pstate=P8" in legacy and "power1_average=1 power_source=legacy_unqualified" in legacy, legacy)
+            try:
+                run(nv=None)
+            except m.Skip as e:
+                must("NVML temperature" in str(e), e)
+            else:
+                raise AssertionError("hwmon comparison passed without the NVML temperature")
+            try:
+                run(nv=SimpleNamespace(uint=lambda *args: 56))
+            except RuntimeError as e:
+                must("disagrees with NVML" in str(e), e)
+            else:
+                raise AssertionError("hwmon comparison passed with a mismatched NVML temperature")
             # Idle GPUs legitimately report 0% utilization while clocks, voltage and power stay positive.
             must("gpu_util_pct=0 mem_util_pct=0" in run(gpu_util_pct=0, mem_util_pct=0), "idle zero util rejected")
             for over, text in (({"pstate": "P32"}, "pstate"), ({"pstate": ""}, "pstate"),
                                ({"gpc_clock_mhz": -1}, "not positive"), ({"gpc_clock_mhz": 0}, "not positive"),
                                ({"mem_clock_mhz": 0}, "not positive"), ({"power1_average": 0}, "not positive"),
                                ({"power1_average": 2_000_000_001}, "implausible"),
+                               ({"power1_cap": 0}, "power1_cap=0 not positive"),
                                ({"in0_input": -5}, "not positive"), ({"in0_input": 0}, "not positive"),
                                ({"gpu_util_pct": 101}, "out of range")):
                 try:
@@ -716,6 +739,28 @@ def hwmon_value_cases():
                     must(text in str(e), (over, e))
                 else:
                     raise AssertionError(f"hwmon {over} accepted")
+
+            for average in (None, 166000000, "invalid"):
+                note = run(power1_input=211300000, power1_average=average, power1_cap=190000000)
+                must("power1_input=211300000 power_source=instantaneous" in note, note)
+                must("power1_average=" not in note and "power1_cap_kind=reported" in note, note)
+            for value, failure in (("bad", "is not an integer"), ("123 W", "is not an integer"),
+                                   (0, "not positive"), (-1, "not positive"), (2_000_000_001, "uW implausible")):
+                expect(lambda v: run(power1_input=v), value, f"power1_input={value!r} {failure}")
+
+            run(power1_input=211300000)  # Valid input before the synthetic expiry.
+            real_open = open
+            for file in ("power1_input", "power1_cap"):
+                target = os.path.join(t, file)
+
+                def expired(path, *args, unavailable=target, **kwargs):
+                    if path == unavailable:
+                        raise OSError(errno.ENODATA, "expired")
+                    return real_open(path, *args, **kwargs)
+
+                with patch("builtins.open", expired):
+                    expect(lambda _: m.check_hwmon(SimpleNamespace(uint=lambda *args: 40), {}),
+                           None, f"{file}: [Errno {errno.ENODATA}]")
             # no hwmon class at all (CONFIG_HWMON off): Skip; a missing node on a kernel that has the class is a FAIL
             m.find_hwmon = lambda bdf="": None
             orig_isdir = m.os.path.isdir

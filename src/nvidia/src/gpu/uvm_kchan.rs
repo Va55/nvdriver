@@ -1,5 +1,5 @@
-//! The UVM kernel channel of a GPU run by GSP-RM (managed plan step B), as pure code: its RM objects and channel
-//! buffer layout ([`SPEC`]), and where one push goes in that buffer ([`slot`]). The kernel side
+//! The UVM kernel channels of a GPU run by GSP-RM (managed plan step B), as pure code: their RM objects and channel
+//! buffer layout ([`SPEC`] and dedicated D2H [`SPEC_D2H`]), and where one push goes in that buffer ([`slot`]). The kernel side
 //! (`kernel/uvm_kchan.rs`) builds the channel with `ga10x_kchan`, writes the methods `gpu::uvm_push` encodes, and
 //! waits on the tracking semaphore.
 //!
@@ -13,8 +13,9 @@
 //! (`uvm_hal_turing_host_write_gpu_put`, `uvm_turing_host.c:222-235`).
 //!
 //! Where this differs from stock, on purpose (none of it is visible to the GPU's methods):
-//! - One channel, not stock's pools of channels per type (`uvm_channel_manager_t`): replays and cancels use the MEMOPS
-//!   type, which this channel serves.
+//! - Primary channel ([`SPEC`]) plus one dedicated `GPU_TO_CPU` channel spec ([`SPEC_D2H`]; nothing builds the D2H
+//!   channel yet), still not stock's pools of channels per type (`uvm_channel_manager_t`): replays and cancels use the
+//!   MEMOPS type, which the primary channel serves.
 //! - The pushbuffer is the channel buffer's first part, one [`PUSH_SLOT_BYTES`] slot per GPFIFO entry, instead of
 //!   stock's shared `uvm_pushbuffer_t` with chunks of `UVM_PUSHBUFFER_CHUNK_SIZE`; a push is at most [`PUSH_DWORDS`]
 //!   dwords (stock: `UVM_MAX_PUSH_SIZE`, 128 KiB). The tracking semaphore is a word of the channel buffer, not an
@@ -53,10 +54,40 @@ pub const PB_VA: u64 = 0x0000_0020_0000_0000;
 /// The tracking semaphore's GPU VA.
 pub const SEMAPHORE_VA: u64 = PB_VA + SEMAPHORE_OFFSET as u64;
 
+/// Shared buffer geometry for both UVM kernel copy-engine channels (primary [`SPEC`] and dedicated
+/// D2H [`SPEC_D2H`]). Each channel owns its own `FERMI_VASPACE_A`, so both reuse the same GPU VAs.
+const GEOMETRY: Geometry = Geometry {
+    channel_pages: CHANNEL_PAGES,
+    channel_size: CHANNEL_PAGES * 0x1000,
+    gpfifo_offset: GPFIFO_OFFSET,
+    gpfifo_entries: GPFIFO_ENTRIES,
+    pb_va: PB_VA,
+    notifier_va: PB_VA + 0x0020_0000,
+    notifier_size: 0x30,
+    // the tracking semaphore starts at 0 (the build zeroes this word after the token)
+    zero_word: Some(SEMAPHORE_OFFSET),
+    channel_cache: MEMORY_CACHED,
+    userd_page: Some(USERD_PAGE),
+};
+
+const fn uvm_spec(handles: Handles, uvm_sw: u32) -> Spec {
+    Spec {
+        handles,
+        // stock UVM passes no NVOS04 flags beyond the privilege of a kernel client
+        request_flags: 0,
+        uvm_owned: true,
+        extra: Some(Extra {
+            handle: uvm_sw,
+            class: CLASS_UVM_SW,
+        }),
+        geometry: GEOMETRY,
+    }
+}
+
 /// The UVM kernel channel's objects and layout. Handles from the reserved kernel-client range
 /// ([`kernel_client::UVM`]).
-pub const SPEC: Spec = Spec {
-    handles: Handles {
+pub const SPEC: Spec = uvm_spec(
+    Handles {
         client: kernel_client::UVM,
         device: 0xcaf0_0020,
         subdevice: 0xcaf0_0021,
@@ -67,27 +98,29 @@ pub const SPEC: Spec = Spec {
         error_notifier: 0xbaba_0063,
         userd: 0xbaba_0064,
     },
-    // stock UVM passes no NVOS04 flags beyond the privilege of a kernel client
-    request_flags: 0,
-    uvm_owned: true,
-    extra: Some(Extra {
-        handle: 0xbaba_0067,
-        class: CLASS_UVM_SW,
-    }),
-    geometry: Geometry {
-        channel_pages: CHANNEL_PAGES,
-        channel_size: CHANNEL_PAGES * 0x1000,
-        gpfifo_offset: GPFIFO_OFFSET,
-        gpfifo_entries: GPFIFO_ENTRIES,
-        pb_va: PB_VA,
-        notifier_va: PB_VA + 0x0020_0000,
-        notifier_size: 0x30,
-        // the tracking semaphore starts at 0 (the build zeroes this word after the token)
-        zero_word: Some(SEMAPHORE_OFFSET),
-        channel_cache: MEMORY_CACHED,
-        userd_page: Some(USERD_PAGE),
+    0xbaba_0067,
+);
+
+/// The dedicated D2H (`GPU_TO_CPU`) UVM kernel channel's objects and layout: same flags,
+/// ownership, `GP100_UVM_SW` class, and buffer geometry as [`SPEC`], with its own client
+/// ([`kernel_client::UVM_D2H`]) and disjoint object handle block (`0xcaf0_003x` / `0xbaba_007x`).
+pub const SPEC_D2H: Spec = uvm_spec(
+    Handles {
+        client: kernel_client::UVM_D2H,
+        device: 0xcaf0_0030,
+        subdevice: 0xcaf0_0031,
+        vaspace: 0xbaba_0072,
+        channel: 0xbaba_0075,
+        copy: 0xbaba_0076,
+        group: 0xcaf0_0032,
+        error_notifier: 0xbaba_0073,
+        userd: 0xbaba_0074,
     },
-};
+    0xbaba_0077,
+);
+
+const _: () = assert!(SPEC.geometry.fits());
+const _: () = assert!(SPEC_D2H.geometry.fits());
 
 /// Where the push at GPFIFO entry `put` goes ([`slot`]).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

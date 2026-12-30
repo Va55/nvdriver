@@ -259,6 +259,8 @@ def render(fmt: str, args: list[int], res: Resolver) -> str:
 def ring_words(blob: bytes) -> tuple[int, list[int | None]]:
     if len(blob) > LIBOS_LOG_BYTES:
         raise ValueError(f"raw ring exceeds {LIBOS_LOG_BYTES} bytes")
+    if len(blob) % 8:
+        raise ValueError("raw ring ends in a partial qword")
     if len(blob) < 16:
         return 0, []
     put = struct.unpack_from("<Q", blob, 0)[0]

@@ -6,9 +6,19 @@ import unittest
 from pathlib import Path
 
 if __package__:
+    from ._nvkms_test_stubs import (
+        ZERO_EDID_SYNC_LIMITS_STUB,
+        extract_c_block,
+        extract_client_and_color_defines,
+    )
     from .cc_helper import cc_cmd, run_probe
     from .test_drm_wayland_syncobj import extract_function
 else:
+    from _nvkms_test_stubs import (
+        ZERO_EDID_SYNC_LIMITS_STUB,
+        extract_c_block,
+        extract_client_and_color_defines,
+    )
     from cc_helper import cc_cmd, run_probe
     from test_drm_wayland_syncobj import extract_function
 
@@ -18,6 +28,7 @@ MOCK = r"""
 #include <errno.h>
 #include <stdbool.h>
 #include <stddef.h>
+#include <stdio.h>
 #include <stdint.h>
 #include <stdlib.h>
 #include <string.h>
@@ -33,19 +44,20 @@ typedef uint64_t u64;
 #define div_u64(a, b) ((a) / (b))
 static int allocated;
 #define kzalloc(n, flags) (++allocated, calloc(1, n))
-#define kfree(ptr) do { --allocated; free(ptr); } while (0)
+#define kfree(ptr) do { if (ptr) { --allocated; free(ptr); } } while (0)
 static int nv_rs_kms_lock;
 #define mutex_lock(l) (++*(l))
 #define mutex_unlock(l) (--*(l))
 struct nv_rs_kms_ioctl_params { uintptr_t address; u32 size; };
 struct nv_rs_kms_dp_sink { int state; };
-struct nv_rs_kms_device { int refs; };
+struct nv_rs_kms_device { int refs; struct { u32 core_channel_class; } caps; };
 static struct nv_rs_kms_device kms;
 #define kms_dev_get(dev) (++(dev)->refs, (dev))
 #define kms_close_device(dev) (--(dev)->refs)
 /* No user copy may run while a KMS reference is held. */
 #define copy_from_user(d, s, n) (assert(!kms.refs), memcpy(d, s, n), 0)
 #define copy_to_user copy_from_user
+#include "nvkms_mode_reply.h"
 """
 FIXTURE = r"""
 struct nv_rs_kms_device_slot {
@@ -54,9 +66,23 @@ struct nv_rs_kms_device_slot {
 struct nv_rs_modeset_file { int lock; struct nv_rs_kms_device_slot dev; u32 abi; };
 #define nv_rs_modeset_find_device_locked(f, h) ((h) == 1 ? &(f)->dev : NULL)
 #define nv_rs_modeset_has_disp(f, h, disp) ((h) == 1 && (disp) == 1)
+#define nv_rs_nvkms_validate_mode_index(...) 0
 #define nv_rs_nvkms_validate_mode(...) 0
+""" + ZERO_EDID_SYNC_LIMITS_STUB + r"""
+#define scnprintf snprintf
+static int nv_rs_nvkms_mode_from_edid(const u8 *edid, u32 len, u32 index, struct nv_rs_nvkms_mode_timing *out)
+{
+    assert(edid[0] == 7 && len == 128);
+    if (index != 0)
+        return 1;
+    *out = (struct nv_rs_nvkms_mode_timing){
+        .pixel_clock_khz = 594000, .hdisplay = 3840, .htotal = 4400,
+        .vdisplay = 2160, .vtotal = 2250, .refresh_mhz = 60000, .source = 1,
+    };
+    return 0;
+}
 static bool timings_ok = true;
-#define nv_rs_modeset_check_mode_validation(mv, mt) timings_ok
+#define nv_rs_modeset_check_mode_validation(...) timings_ok
 #define nv_rs_connector_signal(ci) ((ci)->type == NV_RS_KMS_CONN_DP ? 3u : 2u)
 static bool rgb8;
 #define ca_use_rgb8(dev, dpy, type) rgb8
@@ -117,12 +143,45 @@ static int validate(u32 abi, u32 dpy, bool format, bool bpc)
     return rc ? (int)rc : buf[layout[abi].reply];
 }
 
+static void check_indexed_mode(u32 abi)
+{
+    u8 buf[736] = { [0] = 1, [4] = 1, [8] = 4 };
+    const u32 offset = abi == NV_RS_KMS_CLIENT_580 ? 208 : 224;
+    struct nv_rs_kms_ioctl_params p = {(uintptr_t)buf, offset + 512};
+    u8 *reply = buf + offset;
+    u8 mode[80];
+    const u64 clock = 594000000ULL;
+
+    file.abi = abi;
+    answer = 0;
+    timings_ok = true;
+    assert(nv_rs_modeset_validate_mode_index(&file, &p) == 0);
+    assert(!reply[0] && reply[1] && !strcmp((char *)reply + 56, "3840x2160"));
+    assert(!memcmp(reply + 8, &clock, sizeof(clock)));
+    memcpy(mode, reply + 8, sizeof(mode));
+
+    /* A rejected timing or output color leaves the selected mode in the reply. */
+    for (int color = 0; color <= (abi != NV_RS_KMS_CLIENT_580); color++) {
+        timings_ok = color;
+        answer = color ? -EINVAL : 0;
+        memset(reply, 0xa5, 512);
+        assert(nv_rs_modeset_validate_mode_index(&file, &p) == 0);
+        assert(!reply[0] && !reply[1] && !memcmp(reply + 8, mode, sizeof(mode)));
+    }
+    timings_ok = true;
+    buf[offset - 20] = 1;
+    assert(nv_rs_modeset_validate_mode_index(&file, &p) == 0);
+    assert(reply[0] && !reply[1] && !memcmp(reply + 8, (u8[80]){0}, 80));
+    assert(!allocated && !kms.refs && !file.lock && !nv_rs_kms_lock);
+}
+
 int main(void)
 {
     struct nv_rs_kms_connector_info *ci = &file.dev.conns[1];
 
     ci->dpy_id = 4; ci->type = NV_RS_KMS_CONN_DP; ci->sor_index = 2;
     for (u32 abi = NV_RS_KMS_CLIENT_580; abi <= NV_RS_KMS_CLIENT_620; abi++) {
+        check_indexed_mode(abi);
         /* no color named: answered from the timings, as for a 580 client */
         assert(validate(abi, 4, false, false) == 1 && !asked && !links);
         if (abi == NV_RS_KMS_CLIENT_580)
@@ -149,7 +208,7 @@ int main(void)
         assert(validate(abi, 4, false, true) == 0 && !links);
         rgb8 = false;
         /* a display that the device does not have */
-        assert(validate(abi, 8, false, true) == -EINVAL && !asked);
+        assert(validate(abi, 8, false, true) == -EPERM && !asked);
         /* timings that are refused anyway */
         timings_ok = false;
         assert(validate(abi, 4, true, true) == 0 && !asked);
@@ -165,26 +224,29 @@ class OutputColorTests(unittest.TestCase):
         source = (DRIVER / "nvidia_rs_modeset.c").read_text()
         abi = (DRIVER / "nv_rs_kms_abi.h").read_text()
 
-        def block(text, start):
-            at = text.index(start)
-            return text[at:text.index("\n};", at) + 3]
-
-        defines = "\n".join(line for line in source.splitlines()
-                            if line.startswith(("#define NV_RS_KMS_CLIENT_", "#define NV_RS_KMS_OUTPUT_COLOR_AT")))
+        defines = extract_client_and_color_defines(source)
         functions = "\n".join(extract_function(source, start) for start in (
             "static u32 nv_rs_kms_client_disp(",
             "static int nv_rs_modeset_dpy_index_locked(",
             "static struct nv_rs_kms_device *nv_rs_modeset_get_dpy(",
             "static bool nv_rs_modeset_output_color_valid(",
-            "static int nv_rs_modeset_dpy_color_valid(",
+            "static void nv_rs_modeset_encode_nv_mode_timings(",
+            "static long nv_rs_modeset_copy_validate_reply(",
+            "static long nv_rs_modeset_validate_begin(",
+            "static int nv_rs_modeset_validate_alloc_info(",
+            "static long nv_rs_modeset_validate_finish(",
+            "static long nv_rs_modeset_validate_mode_index(",
             "static long nv_rs_modeset_validate_mode(",
         ))
-        parts = (MOCK, block(abi, "enum nv_rs_kms_connector_type {"), block(abi, "struct nv_rs_kms_connector_info {"),
-                 block(abi, "struct nv_rs_kms_mode_timings {"), block(source, "struct nv_rs_nvkms_mode_timing {"),
+        parts = (MOCK, extract_c_block(abi, "enum nv_rs_kms_connector_type {"),
+                 extract_c_block(abi, "struct nv_rs_kms_connector_info {"),
+                 extract_c_block(abi, "struct nv_rs_kms_mode_timings {"),
+                 extract_c_block(source, "struct nv_rs_nvkms_mode_timing {"),
+                 extract_c_block(source, "struct nv_rs_modeset_validate_ctx {"),
                  defines, FIXTURE, functions, CASES)
         with tempfile.TemporaryDirectory() as directory:
             probe = Path(directory) / "probe"
-            subprocess.run([*cc_cmd(), "-std=gnu11", "-Wall", "-Werror", "-x", "c", "-", "-o", str(probe)],
+            subprocess.run([*cc_cmd(), "-std=gnu11", "-Wall", "-Werror", f"-I{DRIVER}", "-x", "c", "-", "-o", str(probe)],
                            input="\n".join(parts), text=True, check=True)
             run_probe(probe, "nvkms_output_color", cwd=directory)
 

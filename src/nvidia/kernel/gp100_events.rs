@@ -44,6 +44,7 @@ use crate::irq::{IrqCallbacks, HANDLED, MSI, NONE, WAKE_THREAD};
 use crate::rmapi_node::RmapiNodeLockGuard;
 use nv_rs_core::gpu::gp100_cold_post::PCI_ID;
 use nv_rs_core::gpu::gp100_nonstall::{self as ns, flags, mode, note, Bar0, Routing};
+use nv_rs_core::gpu::intr_routing::{errno_note, sat};
 use nv_rs_core::gpu::{gv100::load::access::PciAddress, msix};
 
 unsafe extern "C" {
@@ -76,6 +77,7 @@ unsafe extern "C" {
 }
 
 const ENODEV: i32 = -19;
+const EIO: i32 = -5;
 /// Tries of the RM API node lock from the IRQ thread, about 75 us apart (about 150-200 ms).
 const LOCK_TRIES: u32 = 2000;
 /// One slot per live GPU, like the other live-engine tables (`MAX_LIVE_GPUS` = 8).
@@ -234,10 +236,6 @@ const EMPTY: Entry = Entry {
     pfifo_pbdma_en1: [const { AtomicU32::new(0) }; ns::PFIFO_MAX_PBDMAS as usize],
 };
 static GP100: Table = Table([EMPTY; MAX_GP100]);
-
-fn sat(v: u64) -> u32 {
-    u32::try_from(v).unwrap_or(u32::MAX)
-}
 
 impl Entry {
     fn pci(&self) -> *mut c_void {
@@ -878,10 +876,6 @@ fn release(e: &Entry) {
     e.pci.store(core::ptr::null_mut(), Ordering::Release);
 }
 
-fn errno_note(rc: i32) -> u32 {
-    0x8000_0000 | rc.unsigned_abs()
-}
-
 /// The effective `NVreg_EnableMSI` policy of this PCI function: module parameter, global
 /// `NVreg_RegistryDwords` and the matching per-device entry, as `ColdPciPolicy::resolve` applies
 /// it before admitting MSI or MSI-X. The GP100 runtime vector is an MSI and is requested only
@@ -979,7 +973,22 @@ pub(crate) fn start(pci: *mut c_void) {
     }
     let mut io = Io(pci);
     let present = ns::pci_present_mask(io.rd(PCI_ID));
-    let routing = Routing::from_ptop(|i| io.rd(ns::PTOP_DEVICE_INFO + 4 * i), present);
+    let routing = match Routing::from_ptop(
+        |i| Some(io.rd(ns::PTOP_DEVICE_INFO + 4 * i)),
+        present,
+    ) {
+        Ok(routing) => routing,
+        Err(ns::PtopError::Bar0Failed) => {
+            // SAFETY: `pci` is a live PCI adapter handle.
+            unsafe { nv_rs_bringup_note(pci, note::START, errno_note(EIO)) };
+            return;
+        }
+        Err(ns::PtopError::IncompleteChain) => {
+            // SAFETY: `pci` is a live PCI adapter handle.
+            unsafe { nv_rs_bringup_note(pci, note::START, errno_note(ENODEV)) };
+            return;
+        }
+    };
     let owned_nonstall = if want & mode::NONSTALL != 0 {
         routing.nonstall_mask()
     } else {

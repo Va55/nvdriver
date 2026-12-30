@@ -37,7 +37,49 @@ def traces():
     return "".join(json.dumps(row) + "\n" for row in [record] * 8 + [nested] * 203 + [plain] * 18)
 
 
+def load_generator(name):
+    script = ROOT / "tools" / f"{name}.py"
+    spec = importlib.util.spec_from_file_location(name, script)
+    gen = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(gen)
+    return gen
+
+
 class FormatFailure(unittest.TestCase):
+    def test_explicit_generator_paths_do_not_require_a_home_directory(self):
+        with (
+            tempfile.TemporaryDirectory() as tmp,
+            mock.patch.dict(os.environ, {"CARGO_HOME": tmp, "NV_RS_ANALYSIS_ROOT": tmp}, clear=True),
+            mock.patch.object(shutil, "which", return_value=None),
+            mock.patch.object(Path, "home", side_effect=RuntimeError("Could not determine home directory.")) as home,
+        ):
+            formatter = Path(tmp) / "bin/rustfmt"
+            formatter.parent.mkdir()
+            formatter.touch()
+            explicit = Path(tmp) / "input"
+            explicit.touch()
+            for script, report in (
+                ("gen_engine_set_tables", None),
+                ("generate_abi", None),
+                ("generate_pf_board_ids", None),
+                ("generate_private_policy", "REPORT_REL"),
+                ("generate_resources", "REPORT_REL"),
+                ("generate_trace_fixtures", "CAPTURE_REL"),
+            ):
+                with self.subTest(script=script):
+                    before = [p for p in sys.path if p != str(ROOT / "tools")]
+                    with mock.patch.object(sys, "path", before.copy()):
+                        gen = load_generator(script)
+                        self.assertEqual(sys.path, before)
+                    self.assertEqual(gen.find_rustfmt(), str(formatter))
+                    if report:
+                        source = Path(tmp) / getattr(gen, report)
+                        source.parent.mkdir(parents=True, exist_ok=True)
+                        source.touch()
+                        self.assertEqual(gen.find_input(), source)
+                        self.assertEqual(gen.find_input(explicit), explicit)
+            home.assert_not_called()
+
     def test_relative_formatter_resolves_from_the_invocation_directory(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp) / "repository"
@@ -64,10 +106,7 @@ class FormatFailure(unittest.TestCase):
         ):
             with self.subTest(name=name), tempfile.TemporaryDirectory() as tmp:
                 root = Path(tmp)
-                script = ROOT / "tools" / f"generate_{name}.py"
-                spec = importlib.util.spec_from_file_location(script.stem, script)
-                gen = importlib.util.module_from_spec(spec)
-                spec.loader.exec_module(gen)
+                gen = load_generator(f"generate_{name}")
                 outputs = [root / target] + ([root / report] if report else [])
                 for output in outputs:
                     output.parent.mkdir(parents=True, exist_ok=True)

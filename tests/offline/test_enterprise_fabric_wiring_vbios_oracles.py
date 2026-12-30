@@ -34,6 +34,8 @@ runpy.run_path(script, run_name="__main__")
         [sys.executable, "-O", "-c", launcher, script_path, *argv],
         capture_output=True,
         text=True,
+        check=False,
+        timeout=60,
     )
 
 

@@ -6,7 +6,7 @@ from pathlib import Path
 import sys
 import time
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / "tools" / "vm"))
@@ -24,6 +24,19 @@ def never_answers(worker_id, replies):
 
 def exits_without_answer(worker_id, replies):
     sys.exit(3)
+
+
+class MockedContextTests(unittest.TestCase):
+    def test_exit_zero_without_reply_is_an_error(self):
+        spawn = Mock()
+        proc = spawn.Process.return_value
+        proc.is_alive.return_value = False
+        proc.exitcode = 0
+        spawn.Queue.return_value.get.side_effect = held.queue.Empty
+        with patch.object(held.mp, "get_context", return_value=spawn):
+            self.assertEqual(held.run_contexts(1), [
+                (1, "ERR:exited with code 0 and no reply"),
+            ])
 
 
 class RunContextsTests(unittest.TestCase):
@@ -137,16 +150,19 @@ class HeldAllocSmokeTests(unittest.TestCase):
 
     def test_memory_is_released_when_starting_contexts_raises(self):
         for error in (RuntimeError("spawn failed"), OSError("cannot fork")):  # smoke.ck, or the OS refusing
-            cuda = FakeCuda()
+            cuda = FakeCuda(capacity_mib=600)
             output = io.StringIO()
 
             def boom(count, error=error):
                 raise error
 
             with self.subTest(error=error), patch.object(held.smoke, "load_cuda", return_value=cuda), \
+                    patch.object(cuda, "cuCtxDestroy_v2", return_value=0) as destroy, \
                     patch.object(held, "run_contexts", boom), contextlib.redirect_stdout(output):
-                status = held.main(["--hold-mib", "512"])
+                status = held.main(["--hold-mib", "768"])
                 self.assertEqual((status, cuda.frees), (1, 2))
+                destroy.assert_called_once()
+                self.assertIn("holding 512 of 768 MiB", output.getvalue())
                 self.assertIn(f"error: {error}", output.getvalue())
                 self.assertTrue(output.getvalue().rstrip().endswith("BAR1_HELD_ALLOC_FAIL"))
 

@@ -1,6 +1,9 @@
 extern crate std;
 
 use super::*;
+use crate::gpu::hwmon_telemetry::{self as ht, HwmonSample, RusdFreshness};
+use crate::le;
+use crate::rmapi::rusd;
 use std::vec;
 use std::vec::Vec;
 
@@ -1075,15 +1078,19 @@ struct View {
 }
 
 impl View {
-    fn new(ts: u64) -> Self {
-        let mut mem = std::vec![0u8; 64];
-        mem[..8].copy_from_slice(&ts.to_le_bytes());
-        mem[8..16].copy_from_slice(&0x1122_3344_5566_7788u64.to_le_bytes());
+    fn zeroed(bytes: usize) -> Self {
         Self {
-            mem,
+            mem: vec![0; bytes],
             timestamps: Vec::new(),
             copies: 0,
         }
+    }
+
+    fn new(ts: u64) -> Self {
+        let mut view = Self::zeroed(64);
+        view.store(0, ts);
+        view.store(8, 0x1122_3344_5566_7788);
+        view
     }
 }
 
@@ -1092,15 +1099,249 @@ impl SectionAccess for View {
         if !self.timestamps.is_empty() {
             return Ok(self.timestamps.remove(0));
         }
-        let o = offset as usize;
-        Ok(u64::from_le_bytes(self.mem[o..o + 8].try_into().unwrap()))
+        le::get::u64(&self.mem, offset as usize).ok_or(status::INVALID_STATE)
     }
     fn copy(&mut self, offset: u64, out: &mut [u8]) -> NvStatus {
         self.copies += 1;
         let o = offset as usize;
-        out.copy_from_slice(&self.mem[o..o + out.len()]);
+        let Some(bytes) = self.mem.get(o..o + out.len()) else {
+            return status::INVALID_STATE;
+        };
+        out.copy_from_slice(bytes);
         status::OK
     }
+}
+
+// Synthetic firmware offsets are independent of the implementation.
+// See tests/firmware_rusd.md for the layout sources.
+const CLIENT: u32 = 1;
+const OBJECT: u32 = 0x10;
+const R580_BYTES: usize = 2_608;
+const R620_BYTES: usize = 3_184;
+const R580_SOURCE: usize = 0x1000;
+const R580_TEMP: usize = 0x8f8;
+const R620_TEMP: usize = 0x908;
+const GMC615_TEMP: usize = 0x908;
+const TEMP_BYTES: usize = 16;
+const CLOCKS: usize = 0x48;
+const SEQUENCE: u64 = 0xff00_0000_0000_0002;
+const NS_PER_MS: u64 = 1_000_000;
+
+impl ShadowIo for View {
+    fn load(&self, offset: usize) -> u64 {
+        le::idx::u64(&self.mem, offset)
+    }
+
+    fn store(&mut self, offset: usize, value: u64) {
+        le::idx::put_u64(&mut self.mem, offset, value);
+    }
+}
+
+fn read_temperature_words(view: &mut View, offset: usize) -> Option<(u64, u32)> {
+    let mut out = [0; TEMP_BYTES];
+    rusd::read_section(view, offset as u64, &mut out)
+        .then(|| (le::idx::u64(&out, 0), le::idx::u32(&out, 8)))
+}
+
+#[test]
+fn native_r580_firmware_section_has_its_own_offsets_and_sequence() {
+    assert_eq!(rusd::SHARED_DATA_BYTES_580, R580_BYTES);
+    let mut firmware = View::zeroed(R580_BYTES);
+    // Payload bytes alone confer no validity, including after an incomplete write.
+    firmware.store(R580_TEMP + 8, 42 << 8);
+    assert_eq!(read_temperature_words(&mut firmware, R580_TEMP), None);
+    firmware.store(R580_TEMP, SEQUENCE + 1);
+    assert_eq!(read_temperature_words(&mut firmware, R580_TEMP), None);
+    firmware.store(R580_TEMP, SEQUENCE + 2);
+    assert_eq!(
+        read_temperature_words(&mut firmware, R580_TEMP),
+        Some((SEQUENCE + 2, 42 << 8))
+    );
+    assert_eq!(read_temperature_words(&mut firmware, R620_TEMP), None);
+}
+
+#[test]
+fn native_r580_hwmon_needs_a_valid_rpc_reply() {
+    // THERMAL_CHANNEL_GET_STATUS: mask at +4, channel zero's NvTemp at +0x2c.
+    let mut reply = [0; ht::LEN_THERMAL_CHANNEL_GET_STATUS];
+    le::idx::put_u32(&mut reply, 0x2c, 42 << 8);
+    let map = ht::ThermalChannelMap {
+        gpu_edge: Some(0),
+        ..Default::default()
+    };
+    let mut sample = HwmonSample::default();
+    assert!(!ht::decode_thermal_channels_status(
+        &reply,
+        map,
+        &mut sample
+    ));
+    assert_eq!(sample.valid_mask, 0);
+    reply[4] = 1;
+    assert!(ht::decode_thermal_channels_status(&reply, map, &mut sample));
+    assert_eq!(
+        (sample.valid_mask, sample.temp_mc),
+        (ht::VALID_TEMP, 42_000)
+    );
+}
+
+#[test]
+fn gmcapi_615_reports_actual_clock_from_its_own_layout() {
+    assert_eq!(crate::profile::current().version, "615.71.09");
+    let mut pages = View::zeroed(3_184);
+    let mut fresh = RusdFreshness::new();
+    // 615.71.09: graphics target MHz at +0x50 and actual kHz at +0x54.
+    pages.store(CLOCKS + 8, (1_470_000u64 << 32) | 1_500);
+    pages.store(CLOCKS, 0x100);
+    let first = ht::sample_from_rusd(&mut pages, &mut fresh, 10 * NS_PER_MS, 100 * NS_PER_MS);
+    assert_eq!(first.valid_mask, ht::VALID_LIMITS_LIVE);
+    pages.store(CLOCKS, 0x200);
+    let sampled = ht::sample_from_rusd(&mut pages, &mut fresh, 20 * NS_PER_MS, 100 * NS_PER_MS);
+    assert_eq!(
+        sampled.valid_mask,
+        ht::VALID_GPC_CLK | ht::VALID_LIMITS_LIVE | ht::VALID_SOURCE_AGE
+    );
+    assert_eq!(sampled.gpc_mhz, 1_470);
+}
+
+#[test]
+fn translated_r580_preserves_source_epochs_across_stale_mapping_and_remap() {
+    assert_eq!(rusd::shadow_gsp_dma(0), R580_SOURCE as u64);
+    assert_eq!(
+        (rusd::buffer_pages(true), rusd::object_bytes(true)),
+        (2, R620_BYTES as u64)
+    );
+    let mut table: Table = Table::new();
+    table.add_buffer(GPU, 1, false, true).unwrap();
+    assert_eq!(
+        table.link(GPU, |_, req| {
+            assert_eq!(req.mask, 0);
+            status::OK
+        }),
+        status::OK
+    );
+    assert!(table.mapped_shadows().next().is_none());
+
+    let mut pages = View::zeroed(2 * R580_SOURCE);
+    let src_temp = R580_SOURCE + R580_TEMP;
+    let src_clk = R580_SOURCE + CLOCKS;
+    let read_shadow_temp = |pages: &mut View| read_temperature_words(pages, R620_TEMP);
+    assert_eq!(table.add_object(GPU, CLIENT, OBJECT), status::OK);
+    assert_eq!(table.mapped_shadows().next().unwrap().gpu, GPU);
+    assert_eq!(rusd::refresh_shadow(&mut pages), 0);
+    assert_eq!(read_shadow_temp(&mut pages), None);
+
+    pages.store(src_temp, 0x100); // a producer timestamp, below the sequence range
+    pages.store(src_temp + 8, 43 << 8);
+    pages.store(src_clk, SEQUENCE);
+    pages.store(src_clk + 8, 1_500); // graphics target MHz, memory target absent
+    assert_eq!(rusd::refresh_shadow(&mut pages), 2);
+    assert_eq!(pages.load(CLOCKS), SEQUENCE);
+    assert_eq!(pages.load(CLOCKS + 8), (1_500_000u64 << 32) | 1_500);
+    assert_eq!(pages.load(CLOCKS + 16), u64::from(u32::MAX) << 32);
+    let old = Some((0x100, 43 << 8));
+    assert_eq!(read_shadow_temp(&mut pages), old);
+
+    // A stopped, busy, or unchanged producer leaves the old mapping's epoch intact.
+    pages.store(src_temp + 8, 99 << 8);
+    for timestamp in [0, SEQUENCE + 1, u64::MAX, 0x100] {
+        pages.store(src_temp, timestamp);
+        assert_eq!(rusd::refresh_shadow(&mut pages), 0);
+        assert_eq!(read_shadow_temp(&mut pages), old);
+    }
+    table.remove_object(CLIENT, OBJECT);
+    assert!(table.mapped_shadows().next().is_none());
+    assert_eq!(table.add_object(GPU, CLIENT, OBJECT + 1), status::OK);
+    assert_eq!(rusd::refresh_shadow(&mut pages), 0);
+    assert_eq!(read_shadow_temp(&mut pages), old);
+
+    // The same temperature with a new producer timestamp does advance the mapping.
+    pages.store(src_temp + 8, 43 << 8);
+    pages.store(src_temp, 0x200);
+    assert_eq!(rusd::refresh_shadow(&mut pages), 1);
+    assert_eq!(read_shadow_temp(&mut pages), Some((0x200, 43 << 8)));
+}
+
+#[test]
+fn gmcapi_615_no_client_sampling_expires_and_recovers_after_link_loss() {
+    assert_eq!(rusd::object_bytes(false), 3_184);
+    let mut table: Table = Table::new();
+    table.add_buffer(GPU, 1, false, false).unwrap();
+    let mask = rusd::hwmon_poll_mask();
+    table.add_kernel_mask(GPU, mask);
+    let mut requests = Vec::new();
+    assert_eq!(
+        table.link(GPU, |gpu, req| {
+            requests.push((gpu, req));
+            status::OK
+        }),
+        status::OK
+    );
+    assert_eq!(
+        requests,
+        [(
+            GPU,
+            PollRequest {
+                mask: 0x1b,
+                interval_ms: 500
+            }
+        )]
+    );
+    assert!(table.kernel_subscribed(GPU, mask));
+
+    // No user object is created. The transport has confirmed polling, and the DMA
+    // contents and host observation clock are scripted independently of that reply.
+    let max_age = 2_000 * NS_PER_MS;
+    let mut pages = View::zeroed(3_184);
+    pages.store(GMC615_TEMP + 8, 44 << 8);
+    let mut fresh = RusdFreshness::new();
+    let sample = |view: &mut View, fresh: &mut RusdFreshness, ms| {
+        ht::sample_from_rusd(view, fresh, ms * NS_PER_MS, max_age)
+    };
+    let no_fields = ht::VALID_LIMITS_LIVE;
+    let temp_dated = no_fields | ht::VALID_TEMP | ht::VALID_SOURCE_AGE;
+    assert_eq!(sample(&mut pages, &mut fresh, 10).valid_mask, no_fields);
+    pages.store(GMC615_TEMP, SEQUENCE);
+    assert_eq!(sample(&mut pages, &mut fresh, 100).valid_mask, no_fields);
+    pages.store(GMC615_TEMP, SEQUENCE + 2);
+    let first = sample(&mut pages, &mut fresh, 200);
+    assert_eq!((first.valid_mask, first.temp_mc), (temp_dated, 44_000));
+    assert_eq!(
+        (first.source_time_ms, first.source_deadline_ms),
+        (100, 2_100)
+    );
+    let before_expiry = sample(&mut pages, &mut fresh, 2_099);
+    assert_eq!(
+        (before_expiry.valid_mask, before_expiry.source_deadline_ms),
+        (temp_dated, 2_100)
+    );
+    assert_eq!(sample(&mut pages, &mut fresh, 2_101).valid_mask, no_fields);
+
+    // Resume updates, then lose access *within* the new sample's allowed age.
+    pages.store(GMC615_TEMP, SEQUENCE + 4);
+    assert_eq!(sample(&mut pages, &mut fresh, 2_200).valid_mask, temp_dated);
+    let mut lost = View::zeroed(0);
+    assert_eq!(sample(&mut lost, &mut fresh, 2_201).valid_mask, no_fields);
+
+    // A relink resets observation state but can expose the same retained bytes.
+    assert_eq!(
+        table.link(GPU, |_, req| {
+            assert_eq!(req.mask, 0x1b);
+            status::OK
+        }),
+        status::OK
+    );
+    let mut fresh = RusdFreshness::new();
+    assert_eq!(sample(&mut pages, &mut fresh, 2_300).valid_mask, no_fields);
+    pages.store(GMC615_TEMP, SEQUENCE + 6);
+    let recovered = sample(&mut pages, &mut fresh, 2_400);
+    assert_eq!(
+        (recovered.valid_mask, recovered.temp_mc),
+        (temp_dated, 44_000)
+    );
+    assert_eq!(
+        (recovered.source_time_ms, recovered.source_deadline_ms),
+        (2_300, 4_300)
+    );
 }
 
 #[test]
@@ -1129,4 +1370,88 @@ fn read_section_takes_a_copy_between_equal_timestamps() {
     v.timestamps = (1..=2 * u64::from(READ_ATTEMPTS) + 2).collect();
     assert!(!read_section(&mut v, 0, &mut out));
     assert_eq!(v.copies, READ_ATTEMPTS);
+}
+
+#[test]
+fn reconcile_except_skips_matching_gpu_and_keeps_buffer_dirty() {
+    let mut t: Table = Table::new();
+    t.add_buffer(GPU, 0x1000, false, false).unwrap();
+    t.add_buffer(OTHER, 0x2000, false, false).unwrap();
+    assert_eq!(t.add_object(GPU, 1, 0x10), status::OK);
+    assert_eq!(t.add_object(OTHER, 2, 0x20), status::OK);
+    assert_eq!(t.alloc_poll(1, 0x10, 0x4, |_, _| UNCONFIRMED), UNCONFIRMED);
+    assert_eq!(t.alloc_poll(2, 0x20, 0x8, |_, _| UNCONFIRMED), UNCONFIRMED);
+    assert!(t.needs_reconcile());
+
+    let mut sent = std::vec::Vec::new();
+    t.reconcile_except(&[GPU], |gpu, r| {
+        sent.push((gpu, r.mask));
+        status::OK
+    });
+    assert_eq!(sent, [(OTHER, 0)]);
+    assert!(
+        t.needs_reconcile(),
+        "skipped GPU buffer must remain dirty for a later close"
+    );
+
+    sent.clear();
+    t.reconcile_except(&[], |gpu, r| {
+        sent.push((gpu, r.mask));
+        status::OK
+    });
+    assert_eq!(sent, [(GPU, 0)]);
+    assert!(!t.needs_reconcile());
+}
+
+#[test]
+fn reconcile_gpu_polls_only_requested_gpu_and_preserves_other_dirty_buffers() {
+    let mut t: Table = Table::new();
+    t.add_buffer(GPU, 0x1000, false, false).unwrap();
+    t.add_buffer(OTHER, 0x2000, false, false).unwrap();
+    assert_eq!(t.add_object(GPU, 1, 0x10), status::OK);
+    assert_eq!(t.add_object(OTHER, 2, 0x20), status::OK);
+    assert_eq!(t.alloc_poll(1, 0x10, 0x4, |_, _| UNCONFIRMED), UNCONFIRMED);
+    assert_eq!(t.alloc_poll(2, 0x20, 0x8, |_, _| UNCONFIRMED), UNCONFIRMED);
+    assert!(t.needs_reconcile_gpu(GPU));
+    assert!(t.needs_reconcile_gpu(OTHER));
+
+    let mut sent = std::vec::Vec::new();
+    t.reconcile_gpu(GPU, |gpu, r| {
+        sent.push((gpu, r.mask));
+        status::OK
+    });
+    assert_eq!(sent, [(GPU, 0)]);
+    assert!(!t.needs_reconcile_gpu(GPU));
+    assert!(t.needs_reconcile_gpu(OTHER));
+}
+
+#[test]
+fn reconcile_gpu_deferred_preserves_foreground_budget_and_clears_on_ok() {
+    let mut t: Table = Table::new();
+    t.add_buffer(GPU, 0x1000, false, false).unwrap();
+    assert_eq!(t.add_object(GPU, 1, 0x10), status::OK);
+    assert_eq!(t.alloc_poll(1, 0x10, 0x4, |_, _| UNCONFIRMED), UNCONFIRMED);
+    assert!(t.needs_reconcile_gpu(GPU));
+
+    // Repeated deferred failures must not consume the foreground retry budget.
+    for _ in 0..(RECONCILE_RETRIES + 2) {
+        t.reconcile_gpu_deferred(GPU, |_, _| UNCONFIRMED);
+        assert!(t.needs_reconcile_gpu(GPU));
+    }
+
+    // Foreground reconcile still has its full retry budget and succeeds once the GPU responds.
+    let mut sent = std::vec::Vec::new();
+    t.reconcile(|gpu, r| {
+        sent.push((gpu, r.mask));
+        status::OK
+    });
+    assert_eq!(sent, [(GPU, 0)]);
+    assert!(!t.needs_reconcile_gpu(GPU));
+
+    // A confirmed deferred poll also clears the outstanding update.
+    assert_eq!(t.add_object(GPU, 1, 0x10), status::OK);
+    assert_eq!(t.alloc_poll(1, 0x10, 0x8, |_, _| UNCONFIRMED), UNCONFIRMED);
+    assert!(t.needs_reconcile_gpu(GPU));
+    t.reconcile_gpu_deferred(GPU, |_, _| status::OK);
+    assert!(!t.needs_reconcile_gpu(GPU));
 }

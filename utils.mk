@@ -32,6 +32,14 @@ else
 NM ?= nm
 OBJCOPY ?= objcopy
 endif
+# Before GNU make 4.4, ordinary recipes see closed pipe descriptors in
+# MAKEFLAGS. Pass them to rustc with '+', except when that would compile
+# during a dry run, query or touch. Newer make handles this via FIFO.
+ifeq ($(filter jobserver-fifo,$(.FEATURES)),)
+ifeq ($(strip $(foreach opt,n q t,$(findstring $(opt),$(firstword -$(MAKEFLAGS))))),)
+nv_rs_rustc_jobs = $(if $(filter --jobserver-auth=% --jobserver-fds=%,$(MAKEFLAGS)),+)
+endif
+endif
 # Honor the active toolchain on PATH and retain the rustup fallback.
 CARGO ?= $(or $(shell command -v cargo),$(wildcard $(HOME)/.cargo/bin/cargo),cargo)
 # Resolve rustc via rustup (including ~/.cargo/bin when non-interactive PATH omits it),

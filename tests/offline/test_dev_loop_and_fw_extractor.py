@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from concurrent.futures import ThreadPoolExecutor, as_completed
+import errno
 import fcntl
 import hashlib
 import importlib.util
@@ -22,6 +23,13 @@ import zlib
 REPO = Path(__file__).resolve().parents[2]
 HANG_TIMEOUT = 60  # seconds; only ends a hung script: validate_all.sh runs these tests next to compilers
 BIND_HOST_PATHS = re.compile(r"/run/\.containerenv|/\.dockerenv|/(?:dev|sys|proc)/")
+RELOAD_HOST_PATHS = re.compile(r"/(?:dev|sys|proc|run)/")
+CAPTURE_HOST_PATHS = re.compile(r"/(?:dev|sys|proc)/")
+
+
+def sandboxed_paths(source: str, root: Path, paths: re.Pattern[str]) -> str:
+    """Prefix only original host paths, even when TMPDIR itself contains /dev/ or /run/."""
+    return paths.sub(lambda m: f"{root}{m.group(0)}", source)
 
 
 def sandboxed_bind_script(root: Path) -> str:
@@ -32,7 +40,7 @@ def sandboxed_bind_script(root: Path) -> str:
     One pass, so a fixture root whose own path holds one of these tokens is not rewritten again.
     """
     source = (REPO / "tools/bind_dev_nodes.sh").read_text()
-    return BIND_HOST_PATHS.sub(lambda m: f"{root}{m.group(0)}", source)
+    return sandboxed_paths(source, root, BIND_HOST_PATHS)
 
 
 STOCK_OBJ = Path("/usr/src/nvidia-580.178.04/nvidia/nv-kernel.o_binary")
@@ -152,6 +160,16 @@ def build_minimal_ko(
 
 
 class TestDevLoopScripts(unittest.TestCase):
+    def test_sandbox_paths_do_not_rewrite_the_fixture_root(self):
+        source = "/sys/module /proc/modules /dev/nvidia0 /run/lock"
+        for root in (Path("/dev/shm/fixture"), Path("/run/user/1000/fixture")):
+            with self.subTest(root=root):
+                common = f"{root}/sys/module {root}/proc/modules {root}/dev/nvidia0"
+                self.assertEqual(sandboxed_paths(source, root, RELOAD_HOST_PATHS),
+                                 f"{common} {root}/run/lock")
+                self.assertEqual(sandboxed_paths(source, root, CAPTURE_HOST_PATHS),
+                                 f"{common} /run/lock")
+
     def test_shell_syntax_valid(self):
         for rel in ("tools/dev_mode.sh", "tools/dev_health.sh", "tools/dev_reload.sh"):
             proc = subprocess.run(["sh", "-n", str(REPO / rel)], check=False, capture_output=True, text=True)
@@ -293,8 +311,7 @@ class TestDevLoopScripts(unittest.TestCase):
                 'fi\n'
                 '[ "$1" != post ] || exit "$TEST_HEALTH_STATUS"\n')
             source = (REPO / "tools/dev_reload.sh").read_text()
-            for name in ("sys", "proc", "dev", "run"):
-                source = source.replace(f"/{name}/", f"{root}/{name}/")
+            source = sandboxed_paths(source, root, RELOAD_HOST_PATHS)
             if mutate_between_stage:
                 # Simulate a concurrent build overwriting driver.ko right after driver.ko is
                 # copied and before dependent modules are copied.
@@ -409,17 +426,6 @@ class TestDevLoopScripts(unittest.TestCase):
                 if lock_symlink == "EXISTING_FILE":
                     self.assertTrue(target.exists(), "existing-file symlink target must exist")
                 lock_path.symlink_to(target)
-            elif lock_readonly_dir:
-                lock_path.touch()
-                lock_path.chmod(0o644)
-                if hold_lock:
-                    lock_fd = os.open(lock_path, os.O_RDONLY)
-                    fcntl.flock(lock_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
-                (root / "run").chmod(0o555)
-            elif hold_lock:
-                lock_path.touch()
-                lock_fd = os.open(lock_path, os.O_RDONLY)
-                fcntl.flock(lock_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
             if hide_tools:
                 sysbin = root / "sysbin"
                 sysbin.mkdir()
@@ -459,15 +465,26 @@ class TestDevLoopScripts(unittest.TestCase):
                        TEST_LATE_AT=late_gpu[0] if late_gpu else "never",
                        TEST_LATE_GPU=late_gpu[1] if late_gpu else "")
             try:
+                if lock_symlink is None and (hold_lock or lock_readonly_dir):
+                    lock_path.touch()
+                    if lock_readonly_dir:
+                        lock_path.chmod(0o644)
+                    if hold_lock:
+                        lock_fd = os.open(lock_path, os.O_RDONLY)
+                        fcntl.flock(lock_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    if lock_readonly_dir:
+                        (root / "run").chmod(0o555)
                 proc = subprocess.run(
                     ["sh", str(script), "driver.ko", *extra_args],
                     check=False, env=env, capture_output=True, text=True, timeout=HANG_TIMEOUT,
                 )
             finally:
-                if lock_readonly_dir:
-                    (root / "run").chmod(0o755)
-                if lock_fd is not None:
-                    os.close(lock_fd)
+                try:
+                    if lock_readonly_dir:
+                        (root / "run").chmod(0o755)
+                finally:
+                    if lock_fd is not None:
+                        os.close(lock_fd)
             if check_lock_mode:
                 self.assertEqual(stat.S_IMODE(lock_path.stat().st_mode), 0o600,
                                  f"reload lock must be mode 0600, got {oct(lock_path.stat().st_mode)}")
@@ -1169,8 +1186,7 @@ class TestDevLoopScripts(unittest.TestCase):
                         module.mkdir(parents=True)
                         (module / "initstate").write_text(state + "\n")
                     source = (REPO / "tools/ioctl_capture/capture_stock.sh").read_text()
-                    for name in ("sys", "proc", "dev"):
-                        source = source.replace(f"/{name}/", f"{root}/{name}/")
+                    source = sandboxed_paths(source, root, CAPTURE_HOST_PATHS)
                     script = root / "tools/ioctl_capture/capture_stock.sh"
                     script.write_text(source)
                     (root / "tools/dev_reload.sh").write_text(f"exit {reload_rc}\n")
@@ -1284,6 +1300,22 @@ class TestDevLoopScripts(unittest.TestCase):
                 if aliases:
                     expected.append(["bash", "tools/bind_dev_nodes.sh", "--bind", "--only"] + aliases.split())
                 self.assertEqual([line.split() for line in calls], expected)
+
+
+class TestReloadFixtureCleanup(unittest.TestCase):
+    # Keep the process-wide flock mock out of the concurrent TestDevLoopScripts suite.
+    def test_failed_flock_closes_the_fixture_descriptor(self):
+        for readonly in (False, True):
+            failure = OSError("fixture lock failed")
+            with self.subTest(readonly=readonly), mock.patch.object(fcntl, "flock", side_effect=failure) as acquire:
+                with self.assertRaises(OSError) as raised:
+                    TestDevLoopScripts().exercise_reload(hold_lock=True, lock_readonly_dir=readonly)
+                self.assertIs(raised.exception, failure)
+                fd, flags = acquire.call_args.args
+                self.assertEqual(flags, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                with self.assertRaises(OSError) as closed:
+                    os.fstat(fd)
+                self.assertEqual(closed.exception.errno, errno.EBADF)
 
 
 class TestBindDevNodesArguments(unittest.TestCase):
@@ -1894,8 +1926,8 @@ class TestExtractGv100Firmware(unittest.TestCase):
                 struct.pack_into("<I", data, bundle - base + 8 + 16 * index, tag)
                 pointers[bundle + 16 + 16 * index] = descriptor(address)
         for address in (*mod.DIRECT, *mod.LATER_DIRECT, *mod.UNLOAD_DIRECT, *mod.MSENC_DIRECT,
-                        *mod.GP104_WPR_DESCRIPTORS, *mod.GP100_WPR_DESCRIPTORS,
-                        *mod.GM107_GR_DESCRIPTORS):
+                        *mod.GP104_WPR_DESCRIPTORS, *mod.GP104_NVENC_DESCRIPTORS,
+                        *mod.GP100_WPR_DESCRIPTORS, *mod.GM107_GR_DESCRIPTORS):
             descriptor(address)
 
         def table(path):
@@ -1942,7 +1974,8 @@ class TestExtractGv100Firmware(unittest.TestCase):
         self.assertEqual(len(mod.GP100_WPR_DESCRIPTORS), 16)
         self.assertEqual(len({address for address, _ in gp100}), len(gp100))
         self.assertEqual([address for address, bundle in gp104 if not bundle],
-                         list(mod.GP104_WPR_DESCRIPTORS))
+                         list(mod.GP104_WPR_DESCRIPTORS + mod.GP104_NVENC_DESCRIPTORS))
+        self.assertEqual(mod.GP104_NVENC_DESCRIPTORS, (0x114aca0, 0x114add8))
         self.assertTrue(all(bundle for _, bundle in gp10x))
 
     def test_legacy_family_check_mode_does_not_write_and_detects_staleness(self):

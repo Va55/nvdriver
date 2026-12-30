@@ -294,6 +294,6 @@ module_exit(nvidia_rs_exit);
 MODULE_LICENSE("Dual MIT/GPL");
 MODULE_DESCRIPTION("Clean-room Rust NVIDIA GPU driver (Maxwell-Blackwell)");
 MODULE_AUTHOR("nvidia-driver-rs reconstruction project");
-MODULE_VERSION("0.4.0");
+MODULE_VERSION("0.5.0");
 /* The releases of the compiled-in driver profiles, for the desktop scripts (`modinfo -F nv_rs_profiles`). */
 MODULE_INFO(nv_rs_profiles, NV_RS_PROFILES);

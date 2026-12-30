@@ -49,6 +49,7 @@ class TestPfRomBitAndDcbOracles(unittest.TestCase):
                 capture_output=True,
                 text=True,
                 check=False,
+                timeout=60,
             )
             self.assertEqual(proc.returncode, 0, f"--help failed for {rel}: {proc.stderr}")
             self.assertIn("--check", proc.stdout)

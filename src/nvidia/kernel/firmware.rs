@@ -219,3 +219,210 @@ impl Drop for Firmware {
         let _ = self.close();
     }
 }
+
+#[cfg(test)]
+#[cfg(feature = "host")]
+mod tests {
+    use super::*;
+
+    unsafe extern "C" {
+        fn fixture_fault_cpu_fail_alloc(fail: bool);
+        fn fixture_fault_cpu_fail_free(count: u32);
+        fn fixture_fault_cpu_live() -> u32;
+        fn fixture_event_process(value: bool);
+    }
+
+    struct FixtureReset;
+    impl Drop for FixtureReset {
+        fn drop(&mut self) {
+            // SAFETY: Restores single-threaded mock fixture toggles after each test.
+            unsafe {
+                fixture_event_process(true);
+                fixture_fault_cpu_fail_alloc(false);
+                fixture_fault_cpu_fail_free(0);
+            }
+        }
+    }
+
+    // Valid single final stored raw DEFLATE block decoding to b"NVFW" (4 bytes).
+    const STORED_NVFW: [u8; 9] = [0x01, 0x04, 0x00, 0xfb, 0xff, b'N', b'V', b'F', b'W'];
+
+    fn test_limits() -> Limits {
+        Limits {
+            max_output: 4096,
+            max_blocks: 8,
+            max_symbols: 1024,
+        }
+    }
+
+    #[test]
+    fn unpack_primary_and_metadata_and_close_retry_lifecycle() {
+        let _reset = FixtureReset;
+        // SAFETY: `fixture_fault_cpu_live` reads a plain test counter.
+        let base_live = unsafe { fixture_fault_cpu_live() };
+        let header = Header {
+            decoded_size: 4,
+            flags: 1,
+        };
+        let max_alloc = NonZeroUsize::new(4096).unwrap();
+
+        // Role::Primary rounds allocation_bytes up to 256 bytes.
+        let mut primary = Firmware::unpack(header, Role::Primary, &STORED_NVFW, test_limits(), max_alloc)
+            .ok()
+            .expect("unpack primary");
+        assert_eq!(primary.bytes(), Some(&b"NVFW"[..]));
+        assert_eq!(primary.allocation_bytes(), 256);
+        assert_eq!(primary.input_consumed(), STORED_NVFW.len());
+
+        // Non-process close refuses without dropping decoded bytes.
+        // SAFETY: Configures single-threaded mock process-context flag.
+        unsafe { fixture_event_process(false) };
+        assert_eq!(primary.close(), Err(Error::Context));
+        // SAFETY: Restores mock process-context flag.
+        unsafe { fixture_event_process(true) };
+        assert_eq!(primary.bytes(), Some(&b"NVFW"[..]));
+
+        // Transient free failure hides decoded bytes and retains image for retry.
+        // SAFETY: Configures single-threaded mock CPU free failure counter.
+        unsafe { fixture_fault_cpu_fail_free(1) };
+        assert_eq!(primary.close(), Err(Error::Cleanup(-11)));
+        assert_eq!(primary.bytes(), None);
+        assert_eq!(primary.close(), Ok(()));
+        assert_eq!(primary.close(), Ok(()));
+        assert_eq!(primary.allocation_bytes(), 0);
+
+        // Role::Metadata allocates exact 4-byte word-aligned buffer.
+        let mut meta = Firmware::unpack(header, Role::Metadata, &STORED_NVFW, test_limits(), max_alloc)
+            .ok()
+            .expect("unpack metadata");
+        assert_eq!(meta.bytes(), Some(&b"NVFW"[..]));
+        assert_eq!(meta.allocation_bytes(), 4);
+        assert_eq!(meta.close(), Ok(()));
+
+        assert_eq!(
+            // SAFETY: `fixture_fault_cpu_live` reads a plain test counter.
+            unsafe { fixture_fault_cpu_live() },
+            base_live
+        );
+    }
+
+    #[test]
+    fn unpack_error_paths_and_workspace_cleanup_failure_retain_without_publishing() {
+        let _reset = FixtureReset;
+        // SAFETY: `fixture_fault_cpu_live` reads a plain test counter.
+        let base_live = unsafe { fixture_fault_cpu_live() };
+        let header = Header {
+            decoded_size: 4,
+            flags: 1,
+        };
+        let max_alloc = NonZeroUsize::new(4096).unwrap();
+
+        // 1) Non-process context -> Error::Context.
+        // SAFETY: Configures single-threaded mock process-context flag.
+        unsafe { fixture_event_process(false) };
+        match Firmware::unpack(header, Role::Primary, &STORED_NVFW, test_limits(), max_alloc) {
+            Err(f) => {
+                assert_eq!(f.error, Error::Context);
+                assert_eq!(f.retained.bytes(), None);
+            }
+            Ok(_) => panic!("non-process unpack must fail"),
+        }
+        // SAFETY: Restores mock process-context flag.
+        unsafe { fixture_event_process(true) };
+
+        // 2) Empty decoded_size -> Error::Bounds(Kind::Empty).
+        let empty_hdr = Header {
+            decoded_size: 0,
+            flags: 1,
+        };
+        match Firmware::unpack(empty_hdr, Role::Primary, &STORED_NVFW, test_limits(), max_alloc) {
+            Err(f) => assert_eq!(f.error, Error::Bounds(Kind::Empty)),
+            Ok(_) => panic!("empty decoded_size must fail"),
+        }
+
+        // 3) max_allocation too small for 256-byte Primary rounding -> OutputBounds.
+        let tiny_max = NonZeroUsize::new(64).unwrap();
+        match Firmware::unpack(header, Role::Primary, &STORED_NVFW, test_limits(), tiny_max) {
+            Err(f) => assert_eq!(f.error, Error::Bounds(Kind::OutputBounds)),
+            Ok(_) => panic!("max_allocation overflow must fail"),
+        }
+
+        // 4) limits.max_output < decoded_size -> OutputBounds.
+        let tight_limits = Limits {
+            max_output: 2,
+            ..test_limits()
+        };
+        match Firmware::unpack(header, Role::Primary, &STORED_NVFW, tight_limits, max_alloc) {
+            Err(f) => assert_eq!(f.error, Error::Bounds(Kind::OutputBounds)),
+            Ok(_) => panic!("limits.max_output overflow must fail"),
+        }
+
+        // 5) OOM -> Error::Allocation.
+        // SAFETY: Configures mock CPU allocation failure toggle.
+        unsafe { fixture_fault_cpu_fail_alloc(true) };
+        match Firmware::unpack(header, Role::Primary, &STORED_NVFW, test_limits(), max_alloc) {
+            Err(f) => assert_eq!(f.error, Error::Allocation),
+            Ok(_) => panic!("OOM must fail"),
+        }
+        // SAFETY: Restores mock CPU allocation failure toggle.
+        unsafe { fixture_fault_cpu_fail_alloc(false) };
+
+        // 6) Corrupt DEFLATE payload -> Error::Decode(_), allocations released automatically.
+        let corrupt = [0x01, 0x04, 0x00, 0x00, 0x00, 1, 2, 3, 4];
+        match Firmware::unpack(header, Role::Primary, &corrupt, test_limits(), max_alloc) {
+            Err(f) => {
+                assert!(matches!(f.error, Error::Decode(_)));
+                assert_eq!(f.retained.bytes(), None);
+            }
+            Ok(_) => panic!("corrupt stream must fail"),
+        }
+        assert_eq!(
+            // SAFETY: `fixture_fault_cpu_live` reads a plain test counter.
+            unsafe { fixture_fault_cpu_live() },
+            base_live
+        );
+
+        // 7) Workspace free fails both inside initialize() and unpack()'s fallback close():
+        //    retained owner never publishes decoded bytes, refuses apply_signature with NotDecoded,
+        //    and frees both workspace and image once close() is retried.
+        // SAFETY: Configures single-threaded mock CPU free failure counter (2 failures).
+        unsafe { fixture_fault_cpu_fail_free(2) };
+        let mut retained =
+            match Firmware::unpack(header, Role::Primary, &STORED_NVFW, test_limits(), max_alloc) {
+                Err(f) => {
+                    assert_eq!(f.error, Error::Cleanup(-11));
+                    f.retained
+                }
+                Ok(_) => panic!("workspace free failure must fail unpack"),
+            };
+        assert_eq!(retained.bytes(), None);
+        assert_eq!(
+            retained.apply_signature(
+                &[],
+                &[],
+                firmware_signature::Policy {
+                    debug_fuse: false,
+                    signature_version: 0,
+                    maximum_version: 0,
+                    signature_count: 1,
+                    signature_bytes: 16,
+                    patch_location: 0,
+                    patch_index: 0,
+                }
+            ),
+            Err(Error::NotDecoded)
+        );
+        assert_eq!(
+            // SAFETY: `fixture_fault_cpu_live` reads a plain test counter.
+            unsafe { fixture_fault_cpu_live() },
+            base_live + 2
+        );
+        assert_eq!(retained.close(), Ok(()));
+        assert_eq!(
+            // SAFETY: `fixture_fault_cpu_live` reads a plain test counter.
+            unsafe { fixture_fault_cpu_live() },
+            base_live
+        );
+    }
+}
+

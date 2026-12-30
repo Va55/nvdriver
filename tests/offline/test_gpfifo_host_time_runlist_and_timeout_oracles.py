@@ -108,6 +108,53 @@ class TestGpfifoHostTimeRunlistAndTimeoutOracles(unittest.TestCase):
         for p, data in before.items():
             self.assertEqual(p.read_bytes(), data, f"--check modified {p}")
 
+    def test_timeout_sources_do_not_require_a_home_directory(self):
+        for script, method in (
+            ("generate_timeout_oracle", "_discover_timeout_source"),
+            ("generate_thread_timeout_oracle", "_discover_thread_state_source"),
+        ):
+            before = [p for p in sys.path if p != str(ROOT / "tools")]
+            with mock.patch.object(sys, "path", before.copy()):
+                mod = _load_module(f"tools/{script}.py", script)
+                self.assertEqual(sys.path, before)
+            discover = getattr(mod, method)
+            with self.subTest(script=script), tempfile.TemporaryDirectory() as td:
+                root = Path(td)
+                analysis = root / "reference/open-gpu-kernel-modules-580.178.04"
+                first = root / "first"
+                second = root / "second"
+                with mock.patch.dict(os.environ, {}, clear=True):
+                    with mock.patch.object(Path, "home", side_effect=RuntimeError):
+                        with self.assertRaisesRegex(SystemExit, "--source"):
+                            discover()
+                        os.environ["NV_RS_OPEN_GPU_SRC"] = str(first)
+                        self.assertEqual(discover(), (first / mod.REL_SOURCE).resolve())
+                    os.environ.update(OPEN_GPU_ROOT=str(second), NV_RS_ANALYSIS_ROOT=td)
+                    for candidate in (analysis, second, first):
+                        path = candidate / mod.REL_SOURCE
+                        path.parent.mkdir(parents=True)
+                        path.touch()
+                        with mock.patch.object(Path, "home", side_effect=AssertionError):
+                            self.assertEqual(discover(), path.resolve())
+                    self.assertEqual(discover(second), (second / mod.REL_SOURCE).resolve())
+                    self.assertEqual(discover(path), path.resolve())
+
+    def test_timeout_source_missing_override_still_tries_home(self):
+        mod = _load_module("tools/generate_timeout_oracle.py", "timeout_gen")
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            fallback = (root / "nvidia-driver/analysis-580.178.04/reference"
+                        / "open-gpu-kernel-modules-580.178.04" / mod.REL_SOURCE)
+            fallback.parent.mkdir(parents=True)
+            fallback.touch()
+            with mock.patch.object(Path, "home", return_value=root):
+                with mock.patch.dict(os.environ, {"OPEN_GPU_ROOT": td}, clear=True):
+                    self.assertEqual(mod._discover_timeout_source(), fallback.resolve())
+                    fallback.unlink()
+                    self.assertEqual(mod._discover_timeout_source(), (root / mod.REL_SOURCE).resolve())
+                with mock.patch.dict(os.environ, {}, clear=True):
+                    self.assertEqual(mod._discover_timeout_source(), fallback.resolve())
+
     def test_timeout_oracle_discovery_and_missing_source_exit(self):
         t_mod = _load_module("tools/generate_timeout_oracle.py", "timeout_gen")
         th_mod = _load_module("tools/generate_thread_timeout_oracle.py", "thread_timeout_gen")

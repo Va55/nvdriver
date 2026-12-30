@@ -598,18 +598,11 @@ def _scan_c(f):
     findings = []  # (line, rule, message)
 
     timeout_sites = []
-    for m in re.finditer(r"-\s*ETIMEDOUT\b", code):
-        before = code[max(0, m.start() - 64):m.start()].rstrip()
-        while before.endswith("("):
-            before = before[:-1].rstrip()
-        if re.search(r"\breturn$", before):
-            what = "returns -ETIMEDOUT"
-        elif before.endswith("=") and not re.search(r"[=!<>]=$", before):
-            what = "assigns -ETIMEDOUT"
-        else:
-            continue
-        if not REPORT_RE.search(f.region(m.start())):
-            timeout_sites.append((m.start(), (f.line(m.start()), "R1", f"{what} without a report in its block")))
+    for m in re.finditer(r"(?:(?P<return>\breturn\b)|(?<![=!<>])=)(?:\s*\()*\s*(?=-\s*ETIMEDOUT\b)", code):
+        pos = m.end()
+        what = "returns -ETIMEDOUT" if m.group("return") else "assigns -ETIMEDOUT"
+        if not REPORT_RE.search(f.region(pos)):
+            timeout_sites.append((pos, (f.line(pos), "R1", f"{what} without a report in its block")))
     branches = []  # (start, end) of reported expiry branches; a -ETIMEDOUT inside is the same site
 
     for m in WAIT_RE.finditer(code):

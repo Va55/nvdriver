@@ -81,6 +81,14 @@ def main(argv=None):
     completed = [message for message in messages if message.get("kind") == "cuda_leave"]
     require_capture([message.get("name") for message in completed] == expected,
                     "completed CUDA calls differ from the expected sequence")
+    cuda_events = [message for message in messages
+                   if message.get("kind") in ("cuda_enter", "cuda_leave")]
+    expected_events = [(kind, name) for name in expected for kind in ("cuda_enter", "cuda_leave")]
+    tid = completed[0].get("tid")
+    require_capture([(event["kind"], event.get("name")) for event in cuda_events] == expected_events
+                    and type(tid) is int and tid > 0
+                    and all(type(event.get("tid")) is int and event["tid"] == tid for event in cuda_events),
+                    "CUDA entry/exit events do not match one complete run on one thread")
     require_capture(all(message.get("result") == 0 for message in completed),
                     "a CUDA call failed")
     stdout_msgs = [message for message in messages if message.get("kind") == "stdout"]

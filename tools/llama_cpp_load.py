@@ -310,7 +310,9 @@ def run_profile(cmd, timeout, options, generate):
                 rates[stage] = {"count": None, "reported_count": int(count), "tokens_per_second": None}
         output = result.stdout.strip()
         measured = any(stage["count"] and stage["tokens_per_second"] > 0 for stage in rates.values())
-        if not output and not measured:
+        # llama-completion can print just its end marker on immediate EOS.
+        generated = result.stdout.removesuffix(" [end of text]\n\n\n").strip()
+        if generated in ("", "[end of text]") and not measured:
             errors.append("runtime reported no inference output or measured token evaluation")
         report.update(prompt_eval=rates.get("prompt eval"), decode_eval=rates.get("eval"), output_text=output)
     report.update(passed=not errors, errors=errors, stderr_tail=result.stderr[-2000:] if errors else None)

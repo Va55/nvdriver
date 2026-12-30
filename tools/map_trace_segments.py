@@ -810,6 +810,8 @@ def rust_citations(symbols):
 
 def build():
     rows = load(TRACE)
+    if not rows:
+        return {"segments": [], "problems": ["BAR0 transcript is empty"]}
     by_line = {row[0]: row for row in rows}
     problems = []
     for line, kind, offset, value in ANCHORS:
@@ -871,8 +873,7 @@ def build():
         record["rust"]["symbols_cited_in_core"] = {symbol: citations[symbol] for symbol in entry["symbols"]
                                                    if citations[symbol]}
         if accesses is not None:
-            end = (next(row[4] for row in rows if row[0] > last and row[1] != "M")
-                   if last < last_line else float("inf"))
+            end = next((row[4] for row in rows if row[0] > last and row[1] != "M"), float("inf"))
             inside = [access for access in accesses if timed[0][4] <= access[0] < end]
             if inside:
                 counts = Counter(f"{access[1]} {access[2]}" for access in inside)
@@ -888,6 +889,10 @@ def build():
     for before, after in zip(segments, segments[1:]):
         if before["last_line"] + 1 != after["first_line"]:
             problems.append(f"gap between segments {before['id']} and {after['id']}")
+        elif accesses and before["time_last"] >= after["time_first"]:
+            problems.append(
+                f"ambiguous BAR1/BAR2 timestamps between segments {before['id']} and {after['id']}"
+            )
     if segments and segments[-1]["last_line"] != last_line:
         problems.append("last segment does not reach the end of the transcript")
 
@@ -905,6 +910,9 @@ def build():
     if bypass_early != 1010:
         problems.append(f"0xe208 writes before the first PRAMIN write: {bypass_early}")
     fill = [run for run in structures if 108830 <= run["first_line"] <= 138309]
+    if not fill:
+        problems.append("BAR2 page-table fill is missing from the BAR0 transcript")
+        return {"segments": segments, "problems": problems}
     lost_in_fill = sum(int(row[3].split()[1]) for row in rows
                        if row[1] == "M" and 108830 <= row[0] <= 138309 and row[3].startswith("Lost"))
     fill_start = int(fill[0]["physical"].split("-")[0], 16)

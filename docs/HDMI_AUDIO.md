@@ -95,3 +95,8 @@ sudo python3 tools/hda_audio_probe.py --bdf 0000:01:00.0 --pcm-test   # JSON, pl
 
 `--pcm-test` needs root or membership in the `audio` group; without it `aplay` fails with
 `Cannot get card index`. The probe only reads `/sys` and `/proc` and opens PCMs for playback.
+
+Exit status `0` means the PCI audio function was found. To check a PCM test,
+read that device's `pcm_test` entry in the JSON: `rc: 0` means `aplay`
+succeeded, a nonzero `rc` means it failed, and `rc: null` means no exit
+status was available. No entry means no test result for that device.

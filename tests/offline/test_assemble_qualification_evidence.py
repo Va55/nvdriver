@@ -58,6 +58,25 @@ class AssemblyTests(unittest.TestCase):
         self.assertEqual(m["architectures"][0]["parity"], a["architectures"][0]["parity"])
         self.assertTrue(any("digest mismatch" in x for x in v["rows"][0]["blockers"]))
 
+    def test_combine_refuses_mixed_fragment_schemas(self):
+        a, _ = self.row(0x17)
+        b, _ = self.row(0x19)
+        b["schema"] = 2
+        names = [self.save("a.json", a), self.save("b.json", b)]
+        for fragments in (names, names[::-1]):
+            with self.subTest(fragments=fragments):
+                with self.assertRaisesRegex(ValueError, "mixed fragment schemas"):
+                    combine(self.root, COMMIT, fragments)
+
+    def test_combine_refuses_fragments_without_exactly_one_row(self):
+        a, _ = self.row(0x17)
+        b, _ = self.row(0x19)
+        for rows in ([], a["architectures"] + b["architectures"]):
+            with self.subTest(count=len(rows)):
+                a["architectures"] = rows
+                with self.assertRaisesRegex(ValueError, "exactly one row"):
+                    combine(self.root, COMMIT, [self.save("bad.json", a)])
+
     def test_operator_attestation_mismatch(self):
         _, v = self.row(0x17, host_id="other")
         self.assertTrue(v["rows"][0]["blockers"])

@@ -90,8 +90,13 @@ class ArchArchiveTests(unittest.TestCase):
         result = self.run_builder()
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual(self.log.read_text().splitlines(), ["clean", "modules"])
+        checksum_name = ASSET + ".sha256"
+        self.assertRegex(
+            (self.output / checksum_name).read_text(encoding="utf-8"),
+            rf"\A[0-9a-f]{{64}}  {re.escape(ASSET)}\n\Z",
+        )
         checksum = subprocess.run(
-            ["sha256sum", "-c", ASSET + ".sha256"],
+            ["sha256sum", "-c", checksum_name],
             cwd=self.output,
             capture_output=True,
             check=False,

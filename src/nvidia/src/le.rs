@@ -199,6 +199,14 @@ pub mod idx {
         }
     }
 
+    /// Copy equal-length typed slices element by element.
+    pub(crate) fn copy_slice<T: Copy>(dst: &mut [T], src: &[T]) {
+        assert_eq!(dst.len(), src.len());
+        for (slot, &value) in dst.iter_mut().zip(src) {
+            *slot = value;
+        }
+    }
+
     /// Copy `len` elements from `buf[src..src + len]` to `buf[dst..dst + len]`, handling overlap
     /// one scalar at a time through `black_box` to keep `memmove` and `memcpy` out of the kernel object.
     #[inline]

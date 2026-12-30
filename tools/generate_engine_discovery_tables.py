@@ -103,6 +103,12 @@ def main(argv=None) -> None:
         rms.append(((cls << 8 | instance) & 0xFFFFFFFF, rm))
     if rms[0][0] != 0xD334DF00:
         raise SystemExit(f'unexpected first RM engine descriptor: 0x{rms[0][0]:x}')
+    for table, rows in (('metadata', metadata), ('RM types', rms)):
+        descriptors = set()
+        for descriptor, *_ in rows:
+            if descriptor in descriptors:
+                raise SystemExit(f'duplicate descriptor 0x{descriptor:x} in {table}')
+            descriptors.add(descriptor)
 
     lines = [
         '// Exact original ELF facts; tools/generate_engine_discovery_tables.py.',

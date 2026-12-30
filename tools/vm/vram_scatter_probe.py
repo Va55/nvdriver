@@ -21,6 +21,16 @@ import math
 import struct
 
 
+def scatter_probe_offsets(chunk, scatter_size, probe_bytes):
+    return (
+        0,
+        chunk - probe_bytes,
+        chunk - probe_bytes // 2,
+        chunk,
+        scatter_size - probe_bytes,
+    )
+
+
 def load_lib(names):
     last_err = None
     for name in names:
@@ -210,15 +220,8 @@ def main():
     # end-to-end transfer & compute integrity across the fragmented allocation.)
     probe_bytes = 64 * 1024
     probe_u32 = probe_bytes // 4
-    offsets = [
-        0,
-        chunk - probe_bytes,
-        chunk - probe_bytes // 2,
-        chunk,
-        scatter_size - probe_bytes,
-    ]
     rx = ctypes.create_string_buffer(probe_bytes)
-    for idx, off in enumerate(offsets):
+    for idx, off in enumerate(scatter_probe_offsets(chunk, scatter_size, probe_bytes)):
         tx = ctypes.create_string_buffer(probe_bytes)
         fill_pattern(tx, 0x5CA70000 + idx, probe_u32)
         check_cu(cuda.cuMemcpyHtoD_v2(big.value + off, tx, probe_bytes), f"H2D scatter[{idx}]")

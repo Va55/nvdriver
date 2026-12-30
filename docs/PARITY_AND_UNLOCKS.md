@@ -172,7 +172,9 @@ VRAM allocation fails. It defaults to off. `NVreg_GTTsize` limits these pages
 across GPUs and clients in MiB (0 adds no limit beyond the system-memory budget).
 Aliases and live mappings retain the charge until the backing is destroyed.
 This requires 4 KiB host pages. Fixed, display, explicitly contiguous and
-compression-required requests keep their original failure status.
+compression-required requests keep their original failure status. A grant
+that spilled is refused as a display channel's image (`docs/STOCK_DIVERGENCES.md`
+SD-4791).
 
 The host regression `gtt_spills_only_relocatable_local_memory_after_exhaustion`
 exercises RM allocation, CPU and GPU mapping dispatch and release with mock backends.

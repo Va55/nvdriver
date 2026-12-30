@@ -58,6 +58,7 @@ static bool table_full;
 static bool nv_rs_modeset_dma_note_gpu_quiescence(u32 id, bool q) {
     assert(id == 0x100 && !freed); quiesced = q && !table_full; return !table_full;
 }
+static void nv_rs_modeset_clear_disp_instmem(u32 id) { assert(id == 0x100); }
 """
 MAIN = r"""
 static ssize_t run(const char *name, bool has, int error) {

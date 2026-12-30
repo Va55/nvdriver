@@ -33,6 +33,7 @@ Verifies 100% binary ABI parity across three boundaries:
 from __future__ import annotations
 
 import argparse
+from collections import Counter
 import hashlib
 import json
 import os
@@ -314,7 +315,11 @@ def rs_drm_table_suffixes(source_text: str, compiler: tuple[str, ...] = ("gcc",)
         check=True,
         timeout=COMPILE_TIMEOUT,
     ).stdout
-    return set(re.findall(r"\bDRM_IOCTL_DEF_DRV\s*\(\s*NVIDIA_([A-Z0-9_]+)\s*,", compiled))
+    counts = Counter(re.findall(r"\bDRM_IOCTL_DEF_DRV\s*\(\s*NVIDIA_([A-Z0-9_]+)\s*,", compiled))
+    duplicates = sorted(suffix for suffix, count in counts.items() if count > 1)
+    if duplicates:
+        raise ValueError(f"Duplicate nv_rs_drm_ioctls registrations: {', '.join(duplicates)}")
+    return set(counts)
 
 
 def extract_c_struct_fields(source_text: str, struct_name: str) -> list[str]:

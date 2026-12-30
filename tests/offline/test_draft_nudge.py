@@ -131,6 +131,32 @@ class Nudge(unittest.TestCase):
             self.assertNotIn("--" + word, src)
             self.assertNotIn('"state": "closed"', src)
 
+    def test_negative_limit_rejected_in_select_and_run_before_fetch(self):
+        prs = [pr(1), pr(2), pr(3)]
+        with self.assertRaises(ValueError):
+            dn.select(prs, NOW, 21, -1)
+        called = False
+
+        def fail_fetch(repo):
+            nonlocal called
+            called = True
+            return prs
+
+        with self.assertRaises(ValueError):
+            dn.run("o/r", 21, -1, True, now=NOW, fetch=fail_fetch)
+        self.assertFalse(called)
+
+    def test_negative_limit_rejected_by_cli_before_pr_operations(self):
+        with self.assertRaises(SystemExit) as ctx:
+            dn.main(["--repo", "o/r", "--limit", "-1"])
+        self.assertEqual(ctx.exception.code, 2)
+
+    def test_zero_limit_nudges_nothing_and_still_cleans_up(self):
+        f = Fake([pr(1), pr(2, draft=False, labels=["draft-stale"])])
+        self.assertEqual(dn.select([pr(1), pr(2)], NOW, 21, 0), [])
+        self.assertEqual(f.run(limit=0), 0)
+        self.assertEqual((f.posted, f.unlabeled), ([], [2]))
+
 
 if __name__ == "__main__":
     unittest.main()

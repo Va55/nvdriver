@@ -153,6 +153,25 @@ class ClockRegisterPolicyAndTimerToolsTest(unittest.TestCase):
                     with self.assertRaisesRegex(SystemExit, "sha256 mismatch"):
                         mod.main(["--check"])
 
+    def test_alarm_cli_missing_explicit_module_produces_no_output(self):
+        alarm = _load("timer_alarm_context_os_evidence", "tools/timer-alarm-context-os-evidence.py")
+        missing = Path("/synthetic/missing.ko")
+        fallback = Path("/synthetic/fallback.ko")
+        stdout = io.StringIO()
+        with (
+            mock.patch.dict(os.environ, {"NV_RS_NVIDIA_KO": str(fallback)}, clear=True),
+            mock.patch.object(Path, "is_file", autospec=True, side_effect=lambda path: path == fallback),
+            mock.patch.object(Path, "read_bytes", autospec=True) as read_module,
+            mock.patch.object(Path, "write_text", autospec=True) as write_report,
+            contextlib.redirect_stdout(stdout),
+        ):
+            with self.assertRaisesRegex(SystemExit, "Explicit --nvidia-ko not found"):
+                alarm.main(["--nvidia-ko", str(missing)])
+
+        self.assertEqual(stdout.getvalue(), "")
+        read_module.assert_not_called()
+        write_report.assert_not_called()
+
     def test_timer_evidence_portable_nvidia_ko_discovery(self):
         vgx = _load("timer_timeout_vgx_evidence", "tools/timer-timeout-vgx-evidence.py")
         alarm = _load("timer_alarm_context_os_evidence", "tools/timer-alarm-context-os-evidence.py")
@@ -210,7 +229,7 @@ class ClockRegisterPolicyAndTimerToolsTest(unittest.TestCase):
         )
 
         # Verify all 4 ELF readers parse sections and resolve SHN_XINDEX -> section 1 (.text).
-        for mod, parse_fn, sym_fn in (
+        for _mod, parse_fn, sym_fn in (
             (clk, clk.parse_elf64, clk.load_symbols),
             (vgx, vgx._parse_elf64, vgx._load_symbols),
             (alarm, alarm._parse_elf64, alarm._load_symbols),

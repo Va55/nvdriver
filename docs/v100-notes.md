@@ -63,7 +63,7 @@ All paired single-GPU and 2-GPU comparisons below ran on the **exact same physic
 - **Opt-in HBM2 Clock Unlock (`v100_hbm_ndiv=82`):** Unlocks `1107 MHz` HBM2 (V100S factory spec, **+26.2% memory bandwidth**, `>1 TB/s` per card), runtime-writable (`0644`), with automatic rollback on error and clean restore on unload. If the driver cannot verify the restore when the GPU runtime stops, the next runtime start on the same PCI binding retries the saved setting before applying a new memory clock request. Defaults to the card's own memory clock (`v100_hbm_ndiv=0`; for example `877.5 MHz` on a Tesla V100-SXM2) for safety across all silicon bins; intermediate steps `78` (`1053 MHz`) and `80` (`1080 MHz`) are also available. Note: live sysfs writes apply on the next organically idle 1 Hz tick (zero GR/FB activity and no concurrent RMAPI/NVML allocations), so under sustained load or frequent NVML polling set `v100_hbm_ndiv` at module load in `/etc/modprobe.d/` for deterministic clock changes; active ECC backoffs preserve their bounded active-quiesce deadline across a live downward write only when the written target reaches or beats the required safety rung (weaker overrides supersede the pending backoff).
 - **Live PMU V/F, Power-Cap & P8 Idle (`v100_pmu_volt=1`, `idle_pstate=1`, default-on on `master`):** Automatic VBIOS-driven V/F scaling (auto open-loop GPC capped at `1290 MHz` per [#1676](https://github.com/nvdriver/nvdriver/pull/1676); explicit `v100_p0_gpc_ndiv=190/204` or [`nvdriver-tune`](AUTO_TUNE.md) unlocks `1425–1530 MHz`), 5 Hz power-cap governor, `nvidia-smi -pl` runtime power-limit control, and P8 `300 MHz / 650 mV` idle downclocking.
 - **Automatic Per-GPU Calibration & Fault Ratchet ([`nvdriver-tune`](AUTO_TUNE.md)):** Installed alongside `nvidia_rs` by `./install.sh`, calibrates unprofiled idle V100s across the HBM2 and GPC ladders, stores hardware-ID-bound ceilings, and steps a card down live on attributed Xid/HBM backoff events.
-- **CUDA 13 Compatibility (`volta-forever`):** `./install.sh` automatically installs pinned [`volta-forever`](https://github.com/nbald/volta-forever) on Volta `GV100` GPUs so modern CUDA 13 toolkits continue working seamlessly on `sm_70` (opt out with `SKIP_VOLTA_FOREVER=1`).
+- **CUDA 13 tooling (`volta-forever`):** `./install.sh` attempts to install pinned [`volta-forever`](https://github.com/nbald/volta-forever) when it detects Volta (opt out with `SKIP_VOLTA_FOREVER=1`). This userspace tooling is separate from nvdriver's RM/UVM ioctl compatibility.
 - **No Artificial Datacenter Locks:** ECC reported as off without a reboot (`disable_ecc=1`; the card's ECC mode does not change, and after a resume only UVM is still told that ECC is off, see [MODULE_PARAMETERS.md](MODULE_PARAMETERS.md#install--module-options)), unprivileged hardware profiling (`unpriv_profiling=1` for non-root `ncu`/`nsys`/CUPTI), PCIe/Dynamic BAR1 P2P, Resizable BAR1, native `dma-buf` / `P2PDMA` / GPUDirect RDMA, and unrestricted NVENC sessions.
 
 Example `/etc/modprobe.d/nvdriver.conf` for a V100 compute server:
@@ -75,6 +75,17 @@ options nvidia_rs pci_target=* runtime_engines=1 v100_hbm_ndiv=82
 ---
 
 ## Sibling `GV100` Cards & Remaining Items
+
+**Diagnosing newer CUDA on Volta ([#129](https://github.com/nvdriver/nvdriver/issues/129)):**
+Record the exact `libcuda.so.1` path and version loaded by the application, the
+CUDA toolkit version, and whether the workload contains code for `sm_70`.
+Distinguish `cuInit` returning `CUDA_ERROR_NO_DEVICE` from a later failure to
+load or launch a kernel. The CUDA version printed by `nvidia-smi` does not identify
+the application’s loaded library or the architectures in its binary. The R620
+RM control fixes in [#219](https://github.com/nvdriver/nvdriver/pull/219) do not
+establish that R620 `libcuda` accepts GV100. The newer-library refusal reported
+in #129 was observed on Maxwell, not on Volta.
+
 
 - **Quadro GV100 32GB (`10de:1dba`):** Verified live across **6× physical Quadro GV100 32GB** alongside 2× Tesla V100-PCIe-16GB (8/8 GPUs simultaneously): VGA class `0x030000`, display-aware VRAM placement, `PDISP` preserve, NVDEC VPR scrub via fuse `0x2167c`, 256 MiB BAR1 partial PDE0, NVLink 2.0, `nvidia-smi`, `hwmon`, CUDA SAXPY + 27.46 GiB full-VRAM sweeps, and clean `rmmod`/reload.
 - **CMP 100-210 (`10de:1df4`):** Unlocked in `CMP_UNLOCK_PRODUCTS`, verified live with HBM2 unlock and `96.8 TFLOPS` FP16 GEMM ([#399](https://github.com/nvdriver/nvdriver/issues/399)); `0x1d84` WPR1 unload remains open ([#558](https://github.com/nvdriver/nvdriver/issues/558)).

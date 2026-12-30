@@ -160,9 +160,11 @@ static int prepare(const char *bdf, uint32_t instance)
         goto out;
     }
     struct alloc root = {0};
-    if (checked_ioctl(0x2b, &root, sizeof root, &root.status, "root") || root.klass != 0x41)
+    if (checked_ioctl(0x2b, &root, sizeof root, &root.status, "root"))
         goto out;
     client = root.object;
+    if (!client || root.klass != 0x41)
+        goto out;
     uint32_t dev[14] = {instance, client};
     dev[12] = 2;
     uint32_t zero = 0;
@@ -227,10 +229,12 @@ out:
         struct freereq req = {client, 0, client, 0};
         if (checked_ioctl(0x29, &req, sizeof req, &req.status, "free prepared root"))
             outcome = 1;
+        client = 0;
     }
     if (gpu >= 0)
         close(gpu);
     close(ctl);
+    ctl = -1;
     return outcome;
 }
 
@@ -262,8 +266,10 @@ int main(int argc, char **argv)
         return self_test();
     if (argc == 4 && !strcmp(argv[1], "--prepare-only")) {
         char *end;
+        errno = 0;
         unsigned long instance = strtoul(argv[3], &end, 0);
-        if (end != argv[3] && !*end && instance <= 31) {
+        if (argv[3][0] >= '0' && argv[3][0] <= '9' &&
+            errno == 0 && end != argv[3] && !*end && instance <= 31) {
             if (arm_prepare_watchdog(PREPARE_TIMEOUT_SEC) < 0) {
                 perror("arm preparation watchdog");
                 return 1;

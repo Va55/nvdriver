@@ -117,6 +117,45 @@ class EngineAnalysisAndKcoreToolsTest(unittest.TestCase):
                 with self.assertRaisesRegex(SystemExit, "not a valid 64-bit"):
                     mod.main([])
 
+    def test_probe_prefixes_reports_missing_requested_symbol(self):
+        mod = _load("gpu_firmware_probe_prefixes", "tools/gpu_firmware_probe_prefixes.py")
+        module = Path("/synthetic/nvidia.ko")
+        prefix = bytes.fromhex("f30f1efa")
+        names = ["present_fn", "missing_fn"]
+        manifest = json.dumps({"symbols": [{"symbol": name} for name in names]})
+        sections = [(".text", (0, 0, 0, 0, 0, len(prefix)))]
+        by_name = {".text": 0, ".symtab": 1}
+        symbols = [(name, 0, 0) for name in (
+            "present_fn", "rm_init_adapter", "_nv000790rm", "nv_open_device", "nv_close_device"
+        )]
+        stdout = io.StringIO()
+        with (
+            mock.patch.object(mod, "find_nvidia_ko", return_value=module),
+            mock.patch.object(Path, "read_text", return_value=manifest),
+            mock.patch.object(Path, "read_bytes", return_value=prefix),
+            mock.patch.object(mod, "_parse_elf64", return_value=(sections, by_name)),
+            mock.patch.object(mod, "_load_symbols", return_value=symbols) as load_symbols,
+            mock.patch.object(mod.subprocess, "check_output", return_value="  0: endbr64\n") as objdump,
+            mock.patch.object(Path, "mkdir"),
+            mock.patch.object(Path, "write_text") as write_report,
+            contextlib.redirect_stdout(stdout),
+        ):
+            with self.assertRaises(SystemExit) as failure:
+                mod.main([])
+            self.assertEqual(str(failure.exception), f"symbol 'missing_fn' not found in {module}")
+            objdump.assert_called_once_with(
+                ["objdump", "-d", "--disassemble=present_fn", str(module)], text=True, timeout=60
+            )
+            write_report.assert_not_called()
+            self.assertEqual(stdout.getvalue(), "")
+
+            load_symbols.return_value = [*symbols, ("missing_fn", 0, 0)]
+            mod.main([])
+            write_report.assert_called_once()
+            report = json.loads(write_report.call_args.args[0])
+            self.assertEqual([row["symbol"] for row in report["prefixes"]][:2], names)
+            self.assertTrue(stdout.getvalue().startswith("entries 6 "))
+
     def test_kcore_bytes_rejects_missing_explicit_nvidia_ko(self):
         mod = _load("gpu_perf_kcore_bytes", "tools/gpu_perf_kcore_bytes.py")
         with tempfile.TemporaryDirectory() as tmp:

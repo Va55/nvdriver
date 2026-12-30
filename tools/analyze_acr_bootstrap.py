@@ -29,6 +29,7 @@ container_contents, original_code (verified_in_disassembly / pseudocode_reading)
 existing_rust, external_knowledge and inference.  Nothing here touches a GPU.
 """
 import argparse
+import contextlib
 import hashlib
 import json
 import os
@@ -150,20 +151,21 @@ def extract(source, destination):
 
 def load_extract(path):
     events = []
-    for line in open(path):
-        part = line.split()
-        if part[0] == "E":
-            events.append({"kind": part[2], "line": int(part[1]), "last_line": int(part[1]),
-                           "width": int(part[3]), "bar": int(part[4]), "offset": int(part[5], 16),
-                           "value": int(part[6], 16), "count": 1, "t0": float(part[7]),
-                           "t1": float(part[7])})
-        elif part[0] in ("Z", "U"):
-            events.append({"kind": part[0], "bar": int(part[1]), "offset": int(part[2], 16),
-                           "count": int(part[3]), "line": int(part[4]), "last_line": int(part[5]),
-                           "t0": float(part[6]), "t1": float(part[7]), "width": 1,
-                           "opcode": part[8] if len(part) > 8 else ""})
-        elif part[0] == "M":
-            events.append({"kind": "M", "line": int(part[1]), "text": " ".join(part[2:])})
+    with open(path) as handle:
+        for line in handle:
+            part = line.split()
+            if part[0] == "E":
+                events.append({"kind": part[2], "line": int(part[1]), "last_line": int(part[1]),
+                               "width": int(part[3]), "bar": int(part[4]), "offset": int(part[5], 16),
+                               "value": int(part[6], 16), "count": 1, "t0": float(part[7]),
+                               "t1": float(part[7])})
+            elif part[0] in ("Z", "U"):
+                events.append({"kind": part[0], "bar": int(part[1]), "offset": int(part[2], 16),
+                               "count": int(part[3]), "line": int(part[4]), "last_line": int(part[5]),
+                               "t0": float(part[6]), "t1": float(part[7]), "width": 1,
+                               "opcode": part[8] if len(part) > 8 else ""})
+            elif part[0] == "M":
+                events.append({"kind": "M", "line": int(part[1]), "text": " ".join(part[2:])})
     return events
 
 
@@ -191,10 +193,11 @@ def word_runs(events):
 
 def load_transcript(path):
     rows = []
-    for number, line in enumerate(open(path), 1):
-        part = line.split()
-        if part[0] in ("R", "W") and len(part) >= 4:
-            rows.append((number, part[0], int(part[1], 16), int(part[2], 16), float(part[3])))
+    with open(path) as handle:
+        for number, line in enumerate(handle, 1):
+            part = line.split()
+            if part[0] in ("R", "W") and len(part) >= 4:
+                rows.append((number, part[0], int(part[1], 16), int(part[2], 16), float(part[3])))
     return rows
 
 
@@ -724,9 +727,13 @@ def main():
     arguments = parser.parse_args()
 
     if arguments.extract_from:
-        source = sys.stdin if arguments.extract_from == "-" else open(arguments.extract_from)
-        arguments.extract.parent.mkdir(parents=True, exist_ok=True)
-        print("extract:", extract(source, arguments.extract))
+        with (
+            contextlib.nullcontext(sys.stdin)
+            if arguments.extract_from == "-"
+            else open(arguments.extract_from)
+        ) as source:
+            arguments.extract.parent.mkdir(parents=True, exist_ok=True)
+            print("extract:", extract(source, arguments.extract))
         return
 
     problems = []
@@ -742,9 +749,10 @@ def main():
     descriptors, pointers = packed_descriptors(elf)
     rodata = elf.data(".rodata")
     sizes = {}
-    for line in open(arguments.symbol_map):
-        row = json.loads(line)
-        sizes.setdefault(row["name"], row["ELF_size"])
+    with open(arguments.symbol_map) as handle:
+        for line in handle:
+            row = json.loads(line)
+            sizes.setdefault(row["name"], row["ELF_size"])
     notes = json.loads(arguments.notes.read_text())
 
     def size_of(names):

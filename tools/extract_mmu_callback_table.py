@@ -37,20 +37,26 @@ def main() -> None:
         for s in syms
         if s['name'].startswith('_nv') and s['st_type'] == STT_FUNC
     }
-    table = []
+    callbacks = {}
     for r_offset, r_sym, _, r_addend in elf.relocations('.rela.rodata'):
         if 0x4C5DA80 <= r_offset < 0x4C5DAB8:
+            if r_offset in callbacks:
+                raise SystemExit(f'duplicate callback relocation at {r_offset:#x}')
             sym = syms[r_sym]
             sec_name = elf.section_name(sym['st_shndx'])
             if sec_name != '.text':
                 raise SystemExit(f'unexpected callback relocation target section {sec_name!r} != .text')
             if r_addend not in names:
                 raise SystemExit(f'no _nv* function symbol at .text+0x{r_addend:x}')
-            table.append({
+            callbacks[r_offset] = {
                 'offset': hex(r_offset),
                 'text_addend': hex(r_addend),
                 'symbol': names[r_addend],
-            })
+            }
+    expected_offsets = list(range(0x4C5DA80, 0x4C5DAB0, 8))
+    if sorted(callbacks) != expected_offsets:
+        raise SystemExit(f'unexpected g_gmmuWalkCallbacks offsets: {list(map(hex, sorted(callbacks)))}')
+    table = [callbacks[offset] for offset in expected_offsets]
     observed = [x['symbol'] for x in table]
     if observed != EXPECTED_SYMBOLS:
         raise SystemExit(f'unexpected g_gmmuWalkCallbacks sequence: {observed} != {EXPECTED_SYMBOLS}')

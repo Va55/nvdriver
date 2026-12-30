@@ -51,6 +51,7 @@ def show_status(module=MODULE, runner=subprocess.run, out=None):
         try:
             value = (module / "parameters" / key).read_text().strip() if loaded else ""
         except FileNotFoundError:
+            print(f"  loaded {key}=(unavailable)", file=out)
             continue
         if loaded:
             shown = "(module default)" if value in {"", "(null)"} else (

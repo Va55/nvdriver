@@ -87,7 +87,11 @@ class Program:
 
     def check(self):
         self.go_on()
-        self.result |= self.line()
+        checked = self.line()
+        count = checked.get("bad_chunks") if isinstance(checked, dict) else None
+        if type(count) is not int or count < 0 or checked.get("event") != "checked":
+            raise RuntimeError("helper did not report a valid data check")
+        self.result |= checked
         del self.result["event"]
 
     def finish(self):
@@ -121,12 +125,15 @@ def together(binary, apis, limit=None, beside=None, *, gpu):
             p.check()
         result["programs"] = [p.finish() for p in programs]
         return result
-    except (RuntimeError, subprocess.TimeoutExpired, json.JSONDecodeError) as e:
+    except (OSError, RuntimeError, subprocess.TimeoutExpired, json.JSONDecodeError) as e:
         return {**result, "error": str(e), "programs": [p.result for p in programs]}
     finally:
         for p in programs:
-            if p.process.poll() is None:
+            status = p.process.poll()
+            if status is None:
                 p.stop()
+            else:
+                p.result.setdefault("exit", status)
 
 
 def main():
@@ -163,7 +170,11 @@ def main():
         )
         for name, scenario in scenarios.items():
             r = results[name] = together(binary, *scenario, gpu=results["environment"]["uuid"])
-            failed |= "error" in r or any(p["exit"] for p in r["programs"]) or r.get("beside", {}).get("exit", 0) != 0
+            failed |= (
+                "error" in r
+                or any(p["exit"] or p["bad_chunks"] for p in r["programs"])
+                or r.get("beside", {}).get("exit", 0) != 0
+            )
             print(name, json.dumps(r), flush=True)
     if args.out:
         args.out.write_text(json.dumps(results, indent=1) + "\n")

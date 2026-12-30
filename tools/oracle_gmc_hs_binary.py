@@ -30,6 +30,22 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 from gmc_facts import DEFINES, PRELUDE_SOURCE, makefile_flags, tree_version  # noqa: E402
 from oracle_gmc_static_info import function  # noqa: E402
 
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "tests/offline"))
+from _process_group import run_process_group, termination_as_exit  # noqa: E402
+
+COMPILE_TIMEOUT = 120
+PROBE_TIMEOUT = 30
+
+
+def _run_bounded(
+    cmd: list[str], *, timeout: int, cwd: Path | None = None, check: bool = False
+) -> subprocess.CompletedProcess[str]:
+    with termination_as_exit():
+        return run_process_group(
+            cmd, cwd=cwd, capture_output=True, text=True, timeout=timeout, check=check,
+            termination_grace=0.25,
+        )
+
 ROOT = Path(__file__).resolve().parents[1]
 # the release whose tree is being read (set by main; the generated header names it)
 TREE = {"version": ""}
@@ -153,7 +169,7 @@ int main(void)
 def c_case(name, params, fail, mode):
     names = ["imemPhysAddr", "dmemPhysAddr", "ucodeImemVA", "ucodeImemPA", "ucodeImemSize", "ucodeDmemVA",
              "ucodeDmemPA", "ucodeDmemSize", "hsSigDmemAddr", "engineIdMask", "ucodeId"]
-    sets = " ".join(f"p.{n} = {v:#x}ull;" for n, v in zip(names, params))
+    sets = " ".join(f"p.{n} = {v:#x}ull;" for n, v in zip(names, params, strict=True))
     return (f'    memset(regFile, 0, sizeof(regFile)); regFile[0x600 / 4] = 0xffffffffu; regFile[0x624 / 4] = 0x5a5a5a5a; '
             f'memset(&p, 0, sizeof(p)); {sets} failStep = "{fail}"; dmaMode = "{mode}"; dmaReads = 0; '
             f'printf("case {name}\\n"); s = kgspLoadAndExecuteHsBinary_GA102(NULL, NULL, &p); '
@@ -186,12 +202,15 @@ def run(root: Path) -> str:
         src.write_text(harness(root))
         flags = ["-std=gnu11", "-w", *DEFINES, *makefile_flags(rm), "-I", str(rm / "arch/nvalloc/common/inc"),
                  "-I", str(root / "src/common/inc/swref")]
-        r = subprocess.run(["gcc", *flags, "-include", "stdatomic.h", str(src), "-o", str(exe)],
-                           cwd=rm, capture_output=True, text=True)
+        r = _run_bounded(
+            ["gcc", *flags, "-include", "stdatomic.h", str(src), "-o", str(exe)],
+            cwd=rm,
+            timeout=COMPILE_TIMEOUT,
+        )
         if r.returncode != 0:
             sys.stderr.write(r.stderr[-8000:])
             raise SystemExit("compile failed")
-        return subprocess.run([str(exe)], capture_output=True, text=True, check=True).stdout
+        return _run_bounded([str(exe)], timeout=PROBE_TIMEOUT, check=True).stdout
 
 
 def render(trace: str) -> str:

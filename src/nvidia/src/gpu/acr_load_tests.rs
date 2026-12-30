@@ -704,6 +704,33 @@ fn registered_size_and_single_region() {
 }
 
 #[test]
+fn acr_dmem_uses_extended_boundary_and_checks_every_protected_word() {
+    let falcon = gv100_sec2(BOOT0);
+    let mut io = Model {
+        reads: BTreeMap::from([
+            (falcon.base + 0x268, vec![1]),
+            (falcon.base + 0x1c0, vec![0]),
+        ]),
+        ..Model::default()
+    };
+    assert_eq!(
+        dmem(&mut io, &falcon, 0x100, &[1, 2, 3, 4, 5, 6, 7, 8]),
+        Ok(NvStatus::OK)
+    );
+    assert_eq!(
+        io.trace,
+        [
+            "r:87268:1",
+            "w:871c0:11000100",
+            "w:871c4:4030201",
+            "r:871c0:0",
+            "w:871c4:8070605",
+            "r:871c0:0",
+        ]
+    );
+}
+
+#[test]
 fn store_guard() {
     let reads = "12006c=10 100cd4=7fde802,7fdf403,1ffffe04,5";
     let inputs = |store| AfterInputs {

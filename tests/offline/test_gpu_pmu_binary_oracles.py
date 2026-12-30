@@ -69,7 +69,7 @@ class GpuPmuBinaryOraclesTests(unittest.TestCase):
 
         # 5. check_gpu_pmu_vaspace_binary.py slices check_gpu_falcon_vaspace_binary.py
         falcon_src = (ROOT / "tools/check_gpu_falcon_vaspace_binary.py").read_text()
-        f_update = "HANDLERS.update({  # noqa: F821"
+        f_update = "HANDLERS.update({"
         f_end = "# ------------------------------------------------- the traced V100 case"
         self.assertEqual(falcon_src.count(f_update), 1)
         self.assertEqual(falcon_src.count(f_end), 1)

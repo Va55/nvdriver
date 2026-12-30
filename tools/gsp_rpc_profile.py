@@ -475,7 +475,7 @@ def main() -> int:
         want = r.stdout
         have = BASE_RS.read_text() if BASE_RS.is_file() else ""
         if a.check:
-            if have != want:
+            if not BASE_RS.is_file() or have != want:
                 die(f"{BASE_RS.relative_to(ROOT)} is not current; run tools/gsp_rpc_profile.py --base")
             print(f"ok {BASE_RS.relative_to(ROOT)}")
         elif have != want:

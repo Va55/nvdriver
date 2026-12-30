@@ -74,6 +74,11 @@ unsafe fn nv_rs_pci_write32(pci: *mut Pci, reg: u64, value: u32) -> i32 {
     }
 }
 
+#[derive(Clone, Copy)]
+enum EngineArchMode {
+    VoltaGv100,
+}
+
 struct FatalFaultBatch;
 
 struct LiveEngine {
@@ -81,6 +86,7 @@ struct LiveEngine {
     pci: *mut Pci,
     gpu_id: u32,
     runtime_gen: u64,
+    arch_mode: EngineArchMode,
     pgraph_fifo_restore_pending: bool,
 }
 
@@ -137,6 +143,8 @@ impl LiveEngine {
         panic!("fixture has no PFIFO interrupt");
     }
 
+    fn queue_gv100_non_replayable_mmu_fault(&self) {}
+
     /* ENGINE_METHODS */
 }
 
@@ -147,6 +155,7 @@ fn service(status: Option<u32>) -> Vec<(char, u64, u32)> {
         pci: &mut pci,
         gpu_id: 0,
         runtime_gen: 1,
+        arch_mode: EngineArchMode::VoltaGv100,
         pgraph_fifo_restore_pending: false,
     }
     .service_interrupts();
@@ -191,6 +200,7 @@ fn sw_method_write_error_restores_fifo_and_returns_retryable() {
         pci: &mut pci,
         gpu_id: 0,
         runtime_gen: 1,
+        arch_mode: EngineArchMode::VoltaGv100,
         pgraph_fifo_restore_pending: false,
     };
     assert_eq!(eng.service_interrupts_outcome(None), PfifoPollOutcome::RetryableIoError);
@@ -206,6 +216,7 @@ fn pending_fifo_restore_debt_retries_when_pgraph_intr_is_zero() {
         pci: &mut pci,
         gpu_id: 0,
         runtime_gen: 1,
+        arch_mode: EngineArchMode::VoltaGv100,
         pgraph_fifo_restore_pending: true,
     };
     assert_eq!(eng.service_interrupts_outcome(None), PfifoPollOutcome::Complete);
@@ -225,6 +236,7 @@ fn budget_exhaustion_returns_budget_exhausted() {
         pci: &mut pci,
         gpu_id: 0,
         runtime_gen: 1,
+        arch_mode: EngineArchMode::VoltaGv100,
         pgraph_fifo_restore_pending: false,
     };
     assert_eq!(eng.service_interrupts_outcome(None), PfifoPollOutcome::BudgetExhausted);

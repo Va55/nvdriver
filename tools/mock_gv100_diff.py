@@ -5515,8 +5515,19 @@ def check_rm_multistate_subprocess() -> list[dict]:
     except subprocess.TimeoutExpired as error:
         return [{"name": "oracle_rm_multistate_subprocess", "passed": False,
                  "rc": None, "stderr": str(error)}]
-    if proc.returncode == 0 and proc.stdout.strip():
-        return json.loads(proc.stdout)
+    if proc.returncode == 0:
+        try:
+            checks = json.loads(proc.stdout)
+        except json.JSONDecodeError:
+            checks = None
+        expected = {"rm_controls_multistate_unicorn_coverage", "rm_controls_multistate_rust_parity"}
+        if (isinstance(checks, list) and len(checks) == len(expected)
+                and all(isinstance(check, dict) and isinstance(check.get("name"), str)
+                        and isinstance(check.get("passed"), bool) for check in checks)
+                and {check["name"] for check in checks} == expected):
+            return checks
+        return [{"name": "oracle_rm_multistate_subprocess", "passed": False,
+                 "rc": proc.returncode, "stderr": "Missing or invalid RM multistate check results"}]
     return [{"name": "oracle_rm_multistate_subprocess", "passed": False,
              "rc": proc.returncode, "stderr": proc.stderr[-1000:]}]
 

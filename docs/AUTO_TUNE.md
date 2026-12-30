@@ -35,3 +35,8 @@ sudo nvdriver-tune calibrate [--gpu BDF|ID] # Calibrate unprofiled idle GPU(s) (
 sudo nvdriver-tune watch [--gpu BDF|ID]     # Daemon mode (used by nvdriver-tune.service)
 sudo nvdriver-tune reset [--gpu BDF|ID]     # Clear saved profile(s) and live sysfs overrides
 ```
+
+`nvdriver-tune status` prints `power_mw` with its source. `instantaneous` comes from `power1_input`.
+`legacy_unqualified` comes from `power1_average` when `power1_input` is absent. If the chosen reading
+is unavailable, the output is `power_mw=- power_source=unavailable`. Power is diagnostic. The
+calibrator checks process ownership, temperature, utilization, clock readback and faults as described above.

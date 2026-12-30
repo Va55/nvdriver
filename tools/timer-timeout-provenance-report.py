@@ -4,6 +4,7 @@ from pathlib import Path
 import hashlib
 import json
 import os
+import re
 
 ROOT = Path(__file__).resolve().parents[1]
 REA = ROOT / 'reports/timer-timeout-provenance-rea'
@@ -17,6 +18,9 @@ def evidence(name):
     data = raw.get('structuredContent') or json.loads(next(block['text'] for block in raw['content'] if block['type'] == 'text'))
     if data['subject']['digest']['sha256'] != '5269a23ffba19a17fe16f076463e7ad4151254659441d1711bee6c6221ff6f4b':
         raise SystemExit(f"unexpected digest in {path}")
+    procedure = data['normalized_result']['procedure']['name']
+    if procedure != name:
+        raise SystemExit(f"unexpected procedure {procedure!r} in {path}: expected procedure {name}")
     return data
 
 
@@ -27,7 +31,7 @@ def main():
         data = evidence(name)
         text = '\n'.join(data['normalized_result']['instructions'])
         for snippet in snippets:
-            if snippet not in text:
+            if not re.search(rf'(?<!\w){re.escape(snippet)}(?!\w)', text):
                 raise SystemExit(f"missing expected instruction {snippet!r} in {name}")
             checks.append({'function': name, 'instruction_contains': snippet})
 

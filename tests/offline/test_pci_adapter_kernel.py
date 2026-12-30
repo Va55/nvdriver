@@ -88,6 +88,7 @@ typedef unsigned int gfp_t;
 #define SZ_2M (2ULL << 20)
 #define U16_MAX ((u16)0xffffu)
 #define U32_MAX ((u32)0xffffffffu)
+#define U64_MAX ((u64)0xffffffffffffffffULL)
 #define BIT_ULL(nr) (1ULL << (nr))
 #define DMA_BIT_MASK(n) (((n) == 64) ? ~0ULL : ((1ULL << (n)) - 1ULL))
 #define min_t(type, x, y) ({ type __x = (x); type __y = (y); __x < __y ? __x : __y; })
@@ -426,12 +427,16 @@ static inline resource_size_t resource_size(const struct resource *res) {
     return res->end >= res->start ? (res->end - res->start + 1) : 0;
 }
 
+struct bus_dma_region;
+struct dma_map_ops;
+struct iommu_domain;
 struct device {
     const char *init_name;
     int lock_held;
     u64 dma_mask;
     u64 coherent_dma_mask;
     unsigned int max_seg_size;
+    const struct bus_dma_region *dma_range_map;
 };
 struct pci_driver { const char *name; };
 struct pci_host_bridge { bool preserve_config; };
@@ -465,6 +470,7 @@ struct pci_dev {
 };
 
 static inline const char *pci_name(const struct pci_dev *p) { return p->dev.init_name; }
+#define to_pci_dev(n) container_of(n, struct pci_dev, dev)
 static inline unsigned long pci_resource_flags(const struct pci_dev *p, int bar) { return p->resource[bar].flags; }
 static inline resource_size_t pci_resource_start(const struct pci_dev *p, int bar) { return p->resource[bar].start; }
 static inline resource_size_t pci_resource_len(const struct pci_dev *p, int bar) {
@@ -522,6 +528,11 @@ MOCK_EMPTY_H = """\
 #endif
 """
 
+MOCK_BUS_H = "#define BUS_NOTIFY_DEL_DEVICE 2\n#define BUS_NOTIFY_UNBOUND_DRIVER 6\n#define NOTIFY_DONE 0\nstruct bus_type { int unused; };\nstruct notifier_block { int (*notifier_call)(struct notifier_block *, unsigned long, void *); };\nextern struct bus_type pci_bus_type;\nint bus_register_notifier(struct bus_type *, struct notifier_block *);\nint bus_unregister_notifier(struct bus_type *, struct notifier_block *);\n"
+MOCK_IOMMU_H = "struct device; struct iommu_domain;\nstatic inline struct iommu_domain *iommu_get_domain_for_dev(struct device *d) { (void)d; return NULL; }\nstatic inline bool device_iommu_mapped(struct device *d) { (void)d; return false; }\n"
+MOCK_DMA_MAP_OPS_H = "struct device; struct dma_map_ops;\nstatic inline const struct dma_map_ops *get_dma_ops(struct device *d) { (void)d; return NULL; }\n"
+MOCK_KTIME_H = "#include <linux/types.h>\nu64 ktime_get_ns(void);\n"
+
 HARNESS_C = r"""
 #include <assert.h>
 #include <errno.h>
@@ -532,8 +543,12 @@ HARNESS_C = r"""
 #include <string.h>
 
 #include <linux/atomic.h>
+#include <linux/device/bus.h>
 #include <linux/dma-mapping.h>
+#include <linux/dma-map-ops.h>
 #include <linux/io.h>
+#include <linux/iommu.h>
+#include <linux/ktime.h>
 #include <linux/list.h>
 #include <linux/module.h>
 #include <linux/moduleparam.h>
@@ -544,6 +559,7 @@ HARNESS_C = r"""
 #include <linux/workqueue.h>
 
 #include "pci_adapter.h"
+#include "pci_dma_retention.h"
 #include "sriov_reveal.h"
 
 extern void *mock_param_enable_resizable_bar(void);
@@ -604,7 +620,54 @@ static struct {
     u32 config_dword_val;
     int config_dword_ret;
     int dev_trylock_ok;
+    struct device *retired_hwmon_dev;
+    u64 now_ns;
+    int recover_claim_ret;
+    int reap_claim_calls;
+    int bus_notifiers_registered;
+    bool retry_dma_leases_ok;
+    struct nv_rs_pci *retire_race_pci;
 } M;
+
+struct bus_type pci_bus_type;
+u64 ktime_get_ns(void) { return M.now_ns; }
+int bus_register_notifier(struct bus_type *b, struct notifier_block *n) { (void)b; (void)n; M.bus_notifiers_registered++; return 0; }
+int bus_unregister_notifier(struct bus_type *b, struct notifier_block *n) { (void)b; (void)n; M.bus_notifiers_registered--; return 0; }
+u32 nv_rs_pci_gpu_id(struct nv_rs_pci *p) { (void)p; return 0x100u; }
+bool nv_rs_gpu_pm_retry_dma_leases(u32 id) {
+    (void)id;
+    if (M.retire_race_pci) {
+        struct nv_rs_pci *rp = M.retire_race_pci;
+        M.retire_race_pci = NULL; M.retry_dma_leases_ok = true;
+        nv_rs_pci_retire_gsp_dma(rp);
+        return false;
+    }
+    return M.retry_dma_leases_ok;
+}
+int nvdriver_pci_drain_dma(struct pci_dev *pdev) {
+    u16 cmd, status;
+    if (!pci_is_pcie(pdev)) return -ENODEV;
+    pci_clear_master(pdev);
+    if (pci_read_config_word(pdev, PCI_COMMAND, &cmd) || cmd == U16_MAX || (cmd & PCI_COMMAND_MASTER)) return -EIO;
+    if (!pci_wait_for_pending_transaction(pdev)) return -ETIMEDOUT;
+    if (pcie_capability_read_word(pdev, PCI_EXP_DEVSTA, &status) || status == U16_MAX || (status & PCI_EXP_DEVSTA_TRPND)) return -EIO;
+    return 0;
+}
+void nvdriver_pci_reap_claim_dma(struct nv_rs_pci_claim *c) { M.reap_claim_calls++; c->dma = NULL; }
+void nvdriver_pci_release_claim(struct nv_rs_pci_claim *c) {
+    struct pci_dev *p = c->pdev;
+    if (c->bar2) pci_iounmap(p, c->bar2);
+    if (c->bar1_wc) iounmap(c->bar1_wc);
+    if (c->bar1) pci_iounmap(p, c->bar1);
+    pci_iounmap(p, c->bar0); pci_disable_device(p); pci_release_region(p, 0); pci_dev_put(p); free(c);
+}
+int nvdriver_pci_recover_claim(struct pci_dev *p) { (void)p; return M.recover_claim_ret; }
+
+void nv_rs_hwmon_worker_stop(struct device *dev)
+{
+    assert(mock_active_mutex_locks == 1);
+    M.retired_hwmon_dev = dev;
+}
 
 static void reset_mock(void)
 {
@@ -1025,6 +1088,7 @@ static void test_dma_bus_master_suspend_gen_and_flr(void)
     assert(nv_rs_pci_bus_master_disable_for_gen(p, gen0) == 0);
 
     nv_rs_pci_revoke_bus_master_for_suspend(p);
+    assert(M.retired_hwmon_dev == &pdev.dev);
     assert(nv_rs_pci_is_suspend_dma_revoked(p));
     assert(nv_rs_pci_bus_master(p, true) == -EACCES);
     assert(nv_rs_pci_write32_unless_suspend_revoked(p, 0, 0x1234u) == -EIO);
@@ -1179,6 +1243,47 @@ static void test_bar_mmio_and_config_access(void)
     nv_rs_pci_put(p);
 }
 
+static void test_retention_and_aer_recovery_hooks(void)
+{
+    reset_mock();
+    struct pci_bus bus; struct pci_dev pdev; struct nv_rs_pci *p = NULL;
+    init_pdev(&pdev, &bus, false);
+    assert(nv_rs_pci_retained_dma_register() == 0 && M.bus_notifiers_registered == 1);
+    assert(nv_rs_pci_open(&pdev, &p) == 0 && p != NULL && !nv_rs_pci_is_aer_recovering(p));
+    u32 qword = 1;
+    nv_rs_pci_set_aer_recovering(p, true);
+    assert(nv_rs_pci_is_aer_recovering(p) && !(pdev.pci_command & PCI_COMMAND_MASTER));
+    assert(nv_rs_pci_bus_master(p, true) == -EACCES && nv_rs_pci_aer_restore_bus_master(p) == 0 && (pdev.pci_command & PCI_COMMAND_MASTER));
+    assert(nv_rs_pci_write32_boot(p, 0x10, 0x1234, NULL, NULL, U64_MAX) == -EAGAIN && nv_rs_pci_write32_pair_boot(p, 0x10, 1, 0x14, 2) == -EAGAIN);
+    assert(nv_rs_pci_call_while_operational(p, NULL, NULL) == -EIO && nv_rs_pci_store_queue_word(p, &qword, 2, true) == -EIO && qword == 1);
+    assert(nv_rs_pci_store_queue_word(p, &qword, 3, false) == 0 && qword == 3);
+    nv_rs_pci_set_aer_recovering(p, false);
+    M.now_ns = 100;
+    assert(!nv_rs_pci_is_aer_recovering(p) && nv_rs_pci_write32_boot(p, 0x10, 0xdeadbeef, NULL, NULL, 99) == -ETIMEDOUT);
+    assert(nv_rs_pci_write32_boot(p, 0x10, 0x11223344, NULL, NULL, 100) == 0 && nv_rs_pci_write32_pair_boot(p, 0x10, 0xaa, 0x14, 0xbb) == 0);
+    assert(*(u32 *)(g_bar0_mem + 0x10) == 0xaa && *(u32 *)(g_bar0_mem + 0x14) == 0xbb);
+    assert(nv_rs_pci_call_while_operational(p, NULL, NULL) == 0 && nv_rs_pci_store_queue_word(p, &qword, 4, true) == 0 && qword == 4);
+    struct nv_rs_dma_context *fake_ctx = (struct nv_rs_dma_context *)(uintptr_t)0x1000, *next_ctx = (struct nv_rs_dma_context *)(uintptr_t)0x2000;
+    assert(nv_rs_pci_dma_acquire(p, 32) == 0);
+    nv_rs_pci_abandon_dma_context(p, fake_ctx, &next_ctx);
+    assert(next_ctx == NULL);
+    nv_rs_pci_mark_removed(p);
+    nv_rs_pci_finish_remove(p);
+    assert(M.reap_claim_calls == 0);
+    pdev.disconnected = true;
+    nv_rs_pci_finish_remove(p);
+    assert(M.reap_claim_calls == 1);
+    pdev.disconnected = false;
+    M.retry_dma_leases_ok = false;
+    nv_rs_pci_retire_gsp_dma(p);
+    M.retire_race_pci = p;
+    nv_rs_pci_retire_gsp_dma(p);
+    nv_rs_pci_put(p);
+    assert(!pdev.enabled);
+    nv_rs_pci_retained_dma_unregister();
+    assert(M.bus_notifiers_registered == 0);
+}
+
 int main(void)
 {
     test_bar_index_open_and_ro();
@@ -1188,6 +1293,8 @@ int main(void)
     test_dma_bus_master_suspend_gen_and_flr();
     assert(mock_active_mutex_locks == 0);
     test_bar_mmio_and_config_access();
+    assert(mock_active_mutex_locks == 0);
+    test_retention_and_aer_recovery_hooks();
     assert(mock_active_mutex_locks == 0);
     printf("pci_adapter_kernel: PASS\n");
     return 0;
@@ -1226,9 +1333,14 @@ class PciAdapterKernelHostTests(unittest.TestCase):
                 "pm_runtime.h": MOCK_PM_RUNTIME_H,
                 "vgaarb.h": MOCK_VGAARB_H,
                 "pci.h": MOCK_PCI_H,
+                "iommu.h": MOCK_IOMMU_H,
+                "dma-map-ops.h": MOCK_DMA_MAP_OPS_H,
+                "ktime.h": MOCK_KTIME_H,
             }
             for name, content in linux_headers.items():
                 (linux_dir / name).write_text(content, encoding="utf-8")
+            (linux_dir / "device").mkdir(parents=True)
+            (linux_dir / "device" / "bus.h").write_text(MOCK_BUS_H, encoding="utf-8")
             (gen_dir / "utsrelease.h").write_text(MOCK_UTSRELEASE_H, encoding="utf-8")
 
             harness = root / "harness.c"

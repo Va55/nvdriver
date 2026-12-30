@@ -4,6 +4,7 @@ test_gpu_firmware_unpack.py, test_timer_timeout_vgx.py, and
 timer-timeout-provenance-report.py.
 """
 import importlib.util
+import json
 import os
 from pathlib import Path
 import tempfile
@@ -58,6 +59,43 @@ class FirmwareUnpackAndVgxPortabilityTest(unittest.TestCase):
                     "tools/timer-timeout-provenance-report.py",
                 )
                 self.assertEqual(mod.ANALYSIS_ROOT, Path(tmp))
+
+
+class TimerTimeoutProvenanceTest(unittest.TestCase):
+    def setUp(self):
+        self.report = _load("timer_timeout_provenance_report", "tools/timer-timeout-provenance-report.py")
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        patcher = mock.patch.object(self.report, "REA", Path(temp.name))
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
+    def write_evidence(self, procedure, immediate="0x87", wrapped=False):
+        data = {
+            "subject": {"digest": {"sha256": "5269a23ffba19a17fe16f076463e7ad4151254659441d1711bee6c6221ff6f4b"}},
+            "normalized_result": {
+                "procedure": {"name": procedure},
+                "instructions": [f"0x100: MOV EDI, {immediate}", "0x105: CALL 0x0617b310"],
+            },
+        }
+        envelope = ({"content": [{"type": "text", "text": json.dumps(data)}]}
+                    if wrapped else {"structuredContent": data})
+        (self.report.REA / "_nv049808rm.rea.json").write_text(json.dumps(envelope), encoding="utf-8")
+
+    def test_evidence_filename_must_match_procedure(self):
+        for wrapped in (False, True):
+            with self.subTest(wrapped=wrapped):
+                self.write_evidence("_nv049808rm", wrapped=wrapped)
+                self.assertEqual(self.report.evidence("_nv049808rm")["normalized_result"]["procedure"]["name"],
+                                 "_nv049808rm")
+                self.write_evidence("_nv059486rm", wrapped=wrapped)
+                with self.assertRaisesRegex(SystemExit, "expected procedure _nv049808rm"):
+                    self.report.evidence("_nv049808rm")
+
+    def test_longer_immediate_does_not_match_expected_setup_flags(self):
+        self.write_evidence("_nv049808rm", immediate="0x870")
+        with self.assertRaisesRegex(SystemExit, "missing expected instruction 'MOV EDI, 0x87'"):
+            self.report.main()
 
 
 if __name__ == "__main__":

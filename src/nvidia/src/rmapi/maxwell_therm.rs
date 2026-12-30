@@ -1,6 +1,6 @@
-//! Temperature limits of the thermal events on Maxwell, for control `0x20808546` (580.178.04
-//! `_nv058647rm`, `_nv016237rm`). `libnvidia-ml` shows event 3 as "GPU Shutdown Temp" and the
-//! lowest answer of events 4 to 8 as "GPU Slowdown Temp".
+//! Temperature limits of the thermal events on Maxwell, for controls `0x20808540` and `0x20808546`
+//! (580.178.04 `_nv058648rm`/`_nv058647rm`, `_nv016237rm`). `libnvidia-ml` shows event 3 as "GPU
+//! Shutdown Temp" and the lowest answer of events 4 to 8 as "GPU Slowdown Temp".
 use super::status;
 use crate::gpu::bar0_poll::is_pri_fault_word;
 use crate::le::idx::put_u32;
@@ -44,9 +44,9 @@ impl MaxwellThermalLimits {
     }
 }
 
-/// `0x20808546` on Maxwell. Stock refuses an event that is not enabled with `NOT_SUPPORTED` and
-/// writes nothing. Only the request without a sensor offset is answered (byte `0x8` and byte
-/// `0x14` are 0): stock divergence SD-147.
+/// `0x20808540` and `0x20808546` on Maxwell. Stock refuses an event that is not enabled with
+/// `NOT_SUPPORTED` and writes nothing. Only the request without a sensor offset is answered (byte
+/// `0x8` and byte `0x14` are 0): stock divergence SD-147.
 pub fn event_temperature(limits: Option<&MaxwellThermalLimits>, params: &mut [u8]) -> NvStatus {
     if params.len() < 24 {
         return status::INVALID_PARAM_STRUCT;

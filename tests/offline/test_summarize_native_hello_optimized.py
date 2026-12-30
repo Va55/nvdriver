@@ -15,14 +15,18 @@ EXPECTED = [
 
 
 class NativeHelloOptimizedTests(unittest.TestCase):
-    def summarize(self, *, truncated=False, workload_passed=True, ioctl_events=()):
+    def summarize(self, *, truncated=False, workload_passed=True, ioctl_events=(), edit_cuda=None):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             capture, output = root / "capture.json", root / "output.json"
             events = [
-                {"kind": "cuda_leave", "name": name, "result": 0}
+                {"kind": kind, "name": name, "tid": 42, "result": 0}
                 for name in EXPECTED
-            ] + [{"kind": "stdout", "text": json.dumps({
+                for kind in ("cuda_enter", "cuda_leave")
+            ]
+            if edit_cuda is not None:
+                edit_cuda(events)
+            events += [{"kind": "stdout", "text": json.dumps({
                 "passed": workload_passed, "verified_words": 64, "context_destroyed": True,
             })}]
             events.extend(ioctl_events)
@@ -55,6 +59,19 @@ class NativeHelloOptimizedTests(unittest.TestCase):
         result, output = self.summarize()
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertTrue(json.loads(output)["captured_workload_passed"])
+
+    def test_rejects_incomplete_or_mixed_cuda_events(self):
+        for edit in (
+            lambda events: events.pop(0),
+            lambda events: events.append(events[0].copy()),
+            lambda events: events[1].update(tid=43),
+            lambda events: [event.update(tid=43) for event in events[2:4]],
+        ):
+            with self.subTest(edit=edit):
+                result, output = self.summarize(edit_cuda=edit)
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn("CUDA entry/exit", result.stderr)
+                self.assertIsNone(output)
 
     def test_rm_status_is_distinct_from_the_ioctl_result(self):
         for request, size, key_offset, status_offset, collection in (

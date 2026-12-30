@@ -128,3 +128,17 @@ fn command_staging_honors_individual_reservations() {
         Err(INVALID_ARGUMENT)
     );
 }
+
+#[test]
+fn dmem_ranges_past_64k_are_rejected_without_register_access() {
+    let mut registers = Registers(VecDeque::new());
+    assert_eq!(
+        write_dmem(&mut registers, 0xfffc, &[0; 8]),
+        Err(INVALID_ARGUMENT)
+    );
+    assert_eq!(
+        read_dmem(&mut registers, 0xfffc, &mut [0; 8]),
+        Err(INVALID_ARGUMENT)
+    );
+    assert!(registers.0.is_empty());
+}

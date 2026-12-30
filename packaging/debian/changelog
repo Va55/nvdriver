@@ -1,3 +1,9 @@
+nvdriver (0.5.0-1) unstable; urgency=medium
+
+  * Update DKMS sources to nvdriver 0.5.0.
+
+ -- nvdriver maintainers <eric@quixi.ai>  Mon, 28 Dec 2026 19:18:00 +0000
+
 nvdriver (0.4.0-1) unstable; urgency=medium
 
   * Initial Debian/Ubuntu DKMS packaging synced with dkms.conf (0.4.0).

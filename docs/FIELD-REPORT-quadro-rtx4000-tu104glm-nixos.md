@@ -96,7 +96,16 @@ Compiled with `nvcc 13.5.79 -arch=sm_75`:
 - `cudaMalloc` + `cudaMemset`: 64, 256, 512, 1024, 2048, 4096 and 6144 MiB all succeeded (no >256 MiB failure observed on this TU104).
 - Pinned host memory H2D → D2D → D2H: mismatches `0`.
 
-### Not tested / limitations
+### Vulkan on a later development build `[O]`
+
+In a [follow-up to #2098](https://github.com/nvdriver/nvdriver/issues/2098#issuecomment-7895883484),
+the same ThinkPad P53 ran `vkcube` with Wayland WSI on the Quadro RTX 4000 Mobile, and
+`vulkaninfo --summary` passed with the NVIDIA ICD. The [test details](https://github.com/nvdriver/nvdriver/pull/1241#issuecomment-7895883043)
+record `580.196.07` userspace and GSP firmware, with `nvidia_rs_modeset` and `nvidia_rs_drm` loaded.
+The test stacked #1241, #1785 and #2097 on `6299a01b`; it was not a test of bare `master`.
+Intel i915 still drove the internal panel. Physical NVIDIA DP/HDMI output and PRIME scanout were not tested.
+
+### Not tested / limitations of the original run
 
 - Native display/PRIME on the NVIDIA GPU: `nvidia_rs_drm`/`nvidia_rs_modeset` were not built or loaded; the desktop stays on Intel i915.
 - NVENC/NVDEC, suspend/resume, and clean unbind/`rmmod`/reload were not tested.

@@ -58,7 +58,7 @@ ga10x: booter-unload: result, WPR2 lo, hi 0 1ffffe00 0 0
 |---|---|---|---|---|
 | CUDA parity suite | PASS | PASS | PASS | PASS |
 | parity JSON vs stock (same release) | 104/106 fields equal, **25/25 digests equal**; diffs: `total_mem` (F-017), `pageable_memory_access` (F-016) | same: 104/106, 25/25 | – | – |
-| NVENC/NVDEC bitstream h264 + hevc | PASS | PASS | PASS | PASS |
+| NVENC/NVDEC functional encode/decode (H.264 + HEVC) | PASS | PASS | PASS | PASS |
 | NVENC: 4 `h264_nvenc` started at once | 1–3 of 4 OK (F-007) | 1/4 | 4/4 | 4/4 |
 | NVENC: 12 started in one batch | 6–7/12 (F-007) | 7/12, 6/12 | 8/12 (GeForce session cap, F-015) | 8/12 |
 | single encoder + 100 MiB CUDA filler (F-007 E2) | FAIL | FAIL | OK | OK |
@@ -248,7 +248,7 @@ This report meets the same bar on TU117:
 - live GSP-RM boot on both 580.178.04 and 580.196.07, including from a cold card;
 - 25/25 CUDA parity digests matching stock on the same card and VM, for both releases;
 - warm reloads and hard-stop recovery;
-- NVENC/NVDEC bitstream parity;
+- H.264 and HEVC NVENC/NVDEC functional passes on both drivers;
 - soak and fault recovery.
 
 #637 (bare-metal GTX 1650, bit-exact CUDA) is a second TU117 data point.

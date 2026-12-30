@@ -1459,7 +1459,7 @@ const fn pascal_link_rate_bits(speed: PcieSpeed) -> u32 {
     }
 }
 
-/// Pascal `NV_XP_PL_LINK_CONFIG_0_TARGET_TX_WIDTH` (`[22:20]`, `_nv017102rm`).
+/// Pascal `NV_XP_PL_LINK_CONFIG_0_TARGET_TX_WIDTH` (`[22:20]`, `_nv017105rm`).
 #[inline]
 const fn pascal_lane_width_bits(lanes: u8) -> u32 {
     match lanes {
@@ -3630,6 +3630,10 @@ impl PcieBifState {
         .map_err(|(st, _)| st)
     }
 }
+
+#[cfg(test)]
+#[path = "pcie_bif_link_tests.rs"]
+mod link_tests;
 
 #[cfg(test)]
 mod tests {

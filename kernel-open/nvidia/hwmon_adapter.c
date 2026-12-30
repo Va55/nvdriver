@@ -6,6 +6,7 @@
  *   - temp1_input (millidegrees C), temp1_max (slowdown mC), temp1_crit (shutdown mC)
  *   - temp2_input / temp2_label ("hotspot", GPU hotspot millidegrees C when present)
  *   - temp3_input / temp3_label ("mem", VRAM junction millidegrees C when present)
+ *   - temp1_max_alarm (PCIe GV100, THERMAL_1 when it supplies temp1_max)
  *   - power1_average (microwatts), power1_cap (active TGP limit microwatts)
  *   - in0_input (millivolts)
  *   - opt-in (`hwmon_12vhpwr_pins=1|2`): curr1..6 (mA, labels, 9500 mA crit on
@@ -37,6 +38,8 @@
 #include <linux/timekeeping.h>
 #include <linux/workqueue.h>
 #include "hwmon_adapter.h"
+#include "pci_adapter.h"
+#include "nv_rs_pci_id.h"
 
 #define NV_RS_HWMON_MAX_GPUS 32
 #define NV_RS_HWMON_POLL_MAX_MS 60000u
@@ -58,6 +61,8 @@
  * least 1200 ms for the shortest interval GSP-RM takes (100 ms), so a
  * healthy producer is never rejected; a stopped one still is. */
 #define NV_RS_HWMON_OBSERVE_MAX_MS 500u
+/* A refresh-capable sysfs read keeps the observer active for five seconds. */
+#define NV_RS_HWMON_OBSERVE_IDLE_MS 5000u
 #define NV_RS_HWMON_PIN_MAX_AGE_MS    2000u
 #define NV_RS_HWMON_LIVE_MASK                                             \
     (NV_RS_HWMON_VALID_TEMP | NV_RS_HWMON_VALID_TEMP_HOTSPOT |            \
@@ -106,7 +111,7 @@ static_assert(sizeof(struct nv_rs_hwmon_sample) == 128,
 static unsigned int hwmon_poll_ms = 500;
 module_param(hwmon_poll_ms, uint, 0644);
 MODULE_PARM_DESC(hwmon_poll_ms,
-                 "Minimum interval (ms) between active GSP-RM hwmon polls on sysfs read (default 500, 0 = passive mirror only; intervals above the 2 s served-age bound can return -ENODATA between polls once cached samples expire - freshness is never extended to bridge the gap). A GPU served from its RUSD buffer (GMCAPI releases) is read by its own observer at least every 500 ms while this is not 0. This controls host-side reads only: GSP-RM is asked to collect the hwmon sections into the buffer when the buffer is linked, whatever this is. After the provider was unavailable (e.g. a GSP-RM restart) the observer resumes with the next sysfs read");
+                 "Minimum interval (ms) between active GSP-RM hwmon polls on sysfs read (default 500, 0 = passive mirror only; intervals above the 2 s served-age bound can return -ENODATA between polls). The RUSD observer polls at intervals up to 500 ms for five seconds after the last sysfs read, or until the provider goes away, and can restart on a read. GSP-RM collection into the RUSD buffer is independent of this parameter");
 
 static unsigned int hwmon_12vhpwr_pins;
 static int nv_rs_hwmon_12vhpwr_pins_set(const char *val, const struct kernel_param *kp)
@@ -146,6 +151,13 @@ extern int nv_rs_ga10x_hwmon_poll(u32 gpu_id, struct nv_rs_hwmon_sample *out);
 /* The GPU's RUSD session (0: none); needs no lock. */
 extern u32 nv_rs_ga10x_hwmon_session(u32 gpu_id);
 
+struct nv_rs_hwmon_worker_sample {
+    u64 pending;
+    u64 acquired_ns;
+    long value;
+    bool valid;
+};
+
 struct nv_rs_hwmon_slot {
     bool in_use;
     bool removing;
@@ -162,6 +174,16 @@ struct nv_rs_hwmon_slot {
     const char *label;
     struct mutex poll_lock;
     spinlock_t sample_lock;
+    /* Provider selection is fixed at registration. sample_lock guards the
+     * runtime session and each channel's pending acquisition and sample. */
+    bool worker_gv100;
+    u64 worker_session;
+    bool worker_ready;
+    struct nv_rs_hwmon_worker_sample worker_samples[NV_RS_HWMON_WORKER_COUNT];
+    /* The complete board policy applies for this worker session. */
+    s32 worker_temp_max_mc;
+    s32 worker_temp_crit_mc;
+    bool worker_thermal1_sets_max;
     u64 mirror_seq;
     bool has_poll;
     bool attempted;
@@ -208,8 +230,10 @@ struct nv_rs_hwmon_slot {
     unsigned long limits_stamp;
     u64 limits_src_deadline_ns;
     u32 limits_session;
-    /* Periodic poll of a live-limits provider (nv_rs_hwmon_observe_fn),
-     * armed under poll_lock while observing is set. */
+    /* Periodic poll of a live-limits provider (nv_rs_hwmon_observe_fn).
+     * poll_lock protects the last refresh-capable read and the work's
+     * pending/running state. Only a sysfs read can first arm the work. */
+    unsigned long last_reader_jiffies;
     bool observing;
     struct delayed_work observe_work;
     /* Protected by sample_lock. */
@@ -242,6 +266,34 @@ static struct nv_rs_hwmon_slot nv_rs_hwmon_slots[NV_RS_HWMON_MAX_GPUS] = {
  * changes index during a registration's lifetime.
  */
 static atomic64_t nv_rs_hwmon_reg_seq = ATOMIC64_INIT(0);
+/* Worker sessions and in-flight acquisitions use the same ID space so a
+ * completion cannot match a newer acquisition after a restart or slot reuse. */
+static atomic64_t nv_rs_hwmon_worker_seq = ATOMIC64_INIT(0);
+
+static u64 nv_rs_hwmon_new_worker_id(void)
+{
+    return (u64)atomic64_inc_return(&nv_rs_hwmon_worker_seq);
+}
+
+/* Caller holds sample_lock. A new session always starts cold. */
+static void nv_rs_hwmon_reset_worker(struct nv_rs_hwmon_slot *slot, u64 session)
+{
+    int i;
+
+    slot->worker_session = session;
+    slot->worker_ready = false;
+    for (i = 0; i < NV_RS_HWMON_WORKER_COUNT; i++)
+        slot->worker_samples[i] = (struct nv_rs_hwmon_worker_sample){ 0 };
+    slot->worker_temp_max_mc = 0;
+    slot->worker_temp_crit_mc = 0;
+    slot->worker_thermal1_sets_max = false;
+    /* Retire duty and speed even if the PMU never replied (stock divergence SD-187). */
+    atomic_set(&slot->fan_valid_mask, 0);
+    atomic_set(&slot->fan_pwm, 0);
+    atomic_set(&slot->fan_rpm, 0);
+    slot->fan_pwm_stamp = 0;
+    slot->fan_rpm_stamp = 0;
+}
 
 /*
  * Shared ownership-release helper for both registration-failure rollback and
@@ -255,6 +307,7 @@ static void nv_rs_hwmon_release_slot(struct nv_rs_hwmon_slot *slot,
     spin_lock_irqsave(&slot->sample_lock, flags);
     if (mark_removing)
         WRITE_ONCE(slot->removing, true);
+    nv_rs_hwmon_reset_worker(slot, 0);
     WRITE_ONCE(slot->gpu_id, 0);
     WRITE_ONCE(slot->reg_seq, 0);
     WRITE_ONCE(slot->in_use, false);
@@ -325,11 +378,14 @@ static struct nv_rs_hwmon_slot *nv_rs_hwmon_lock_slot(u32 gpu_id,
     return nv_rs_hwmon_lock_slot_at(gpu_id, nv_rs_hwmon_capture_reg_seq(), flags);
 }
 
-static u32 nv_rs_hwmon_gpu_id(struct pci_dev *pdev)
+static bool nv_rs_hwmon_worker_gv100(struct device *dev)
 {
-    return (((u32)pci_domain_nr(pdev->bus) & 0xffffu) << 16) |
-           ((u32)pdev->bus->number << 8) |
-           (u32)PCI_SLOT(pdev->devfn);
+    const struct pci_dev *pdev;
+
+    if (!dev || !dev_is_pci(dev))
+        return false;
+    pdev = to_pci_dev(dev);
+    return nv_rs_hwmon_uses_worker_gv100(pdev->vendor, pdev->device);
 }
 
 /* Board-specific live-TSENSE temp1_label. The owner's thermal controller
@@ -509,6 +565,53 @@ static bool nv_rs_hwmon_age_fresh(unsigned long stamp, u64 src_deadline_ns)
     return !src_deadline_ns || ktime_get_ns() < src_deadline_ns;
 }
 
+/* Caller holds sample_lock. True while a worker session is staged or ready. */
+static bool nv_rs_hwmon_worker_admitted(const struct nv_rs_hwmon_slot *slot)
+{
+    return !slot->removing && slot->worker_session &&
+           !pci_dev_is_disconnected(to_pci_dev(slot->dev));
+}
+
+/* Caller holds sample_lock. */
+static bool nv_rs_hwmon_worker_active(const struct nv_rs_hwmon_slot *slot)
+{
+    return nv_rs_hwmon_worker_admitted(slot) && slot->worker_ready;
+}
+
+static int nv_rs_hwmon_read_worker(struct nv_rs_hwmon_slot *slot,
+                                  enum nv_rs_hwmon_worker_channel channel, long *val)
+{
+    const struct nv_rs_hwmon_worker_sample *sample = &slot->worker_samples[channel];
+    unsigned long flags;
+    const u64 ttl_ns = NV_RS_HWMON_MIRROR_MAX_AGE_MS * (u64)NSEC_PER_MSEC;
+    int rc = -ENODATA;
+
+    spin_lock_irqsave(&slot->sample_lock, flags);
+    if (nv_rs_hwmon_worker_active(slot) && sample->valid &&
+        ktime_get_ns() - sample->acquired_ns < ttl_ns) {
+        *val = sample->value;
+        rc = 0;
+    }
+    spin_unlock_irqrestore(&slot->sample_lock, flags);
+    return rc;
+}
+
+static int nv_rs_hwmon_read_worker_thermal_limit(struct nv_rs_hwmon_slot *slot,
+                                                  u32 bit, long *val)
+{
+    unsigned long flags;
+    int rc = -ENODATA;
+
+    spin_lock_irqsave(&slot->sample_lock, flags);
+    if (nv_rs_hwmon_worker_active(slot) && slot->worker_temp_max_mc > 0) {
+        *val = bit == NV_RS_HWMON_VALID_TEMP_MAX ?
+            slot->worker_temp_max_mc : slot->worker_temp_crit_mc;
+        rc = 0;
+    }
+    spin_unlock_irqrestore(&slot->sample_lock, flags);
+    return rc;
+}
+
 /* The longest measurement age a stamp is dated back by: older values are
  * past every served-age bound anyway. */
 #define NV_RS_HWMON_SOURCE_AGE_MAX_MS 60000u
@@ -575,9 +678,9 @@ static unsigned long nv_rs_hwmon_poll_ttl(void)
 
 /* The observer's period: the poll interval, at most
  * NV_RS_HWMON_OBSERVE_MAX_MS. */
-static unsigned long nv_rs_hwmon_observe_ttl(void)
+static unsigned long nv_rs_hwmon_observe_ttl(unsigned long poll_ttl)
 {
-    return min_t(unsigned long, nv_rs_hwmon_poll_ttl(),
+    return min_t(unsigned long, poll_ttl,
                  msecs_to_jiffies(NV_RS_HWMON_OBSERVE_MAX_MS));
 }
 
@@ -611,11 +714,10 @@ static bool nv_rs_hwmon_pin_source_compatible(const struct nv_rs_hwmon_slot *slo
            slot->pin_source == pin_source;
 }
 
-/* Polls the provider unless the last attempt is younger than ttl (sysfs
- * readers: the poll interval; the observer: its own period). */
-static void nv_rs_hwmon_refresh(struct nv_rs_hwmon_slot *slot, unsigned long ttl)
+/* Polls the provider unless the last attempt is younger than ttl. Caller
+ * holds poll_lock. */
+static void nv_rs_hwmon_poll_locked(struct nv_rs_hwmon_slot *slot, unsigned long ttl)
 {
-    unsigned int poll_ms = READ_ONCE(hwmon_poll_ms);
     unsigned long flags;
     struct nv_rs_hwmon_sample sample;
     unsigned long stamp;
@@ -629,24 +731,14 @@ static void nv_rs_hwmon_refresh(struct nv_rs_hwmon_slot *slot, unsigned long ttl
     int rc;
     int i;
 
-    if (!slot || poll_ms == 0 || READ_ONCE(slot->removing))
-        return;
-
     /* Rate-limit repeated attempts with the poll interval, but never
-     * gate the very first attempt: a freshly registered slot must
-     * acquire immediately (the zero-initialized attempt timestamp is
-     * a sentinel, not a real attempt). Failures and unsupported
-     * providers stay rate-limited once an attempt has happened. */
-    if (READ_ONCE(slot->attempted) &&
-        time_before(jiffies, READ_ONCE(slot->last_poll_jiffies) + ttl))
-        return;
+     * gate the very first attempt. Compare elapsed time so a dormant
+     * observer can restart even after a gap larger than LONG_MAX. */
+    if (READ_ONCE(slot->attempted)) {
+        unsigned long last = READ_ONCE(slot->last_poll_jiffies);
 
-    mutex_lock(&slot->poll_lock);
-    if (READ_ONCE(slot->removing) ||
-        (READ_ONCE(slot->attempted) &&
-         time_before(jiffies, READ_ONCE(slot->last_poll_jiffies) + ttl))) {
-        mutex_unlock(&slot->poll_lock);
-        return;
+        if (jiffies - last < ttl)
+            return;
     }
 
     gpu_id = READ_ONCE(slot->gpu_id);
@@ -658,7 +750,6 @@ static void nv_rs_hwmon_refresh(struct nv_rs_hwmon_slot *slot, unsigned long ttl
         nv_rs_rmapi_node_lock();
         if (READ_ONCE(slot->removing)) {
             nv_rs_rmapi_node_unlock();
-            mutex_unlock(&slot->poll_lock);
             return;
         }
     }
@@ -681,7 +772,6 @@ static void nv_rs_hwmon_refresh(struct nv_rs_hwmon_slot *slot, unsigned long ttl
         }
         if (!poll_fn)
             nv_rs_rmapi_node_unlock();
-        mutex_unlock(&slot->poll_lock);
         return;
     }
     if (rc == -ENODEV) {
@@ -701,7 +791,6 @@ static void nv_rs_hwmon_refresh(struct nv_rs_hwmon_slot *slot, unsigned long ttl
             nv_rs_rmapi_node_unlock();
         WRITE_ONCE(slot->last_poll_jiffies, jiffies);
         WRITE_ONCE(slot->attempted, true);
-        mutex_unlock(&slot->poll_lock);
         return;
     }
 
@@ -799,26 +888,58 @@ static void nv_rs_hwmon_refresh(struct nv_rs_hwmon_slot *slot, unsigned long ttl
     WRITE_ONCE(slot->attempted, true);
     if (rc == 0)
         WRITE_ONCE(slot->has_poll, true);
-    /* A live-limits provider dates a change of its values only against
-     * the poll before (gsp_route::rusd_hwmon_sample): keep polling it at
-     * the observer's period, so neither readers slower than its age bound
-     * nor a hwmon_poll_ms above it starve a healthy producer. The
-     * observer re-arms itself while the provider is live and stops when a
-     * poll finds it unavailable (failure, -ENODEV, e.g. during a GSP-RM
-     * restart), not when a read finds its limits expired. It is restarted by reads only: the next sysfs refresh
-     * that finds the provider again (at most hwmon_poll_ms after the
-     * last attempt) arms it, and that poll is the new baseline, served
-     * from the next change on. A relink alone does not restart it. */
-    if (slot->limits_live && !slot->observing && !READ_ONCE(slot->removing)) {
-        slot->observing = true;
-        schedule_delayed_work(&slot->observe_work, nv_rs_hwmon_observe_ttl());
+}
+
+static bool nv_rs_hwmon_reader_active(const struct nv_rs_hwmon_slot *slot)
+{
+    return jiffies - slot->last_reader_jiffies < msecs_to_jiffies(NV_RS_HWMON_OBSERVE_IDLE_MS);
+}
+
+/* Serialize reader activity with the worker's stop and re-arm decisions.
+ * A read can re-arm a known provider even when its synchronous poll is
+ * throttled. All publications keep their acquisition age and session.
+ * The RUSD provider dates changes against its previous observation, so a
+ * gap can leave readings unavailable until a later poll sees a change.
+ * This sysfs observer is a stock divergence SD-4987. */
+static void nv_rs_hwmon_refresh(struct nv_rs_hwmon_slot *slot, bool reader)
+{
+    unsigned long ttl, period;
+
+    /* PCIe GV100 uses worker samples and mirrors. It has neither an
+     * active GSP-RM provider nor a supported legacy BAR0 poll. */
+    if (reader && (!slot || slot->worker_gv100 || !READ_ONCE(hwmon_poll_ms) ||
+                   READ_ONCE(slot->removing)))
+        return;
+
+    mutex_lock(&slot->poll_lock);
+    if (!reader)
+        slot->observing = false;
+    ttl = nv_rs_hwmon_poll_ttl();
+    if (!ttl || READ_ONCE(slot->removing))
+        goto unlock;
+
+    if (reader)
+        slot->last_reader_jiffies = jiffies;
+    else if (!slot->limits_live || !nv_rs_hwmon_reader_active(slot))
+        goto unlock;
+
+    nv_rs_hwmon_poll_locked(slot, reader ? ttl : nv_rs_hwmon_observe_ttl(ttl));
+
+    if (!slot->observing && slot->limits_live && !READ_ONCE(slot->removing) &&
+        nv_rs_hwmon_reader_active(slot)) {
+        period = nv_rs_hwmon_observe_ttl(nv_rs_hwmon_poll_ttl());
+        if (period) {
+            slot->observing = true;
+            schedule_delayed_work(&slot->observe_work, period);
+        }
     }
+unlock:
     mutex_unlock(&slot->poll_lock);
 }
 
 static void nv_rs_hwmon_maybe_refresh(struct nv_rs_hwmon_slot *slot)
 {
-    nv_rs_hwmon_refresh(slot, nv_rs_hwmon_poll_ttl());
+    nv_rs_hwmon_refresh(slot, true);
 }
 
 static void nv_rs_hwmon_observe_fn(struct work_struct *work)
@@ -826,13 +947,7 @@ static void nv_rs_hwmon_observe_fn(struct work_struct *work)
     struct nv_rs_hwmon_slot *slot =
         container_of(to_delayed_work(work), struct nv_rs_hwmon_slot, observe_work);
 
-    nv_rs_hwmon_refresh(slot, nv_rs_hwmon_observe_ttl());
-    mutex_lock(&slot->poll_lock);
-    if (READ_ONCE(slot->removing) || READ_ONCE(hwmon_poll_ms) == 0 || !slot->limits_live)
-        slot->observing = false;
-    else
-        schedule_delayed_work(&slot->observe_work, nv_rs_hwmon_observe_ttl());
-    mutex_unlock(&slot->poll_lock);
+    nv_rs_hwmon_refresh(slot, false);
 }
 
 static umode_t nv_rs_hwmon_is_visible(const void *drvdata,
@@ -840,12 +955,15 @@ static umode_t nv_rs_hwmon_is_visible(const void *drvdata,
                                       u32 attr,
                                       int channel)
 {
-    (void)drvdata;
+    const struct nv_rs_hwmon_slot *slot = drvdata;
+
     switch (type) {
     case hwmon_temp:
         if (channel == 0) {
             if (attr == hwmon_temp_input || attr == hwmon_temp_max ||
                 attr == hwmon_temp_crit || attr == hwmon_temp_label)
+                return 0444;
+            if (attr == hwmon_temp_max_alarm && slot && slot->worker_gv100)
                 return 0444;
             return 0;
         }
@@ -959,7 +1077,9 @@ static int nv_rs_hwmon_read_live(struct nv_rs_hwmon_slot *slot, int idx,
     /* Read under sample_lock: a publication tagged with a newer session
      * cannot land between this lookup and the compare below. */
     session = nv_rs_hwmon_session(slot);
-    if (READ_ONCE(slot->removing)) {
+    if (READ_ONCE(slot->removing) ||
+        (idx == NV_RS_HWMON_LIVE_VOLT && slot->worker_gv100 &&
+         !nv_rs_hwmon_worker_active(slot))) {
         spin_unlock_irqrestore(&slot->sample_lock, flags);
         return -ENODATA;
     }
@@ -1023,14 +1143,17 @@ static int nv_rs_hwmon_read_live(struct nv_rs_hwmon_slot *slot, int idx,
  * one critical section. A live limit older than the live age bound is not
  * served and stops being valid; static limits have no age, also on a
  * live-limits provider's slot. Expiry is not a provider failure: the
- * provider stays live-limits (limits_live), so its observer keeps polling
- * and its next sample serves the limits again. */
+ * provider stays live-limits (limits_live), so its observer can keep polling
+ * while reads are active and serve limits again from a fresh sample. */
 static int nv_rs_hwmon_read_limit(struct nv_rs_hwmon_slot *slot, u32 bit,
                                   long *val)
 {
     unsigned long flags;
     long value;
     u32 session;
+
+    if (slot->worker_gv100 && bit != NV_RS_HWMON_VALID_POWER_CAP)
+        return nv_rs_hwmon_read_worker_thermal_limit(slot, bit, val);
 
     nv_rs_hwmon_maybe_refresh(slot);
     if (READ_ONCE(slot->removing))
@@ -1112,22 +1235,26 @@ static int nv_rs_hwmon_read(struct device *dev,
 
     switch (type) {
     case hwmon_temp:
-        if (channel == 1) {
-            if (attr == hwmon_temp_input)
-                return nv_rs_hwmon_read_live(slot, NV_RS_HWMON_LIVE_TEMP_HOTSPOT, val);
-            return -EOPNOTSUPP;
-        }
-        if (channel == 2) {
-            if (attr == hwmon_temp_input)
-                return nv_rs_hwmon_read_live(slot, NV_RS_HWMON_LIVE_TEMP_MEM, val);
-            return -EOPNOTSUPP;
+        if (channel < 0 || channel > 2)
+            return -EINVAL;
+        if (attr == hwmon_temp_input) {
+            static const enum nv_rs_hwmon_worker_channel worker[] = {
+                NV_RS_HWMON_WORKER_DIE, NV_RS_HWMON_WORKER_HOTSPOT, NV_RS_HWMON_WORKER_HBM,
+            };
+            static const int live[] = {
+                NV_RS_HWMON_LIVE_TEMP, NV_RS_HWMON_LIVE_TEMP_HOTSPOT, NV_RS_HWMON_LIVE_TEMP_MEM,
+            };
+
+            if (slot->worker_gv100)
+                return nv_rs_hwmon_read_worker(slot, worker[channel], val);
+            return nv_rs_hwmon_read_live(slot, live[channel], val);
         }
         if (channel != 0)
-            return -EINVAL;
-        if (attr == hwmon_temp_input)
-            return nv_rs_hwmon_read_live(slot, NV_RS_HWMON_LIVE_TEMP, val);
+            return -EOPNOTSUPP;
         if (attr == hwmon_temp_max)
             return nv_rs_hwmon_read_limit(slot, NV_RS_HWMON_VALID_TEMP_MAX, val);
+        if (attr == hwmon_temp_max_alarm && slot->worker_gv100)
+            return nv_rs_hwmon_read_worker(slot, NV_RS_HWMON_WORKER_MAX_ALARM, val);
         if (attr == hwmon_temp_crit)
             return nv_rs_hwmon_read_limit(slot, NV_RS_HWMON_VALID_TEMP_CRIT, val);
         return -EOPNOTSUPP;
@@ -1249,7 +1376,7 @@ static int nv_rs_hwmon_read_string(struct device *dev,
 
 static const struct hwmon_channel_info *nv_rs_hwmon_info[] = {
     HWMON_CHANNEL_INFO(temp,
-                       HWMON_T_INPUT | HWMON_T_MAX | HWMON_T_CRIT | HWMON_T_LABEL,
+                       HWMON_T_INPUT | HWMON_T_MAX | HWMON_T_CRIT | HWMON_T_LABEL | HWMON_T_MAX_ALARM,
                        HWMON_T_INPUT | HWMON_T_LABEL,
                        HWMON_T_INPUT | HWMON_T_LABEL),
     HWMON_CHANNEL_INFO(power, HWMON_P_AVERAGE | HWMON_P_CAP),
@@ -1413,6 +1540,7 @@ int nv_rs_hwmon_register_dev_poll(struct device *dev, u32 gpu_id,
     slot->poll_fn = poll_fn;
     slot->poll_cookie = cookie;
     slot->label = nv_rs_hwmon_label(dev);
+    slot->last_reader_jiffies = 0;
     slot->observing = false;
     INIT_DELAYED_WORK(&slot->observe_work, nv_rs_hwmon_observe_fn);
 
@@ -1425,6 +1553,8 @@ int nv_rs_hwmon_register_dev_poll(struct device *dev, u32 gpu_id,
     {
         unsigned long flags;
         spin_lock_irqsave(&slot->sample_lock, flags);
+        slot->worker_gv100 = !poll_fn && nv_rs_hwmon_worker_gv100(dev);
+        nv_rs_hwmon_reset_worker(slot, 0);
         slot->mirror_seq = 0;
         /* Start with valid_mask = 0 (-ENODATA for every sensor) until live telemetry
          * arrives; never publish fabricated placeholder readings (#141). */
@@ -1449,11 +1579,6 @@ int nv_rs_hwmon_register_dev_poll(struct device *dev, u32 gpu_id,
         atomic_set(&slot->gpu_util_pct, 0);
         atomic_set(&slot->mem_util_pct, 0);
         atomic_set(&slot->pstate, 0);
-        atomic_set(&slot->fan_valid_mask, 0);
-        atomic_set(&slot->fan_pwm, 0);
-        atomic_set(&slot->fan_rpm, 0);
-        slot->fan_pwm_stamp = 0;
-        slot->fan_rpm_stamp = 0;
         slot->limits_live = false;
         slot->limits_live_bits = 0;
         slot->limits_stamp = 0;
@@ -1547,7 +1672,7 @@ int nv_rs_hwmon_register(struct pci_dev *pdev)
 {
     if (!pdev)
         return -EINVAL;
-    return nv_rs_hwmon_register_dev(&pdev->dev, nv_rs_hwmon_gpu_id(pdev));
+    return nv_rs_hwmon_register_dev(&pdev->dev, nv_rs_pci_dev_id32(pdev));
 }
 
 void nv_rs_hwmon_unregister(struct pci_dev *pdev)
@@ -1594,7 +1719,15 @@ void nv_rs_hwmon_update(u32 gpu_id,
     nv_rs_hwmon_update_sample(gpu_id, &s);
 }
 
-/* Counts as a publication, so a poll already in flight cannot bring the old value back. */
+/* Caller holds sample_lock. Counts as a publication so an in-flight poll
+ * cannot bring the old value back. */
+static void nv_rs_hwmon_invalidate_live_locked(struct nv_rs_hwmon_slot *slot, int idx)
+{
+    atomic_andnot(nv_rs_hwmon_live_bits[idx], &slot->valid_mask);
+    slot->pub_seq[idx]++;
+    slot->mirror_seq++;
+}
+
 static void nv_rs_hwmon_invalidate_live(u32 gpu_id, int idx)
 {
     unsigned long flags;
@@ -1602,9 +1735,7 @@ static void nv_rs_hwmon_invalidate_live(u32 gpu_id, int idx)
 
     if (!slot)
         return;
-    atomic_andnot(nv_rs_hwmon_live_bits[idx], &slot->valid_mask);
-    slot->pub_seq[idx]++;
-    slot->mirror_seq++;
+    nv_rs_hwmon_invalidate_live_locked(slot, idx);
     spin_unlock_irqrestore(&slot->sample_lock, flags);
 }
 
@@ -1616,6 +1747,126 @@ void nv_rs_hwmon_invalidate_mem_clk(u32 gpu_id)
 void nv_rs_hwmon_invalidate_volt(u32 gpu_id)
 {
     nv_rs_hwmon_invalidate_live(gpu_id, NV_RS_HWMON_LIVE_VOLT);
+}
+
+static struct nv_rs_hwmon_slot *nv_rs_hwmon_lock_worker(struct device *dev,
+                                                       unsigned long *flags)
+{
+    struct nv_rs_hwmon_slot *slot;
+
+    if (!nv_rs_hwmon_worker_gv100(dev))
+        return NULL;
+    slot = nv_rs_hwmon_lock_slot(nv_rs_pci_dev_id32(to_pci_dev(dev)), flags);
+    if (slot && (slot->dev != dev || !slot->worker_gv100)) {
+        spin_unlock_irqrestore(&slot->sample_lock, *flags);
+        return NULL;
+    }
+    return slot;
+}
+
+static void nv_rs_hwmon_change_worker_session(struct device *dev, bool running)
+{
+    unsigned long flags;
+    struct nv_rs_hwmon_slot *slot = nv_rs_hwmon_lock_worker(dev, &flags);
+
+    if (!slot)
+        return;
+    nv_rs_hwmon_reset_worker(slot, running ? nv_rs_hwmon_new_worker_id() : 0);
+    /* Stock divergence SD-47. Both open and stop retire the previous voltage. */
+    nv_rs_hwmon_invalidate_live_locked(slot, NV_RS_HWMON_LIVE_VOLT);
+    spin_unlock_irqrestore(&slot->sample_lock, flags);
+}
+
+void nv_rs_hwmon_worker_session_open(struct device *dev)
+{
+    nv_rs_hwmon_change_worker_session(dev, true);
+}
+
+void nv_rs_hwmon_worker_stop(struct device *dev)
+{
+    nv_rs_hwmon_change_worker_session(dev, false);
+}
+
+/* Commit the samples staged during first open at their original acquisition
+ * times. A retired session cannot be reopened by the readiness callback. */
+void nv_rs_hwmon_worker_ready(struct device *dev)
+{
+    unsigned long flags;
+    struct nv_rs_hwmon_slot *slot = nv_rs_hwmon_lock_worker(dev, &flags);
+
+    if (!slot)
+        return;
+    slot->worker_ready = slot->worker_session != 0;
+    spin_unlock_irqrestore(&slot->sample_lock, flags);
+}
+
+/* The runtime worker calls this once after readiness with its own live PCI
+ * lease. Stop retires the slot before waking the worker and joins the old
+ * worker before the same device can start a new session. */
+void nv_rs_hwmon_publish_gv100_thermal_limits(struct nv_rs_pci *pci, s32 max_mc,
+                                              s32 crit_mc, bool thermal1_sets_max)
+{
+    unsigned long flags;
+    struct nv_rs_hwmon_slot *slot = nv_rs_hwmon_lock_worker(nv_rs_pci_device(pci), &flags);
+
+    if (!slot)
+        return;
+    if (nv_rs_hwmon_worker_active(slot) && !nv_rs_pci_is_removed(pci)) {
+        bool valid = max_mc > 0 && crit_mc >= max_mc;
+
+        slot->worker_temp_max_mc = valid ? max_mc : 0;
+        slot->worker_temp_crit_mc = valid ? crit_mc : 0;
+        slot->worker_thermal1_sets_max = valid && thermal1_sets_max;
+        slot->worker_samples[NV_RS_HWMON_WORKER_MAX_ALARM] = (struct nv_rs_hwmon_worker_sample){ 0 };
+    }
+    spin_unlock_irqrestore(&slot->sample_lock, flags);
+}
+
+u64 nv_rs_hwmon_worker_begin(u32 gpu_id, enum nv_rs_hwmon_worker_channel channel)
+{
+    unsigned long flags;
+    struct nv_rs_hwmon_slot *slot;
+    u64 acquisition = 0;
+
+    if ((unsigned int)channel >= NV_RS_HWMON_WORKER_COUNT)
+        return 0;
+    slot = nv_rs_hwmon_lock_slot(gpu_id, &flags);
+
+    if (!slot)
+        return 0;
+    if (nv_rs_hwmon_worker_admitted(slot) &&
+        (channel != NV_RS_HWMON_WORKER_MAX_ALARM || slot->worker_thermal1_sets_max)) {
+        acquisition = nv_rs_hwmon_new_worker_id();
+        slot->worker_samples[channel].pending = acquisition;
+    }
+    spin_unlock_irqrestore(&slot->sample_lock, flags);
+    return acquisition;
+}
+
+void nv_rs_hwmon_worker_update(u32 gpu_id, enum nv_rs_hwmon_worker_channel channel,
+                               u64 acquisition, u64 acquired_ns, bool valid, s64 value)
+{
+    struct nv_rs_hwmon_worker_sample *sample;
+    struct nv_rs_hwmon_slot *slot;
+    unsigned long flags;
+
+    if (!acquisition || (unsigned int)channel >= NV_RS_HWMON_WORKER_COUNT)
+        return;
+    slot = nv_rs_hwmon_lock_slot(gpu_id, &flags);
+    if (!slot)
+        return;
+    /* Consume the ID once. Acquisition time is used only for expiry. */
+    sample = &slot->worker_samples[channel];
+    if (sample->pending == acquisition) {
+        sample->pending = 0;
+        sample->acquired_ns = acquired_ns;
+        /* HBM arrives in whole degrees, die and hotspot in millidegrees, alarm as 0 or 1. */
+        if (channel == NV_RS_HWMON_WORKER_HBM)
+            value = (s64)(u8)value * 1000;
+        sample->value = value;
+        sample->valid = valid;
+    }
+    spin_unlock_irqrestore(&slot->sample_lock, flags);
 }
 
 static void nv_rs_hwmon_update_fan_channel(struct nv_rs_hwmon_slot *slot,
@@ -1653,6 +1904,10 @@ void nv_rs_hwmon_update_fan(u32 gpu_id, u32 fan_mask, u32 pwm_0_255, u32 rpm)
     slot = nv_rs_hwmon_lock_slot_at(gpu_id, max_reg_seq, &flags);
     if (!slot)
         return;
+    if (slot->worker_gv100 && !nv_rs_hwmon_worker_active(slot)) {
+        spin_unlock_irqrestore(&slot->sample_lock, flags);
+        return;
+    }
     now = jiffies;
     nv_rs_hwmon_update_fan_channel(slot, fan_mask, NV_RS_HWMON_FAN_VALID_PWM,
                                    pwm_0_255, 255u, &slot->fan_pwm,
@@ -1695,6 +1950,9 @@ void nv_rs_hwmon_update_sample(u32 gpu_id, const struct nv_rs_hwmon_sample *samp
         (!(eff.pin_valid_mask & 0x3fu) ||
          !nv_rs_hwmon_pin_source_compatible(slot, eff.pin_source)))
         eff.valid_mask &= ~NV_RS_HWMON_VALID_PIN_TELEMETRY;
+    /* Stage voltage during startup, but discard diagnostic and retiring ticks' voltage. */
+    if (slot->worker_gv100 && !nv_rs_hwmon_worker_admitted(slot))
+        eff.valid_mask &= ~NV_RS_HWMON_VALID_VOLT;
     if (!eff.valid_mask) {
         spin_unlock_irqrestore(&slot->sample_lock, flags);
         return;
@@ -1823,6 +2081,39 @@ void nv_rs_hwmon_invalidate_mem_clk(u32 gpu_id)
 void nv_rs_hwmon_invalidate_volt(u32 gpu_id)
 {
     (void)gpu_id;
+}
+
+void nv_rs_hwmon_worker_session_open(struct device *dev)
+{
+    (void)dev;
+}
+
+void nv_rs_hwmon_worker_stop(struct device *dev)
+{
+    (void)dev;
+}
+
+void nv_rs_hwmon_worker_ready(struct device *dev)
+{
+    (void)dev;
+}
+
+u64 nv_rs_hwmon_worker_begin(u32 gpu_id, enum nv_rs_hwmon_worker_channel channel)
+{
+    (void)gpu_id; (void)channel;
+    return 0;
+}
+
+void nv_rs_hwmon_worker_update(u32 gpu_id, enum nv_rs_hwmon_worker_channel channel,
+                               u64 acquisition, u64 acquired_ns, bool valid, s64 value)
+{
+    (void)gpu_id; (void)channel; (void)acquisition; (void)acquired_ns; (void)valid; (void)value;
+}
+
+void nv_rs_hwmon_publish_gv100_thermal_limits(struct nv_rs_pci *pci, s32 max_mc,
+                                              s32 crit_mc, bool thermal1_sets_max)
+{
+    (void)pci; (void)max_mc; (void)crit_mc; (void)thermal1_sets_max;
 }
 
 void nv_rs_hwmon_update_fan(u32 gpu_id, u32 fan_mask, u32 pwm_0_255, u32 rpm)

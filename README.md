@@ -62,6 +62,12 @@ userspace**: `libcuda.so`, `nvidia-smi`/NVML, NVENC/NVDEC, Vulkan/OpenGL, PyTorc
 
 ---
 
+**Direct NVMe reads into VRAM:** The [NVMe-to-VRAM smoke test](tools/p2p_nvme_vram_smoke.c)
+checks this path byte for byte. It requires a kernel with Linux 7.4's io_uring dma-buf buffer
+registration, read access to the block device, and a working PCIe peer-to-peer path into GPU
+BAR1. A successful dma-buf export alone does not verify that path. See
+[#2274](https://github.com/nvdriver/nvdriver/issues/2274) for tested configurations and limits.
+
 ## Build nvdriver for your GPU
 
 The step-by-step guide per distribution (Ubuntu/Debian, Arch/CachyOS, Fedora, NixOS, Secure Boot, upgrades,

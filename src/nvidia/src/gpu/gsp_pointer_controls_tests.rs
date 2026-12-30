@@ -229,6 +229,20 @@ fn nested_buffer_controls_never_go_flat() {
 }
 
 #[test]
+fn a_vf_forwards_no_control_that_holds_a_user_pointer() {
+    for abi in ABIS {
+        for cmd in FLAT_NVP64_CONTROLS {
+            assert!(
+                forwards_flat(abi, cmd) && !vf_forwards_flat(abi, cmd),
+                "{abi:?} {cmd:#x}"
+            );
+        }
+        assert!(!vf_forwards_flat(abi, 0x2080_0122));
+        assert!(vf_forwards_flat(abi, 0x2080_1116));
+    }
+}
+
+#[test]
 fn ga10x_route_refuses_v1_caps_controls_without_a_nested_buffer() {
     for cmd in [
         0x0080_1102,

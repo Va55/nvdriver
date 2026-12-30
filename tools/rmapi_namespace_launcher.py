@@ -42,7 +42,10 @@ Dry run (no mount, no open of a device node, no privileged call):
 Real mode needs root. It never creates, removes or chmods anything under the
 host's /dev, /proc or /sys: every file is staged below --workdir, and every
 mount happens after the process has verified that it left the parent's mount
-namespace.
+namespace. When --workdir is omitted, the launcher mounts a namespace-private
+tmpfs over the auto-created temporary directory, detaches it and removes the
+empty directory before exec so the host keeps no rmapi-ns-* tree and the kernel
+reclaims the tmpfs on namespace exit. An explicit --workdir stays caller-managed.
 """
 
 import argparse
@@ -90,6 +93,7 @@ FINAL_MOUNT_TARGETS = frozenset({"/dev", "/proc/driver", "/proc/driver/nvidia", 
 
 MOUNT_FLAGS = {"rdonly": 1, "nosuid": 2, "nodev": 4, "noexec": 8, "remount": 32,
                "bind": 4096, "move": 8192, "rec": 16384, "private": 1 << 18}
+MNT_DETACH = 2
 CLONE_NEWNS = 0x00020000
 
 PLANNED = "planned"
@@ -134,6 +138,7 @@ class Config:
     user: Optional[Tuple[int, int]]
     strace_out: Optional[str]
     command: List[str]
+    auto_workdir: bool = False
 
 
 @dataclasses.dataclass(frozen=True)
@@ -396,6 +401,10 @@ def build_plan(config: Config, facts: HostFacts) -> Plan:
                       "from its value before the call and from the parent process's"))
     steps.append(_mount("make every mount private so nothing propagates to the host", None, "/",
                         None, ["rec", "private"]))
+    if config.auto_workdir:
+        steps.append(_mount("private tmpfs on the auto-created staging directory (reclaimed on "
+                            "namespace exit)", "tmpfs", workdir, "tmpfs",
+                            ["nosuid", "nodev", "noexec"], "mode=0755,size=4096k"))
 
     # --- /dev -------------------------------------------------------------
     steps.append(_mkdir(stage_dev))
@@ -521,6 +530,9 @@ def build_plan(config: Config, facts: HostFacts) -> Plan:
                       "Rust control node",
                       detail={"forbidden_majors": blocked,
                               "ctl_rdev": [ctl.major, ctl.minor] if ctl.exists else None}))
+    if config.auto_workdir:
+        steps.append(Step("cleanup_workdir", "detach staging tmpfs and remove empty auto-created "
+                          + workdir, detail={"path": workdir}))
 
     # --- environment, privileges, exec -----------------------------------------
     steps.append(Step("environment", "environment is inherited unchanged; the launcher sets no "
@@ -594,6 +606,8 @@ class Executor:
         self.plan = plan
         self.workdir = plan.workdir
         self.in_private_namespace = False
+        self.workdir_tmpfs_mounted = False
+        self.workdir_removed = False
         self.libc = ctypes.CDLL(None, use_errno=True)
 
     def run(self) -> None:
@@ -645,6 +659,8 @@ class Executor:
         if self.libc.mount(source, target.encode(), fstype, ctypes.c_ulong(flags), data) != 0:
             raise LauncherError("mount on %s failed: %s" % (target,
                                                             os.strerror(ctypes.get_errno())))
+        if target == self.workdir and detail.get("fstype") == "tmpfs":
+            self.workdir_tmpfs_mounted = True
 
     def do_mkdir(self, detail: Dict[str, object]) -> None:
         path = str(detail["path"])
@@ -684,6 +700,25 @@ class Executor:
             raise LauncherError("/dev/nvidiactl is not the Rust control node (%s); aborting"
                                 % ctl.describe())
 
+    def do_cleanup_workdir(self, detail: Dict[str, object]) -> None:
+        if not self.in_private_namespace:
+            raise LauncherError("workdir cleanup requested before the namespace check; aborting")
+        path = str(detail["path"])
+        if os.path.normpath(path) != path or path != self.workdir:
+            raise LauncherError("refusing workdir cleanup on unexpected path: " + path)
+        if not self.workdir_tmpfs_mounted:
+            raise LauncherError("refusing workdir cleanup without a mounted staging tmpfs: " + path)
+        if self.libc.umount2(path.encode(), ctypes.c_int(MNT_DETACH)) != 0:
+            raise LauncherError("umount2(%s, MNT_DETACH) failed: %s"
+                                % (path, os.strerror(ctypes.get_errno())))
+        self.workdir_tmpfs_mounted = False
+        try:
+            os.rmdir(path)
+        except OSError as exc:
+            raise LauncherError("failed to remove auto-created staging directory %s: %s"
+                                % (path, exc)) from exc
+        self.workdir_removed = True
+
     def do_environment(self, _detail: Dict[str, object]) -> None:
         pass
 
@@ -699,17 +734,40 @@ class Executor:
         os.execvp(argv[0], argv)
 
 
+def _cleanup_auto_workdir(workdir: str, executor: Optional[Executor] = None) -> None:
+    """Best-effort cleanup for an auto-created workdir when real mode aborts before exec."""
+    if executor is not None and executor.workdir_tmpfs_mounted:
+        try:
+            if executor.libc.umount2(workdir.encode(), ctypes.c_int(MNT_DETACH)) == 0:
+                executor.workdir_tmpfs_mounted = False
+        except OSError:
+            pass
+    if executor is None or not executor.workdir_removed:
+        try:
+            os.rmdir(workdir)
+            if executor is not None:
+                executor.workdir_removed = True
+        except OSError:
+            pass
+
+
 def run_real(config: Config) -> None:
-    if os.path.exists(config.workdir):
-        if os.listdir(config.workdir):
-            raise LauncherError("--workdir %s is not empty" % config.workdir)
-    else:
-        os.mkdir(config.workdir, 0o700)
-    plan = build_plan(config, gather_host_facts(config))
-    sys.stderr.write(render_text(plan, dry_run=False))
-    if plan.problems:
-        raise LauncherError("refusing to run: " + "; ".join(plan.problems))
-    Executor(plan).run()
+    executor: Optional[Executor] = None
+    try:
+        if os.path.exists(config.workdir):
+            if os.listdir(config.workdir):
+                raise LauncherError("--workdir %s is not empty" % config.workdir)
+        else:
+            os.mkdir(config.workdir, 0o700)
+        plan = build_plan(config, gather_host_facts(config))
+        sys.stderr.write(render_text(plan, dry_run=False))
+        if plan.problems:
+            raise LauncherError("refusing to run: " + "; ".join(plan.problems))
+        executor = Executor(plan)
+        executor.run()
+    finally:
+        if config.auto_workdir:
+            _cleanup_auto_workdir(config.workdir, executor)
 
 
 # ---------------------------------------------------------------------------
@@ -764,18 +822,26 @@ def make_config(args: argparse.Namespace) -> Config:
         raise LauncherError("no command given; put it after --")
     if args.json and not args.dry_run:
         raise LauncherError("--json is only meaningful with --dry-run")
-    if args.workdir is not None:
+    user = parse_user(args.user)
+    auto_workdir = args.workdir is None
+    if not auto_workdir:
         workdir = os.path.realpath(args.workdir)
     elif args.dry_run:
-        workdir = os.path.join(tempfile.gettempdir(), "rmapi-ns-XXXXXXXX")  # not created
+        workdir = os.path.join(os.path.realpath(tempfile.gettempdir()),
+                               "rmapi-ns-XXXXXXXX")  # not created
     else:
+        temp_root = os.path.realpath(tempfile.gettempdir())
+        if any(is_under(temp_root, root) for root in HOST_PSEUDO_ROOTS):
+            raise LauncherError("--workdir must not be under /dev, /proc or /sys: " + temp_root)
         workdir = os.path.realpath(tempfile.mkdtemp(prefix="rmapi-ns-"))
     if any(is_under(workdir, root) for root in HOST_PSEUDO_ROOTS):
+        if auto_workdir and not args.dry_run:
+            _cleanup_auto_workdir(workdir)
         raise LauncherError("--workdir must not be under /dev, /proc or /sys: " + workdir)
     return Config(ctl_node=args.ctl_node, gpu_nodes=gpu_nodes, uvm_node=args.uvm_node,
                   modeset_node=args.modeset_node, bdfs=bdfs,
-                  workdir=workdir, user=parse_user(args.user), strace_out=args.strace_out,
-                  command=list(args.command))
+                  workdir=workdir, user=user, strace_out=args.strace_out,
+                  command=list(args.command), auto_workdir=auto_workdir)
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -797,8 +863,9 @@ def build_parser() -> argparse.ArgumentParser:
                              "skipped when absent (default %(default)s)")
     parser.add_argument("--bdf", action="append", default=[], metavar="N=BDF",
                         help="PCI address of GPU N, for /proc/driver/nvidia/gpus/<bdf>; repeatable")
-    parser.add_argument("--workdir", help="empty or new directory for the staged files "
-                                          "(default: a fresh temporary directory)")
+    parser.add_argument("--workdir", help="empty or new caller-managed directory for the staged "
+                                          "files (default: a temporary directory backed by a "
+                                          "namespace-private tmpfs, removed before exec)")
     parser.add_argument("--user", metavar="UID:GID",
                         help="drop to this numeric uid:gid before exec; the Rust nodes must then "
                              "be openable by it")
@@ -1012,7 +1079,29 @@ def self_check() -> None:
         raise AssertionError("make_config accepted empty --gpu-node without --allow-no-gpu")
     allowed_args = parser.parse_args(["--dry-run", "--allow-no-gpu", "--", "/bin/true"])
     allowed_args.command = allowed_args.command[1:]
-    assert make_config(allowed_args).gpu_nodes == {}
+    allowed_cfg = make_config(allowed_args)
+    assert allowed_cfg.gpu_nodes == {} and allowed_cfg.auto_workdir
+
+    explicit_args = parser.parse_args(
+        ["--dry-run", "--allow-no-gpu", "--workdir", work, "--", "/bin/true"]
+    )
+    explicit_args.command = explicit_args.command[1:]
+    assert not make_config(explicit_args).auto_workdir
+
+    # Auto-created workdir mounts a private tmpfs and cleans up before drop_privileges/exec.
+    auto_plan = build_plan(config(auto_workdir=True, user=(1000, 1000)), facts())
+    auto_mounts = mounts(auto_plan)
+    assert auto_mounts[0]["target"] == "/"
+    assert auto_mounts[1]["target"] == work and auto_mounts[1]["fstype"] == "tmpfs"
+    assert auto_mounts[-1]["target"] == "/dev"
+    step_kinds = [s.kind for s in auto_plan.steps]
+    assert step_kinds.index("verify_dev") < step_kinds.index("cleanup_workdir")
+    assert step_kinds.index("cleanup_workdir") < step_kinds.index("drop_privileges")
+    assert step_kinds.index("drop_privileges") < step_kinds.index("exec")
+    # Caller-managed --workdir keeps neither tmpfs on workdir nor cleanup_workdir.
+    manual_plan = build_plan(config(auto_workdir=False), facts())
+    assert not any(m["target"] == work for m in mounts(manual_plan))
+    assert not any(s.kind == "cleanup_workdir" for s in manual_plan.steps)
 
 
 if __name__ == "__main__":

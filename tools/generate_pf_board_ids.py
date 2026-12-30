@@ -5,20 +5,24 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import runpy
 import shutil
 import struct
 import subprocess
 import sys
 
 R = Path(__file__).resolve().parent.parent
-if str(R / 'tools') not in sys.path:
-    sys.path.insert(0, str(R / 'tools'))
+cargo_rustfmt = runpy.run_path(str(Path(__file__).resolve().with_name('_generator_paths.py')))['cargo_rustfmt']
 
-from _elf64_reader import (
-    EXPECTED_RM_OBJECT_SHA256 as EXPECTED_SHA256,
-    find_rm_object,
-    parse_elf64_sections as parse_elf64,
-)
+sys.path.insert(0, str(R / 'tools'))
+try:
+    from _elf64_reader import (
+        EXPECTED_RM_OBJECT_SHA256 as EXPECTED_SHA256,
+        find_rm_object,
+        parse_elf64_sections as parse_elf64,
+    )
+finally:
+    sys.path.pop(0)
 
 
 def find_rustfmt() -> str:
@@ -27,14 +31,7 @@ def find_rustfmt() -> str:
     which = shutil.which('rustfmt')
     if which:
         return which
-    candidates = []
-    if os.environ.get('CARGO_HOME'):
-        candidates.append(Path(os.environ['CARGO_HOME']) / 'bin/rustfmt')
-    candidates.append(Path.home() / '.cargo/bin/rustfmt')
-    for candidate in candidates:
-        if candidate.is_file():
-            return str(candidate)
-    raise SystemExit('rustfmt not found; set RUSTFMT or add rustfmt to PATH')
+    return cargo_rustfmt()
 
 
 def load_symbols(raw: bytes, sections, sym_idx: int):

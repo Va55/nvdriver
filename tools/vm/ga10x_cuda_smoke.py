@@ -25,6 +25,7 @@ import random
 import struct
 import sys
 import time
+from queue import Empty
 from threading import BrokenBarrierError
 
 CU_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MAJOR = 75
@@ -480,7 +481,13 @@ def main():
             _trace(f"spawn worker={worker_id}")
             p.start()
             _trace(f"spawned worker={worker_id} child={p.pid}")
-        results = sorted(q.get(timeout=30) for _ in procs)
+        for _ in procs:
+            try:
+                results.append(q.get(timeout=30))
+            except Empty as exc:
+                raise RuntimeError(
+                    f"MULTIPROC_2X: timed out waiting for worker results ({len(results)}/{len(procs)} received)"
+                ) from exc
     finally:
         for p in procs:
             if p.pid is None:
@@ -499,6 +506,7 @@ def main():
     bad_exits = [(i + 1, p.exitcode) for i, p in enumerate(procs) if p.exitcode != 0]
     if bad_exits:
         raise RuntimeError(f"multiproc worker non-zero exit codes: {bad_exits}")
+    results.sort()
     if results != [(1, "OK"), (2, "OK")]:
         raise RuntimeError(f"multiproc failed: {results}")
     print(f"MULTIPROC_2X: OK {results}", flush=True)

@@ -39,11 +39,15 @@ class DrmBar1WriteCombined(unittest.TestCase):
 
     def test_unmap_takes_the_mapping_once(self):
         self.assertRegex(body("nv_rs_gem_unmap_bar1_wc"),
-                         r"if \(!mem\)\s*return;\s*mutex_lock\(&mem->bar1_lock\);\s*io = nv_gem->bar1_wc;\s*"
-                         r"nv_gem->bar1_wc = NULL;\s*mutex_unlock\(&mem->bar1_lock\);\s*if \(io\)\s*iounmap\(io\);")
+                         r"\(void\)nv_rs_gem_unmap_bar1_wc_until\(nv_gem, false, 0\);")
+        self.assertRegex(body("nv_rs_gem_unmap_bar1_wc_until"),
+                         r"if \(!mem\)\s*return 0;\s*if \(!nv_rs_drm_mutex_lock_until\(&mem->bar1_lock, has_deadline, deadline\)\)\s*"
+                         r"return -EBUSY;\s*io = nv_gem->bar1_wc;\s*nv_gem->bar1_wc = NULL;\s*"
+                         r"mutex_unlock\(&mem->bar1_lock\);\s*if \(io\)\s*iounmap\(io\);\s*return 0;")
 
     def test_revocation_zaps_user_mappings_first(self):
-        self.assert_order(body("nv_rs_gem_revoke_bar1"), "nv_rs_gem_zap_mappings(", "nv_rs_gem_unmap_bar1_wc(nv_gem)")
+        self.assert_order(body("nv_rs_gem_revoke_bar1"), "nv_rs_gem_zap_mappings_bounded(", "nv_rs_gem_unmap_bar1_wc_until(nv_gem, true, deadline)")
+        self.assert_order(body("nv_rs_gem_commit_bar1"), "nv_rs_gem_unmap_bar1_wc_until(nv_gem, has_deadline, deadline)")
 
     def test_removal_releases_through_the_shared_function(self):
         self.assert_order(body("nv_rs_drm_detach_kms"), "nv_rs_gem_zap_mappings(", "nv_rs_gem_release_kms(")

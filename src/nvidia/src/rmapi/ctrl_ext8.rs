@@ -770,3 +770,278 @@ pub fn dispatch(cmd: u32, params: &mut [u8]) -> Option<NvStatus> {
     };
     Some(st)
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn subbin_handlers_validate_lengths_magic_and_outputs() {
+        assert_eq!(
+            dispatch(CMD_SUBBIN_0101, &mut [0u8; 3]),
+            Some(status::INVALID_PARAM_STRUCT)
+        );
+        let mut wrong = 0x1234_5678u32.to_le_bytes();
+        assert_eq!(
+            dispatch(CMD_SUBBIN_0101, &mut wrong),
+            Some(NvStatus(0xffff))
+        );
+        assert_eq!(wrong, 0x1234_5678u32.to_le_bytes());
+
+        let mut magic = 0xdead_beefu32.to_le_bytes();
+        assert_eq!(dispatch(CMD_SUBBIN_0101, &mut magic), Some(status::OK));
+        assert_eq!(magic, 0xffff_ffffu32.to_le_bytes());
+
+        assert_eq!(
+            dispatch(CMD_SUBBIN_0109, &mut [0u8; 168]),
+            Some(status::INVALID_PARAM_STRUCT)
+        );
+        let mut buf169 = [0xaa; 176];
+        assert_eq!(
+            dispatch(CMD_SUBBIN_0109, &mut buf169),
+            Some(status::NOT_SUPPORTED)
+        );
+        assert_eq!(buf169[167], 0xaa);
+        assert_eq!(buf169[168], 0);
+        assert_eq!(buf169[169], 0xaa);
+    }
+
+    #[test]
+    fn diag_handlers_check_precedence_bounds_and_writes() {
+        assert_eq!(
+            dispatch(CMD_DIAG_0506, &mut [0u8; 27]),
+            Some(status::INVALID_PARAM_STRUCT)
+        );
+        // u32@16 == 1 takes precedence over invalid other fields
+        let mut prec = [0u8; 28];
+        put_u32(&mut prec, 0, 9);
+        put_u32(&mut prec, 16, 1);
+        assert_eq!(dispatch(CMD_DIAG_0506, &mut prec), Some(NvStatus(0xffff)));
+        // Each invalid argument clause
+        for (off, val) in [(4usize, 1u32), (0, 3), (24, 3)] {
+            let mut bad = [0u8; 28];
+            put_u32(&mut bad, off, val);
+            assert_eq!(
+                dispatch(CMD_DIAG_0506, &mut bad),
+                Some(status::INVALID_ARGUMENT)
+            );
+        }
+        // Boundary valid
+        let mut ok = [0u8; 28];
+        put_u32(&mut ok, 0, 2);
+        put_u32(&mut ok, 24, 2);
+        assert_eq!(dispatch(CMD_DIAG_0506, &mut ok), Some(status::OK));
+
+        // diag_0701
+        assert_eq!(
+            dispatch(CMD_DIAG_0701, &mut [0u8; 8]),
+            Some(status::INVALID_PARAM_STRUCT)
+        );
+        let mut d701 = [0x55; 12];
+        assert_eq!(
+            dispatch(CMD_DIAG_0701, &mut d701),
+            Some(status::NOT_SUPPORTED)
+        );
+        assert_eq!(d701[7], 0x55);
+        assert_eq!(d701[8], 0);
+        assert_eq!(d701[9], 0x55);
+
+        // diag_0703
+        assert_eq!(
+            dispatch(CMD_DIAG_0703, &mut []),
+            Some(status::INVALID_PARAM_STRUCT)
+        );
+        assert_eq!(
+            dispatch(CMD_DIAG_0703, &mut [0u8]),
+            Some(status::INVALID_STATE)
+        );
+        assert_eq!(dispatch(CMD_DIAG_0703, &mut [1u8]), Some(NvStatus(0x2c)));
+
+        // diag_0704
+        assert_eq!(
+            dispatch(CMD_DIAG_0704, &mut [0u8; 7]),
+            Some(status::INVALID_PARAM_STRUCT)
+        );
+        let mut d704 = [0xff; 8];
+        put_u32(&mut d704, 0, 1);
+        assert_eq!(dispatch(CMD_DIAG_0704, &mut d704), Some(status::OK));
+        assert_eq!(get_u32(&d704, 4), 0);
+        put_u32(&mut d704, 0, 2);
+        put_u32(&mut d704, 4, 0x1234);
+        assert_eq!(dispatch(CMD_DIAG_0704, &mut d704), Some(NvStatus(0x2c)));
+        assert_eq!(get_u32(&d704, 4), 0x1234);
+    }
+
+    #[test]
+    fn gsync_and_dbg_handlers_cover_outputs_and_boundaries() {
+        assert_eq!(
+            dispatch(CMD_GSYNC_0101, &mut [0u8; 7]),
+            Some(status::INVALID_PARAM_STRUCT)
+        );
+        let mut g101 = [0xee; 8];
+        assert_eq!(dispatch(CMD_GSYNC_0101, &mut g101), Some(status::OK));
+        assert_eq!(get_u32(&g101, 0), 1);
+        assert_eq!(get_u32(&g101, 4), 0);
+
+        assert_eq!(
+            dispatch(CMD_GSYNC_0106, &mut [0u8; 51]),
+            Some(status::INVALID_PARAM_STRUCT)
+        );
+        let mut g106 = [0xaa; 52];
+        assert_eq!(dispatch(CMD_GSYNC_0106, &mut g106), Some(status::OK));
+        for off in [0usize, 12, 24, 36] {
+            assert_eq!(get_u32(&g106, off), 0xffff_ffff);
+            assert_eq!(g106[off + 4], 0xaa);
+        }
+        assert_eq!(get_u32(&g106, 48), 0);
+
+        for cmd in [CMD_DBG_0326, CMD_DBG_0327] {
+            assert_eq!(
+                dispatch(cmd, &mut [0u8; 15]),
+                Some(status::INVALID_PARAM_STRUCT)
+            );
+            let mut buf = [0u8; 16];
+            assert_eq!(dispatch(cmd, &mut buf), Some(status::OK));
+            put_u32(&mut buf, 12, 0x96);
+            assert_eq!(dispatch(cmd, &mut buf), Some(NvStatus(0x37)));
+            put_u32(&mut buf, 12, 0x97);
+            assert_eq!(dispatch(cmd, &mut buf), Some(status::INVALID_ARGUMENT));
+        }
+
+        assert_eq!(
+            dispatch(CMD_DBG_0408, &mut [0u8; 7]),
+            Some(status::INVALID_PARAM_STRUCT)
+        );
+        let mut d408 = [0u8; 8];
+        assert_eq!(dispatch(CMD_DBG_0408, &mut d408), Some(status::OK));
+        put_u32(&mut d408, 4, 100);
+        assert_eq!(
+            dispatch(CMD_DBG_0408, &mut d408),
+            Some(status::NOT_SUPPORTED)
+        );
+        put_u32(&mut d408, 4, 101);
+        assert_eq!(
+            dispatch(CMD_DBG_0408, &mut d408),
+            Some(status::INVALID_ARGUMENT)
+        );
+    }
+
+    #[test]
+    fn vgpucfg_handlers_and_static_dispatch_groups() {
+        assert_eq!(
+            dispatch(CMD_VGPUCFG_011B, &mut [0u8; 3]),
+            Some(status::INVALID_PARAM_STRUCT)
+        );
+        let mut b11b = [0x77; 4];
+        assert_eq!(dispatch(CMD_VGPUCFG_011B, &mut b11b), Some(status::OK));
+        assert_eq!(b11b, [0x00, 0x77, 0xff, 0xff]);
+
+        assert_eq!(
+            dispatch(CMD_VGPUCFG_0117, &mut [0u8; 11]),
+            Some(status::INVALID_PARAM_STRUCT)
+        );
+        let mut b117 = [0x77; 12];
+        assert_eq!(dispatch(CMD_VGPUCFG_0117, &mut b117), Some(status::OK));
+        assert_eq!(
+            (get_u32(&b117, 0), get_u32(&b117, 4), get_u32(&b117, 8)),
+            (0, 1, 0)
+        );
+
+        assert_eq!(
+            dispatch(CMD_VGPUCFG_0118, &mut [0u8; 7]),
+            Some(status::INVALID_PARAM_STRUCT)
+        );
+        let mut b118 = [0u8; 8];
+        assert_eq!(dispatch(CMD_VGPUCFG_0118, &mut b118), Some(status::OK));
+        assert_eq!((get_u32(&b118, 0), get_u32(&b118, 4)), (1, 1));
+
+        for cmd in [CMD_VGPUCFG_011E, CMD_VGPUCFG_011F] {
+            assert_eq!(
+                dispatch(cmd, &mut [0u8; 3]),
+                Some(status::INVALID_PARAM_STRUCT)
+            );
+            assert_eq!(dispatch(cmd, &mut 0u32.to_le_bytes()), Some(status::OK));
+            assert_eq!(dispatch(cmd, &mut 1u32.to_le_bytes()), Some(status::OK));
+            assert_eq!(
+                dispatch(cmd, &mut 2u32.to_le_bytes()),
+                Some(status::INVALID_ARGUMENT)
+            );
+        }
+
+        assert_eq!(
+            dispatch(CMD_VGPUCFG_0106, &mut [0u8; 7]),
+            Some(status::INVALID_PARAM_STRUCT)
+        );
+        let mut b106 = [0u8; 8];
+        assert_eq!(
+            dispatch(CMD_VGPUCFG_0106, &mut b106),
+            Some(status::INVALID_STATE)
+        );
+        put_u32(&mut b106, 0, 0xffff_ffff);
+        assert_eq!(
+            dispatch(CMD_VGPUCFG_0106, &mut b106),
+            Some(status::INVALID_ARGUMENT)
+        );
+
+        for cmd in [CMD_VGPUCFG_0120, CMD_VGPUCFG_0124] {
+            assert_eq!(
+                dispatch(cmd, &mut [0u8; 3]),
+                Some(status::INVALID_PARAM_STRUCT)
+            );
+            assert_eq!(
+                dispatch(cmd, &mut 0u32.to_le_bytes()),
+                Some(status::NOT_SUPPORTED)
+            );
+            assert_eq!(
+                dispatch(cmd, &mut 0xffff_ffffu32.to_le_bytes()),
+                Some(status::INVALID_ARGUMENT)
+            );
+        }
+
+        // Representative static status groups & zero_and_return & unknown
+        assert_eq!(dispatch(CMD_DIAG_0702, &mut []), Some(NvStatus(0x2c)));
+        assert_eq!(dispatch(CMD_VGPUCFG_011A, &mut []), Some(NvStatus(0x38)));
+        assert_eq!(
+            dispatch(CMD_GSYNC_0150, &mut []),
+            Some(status::INVALID_ARGUMENT)
+        );
+        assert_eq!(
+            dispatch(CMD_GSYNC_0102, &mut []),
+            Some(status::INVALID_DEVICE)
+        );
+        assert_eq!(
+            dispatch(CMD_TSG_0104, &mut []),
+            Some(status::INVALID_OBJECT)
+        );
+        assert_eq!(
+            dispatch(CMD_DBG_040F, &mut []),
+            Some(status::INVALID_PARAM_STRUCT)
+        );
+        assert_eq!(
+            dispatch(CMD_PROF_0202, &mut []),
+            Some(status::INVALID_REQUEST)
+        );
+        assert_eq!(
+            dispatch(CMD_GRCTX_0104, &mut []),
+            Some(status::INVALID_STATE)
+        );
+        assert_eq!(
+            dispatch(CMD_GRCTX_0101, &mut []),
+            Some(status::NOT_SUPPORTED)
+        );
+        assert_eq!(
+            dispatch(CMD_VGPUCFG_0101, &mut []),
+            Some(status::OBJECT_NOT_FOUND)
+        );
+        assert_eq!(dispatch(CMD_SUBBIN_010D, &mut []), Some(status::OK));
+
+        let mut z4 = [0xffu8; 4];
+        assert_eq!(dispatch(CMD_SUBBIN_010E, &mut z4), Some(status::OK));
+        assert_eq!(z4, [0u8; 4]);
+        assert_eq!(
+            dispatch(CMD_SUBBIN_010E, &mut [0u8; 3]),
+            Some(status::INVALID_PARAM_STRUCT)
+        );
+        assert_eq!(dispatch(0xdead_beef, &mut []), None);
+    }
+}

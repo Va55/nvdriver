@@ -1596,3 +1596,32 @@ fn gp100_image_from_the_extracted_records() {
     let used = &output[..composed.total_bytes as usize];
     std::println!("{:#x} bytes, sha256 {}", used.len(), sha256(used));
 }
+
+#[test]
+fn gp104_gr_record_predicates_distinguish_none_partial_and_complete() {
+    let check = |descs: &[u32], any: bool, all: bool| {
+        let rows: Vec<_> = descs
+            .iter()
+            .map(|&d| (d, 0, 0, 4u32, 0u32, &[0u8; 4][..]))
+            .collect();
+        let bytes = crate::gpu::firmware_pack::tests::build(&rows);
+        let p = Pack::parse(&bytes).unwrap();
+        assert_eq!(
+            (has_any_gp104_gr_record(&p), has_all_gp104_gr_records(&p)),
+            (any, all)
+        );
+    };
+    check(&[crate::gpu::gp106_wpr::PMU_IMAGE], false, false);
+    for &desc in &GP104_GR_RECORDS {
+        check(&[desc], true, false);
+    }
+    for skip in 0..GP104_GR_RECORDS.len() {
+        let sub: Vec<u32> = GP104_GR_RECORDS
+            .iter()
+            .enumerate()
+            .filter_map(|(i, &d)| (i != skip).then_some(d))
+            .collect();
+        check(&sub, true, false);
+    }
+    check(&GP104_GR_RECORDS, true, true);
+}

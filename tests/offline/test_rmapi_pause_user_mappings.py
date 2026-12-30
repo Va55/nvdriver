@@ -49,7 +49,7 @@ static struct nv_rs_file_map_record record;
 static u64 inserted; static int zaps; static loff_t zapped_at[4], zapped_len[4];
 static bool nv_rs_file_map_get(u64 owner, struct nv_rs_file_map_record *out) { (void)owner; *out = record; return true; }
 static bool nv_rs_gpu_slot_is_live_gen(u32 gpu, u32 generation) { (void)gpu; return generation == 7; }
-static bool nv_rs_rmapi_dyn_bar1_admitted(int gpu, unsigned generation) { (void)gpu; return generation == 7; }
+static bool nv_rs_rmapi_dyn_bar1_faultable(int gpu, unsigned generation) { (void)gpu; return generation == 7; }
 static vm_fault_t vmf_insert_pfn_prot(struct vm_area_struct *v, unsigned long a, u64 pfn, int prot)
 { (void)v; (void)a; (void)prot; inserted = pfn; return VM_FAULT_NOPAGE; }
 static void unmap_mapping_range(struct address_space *m, loff_t start, loff_t len, int even_cows)

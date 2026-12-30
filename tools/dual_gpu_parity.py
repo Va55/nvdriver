@@ -275,7 +275,10 @@ def run_parity(args: argparse.Namespace, profile: Profile, stock_bdf: str, rust_
     report_out = REPORT_OUT if default_pair else OUT_DIR / f"dual-gpu-parity-{args.gpu}.json"
 
     OUT_DIR.mkdir(parents=True, exist_ok=True)
-    if not SUITE_BIN.exists() or SUITE_SRC.stat().st_mtime > SUITE_BIN.stat().st_mtime:
+    # Keep accepting an up-to-date prebuilt suite when the header is absent.
+    ptx_header = SUITE_SRC.with_name("cuda_ptx_target.h")
+    inputs = (SUITE_SRC, ptx_header) if ptx_header.exists() else (SUITE_SRC,)
+    if not SUITE_BIN.exists() or max(path.stat().st_mtime_ns for path in inputs) > SUITE_BIN.stat().st_mtime_ns:
         print("Compiling cuda-parity-suite...")
         SUITE_BIN.parent.mkdir(parents=True, exist_ok=True)
         sh(f"cc -O2 -Wall -Wextra -Werror {SUITE_SRC} -ldl -o {SUITE_BIN}")

@@ -78,3 +78,137 @@ impl<'a> Netlist<'a> {
         self.regions().find(|region| region.id == id)
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn write_catalog(
+        buf: &mut [u8],
+        word0: u32,
+        entries: &[(u32, u32, u32)],
+        payload: &[u8],
+    ) -> usize {
+        buf[0..4].copy_from_slice(&word0.to_le_bytes());
+        buf[4..8].copy_from_slice(&(entries.len() as u32).to_le_bytes());
+        let mut pos = 8;
+        for &(id, size, offset) in entries {
+            buf[pos..pos + 4].copy_from_slice(&id.to_le_bytes());
+            buf[pos + 4..pos + 8].copy_from_slice(&size.to_le_bytes());
+            buf[pos + 8..pos + 12].copy_from_slice(&offset.to_le_bytes());
+            pos += 12;
+        }
+        buf[pos..pos + payload.len()].copy_from_slice(payload);
+        pos + payload.len()
+    }
+
+    #[test]
+    fn parse_rejects_budget_header_and_region_bounds_violations() {
+        let limits = Limits {
+            max_bytes: 64,
+            max_regions: 2,
+        };
+
+        // Total byte budget exceeded (checked even if header is too short or valid).
+        assert_eq!(
+            Netlist::parse(&[0u8; 65], limits).err(),
+            Some(Error::Budget)
+        );
+
+        // Short header (< 8 bytes).
+        assert_eq!(Netlist::parse(&[0u8; 7], limits).err(), Some(Error::Header));
+
+        // Region count exceeds max_regions.
+        let mut too_many = [0u8; 8];
+        too_many[4..8].copy_from_slice(&3u32.to_le_bytes());
+        assert_eq!(Netlist::parse(&too_many, limits).err(), Some(Error::Budget));
+
+        // Header table truncated (count = 2 needs 8 + 24 = 32 bytes, only 31 supplied).
+        let mut trunc_table = [0u8; 31];
+        trunc_table[4..8].copy_from_slice(&2u32.to_le_bytes());
+        assert_eq!(
+            Netlist::parse(&trunc_table, limits).err(),
+            Some(Error::Header)
+        );
+
+        // Region end exceeds buffer length.
+        let mut buf = [0u8; 64];
+        let len = write_catalog(&mut buf, 0x1234, &[(7, 5, 20)], &[1, 2, 3, 4]);
+        assert_eq!(
+            Netlist::parse(&buf[..len], limits).err(),
+            Some(Error::RegionBounds)
+        );
+
+        // Region offset + size overflows or exceeds buffer length.
+        let len = write_catalog(&mut buf, 0x1234, &[(7, u32::MAX, 16)], &[0; 4]);
+        assert_eq!(
+            Netlist::parse(&buf[..len], limits).err(),
+            Some(Error::RegionBounds)
+        );
+    }
+
+    #[test]
+    fn parse_handles_empty_catalog_duplicate_ids_and_zero_length_boundary_region() {
+        let limits = Limits {
+            max_bytes: 256,
+            max_regions: 8,
+        };
+
+        let mut buf = [0u8; 64];
+        let empty_len = write_catalog(&mut buf, 0xdead_beef, &[], &[]);
+        let empty = Netlist::parse(&buf[..empty_len], limits).expect("empty catalog parses");
+        assert_eq!(empty.header_word0(), 0xdead_beef);
+        assert_eq!(empty.region_count(), 0);
+        assert_eq!(empty.regions().count(), 0);
+        assert_eq!(empty.get(0), None);
+
+        // 3 entries -> header is 8 + 36 = 44 bytes; payload starts at offset 44 (len 6 -> total 50).
+        let payload = [0x10, 0x20, 0x30, 0x40, 0x50, 0x60];
+        let len = write_catalog(
+            &mut buf,
+            0xcafe_babe,
+            &[
+                (9, 2, 44),  // first entry with id 9
+                (9, 4, 46),  // duplicate id 9 (must not shadow first in get())
+                (12, 0, 50), // zero-length region at exact buffer end
+            ],
+            &payload,
+        );
+        let netlist = Netlist::parse(&buf[..len], limits).expect("catalog parses");
+        assert_eq!(netlist.header_word0(), 0xcafe_babe);
+        assert_eq!(netlist.region_count(), 3);
+
+        let mut iter = netlist.regions();
+        let r0 = iter.next().unwrap();
+        let r1 = iter.next().unwrap();
+        let r2 = iter.next().unwrap();
+        assert_eq!(iter.next(), None);
+        assert_eq!(
+            r0,
+            Region {
+                id: 9,
+                offset: 44,
+                bytes: &[0x10, 0x20],
+            }
+        );
+        assert_eq!(
+            r1,
+            Region {
+                id: 9,
+                offset: 46,
+                bytes: &[0x30, 0x40, 0x50, 0x60],
+            }
+        );
+        assert_eq!(
+            r2,
+            Region {
+                id: 12,
+                offset: 50,
+                bytes: &[],
+            }
+        );
+        assert_eq!(netlist.get(9), Some(r0));
+        assert_eq!(netlist.get(12), Some(r2));
+        assert_eq!(netlist.get(99), None);
+    }
+}

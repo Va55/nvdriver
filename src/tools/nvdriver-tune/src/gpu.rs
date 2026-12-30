@@ -1,6 +1,7 @@
 //! Hardware discovery, PCIe Device Serial Number (DSN) extraction, and per-family clock ladders.
 
 use std::fs;
+use std::io;
 use std::path::{Path, PathBuf};
 
 /// Tunable GPU silicon families supported by `nvdriver-tune`.
@@ -181,6 +182,14 @@ impl GpuFamily {
     }
 }
 
+/// Diagnostic board power in milliwatts.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum BoardPower {
+    Instantaneous(u32),
+    /// The kernel exposes only `power1_average`, whose statistic and window are unqualified.
+    LegacyUnqualified(u32),
+}
+
 /// Live hwmon telemetry snapshot for a GPU (read without opening `/dev/nvidia*`).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct HwmonSample {
@@ -189,7 +198,7 @@ pub struct HwmonSample {
     pub gpu_util_pct: Option<u32>,
     pub mem_util_pct: Option<u32>,
     pub temp_c: Option<u32>,
-    pub power_mw: Option<u32>,
+    pub power: Option<BoardPower>,
 }
 
 /// Discovered NVIDIA GPU bound to `nvidia_rs`.
@@ -216,6 +225,23 @@ impl DiscoveredGpu {
     /// physical card across reboots and slot swaps.
     pub fn has_stable_identity(&self) -> bool {
         self.dsn.is_some() || self.uuid.is_some()
+    }
+
+    /// True when `recorded_id` matches this GPU's hardware identity, including when a previously
+    /// UUID-bound event is re-checked after PCIe DSN discovery recovers (so `self.id` changed from
+    /// `"uuid:..."` to `"dsn:..."` while `self.uuid` still matches). Never matches solely by BDF
+    /// when a hardware identity was recorded.
+    pub fn matches_recorded_id(&self, recorded_id: &str) -> bool {
+        if self.id == recorded_id {
+            return true;
+        }
+        if let Some(uuid) = recorded_id.strip_prefix("uuid:") {
+            return self.uuid.as_deref() == Some(uuid);
+        }
+        if let Some(dsn_hex) = recorded_id.strip_prefix("dsn:") {
+            return self.dsn.is_some_and(|d| format!("{d:016x}") == dsn_hex);
+        }
+        false
     }
 }
 
@@ -245,6 +271,18 @@ pub fn normalize_bdf(raw: &str) -> Option<String> {
     let (dom_opt, bus, dev, func) = parse_bdf_parts(raw)?;
     let dom = dom_opt.unwrap_or(0);
     Some(format!("{dom:04x}:{bus:02x}:{dev:02x}.{func:x}"))
+}
+
+/// True when a fault-event PCI address matches `gpu_bdf`. Explicit `dddd:bb:dd.f` addresses match
+/// exactly; functionless stock/GSP-RM Xid addresses (`dddd:bb:dd`) match any function on that
+/// device. Callers with a GPU inventory must only resolve functionless addresses when unique.
+pub fn fault_bdf_matches(fault_bdf: &str, gpu_bdf: &str) -> bool {
+    if fault_bdf.contains('.') {
+        return fault_bdf == gpu_bdf;
+    }
+    gpu_bdf
+        .rsplit_once('.')
+        .is_some_and(|(device, _)| device == fault_bdf)
 }
 
 /// Computes the driver's `nv_rs_pci_gpu_id` encoding (`(domain << 16) | (bus << 8) | dev`)
@@ -332,8 +370,22 @@ fn read_hex_u16(path: &Path) -> Option<u16> {
     u16::from_str_radix(hex, 16).ok()
 }
 
-fn read_u32_file(path: &Path) -> Option<u32> {
-    fs::read_to_string(path).ok()?.trim().parse::<u32>().ok()
+fn read_u32_file(path: &Path) -> io::Result<u32> {
+    fs::read_to_string(path)?
+        .trim()
+        .parse()
+        .map_err(|err| io::Error::new(io::ErrorKind::InvalidData, err))
+}
+
+fn read_board_power(mut read: impl FnMut(&str) -> io::Result<u32>) -> Option<BoardPower> {
+    match read("power1_input") {
+        Ok(uw) => Some(BoardPower::Instantaneous(uw / 1000)),
+        // ENODATA (including expiry) and failed reads preserve an instantaneous gap.
+        Err(err) if err.kind() == io::ErrorKind::NotFound => Some(BoardPower::LegacyUnqualified(
+            read("power1_average").ok()? / 1000,
+        )),
+        Err(_) => None,
+    }
 }
 
 /// Discovers all NVIDIA GPUs currently bound to `nvidia_rs` under `sys_pci_root`
@@ -407,18 +459,73 @@ pub fn read_hwmon_sample(sys_pci_root: &Path, bdf: &str) -> HwmonSample {
         return HwmonSample::default();
     };
     HwmonSample {
-        gpc_clock_mhz: read_u32_file(&dir.join("gpc_clock_mhz")),
-        mem_clock_mhz: read_u32_file(&dir.join("mem_clock_mhz")),
-        gpu_util_pct: read_u32_file(&dir.join("gpu_util_pct")),
-        mem_util_pct: read_u32_file(&dir.join("mem_util_pct")),
-        temp_c: read_u32_file(&dir.join("temp1_input")).map(|mc| mc / 1000),
-        power_mw: read_u32_file(&dir.join("power1_average")).map(|uw| uw / 1000),
+        gpc_clock_mhz: read_u32_file(&dir.join("gpc_clock_mhz")).ok(),
+        mem_clock_mhz: read_u32_file(&dir.join("mem_clock_mhz")).ok(),
+        gpu_util_pct: read_u32_file(&dir.join("gpu_util_pct")).ok(),
+        mem_util_pct: read_u32_file(&dir.join("mem_util_pct")).ok(),
+        temp_c: read_u32_file(&dir.join("temp1_input"))
+            .ok()
+            .map(|mc| mc / 1000),
+        power: read_board_power(|file| read_u32_file(&dir.join(file))),
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn power_reader_prefers_input_and_only_falls_back_on_absence() {
+        use BoardPower::{Instantaneous, LegacyUnqualified};
+
+        let missing = || Err(io::ErrorKind::NotFound.into());
+        let legacy = || Ok(166_000_000);
+        let cases = [
+            (missing(), legacy(), Some(LegacyUnqualified(166_000)), true),
+            (
+                Ok(211_300_999),
+                missing(),
+                Some(Instantaneous(211_300)),
+                false,
+            ),
+            (
+                Ok(211_300_000),
+                legacy(),
+                Some(Instantaneous(211_300)),
+                false,
+            ),
+            (Ok(0), legacy(), Some(Instantaneous(0)), false),
+            (
+                Err(io::ErrorKind::InvalidData.into()),
+                legacy(),
+                None,
+                false,
+            ),
+            (Err(io::Error::from_raw_os_error(61)), legacy(), None, false), // Linux ENODATA
+            (
+                Err(io::ErrorKind::PermissionDenied.into()),
+                legacy(),
+                None,
+                false,
+            ),
+            (missing(), Err(io::Error::from_raw_os_error(61)), None, true),
+            (missing(), missing(), None, true),
+        ];
+        for (input, average, expected, uses_legacy) in cases {
+            let mut input = Some(input);
+            let mut average = Some(average);
+            assert_eq!(
+                read_board_power(|file| match file {
+                    "power1_input" => input.take().unwrap(),
+                    "power1_average" => average.take().unwrap(),
+                    _ => panic!("unexpected channel {file}"),
+                }),
+                expected,
+            );
+            assert!(input.is_none());
+            assert_eq!(average.is_none(), uses_legacy);
+        }
+    }
 
     #[test]
     fn parse_pcie_dsn_walks_ext_cap_chain() {
@@ -464,6 +571,14 @@ mod tests {
         assert_eq!(pci_gpu_id_of_bdf("0001:b3:04.0"), Some(0x0001_b304));
         assert_eq!(parse_bdf_parts("81:00.0"), Some((None, 0x81, 0, 0)));
         assert_eq!(parse_bdf_parts("0000:81:00.0"), Some((Some(0), 0x81, 0, 0)));
+    }
+
+    #[test]
+    fn fault_bdf_matches_explicit_and_functionless_devices() {
+        assert!(fault_bdf_matches("0000:81:00.1", "0000:81:00.1"));
+        assert!(!fault_bdf_matches("0000:81:00.1", "0000:81:00.0"));
+        assert!(fault_bdf_matches("0000:81:00", "0000:81:00.1"));
+        assert!(!fault_bdf_matches("0000:81:00", "0000:81:01.0"));
     }
 
     #[test]

@@ -251,6 +251,10 @@ CUresult cuLaunchKernel(CUfunction fn,
     uint32_t *dst = (uint32_t *)(uintptr_t)(*(const CUdeviceptr *)params[1]);
     uint32_t rxor = *(const uint32_t *)params[2];
     uint32_t cnt = *(const uint32_t *)params[3];
+    /* On GPU 0, return its own source instead of GPU 1's without a CUDA error. */
+    if (getenv("WRONG_PEER") && g_current_ctx == (void *)(uintptr_t)0x1000u) {
+        src = g_allocs[0].ptr;
+    }
     for (uint32_t i = 0; i < cnt; i++) {
         dst[i] = src[i] ^ rxor;
     }
@@ -334,6 +338,7 @@ class CudaP2pCyclicReadStressTests(unittest.TestCase):
             "FAIL_DEVCOUNT",
             "DEVCOUNT_VAL",
             "FAIL_HOST_MALLOC",
+            "WRONG_PEER",
         ):
             env.pop(k, None)
         if extra_env:
@@ -363,6 +368,22 @@ class CudaP2pCyclicReadStressTests(unittest.TestCase):
         self.assertEqual(summary["mem_free"], 4)
         self.assertEqual(summary["mod_unload"], 2)
         self.assertEqual(summary["ctx_destroy"], 2)
+
+    def test_wrong_peer_data_fails_even_when_cuda_calls_succeed(self) -> None:
+        clean = json.loads(self._run().stdout)
+        res = self._run({"WRONG_PEER": "1"})
+        self.assertEqual(res.returncode, 1, res.stderr)
+        report = json.loads(res.stdout)
+        self.assertFalse(report["passed"])
+        self.assertEqual(report["rc"], 0)
+        self.assertEqual(report["rc_teardown"], 0)
+        self.assertEqual(report["total_ff_timeouts"], 0)
+        self.assertEqual(report["total_mismatches"], 8 * 131072)
+        self.assertEqual(report["per_gpu_mismatches"], [8 * 131072, 0])
+        # In the clean run each GPU reads the other GPU's source.
+        gpu1_source, gpu0_source = clean["per_gpu_digests"]
+        self.assertNotEqual(gpu1_source, gpu0_source)
+        self.assertEqual(report["per_gpu_digests"], [gpu0_source, gpu0_source])
 
     def test_teardown_errors_are_reported_and_cleanup_completes(self) -> None:
         cases = [

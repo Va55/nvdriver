@@ -196,7 +196,7 @@ log() { printf '%s %s\n' "$(date +%H:%M:%S)" "$*"; }
 die() { printf 'ABORT: %s\n' "$*" >&2; exit 1; }
 # die once the watchdog runs but before anything touched the GPU: disarm it first, or it restarts the machine
 die_disarmed() {
-    touch "$RUN/disarm"; kill "${KMSG_PID:-0}" 2>/dev/null
+    touch "$RUN/disarm"; [ -z "${KMSG_PID:-}" ] || kill "$KMSG_PID" 2>/dev/null
     echo "stopped: $*" >> "$RUN/summary.txt"
     die "$*"
 }
@@ -1150,7 +1150,7 @@ EOF
     write_atomic "$RUN/step" setup && write_atomic "$RUN/deadline" "$(( $(now) + 300 ))" \
         || die "cannot write the watchdog's step and deadline files in $RUN; not starting"
     # Before the console goes dark nothing needs a restart: an interrupt just disarms and stops.
-    trap 'touch "$RUN/disarm"; kill "${KMSG_PID:-0}" 2>/dev/null; echo "interrupted before start" >> "$RUN/summary.txt"; exit 130' INT TERM
+    trap 'touch "$RUN/disarm"; [ -z "${KMSG_PID:-}" ] || kill "$KMSG_PID" 2>/dev/null; echo "interrupted before start" >> "$RUN/summary.txt"; exit 130' INT TERM
     # dmesg --follow retries after EPIPE (ring-buffer overrun), unlike a plain read of /dev/kmsg.
     setsid dmesg --follow < /dev/null > "$RUN/kmsg-live.txt" 2>&1 &
     KMSG_PID=$!

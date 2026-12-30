@@ -33,6 +33,25 @@ __file__ = str(START)
 exec(compile(_text[:_text.index(_end)], str(START), "exec"), globals())  # noqa: S102
 __file__ = str(HERE)
 
+# Bind the exports of the fixture executed in this module.
+DIGEST = globals()["DIGEST"]
+F_PMU = globals()["F_PMU"]
+GPU = globals()["GPU"]
+PMU = globals()["PMU"]
+ROOT = globals()["ROOT"]
+asserts = globals()["asserts"]
+b = globals()["b"]
+byte = globals()["byte"]
+call = globals()["call"]
+d = globals()["d"]
+diag = globals()["diag"]
+pmu_restore = globals()["pmu_restore"]
+pmu_snapshot = globals()["pmu_snapshot"]
+pointer = globals()["pointer"]
+state = globals()["state"]
+sym = globals()["sym"]
+trace = globals()["trace"]
+
 SPACE = PMU + 0xc20
 require(pointer(SPACE + 0x48) == sym("_nv052303rm"), hex(pointer(SPACE + 0x48)))
 require(pointer(SPACE + 0x58) == sym("_nv052288rm") and pointer(SPACE + 0x60) == sym("_nv052284rm"))

@@ -84,7 +84,7 @@ HERE = Path(__file__).resolve()
 FALCON = HERE.with_name("check_gpu_falcon_vaspace_binary.py")
 _text = FALCON.read_text()
 _end = "# ------------------------------------------------- the traced V100 case"
-_update = "HANDLERS.update({  # noqa: F821"
+_update = "HANDLERS.update({"
 require(_text.count(_end) == 1 and _text.count(_update) == 1)
 __file__ = str(FALCON)
 exec(compile(_text[:_text.index(_update)], str(FALCON), "exec"), globals())  # noqa: S102

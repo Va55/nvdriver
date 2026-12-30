@@ -1,6 +1,6 @@
 extern crate std;
 use super::*;
-use std::{collections::BTreeMap, format, string::String, string::ToString, vec::Vec};
+use std::{collections::BTreeMap, format, string::String, string::ToString, vec, vec::Vec};
 
 const BUFFER_ADDRESS: u64 = 0x7_fdf7_d000;
 const BUFFER_BYTES: u32 = 0x19d0;
@@ -232,6 +232,55 @@ fn traced_argument_block_layout() {
     );
     assert_eq!(instance_word(0x7_fdf7_e000), 0x407f_df7e);
     assert_eq!(dmem_bytes(0x400e_0100), 0x1_0000);
+}
+
+#[test]
+fn argument_port_status_stops_the_full_pmu_start_before_boot_registers() {
+    let mut model = Model::default();
+    model.reads.insert(DMEM_BOUNDARY, vec![1]);
+    model.reads.insert(DMEMC, vec![0x2000_0000]);
+    model.settings.extend([
+        ("fs13".to_string(), "0".to_string()),
+        ("fs7".to_string(), "0".to_string()),
+        ("vbios".to_string(), "0".to_string()),
+        ("freq".to_string(), "83d60".to_string()),
+        ("clk".to_string(), "0".to_string()),
+        ("fuse".to_string(), "56".to_string()),
+        ("fusev".to_string(), "0".to_string()),
+    ]);
+    for (offset, values) in [
+        (CPUCTL, vec![0x50]),
+        (ENGINE_RESET, vec![0]),
+        (REG_1221FC, vec![0]),
+        (ENGINE_RESET_STATUS, vec![0x77]),
+        (MAILBOX0, vec![0]),
+        (DMACTL, vec![1]),
+        (IDLESTATE, vec![0]),
+        (BOOT0, vec![0x1400_00a1]),
+        (ITFEN, vec![4, 5]),
+        (DEBUG1, vec![0x40, 0x1_0040]),
+        (BIND_DONE, vec![1]),
+        (HWCFG, vec![0x400e_0100]),
+        (CPUCTL_ALIAS, vec![0]),
+    ] {
+        model.reads.insert(offset, values);
+    }
+    let inputs = Inputs::traced_v100();
+    model.inputs = Some(inputs);
+    let outcome = load(&mut model, &inputs).unwrap();
+    assert_eq!(outcome.status, NvStatus(0x3f));
+    assert_eq!(outcome.state, 1);
+    let error = model
+        .trace
+        .iter()
+        .position(|event| event == "r:10a1c0:20000000")
+        .expect("the first protected word reports the port error");
+    assert!(!model.trace[error + 1..].iter().any(|event| {
+        event.starts_with("w:10a104:")
+            || event.starts_with("w:10a100:")
+            || event.starts_with("w:10a130:")
+            || event.starts_with("w:10a080:")
+    }));
 }
 
 #[test]

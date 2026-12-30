@@ -313,7 +313,7 @@ def main(argv: list[str] | None = None) -> int:
     inspected = [inspect_symbol(binary, sym) for sym in args.inspect]
 
     report = {
-        "passed": len(missing) == 0 and sha256_match,
+        "passed": bool(cited) and not missing and sha256_match,
         "binary": str(binary),
         "binary_sha256": digest,
         "canonical_580_sha256_match": sha256_match,
@@ -331,6 +331,8 @@ def main(argv: list[str] | None = None) -> int:
             f"defined in {binary} (sha256_match={report['canonical_580_sha256_match']}, "
             f"missing={len(missing)})"
         )
+        if not cited:
+            print("  No citations found in the requested sources.")
         if not sha256_match:
             print(
                 f"  SHA256 MISMATCH: expected canonical 580.178.04 {CANONICAL_580_SHA256}, "

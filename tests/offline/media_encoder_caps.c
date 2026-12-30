@@ -9,6 +9,7 @@ static void *lookup(const char *name);
 static int fake_ioctl(int fd, unsigned long request, void *arg);
 #define dlopen(name, flags) ((void *)1)
 #define dlsym(lib, name) lookup(name)
+#define dlclose(lib) ((void)(lib))
 #define open(path, flags) 42
 #define ioctl fake_ioctl
 #define close(fd) ((void)(fd))

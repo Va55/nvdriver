@@ -45,7 +45,7 @@ static inline void kfree(void *p){free(p);}
 struct device {u64 *dma_mask,coherent_dma_mask;unsigned refs;};
 static inline struct device *get_device(struct device *d){if(d)d->refs++;return d;}
 static inline void put_device(struct device *d){if(d){assert(d->refs);d->refs--;}}
-struct nv_rs_pci {struct device dev;u64 mask;unsigned refs,dma_users,bits;bool removed,bus_master;};
+struct nv_rs_pci {struct device dev;u64 mask,dsn;unsigned refs,dma_users,bits;bool removed,bus_master;};
 static inline bool nv_rs_pci_get(struct nv_rs_pci *p){if(!p||!p->refs)return false;p->refs++;return true;}
 static inline void nv_rs_pci_put(struct nv_rs_pci *p){assert(p->refs);p->refs--;}
 static inline struct device *nv_rs_pci_device(struct nv_rs_pci *p){return &p->dev;}

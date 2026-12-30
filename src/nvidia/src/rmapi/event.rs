@@ -61,6 +61,8 @@ pub struct OsEvent {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Source {
     Subdevice,
+    /// A subdevice whose nonstall dispatcher posts only OS event records.
+    SubdeviceOsNonstall,
     /// Another object that implements `INotifier` (a channel, an engine object).
     Notifier,
 }
@@ -206,12 +208,19 @@ impl<A: RmAlloc> Table<A> {
         }
     }
 
-    fn record(&self, client: u32, fd: u32) -> Option<OsEvent> {
+    pub(super) fn record(&self, client: u32, fd: u32) -> Option<OsEvent> {
         self.os
             .iter()
             .flatten()
             .find(|record| record.client == client && record.fd == fd)
             .copied()
+    }
+
+    pub fn record_by_serial(&self, client: u32, serial: u64) -> Option<&OsEvent> {
+        self.os
+            .iter()
+            .flatten()
+            .find(|record| record.client == client && record.serial == serial)
     }
     pub fn os_event_count(&self) -> usize {
         self.os.iter().flatten().count()
@@ -297,12 +306,10 @@ impl<A: RmAlloc> Table<A> {
         Ok(())
     }
 
-    /// `rm_client_free_os_events`: a root client was freed.
-    pub fn purge_client(&mut self, client: u32) -> usize {
+    pub(super) fn purge_os_events(&mut self, mut matches: impl FnMut(OsEvent) -> bool) -> usize {
         let mut purged = 0;
-        let len = self.os.len();
-        for idx in 0..len {
-            if self.os[idx].is_some_and(|record| record.client == client) {
+        for idx in 0..self.os.len() {
+            if self.os[idx].is_some_and(&mut matches) {
                 let _ = self.os.clear_slot(idx);
                 purged += 1;
             }
@@ -313,21 +320,15 @@ impl<A: RmAlloc> Table<A> {
         purged
     }
 
+    /// `rm_client_free_os_events`: a root client was freed.
+    pub fn purge_client(&mut self, client: u32) -> usize {
+        self.purge_os_events(|record| record.client == client)
+    }
+
     /// `free_os_events(nvfp, 0)` of `rm_cleanup_file_private`: a file was closed. The
     /// original's test also matches records whose client handle is 0.
     pub fn purge_file(&mut self, file: u64) -> usize {
-        let mut purged = 0;
-        let len = self.os.len();
-        for idx in 0..len {
-            if self.os[idx].is_some_and(|record| record.file == file || record.client == 0) {
-                let _ = self.os.clear_slot(idx);
-                purged += 1;
-            }
-        }
-        if purged != 0 {
-            self.generation = self.generation.wrapping_add(1);
-        }
-        purged
+        self.purge_os_events(|record| record.file == file || record.client == 0)
     }
 
     /// The Event constructor (`eventConstruct_IMPL`, 580.178.04), after [`fixup`].
@@ -372,7 +373,6 @@ impl<A: RmAlloc> Table<A> {
                 else {
                     return status::OBJECT_NOT_FOUND;
                 };
-                crate::le::idx::put_u64(params, 16, record.serial);
                 (record.serial, 0, 0)
             }
             CLASS_KERNEL_CALLBACK => {
@@ -396,16 +396,25 @@ impl<A: RmAlloc> Table<A> {
         // registerEventNotification.
         let nonstall = notify_index & FLAG_NONSTALL_INTR != 0;
         if nonstall {
-            if kind != Source::Subdevice {
-                return status::INVALID_ARGUMENT;
-            }
-            if !nonstall_engine_exists(notify_index & NOTIFY_INDEX_MASK) {
+            let index = notify_index & NOTIFY_INDEX_MASK;
+            // stock divergence SD-239: OS-event-only nonstall dispatch on GP104.
+            let supported = match kind {
+                Source::Notifier => return status::INVALID_ARGUMENT,
+                Source::SubdeviceOsNonstall => {
+                    callback_fn == 0 && crate::gpu::gp104_nonstall::event_slot(index).is_some()
+                }
+                Source::Subdevice => nonstall_engine_exists(index),
+            };
+            if !supported {
                 return status::NOT_SUPPORTED;
             }
         }
         let Some(slot) = self.events.ensure_slot() else {
             return status::INSUFFICIENT_RESOURCES;
         };
+        if request.class == CLASS_OS_EVENT {
+            crate::le::idx::put_u64(params, 16, record_serial);
+        }
         *slot = Some(Event {
             client: request.client,
             handle: request.handle,
@@ -654,5 +663,118 @@ mod tests {
         assert!(!host_engine_listener(&a, 1, 0x6000_ffff));
         // the flags above the index do not matter to the match
         assert!(host_engine_listener(&a, 1, 0x6000_0001));
+    }
+
+    #[test]
+    fn record_by_serial_and_purge_os_events_match_and_bump_generation() {
+        let mut table: Table = Table::new();
+        let mut req = [0u8; ESCAPE_BYTES];
+        put(&mut req, 0, 0xc1d0_0001);
+        put(&mut req, 8, 7);
+        assert_eq!(table.alloc_os_event(0x100, &mut req), Ok(()));
+        assert_eq!(word(&req, 12), status::OK.0);
+        let rec = table.record(0xc1d0_0001, 7).expect("allocated os event");
+        assert_eq!(table.record_by_serial(0xc1d0_0001, rec.serial), Some(&rec));
+        assert_eq!(table.record_by_serial(0xc1d0_0002, rec.serial), None);
+        assert_eq!(table.record_by_serial(0xc1d0_0001, rec.serial + 1), None);
+
+        let gen_before = table.generation;
+        assert_eq!(table.purge_os_events(|r| r.fd == 99), 0);
+        assert_eq!(table.generation, gen_before);
+        assert_eq!(table.purge_os_events(|r| r.serial == rec.serial), 1);
+        assert_eq!(table.generation, gen_before + 1);
+        assert_eq!(table.record_by_serial(0xc1d0_0001, rec.serial), None);
+    }
+
+    #[test]
+    fn os_only_nonstall_source_rejects_kernel_callbacks_and_unrouted_engines() {
+        let mut table = Table::<DefaultAlloc>::new();
+        let mut record = [0u8; ESCAPE_BYTES];
+        put(&mut record, 0, 1);
+        put(&mut record, 8, 10);
+        table.alloc_os_event(1, &mut record).unwrap();
+        for (i, (source, class, notify, data, expected)) in [
+            (
+                Source::SubdeviceOsNonstall,
+                CLASS_KERNEL_CALLBACK,
+                FLAG_NONSTALL_INTR | 23,
+                1u64,
+                status::NOT_SUPPORTED,
+            ),
+            (
+                Source::SubdeviceOsNonstall,
+                CLASS_KERNEL_CALLBACK_EX,
+                FLAG_NONSTALL_INTR | 23,
+                1,
+                status::NOT_SUPPORTED,
+            ),
+            (
+                Source::SubdeviceOsNonstall,
+                CLASS_OS_EVENT,
+                FLAG_NONSTALL_INTR | 27,
+                10,
+                status::NOT_SUPPORTED,
+            ),
+            (
+                Source::Notifier,
+                CLASS_OS_EVENT,
+                FLAG_NONSTALL_INTR | 23,
+                10,
+                status::INVALID_ARGUMENT,
+            ),
+            (
+                Source::Subdevice,
+                CLASS_OS_EVENT,
+                FLAG_NONSTALL_INTR | 27,
+                10,
+                status::OK,
+            ),
+            (
+                Source::SubdeviceOsNonstall,
+                CLASS_OS_EVENT,
+                FLAG_NONSTALL_INTR | 23,
+                10,
+                status::OK,
+            ),
+            (
+                Source::SubdeviceOsNonstall,
+                CLASS_KERNEL_CALLBACK_EX,
+                23,
+                1,
+                status::OK,
+            ),
+            (
+                Source::Subdevice,
+                CLASS_KERNEL_CALLBACK,
+                FLAG_NONSTALL_INTR | 23,
+                1,
+                status::OK,
+            ),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let mut params = [0u8; PARAMS];
+            put(&mut params, 4, 2);
+            put(&mut params, 12, notify);
+            crate::le::idx::put_u64(&mut params, 16, data);
+            let handle = 100 + i as u32;
+            let got = table.construct(
+                &mut Request {
+                    client: 1,
+                    handle,
+                    class,
+                    kernel: true,
+                    kernel_cb_ex: Some((1, 2)),
+                    params: &mut params,
+                },
+                &|_| Some((source, 0)),
+            );
+            assert_eq!(got, expected, "case {i}");
+            assert_eq!(table.event(1, handle).is_some(), expected == status::OK);
+            if expected != status::OK {
+                assert_eq!(crate::le::idx::u64(&params, 16), data, "case {i}");
+            }
+        }
     }
 }

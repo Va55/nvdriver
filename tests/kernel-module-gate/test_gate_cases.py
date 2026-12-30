@@ -410,7 +410,10 @@ class KernelModuleGate(unittest.TestCase):
                 shutil.copyfile(ROOT / path, repo / path)
 
             # Exercise the real modules recipe without compiling or loading a module.
-            (repo / "src/nvidia/Makefile").write_text("all:\n\t@:\n", encoding="utf-8")
+            (repo / "src/nvidia/Makefile").write_text(
+                'all:\n\t@echo "$(KERNEL_OUTPUT)" > ../../kernel-open/rust.path\n',
+                encoding="utf-8",
+            )
             (repo / "tools/check_kernel_module.py").write_text(
                 "import os\n"
                 "from pathlib import Path\n"
@@ -420,32 +423,76 @@ class KernelModuleGate(unittest.TestCase):
             )
 
             source_config = b"CONFIG_X86_KERNEL_IBT=y\n"
-            output_config = b"# CONFIG_X86_KERNEL_IBT is not set\n"
-            for directory, config in (("kernel-source", source_config), ("kernel-output", output_config)):
+            output_config = b"# CONFIG_X86_KERNEL_IBT is not set\nCONFIG_DRM=m\n"
+            for directory, config in (("kernel-source", source_config), ("kernel-output", output_config),
+                                      ("kernel-output build", output_config)):
                 kernel = work / directory
                 kernel.mkdir()
                 (kernel / ".config").write_bytes(config)
+                (kernel / "include/generated").mkdir(parents=True)
+                # Model Kbuild's saved compile command when all relative header
+                # dependencies in both trees predate the shared module objects.
                 (kernel / "Makefile").write_text(
-                    'modules:\n\t@cp .config "$(M)/built-with.config"\n', encoding="utf-8"
+                    'ORDER_SUFFIX ?= o\n'
+                    'modules:\n'
+                    '\t@echo "$(M)/nvidia_rs.$(ORDER_SUFFIX)" > "$(M)/modules.order"\n'
+                    '\t@if grep -q "^CONFIG_DRM=m" .config; then \\\n'
+                    '\t  touch "$(M)/nvidia_rs_drm.ko" && \\\n'
+                    '\t  echo "$(M)/nvidia_rs_drm.$(ORDER_SUFFIX)" >> "$(M)/modules.order"; fi\n'
+                    '\t@echo "$(KCFLAGS)" > "$(M)/current.cmd"\n'
+                    '\t@if ! cmp -s "$(M)/current.cmd" "$(M)/saved.cmd"; then \\\n'
+                    '\t  cp .config "$(M)/built-with.config" && \\\n'
+                    '\t  cat include/generated/autoconf.h include/generated/utsrelease.h > "$(M)/built-with.headers" && \\\n'
+                    '\t  mv "$(M)/current.cmd" "$(M)/saved.cmd" && echo build >> "$(M)/log"; fi\n',
+                    encoding="utf-8",
                 )
 
             env = {"PATH": os.environ["PATH"], "HOME": tmp}
+            (work / "alias").symlink_to(work / "kernel-output", target_is_directory=True)
+            output = repo / "kernel-open"
+            source = ("KERNEL_OUTPUT=kernel-source",)
+            alias = ("KERNEL_OUTPUT=alias", "ORDER_SUFFIX=ko")
             cases = (
-                (("KERNEL_SOURCES=kernel-source",), source_config),
-                (("KDIR=kernel-source", "SYSOUT=kernel-output"), output_config),
+                (("KERNEL_SOURCES=kernel-source",), source_config, "INPUT", "a", 1),
+                (("KDIR=kernel-source", "SYSOUT=kernel-output"), output_config, "INPUT", "a", 2),
+                (alias, output_config, "INPUT", "a", 2),
+                (alias, output_config, "HWMON", "a", 3),
+                (alias, output_config, "HWMON", "b", 4),
+                (alias, output_config, "HWMON", "b", 4),
+                (("KERNEL_OUTPUT=kernel-output build",), output_config, "HWMON", "b", 5),
+                (source, source_config, "HWMON", "b", 6),
             )
-            for options, config in cases:
-                with self.subTest(options=options):
+            for options, config, feature, release, builds in cases:
+                with self.subTest(options=options, feature=feature, release=release, builds=builds):
+                    # A restored header tree can have the same path, file sizes
+                    # and mtimes. Change each compiled input independently.
+                    directory = "kernel-output" if options == alias else options[-1].split("=", 1)[1]
+                    kernel = work / directory
+                    headers = {
+                        "autoconf.h": f"#define CONFIG_{feature} 1\n",
+                        "utsrelease.h": f'#define UTS_RELEASE "6.12-{release}"\n',
+                    }
+                    for name, content in headers.items():
+                        path = kernel / "include/generated" / name
+                        path.write_text(content, encoding="utf-8")
+                        os.utime(path, (1, 1))
                     result = _run(
-                        ["make", "-f", str(repo / "Makefile"), "modules", *options],
+                        ["make", "-f", str(repo / "Makefile"), "modules", "KCFLAGS=-Wall -Wextra -include $(CURDIR)/extra.h", *options],
                         cwd=work,
                         env=env,
                         capture_output=True,
                         text=True,
                     )
                     self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
-                    self.assertEqual((repo / "kernel-open/built-with.config").read_bytes(), config)
-                    self.assertEqual((repo / "kernel-open/audited.config").read_bytes(), config)
+                    self.assertEqual((output / "built-with.config").read_bytes(), config)
+                    self.assertEqual((output / "built-with.headers").read_text(), "".join(headers.values()))
+                    self.assertEqual((output / "audited.config").read_bytes(), config)
+                    self.assertIn(f"-Wall -Wextra -include {kernel}/extra.h", (output / "saved.cmd").read_text())
+                    self.assertEqual((output / "log").read_text().splitlines(), ["build"] * builds)
+                    self.assertEqual((output / "nvidia_rs_drm.ko").exists(), config == output_config)
+                    rust_output = Path((output / "rust.path").read_text().strip())
+                    self.assertEqual(rust_output, kernel)
+                    self.assertEqual((rust_output / ".config").read_bytes(), config)
 
     def test_default_validation_requires_the_module(self):
         # A run that is not object-only must fail on a missing module rather than report green with

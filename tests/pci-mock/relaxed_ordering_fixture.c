@@ -261,7 +261,7 @@ int main(void)
     enable_pcie_relaxed_ordering = 1;
     p = base_pcie_gpu();
     reset_counters();
-    kzalloc_fail_at = 2; /* 1 = struct nv_rs_pci, 2 = struct nv_rs_ro_pending */
+    kzalloc_fail_at = 3; /* 1 = struct nv_rs_pci, 2 = struct nv_rs_pci_claim, 3 = struct nv_rs_ro_pending */
     CHECK(!nv_rs_pci_open(&p, &lease));
     CHECK(!nv_rs_pci_relaxed_ordering_active(lease));
     CHECK(p.device_control == 0x0020);

@@ -2,7 +2,7 @@
 
 Name:           nvdriver-dkms
 # Bump Version and dkms.conf's PACKAGE_VERSION for any change to the DKMS build inputs.
-Version:        0.4.0
+Version:        0.5.0
 Release:        1%{?dist}
 Summary:        Open-source Rust Linux kernel driver for NVIDIA GPUs (DKMS)
 
@@ -566,5 +566,8 @@ fi
 %config(noreplace) %{_sysconfdir}/modprobe.d/nvdriver.conf
 
 %changelog
+* Mon Dec 28 2026 nvdriver maintainers <eric@quixi.ai> - 0.5.0-1
+- Update DKMS sources to nvdriver 0.5.0.
+
 * Thu Dec 24 2026 nvdriver maintainers <eric@quixi.ai> - 0.4.0-1
 - Initial Fedora/RHEL DKMS RPM packaging matching safe AUTOLOAD=0 defaults.

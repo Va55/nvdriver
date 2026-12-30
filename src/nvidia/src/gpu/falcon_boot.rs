@@ -246,3 +246,424 @@ impl<B: BootIo> Bootstrap<B> {
         })
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::le::idx;
+
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    enum Event {
+        GateClock,
+        ResetHold(bool),
+        DelayUs,
+        Write32(u32, u32),
+        BindInstance(u32, u32),
+        LegacyDmaSetup,
+        CopyDmem,
+        Start,
+        WaitFinish,
+    }
+
+    struct MockBootloader {
+        metadata: [u8; 16],
+        metadata_len: usize,
+        code: [u8; 512],
+        code_len: usize,
+    }
+
+    impl MockBootloader {
+        fn valid(tag: u32, bytes: u32) -> Self {
+            let mut metadata = [0u8; 16];
+            idx::put_u32(&mut metadata, 0, tag);
+            idx::put_u32(&mut metadata, 12, bytes);
+            let mut code = [0u8; 512];
+            for (i, b) in code.iter_mut().enumerate() {
+                *b = (i as u8).wrapping_mul(3).wrapping_add(1);
+            }
+            Self {
+                metadata,
+                metadata_len: 16,
+                code,
+                code_len: bytes as usize,
+            }
+        }
+    }
+
+    struct MockBootIo {
+        engine: EngineState,
+        clock_present: Result<bool, u32>,
+        bootloader: Option<MockBootloader>,
+        saved_dma_reg: u32,
+        hwcfg_reg: u32,
+        mapped_addr: u64,
+        bind_clears_virtual_dma: bool,
+        dmem_status: NvStatus,
+        wait_status: ServiceResult<NvStatus, u32>,
+        wait_clears_ownership: bool,
+        events: [Option<Event>; 128],
+        event_count: usize,
+        saw_privileged_during_reset: bool,
+        saw_restored_privileged_at_delay: bool,
+        captured_dmem: [u8; 0x54],
+    }
+
+    impl MockBootIo {
+        fn new(bootloader: MockBootloader) -> Self {
+            Self {
+                engine: EngineState {
+                    busy: false,
+                    privileged: false,
+                    reset_flag_a: true,
+                    reset_flag_b: true,
+                    virtual_dma: false,
+                    second_mapping: true,
+                    running: false,
+                },
+                clock_present: Ok(true),
+                bootloader: Some(bootloader),
+                saved_dma_reg: 0x1357_2468,
+                hwcfg_reg: 16, // 16 * 256 = 4096 bytes of IMEM
+                mapped_addr: 0x0000_0001_2345_6000,
+                bind_clears_virtual_dma: false,
+                dmem_status: NvStatus::OK,
+                wait_status: Ok(NvStatus::OK),
+                wait_clears_ownership: true,
+                events: [None; 128],
+                event_count: 0,
+                saw_privileged_during_reset: true,
+                saw_restored_privileged_at_delay: false,
+                captured_dmem: [0u8; 0x54],
+            }
+        }
+
+        fn push(&mut self, event: Event) {
+            assert!(
+                self.event_count < self.events.len(),
+                "MockBootIo event buffer overflow"
+            );
+            self.events[self.event_count] = Some(event);
+            self.event_count += 1;
+        }
+
+        fn events(&self) -> &[Option<Event>] {
+            &self.events[..self.event_count]
+        }
+    }
+
+    impl RegisterIo for MockBootIo {
+        fn read32(&mut self, offset: u32) -> Result<u32, NvStatus> {
+            match offset {
+                4 => Ok(self.saved_dma_reg),
+                0x108 => Ok(self.hwcfg_reg),
+                _ => Err(NvStatus::INVALID_ARGUMENT),
+            }
+        }
+
+        fn write32(&mut self, offset: u32, value: u32) -> Result<(), NvStatus> {
+            self.push(Event::Write32(offset, value));
+            Ok(())
+        }
+    }
+
+    impl BootIo for MockBootIo {
+        type Unavailable = u32;
+        type Bootloader = MockBootloader;
+        type Image = u32;
+        type Vm = u32;
+        type Mapping = u64;
+
+        fn engine(&mut self) -> &mut EngineState {
+            &mut self.engine
+        }
+
+        fn clock_present(&mut self) -> Result<bool, Self::Unavailable> {
+            self.clock_present
+        }
+
+        fn bootloader(&mut self) -> ServiceResult<Self::Bootloader, Self::Unavailable> {
+            self.bootloader.take().ok_or(ServiceError::Unavailable(1))
+        }
+
+        fn metadata(owner: &Self::Bootloader) -> &[u8] {
+            &owner.metadata[..owner.metadata_len]
+        }
+
+        fn code(owner: &Self::Bootloader) -> &[u8] {
+            &owner.code[..owner.code_len]
+        }
+
+        fn gate_clock(&mut self) -> Result<(), Self::Unavailable> {
+            assert!(self.engine.privileged);
+            assert!(!self.engine.reset_flag_a && !self.engine.reset_flag_b);
+            self.push(Event::GateClock);
+            Ok(())
+        }
+
+        fn reset_hold(&mut self, hold: bool) -> Result<(), Self::Unavailable> {
+            self.saw_privileged_during_reset &= self.engine.privileged;
+            self.push(Event::ResetHold(hold));
+            Ok(())
+        }
+
+        fn delay_one_microsecond(&mut self) -> Result<(), Self::Unavailable> {
+            self.saw_restored_privileged_at_delay = !self.engine.privileged;
+            self.push(Event::DelayUs);
+            Ok(())
+        }
+
+        fn create_vm(&mut self) -> ServiceResult<Self::Vm, Self::Unavailable> {
+            Ok(42)
+        }
+
+        fn map_image(
+            &mut self,
+            vm: &mut Self::Vm,
+            _image: &Self::Image,
+        ) -> ServiceResult<Self::Mapping, Self::Unavailable> {
+            assert_eq!(*vm, 42);
+            Ok(self.mapped_addr)
+        }
+
+        fn mapped_address(mapping: &Self::Mapping) -> u64 {
+            *mapping
+        }
+
+        fn bind_instance(
+            &mut self,
+            vm: &mut Self::Vm,
+            dma_index: u32,
+        ) -> Result<(), Self::Unavailable> {
+            self.push(Event::BindInstance(*vm, dma_index));
+            if self.bind_clears_virtual_dma {
+                self.engine.virtual_dma = false;
+            }
+            Ok(())
+        }
+
+        fn legacy_dma_setup(&mut self) -> Result<(), Self::Unavailable> {
+            self.push(Event::LegacyDmaSetup);
+            Ok(())
+        }
+
+        fn copy_dmem(
+            &mut self,
+            descriptor: &[u8; 0x54],
+        ) -> ServiceResult<NvStatus, Self::Unavailable> {
+            self.push(Event::CopyDmem);
+            self.captured_dmem = *descriptor;
+            Ok(self.dmem_status)
+        }
+
+        fn start(&mut self) -> Result<(), Self::Unavailable> {
+            self.push(Event::Start);
+            Ok(())
+        }
+
+        fn wait_finish(
+            &mut self,
+            ownership: &mut Ownership<Self::Vm, Self::Mapping>,
+        ) -> ServiceResult<NvStatus, Self::Unavailable> {
+            assert!(self.engine.running);
+            self.push(Event::WaitFinish);
+            if self.wait_clears_ownership {
+                ownership.vm = None;
+                ownership.image = None;
+                self.engine.running = false;
+                self.engine.virtual_dma = false;
+            }
+            match &self.wait_status {
+                Ok(s) => Ok(*s),
+                Err(ServiceError::Executed(s)) => Err(ServiceError::Executed(*s)),
+                Err(ServiceError::Unavailable(e)) => Err(ServiceError::Unavailable(*e)),
+            }
+        }
+    }
+
+    #[test]
+    fn launch_preflight_rejections_occur_before_any_hardware_mutation_and_quarantine() {
+        // Missing clock -> Service(Executed(0x56))
+        let mut io = MockBootIo::new(MockBootloader::valid(2, 256));
+        io.clock_present = Ok(false);
+        let mut boot = Bootstrap::new(io);
+        assert_eq!(boot.phase(), Phase::New);
+        assert!(boot.with_recovery(|_, _| 1u32).is_none());
+        let mut desc = [0u8; 0x54];
+        assert_eq!(
+            boot.launch(&mut desc, &0, 64),
+            Err(Error::Service(ServiceError::Executed(NvStatus(0x56))))
+        );
+        assert_eq!(boot.phase(), Phase::Failed);
+        assert_eq!(boot.io().events(), &[]);
+        assert_eq!(boot.launch(&mut desc, &0, 64), Err(Error::Quarantined));
+        assert_eq!(boot.with_recovery(|_, _| 7u32), Some(7));
+
+        // Busy engine -> Service(Executed(99))
+        let mut io = MockBootIo::new(MockBootloader::valid(2, 256));
+        io.engine.busy = true;
+        let mut boot = Bootstrap::new(io);
+        assert_eq!(
+            boot.launch(&mut desc, &0, 64),
+            Err(Error::Service(ServiceError::Executed(NvStatus(99))))
+        );
+        assert_eq!(boot.io().events(), &[]);
+
+        // Short metadata -> Bootloader(Bounds)
+        let mut bl = MockBootloader::valid(2, 256);
+        bl.metadata_len = 12;
+        let mut boot = Bootstrap::new(MockBootIo::new(bl));
+        assert_eq!(
+            boot.launch(&mut desc, &0, 64),
+            Err(Error::Bootloader(falcon_imem::Error::Bounds))
+        );
+        assert_eq!(boot.io().events(), &[]);
+
+        // Unaligned size -> Service(Executed(0x40))
+        let mut bl = MockBootloader::valid(2, 256);
+        idx::put_u32(&mut bl.metadata, 12, 260);
+        let mut boot = Bootstrap::new(MockBootIo::new(bl));
+        assert_eq!(
+            boot.launch(&mut desc, &0, 128),
+            Err(Error::Service(ServiceError::Executed(NvStatus(0x40))))
+        );
+        assert_eq!(boot.io().events(), &[]);
+
+        // Zero size or size > code.len() -> Bootloader(Bounds), no hardware writes, quarantined
+        let mut bl = MockBootloader::valid(2, 256);
+        idx::put_u32(&mut bl.metadata, 12, 0);
+        let mut boot = Bootstrap::new(MockBootIo::new(bl));
+        assert_eq!(
+            boot.launch(&mut desc, &0, 64),
+            Err(Error::Bootloader(falcon_imem::Error::Bounds))
+        );
+        assert_eq!(boot.phase(), Phase::Failed);
+        assert_eq!(boot.io().events(), &[]);
+        assert_eq!(boot.launch(&mut desc, &0, 64), Err(Error::Quarantined));
+
+        let mut bl = MockBootloader::valid(2, 256);
+        bl.code_len = 128;
+        let mut boot = Bootstrap::new(MockBootIo::new(bl));
+        assert_eq!(
+            boot.launch(&mut desc, &0, 64),
+            Err(Error::Bootloader(falcon_imem::Error::Bounds))
+        );
+        assert_eq!(boot.phase(), Phase::Failed);
+        assert_eq!(boot.io().events(), &[]);
+        assert_eq!(boot.launch(&mut desc, &0, 64), Err(Error::Quarantined));
+
+        // Over max_words budget -> Bootloader(Budget)
+        let mut boot = Bootstrap::new(MockBootIo::new(MockBootloader::valid(2, 256)));
+        assert_eq!(
+            boot.launch(&mut desc, &0, 63),
+            Err(Error::Bootloader(falcon_imem::Error::Budget))
+        );
+        assert_eq!(boot.io().events(), &[]);
+    }
+
+    #[test]
+    fn launch_virtual_dma_executes_exact_sequence_and_restores_saved_state() {
+        let bl = MockBootloader::valid(5, 256);
+        let expected_code = bl.code;
+        let mut io = MockBootIo::new(bl);
+        io.dmem_status = NvStatus(0x11);
+        let mut boot = Bootstrap::new(io);
+        let mut desc = [0u8; 0x54];
+        idx::put_u64(&mut desc, 0x40, 0x200);
+
+        let receipt = boot
+            .launch(&mut desc, &9, 64)
+            .expect("virtual DMA launch must succeed");
+        assert_eq!(
+            receipt,
+            Receipt {
+                executed_status: NvStatus::OK,
+                dmem_status: NvStatus(0x11),
+            }
+        );
+        assert_eq!(boot.phase(), Phase::Complete);
+        assert!(boot.ownership().vm.is_none());
+        assert!(boot.ownership().image.is_none());
+        assert!(boot.io().saw_privileged_during_reset);
+        assert!(boot.io().saw_restored_privileged_at_delay);
+        assert!(boot.io().engine.reset_flag_a);
+        assert!(boot.io().engine.reset_flag_b);
+        assert!(!boot.io().engine.second_mapping);
+        assert!(!boot.io().engine.running);
+        assert!(!boot.io().engine.virtual_dma);
+        assert_eq!(idx::u64(&desc, 0x24), 0x0000_0001_2345_6000);
+        assert_eq!(idx::u64(&desc, 0x40), 0x0000_0001_2345_6200);
+        assert_eq!(boot.io().captured_dmem, desc);
+
+        let prefix = [
+            Some(Event::GateClock),
+            Some(Event::ResetHold(true)),
+            Some(Event::ResetHold(false)),
+            Some(Event::ResetHold(true)),
+            Some(Event::DelayUs),
+            Some(Event::Write32(0x14, u32::MAX)),
+            Some(Event::Write32(4, 0)),
+            Some(Event::BindInstance(42, 1)),
+            Some(Event::CopyDmem),
+            // IMEM load control (dest = (16 - 1) * 256 = 0x0f00) + tag 5
+            Some(Event::Write32(0x180, 0x0100_0f00)),
+            Some(Event::Write32(0x188, 5)),
+        ];
+        let suffix = [
+            Some(Event::Write32(0x40, 0xfe)),
+            Some(Event::Write32(0x104, 5 << 8)),
+            Some(Event::Start),
+            Some(Event::WaitFinish),
+            Some(Event::Write32(4, 0x1357_2468)),
+        ];
+        let events = boot.io().events();
+        assert_eq!(events.len(), prefix.len() + 64 + suffix.len());
+        assert_eq!(&events[..prefix.len()], &prefix);
+        for word_idx in 0..64 {
+            let expected_word = idx::u32(&expected_code, word_idx * 4);
+            assert_eq!(
+                events[prefix.len() + word_idx],
+                Some(Event::Write32(0x184, expected_word)),
+                "IMEM payload word {word_idx} mismatch"
+            );
+        }
+        assert_eq!(&events[prefix.len() + 64..], &suffix);
+        assert_eq!(boot.launch(&mut desc, &9, 64), Err(Error::Quarantined));
+    }
+
+    #[test]
+    fn launch_handles_legacy_dma_fallback_incomplete_ownership_and_executed_wait_error() {
+        // Legacy DMA path + OwnershipIncomplete when wait_finish leaves tokens behind
+        let mut io = MockBootIo::new(MockBootloader::valid(1, 256));
+        io.bind_clears_virtual_dma = true;
+        io.wait_clears_ownership = false;
+        let mut boot = Bootstrap::new(io);
+        let mut desc = [0u8; 0x54];
+        assert_eq!(
+            boot.launch(&mut desc, &3, 64),
+            Err(Error::OwnershipIncomplete)
+        );
+        assert_eq!(boot.phase(), Phase::Failed);
+        assert_eq!(boot.ownership().vm, Some(42));
+        assert_eq!(boot.ownership().image, Some(0x0000_0001_2345_6000));
+        assert!(boot.io().events().contains(&Some(Event::Write32(0x10c, 0))));
+        assert!(boot.io().events().contains(&Some(Event::LegacyDmaSetup)));
+        let recovered = boot.with_recovery(|_, own| (own.vm.take(), own.image.take()));
+        assert_eq!(recovered, Some((Some(42), Some(0x0000_0001_2345_6000))));
+
+        // Executed non-OK wait status restores saved DMA/flags and marks Phase::Failed
+        let mut io = MockBootIo::new(MockBootloader::valid(1, 256));
+        io.wait_status = Ok(NvStatus(0x22));
+        io.wait_clears_ownership = false;
+        let mut boot = Bootstrap::new(io);
+        let receipt = boot
+            .launch(&mut desc, &3, 64)
+            .expect("executed wait error returns Receipt");
+        assert_eq!(receipt.executed_status, NvStatus(0x22));
+        assert_eq!(boot.phase(), Phase::Failed);
+        assert!(boot.io().engine.reset_flag_a && boot.io().engine.reset_flag_b);
+        assert_eq!(
+            boot.io().events().last(),
+            Some(&Some(Event::Write32(4, 0x1357_2468)))
+        );
+    }
+}

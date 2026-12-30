@@ -138,21 +138,21 @@ class BuildIdNoteTests(unittest.TestCase):
         try:
             Path(path).write_bytes(note(b"GNU\0", 3, bytes.fromhex(BUILD_ID)))
             r = subprocess.run([sys.executable, str(HERE / "vram_pattern.py"), "buildid", path],
-                               capture_output=True, text=True, timeout=60)
+                               capture_output=True, text=True, check=False, timeout=60)
             self.assertEqual((r.returncode, r.stdout.strip()), (0, BUILD_ID), r.stderr)
             Path(path).write_bytes(b"")
             r = subprocess.run([sys.executable, str(HERE / "vram_pattern.py"), "buildid", path],
-                               capture_output=True, text=True, timeout=60)
+                               capture_output=True, text=True, check=False, timeout=60)
             self.assertEqual((r.returncode, r.stdout.strip()), (1, ""))
         finally:
             os.unlink(path)
         r = subprocess.run([sys.executable, str(HERE / "vram_pattern.py"), "buildid", path],
-                           capture_output=True, text=True, timeout=60)
+                           capture_output=True, text=True, check=False, timeout=60)
         self.assertEqual((r.returncode, r.stdout), (2, ""))
 
     def test_usage_lists_every_subcommand_the_script_needs(self):
         r = subprocess.run([sys.executable, str(HERE / "vram_pattern.py")], capture_output=True, text=True,
-                           timeout=60)
+                           check=False, timeout=60)
         self.assertEqual(r.returncode, 64)
         for sub in ("pramin", "buildid", "inload"):
             self.assertIn(f"vram_pattern.py {sub} ", r.stderr)
@@ -203,7 +203,7 @@ class FakeVram:
 
     def fill(self, n, mib):
         ptrs = [self.try_alloc(mib * vp.MIB) for _ in range(n)]
-        for ptr, p in zip(ptrs, vp.patterns(n)):
+        for ptr, p in zip(ptrs, vp.patterns(n), strict=True):
             self.write(ptr, p)
         for ptr in ptrs:
             self.free(ptr)
@@ -282,6 +282,29 @@ class InloadTests(unittest.TestCase):
     def test_a_failed_fill_is_the_rc(self):
         vram = FakeVram(self.VRAM, scrub=False)
         self.assertEqual(vp.inload(self.N, self.MIB, cu=vram, run_fill=lambda n, mib: 3), 3)
+
+    def test_fill_child_sets_timeout_and_forwards_stdout_and_rc(self):
+        fake = subprocess.CompletedProcess([], 7, stdout="child-out\n")
+        buf = io.StringIO()
+        with mock.patch.object(vp.subprocess, "run", return_value=fake) as run, \
+                mock.patch.object(vp.sys, "stdout", buf):
+            rc = vp.fill_child(4, 16)
+        self.assertEqual((rc, buf.getvalue()), (7, "child-out\n"))
+        self.assertEqual(run.call_args.args[0][-3:], ["fill", "4", "16"])
+        self.assertEqual(run.call_args.kwargs["timeout"], 120)
+        self.assertIs(run.call_args.kwargs["check"], False)
+
+    def test_fill_child_timeout_returns_124_and_preserves_partial_output(self):
+        exc = subprocess.TimeoutExpired(["python3"], 120, output=b"partial\n")
+        buf = io.StringIO()
+        with mock.patch.object(vp.subprocess, "run", side_effect=exc), \
+                mock.patch.object(vp.sys, "stdout", buf):
+            rc = vp.fill_child(4, 16)
+        self.assertEqual(rc, 124)
+        lines = buf.getvalue().splitlines()
+        self.assertEqual(lines[0], "partial")
+        self.assertEqual(json.loads(lines[1]), {"error": "fill_child_timeout", "timeout_s": 120})
+
 
 
 ALL_OK = ["params=0", "inload=0", "fill_rmmod=0", "unbind_rmmod=0", "rmmod=0",
@@ -382,7 +405,7 @@ class VerdictTests(unittest.TestCase):
 
     def test_cli_prints_one_json_line(self):
         r = subprocess.run([sys.executable, str(HERE / "vram_pattern.py"), "verdict", *ALL_OK, *CLEAN],
-                           capture_output=True, text=True, timeout=60)
+                           capture_output=True, text=True, check=False, timeout=60)
         self.assertEqual(r.returncode, 0, r.stderr)
         lines = r.stdout.strip().splitlines()
         self.assertEqual(len(lines), 1)
@@ -425,6 +448,9 @@ for c in parts:
     if a == "fail":
         print(json.dumps({"error": "stub"}))
         sys.exit(3)
+    if a == "timeout":
+        print(json.dumps({"error": "fill_child_timeout", "timeout_s": 120}))
+        sys.exit(124)
 if parts[-1] == "scan":
     print(json.dumps({"hits": int(a), "words": 1}, separators=(",", ":")))
 else:
@@ -539,7 +565,9 @@ class ShellTests(unittest.TestCase):
         })
         env.update(env_extra)
         t0 = time.monotonic()
-        r = subprocess.run([SH, p(HERE / "gb202_reload.sh")], capture_output=True, text=True, env=env, timeout=120)
+        r = subprocess.run(
+            [SH, p(HERE / "gb202_reload.sh")], capture_output=True, text=True, env=env, check=False, timeout=120
+        )
         lines = [ln for ln in r.stdout.splitlines() if ln.startswith("{")]
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
         self.assertEqual(len(lines), 1, r.stdout + r.stderr)
@@ -783,6 +811,15 @@ class ShellTests(unittest.TestCase):
         self.assertEqual(out["failed_step"], "rmmod")
         self.assertEqual(out["steps"]["rmmod"], 124)
         self.assertLess(took, 40)
+
+    def test_inload_timeout_rc_124_stops_subsequent_steps(self):
+        out, _, _ = self.run_script(STUB_FILL="timeout")
+        self.assertIs(out["passed"], False)
+        self.assertEqual(out["failed_step"], "inload")
+        self.assertEqual(out["steps"]["inload"], 124)
+        self.assertEqual(out["steps"]["params"], 255)
+        self.assertEqual(out["steps"]["fill_rmmod"], 255)
+        self.assertEqual(out["steps"]["fill_unbind"], 255)
 
     def test_logs_the_ko_hash_srcversion_and_build_id(self):
         ko = self.tmp / "nvidia_rs.ko"

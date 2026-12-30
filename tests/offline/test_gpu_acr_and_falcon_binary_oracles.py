@@ -58,7 +58,7 @@ class GpuAcrFalconBinaryOraclesTests(unittest.TestCase):
                 self.assertIn("optimize=0", src, f"{rel} exec(compile(...)) must preserve assertions with optimize=0")
 
         falcon_va = (ROOT / "tools/check_gpu_falcon_vaspace_binary.py").read_text()
-        f_update = "HANDLERS.update({  # noqa: F821"
+        f_update = "HANDLERS.update({"
         f_end = "# ------------------------------------------------- the traced V100 case"
         self.assertEqual(falcon_va.count(f_update), 1)
         self.assertEqual(falcon_va.count(f_end), 1)

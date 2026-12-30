@@ -774,7 +774,7 @@ mod tests {
     #[test]
     fn tesla_m10_is_listed() {
         let card = product(0x13bd, 0x10de, 0x1160).expect("Tesla M10 product entry");
-        assert_eq!(card.name, "NVIDIA Tesla M10");
+        assert_eq!(card.name, "Tesla M10"); // as stock 580.196.07 answers
         assert_eq!(card.route, Route::Proprietary);
         assert!(product(0x13bd, 0x10de, 0xffff).is_none());
         assert!(pci_admitted(3, 2, 0x10de, 0x13bd, 0x10de, 0x1160));

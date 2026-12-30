@@ -24,6 +24,11 @@ def load_module(name: str, rel_path: str):
 
 
 class TestBridgeConformanceVersionGate(unittest.TestCase):
+    def setUp(self):
+        modules = mock.patch.dict(sys.modules)
+        modules.start()
+        self.addCleanup(modules.stop)
+
     def test_read_reference_driver_version_parses_version_mk(self) -> None:
         uvm = load_module("check_uvm_symbol_conformance", "tools/check_uvm_symbol_conformance.py")
         ms = load_module("check_modeset_symbol_conformance", "tools/check_modeset_symbol_conformance.py")

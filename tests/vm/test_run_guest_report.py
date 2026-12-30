@@ -51,10 +51,10 @@ class GuestReportTests(unittest.TestCase):
         self.report.parent.mkdir()
         self.report.write_text('{"passed": true, "from_previous_run": true}\n', encoding="utf-8")
 
-    def run_fixture(self, launch):
+    def run_fixture(self, launch, *, kvm_access=True):
         with (
             patch.object(sys, "argv", [str(self.runner)]),
-            patch.object(os, "access", return_value=True),
+            patch.object(os, "access", return_value=kvm_access),
             patch.object(subprocess, "run", launch),
             contextlib.redirect_stdout(io.StringIO()),
         ):
@@ -88,6 +88,52 @@ class GuestReportTests(unittest.TestCase):
 
         errors = self.run_fixture(no_qemu)
         self.assertTrue(any(error.startswith("cannot launch EDU guest:") for error in errors))
+
+    def test_invalid_guest_settings_replace_the_previous_report(self):
+        serial = self.report.with_name("vm-adapter-serial.log")
+        previous = self.report.read_bytes()
+        for setting, value in (("NV_RS_VM_RAM_MB", "0"), ("NV_RS_VM_ACCEL", "typo")):
+            with self.subTest(setting=setting):
+                serial.write_text("previous guest", encoding="utf-8")
+                self.report.write_bytes(previous)
+                launch = Mock(side_effect=AssertionError("unexpected guest command"))
+                env = {"NV_RS_VM_RAM_MB": "1024", "NV_RS_VM_ACCEL": "tcg"}
+                env[setting] = value
+                diagnostic = io.StringIO()
+                with patch.dict(os.environ, env), contextlib.redirect_stderr(diagnostic):
+                    errors = self.run_fixture(launch)
+                launch.assert_not_called()
+                self.assertIn(f"invalid {setting}", diagnostic.getvalue())
+                self.assertIn(diagnostic.getvalue().strip(), errors)
+                report = json.loads(self.report.read_text(encoding="utf-8"))
+                self.assertIsNone(report["exit_code"])
+                self.assertFalse(report["timeout"])
+                self.assertEqual(report["guest_results"], [])
+                self.assertEqual(report["command"], [])
+                self.assertEqual(report["inputs"], {})
+                self.assertEqual(serial.read_bytes(), b"")
+
+    def check_preparation_failure(self, accel, expected):
+        serial = self.report.with_name("vm-adapter-serial.log")
+        serial.write_bytes(b"previous guest")
+        launch = Mock(side_effect=AssertionError("unexpected guest command"))
+        env = {"NV_RS_VM_RAM_MB": "1024", "NV_RS_VM_ACCEL": accel}
+        with patch.dict(os.environ, env), contextlib.redirect_stderr(io.StringIO()) as diagnostic:
+            errors = self.run_fixture(launch, kvm_access=False)
+        self.assertIn(expected, diagnostic.getvalue())
+        self.assertIn(diagnostic.getvalue().strip(), errors)
+        self.assertEqual(serial.read_bytes(), b"")
+        self.assertEqual(json.loads(self.report.read_text())["command"], [])
+
+    def test_unmapped_kvm_user_replaces_the_previous_report(self):
+        with patch("pwd.getpwuid", side_effect=KeyError("no such uid")):
+            self.check_preparation_failure("kvm", "no such uid")
+
+    def test_initramfs_loop_replaces_the_previous_report(self):
+        initrd = self.root / "target/vm/initramfs.cpio.gz"
+        initrd.unlink()
+        initrd.symlink_to(initrd.name)
+        self.check_preparation_failure("tcg", initrd.name)
 
     def test_nonzero_exit_without_guest_results_reports_process_diagnostics(self):
         for stderr in ("sudo: interactive authentication is required\n", ""):

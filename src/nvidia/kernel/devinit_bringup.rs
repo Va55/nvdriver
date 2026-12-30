@@ -132,6 +132,8 @@ pub(crate) struct HeapBuf {
 
 impl HeapBuf {
     pub(crate) fn alloc(len: usize) -> Option<Self> {
+        // SAFETY: `nv_rs_clock_store_alloc` returns either null or a freshly allocated,
+        // heap-aligned buffer of at least `len` bytes that must be freed with `nv_rs_clock_store_free`.
         let p = unsafe { nv_rs_clock_store_alloc(len) } as *mut u8;
         let ptr = NonNull::new(p)?;
         let mut buf = Self { ptr, len };
@@ -139,15 +141,21 @@ impl HeapBuf {
         Some(buf)
     }
     pub(crate) fn as_mut_slice(&mut self) -> &mut [u8] {
+        // SAFETY: `self.ptr` points to a live allocation of `self.len` bytes owned exclusively
+        // by `&mut self` until `Drop`.
         unsafe { slice::from_raw_parts_mut(self.ptr.as_ptr(), self.len) }
     }
     pub(crate) fn as_slice(&self) -> &[u8] {
+        // SAFETY: `self.ptr` points to a live, initialized allocation of `self.len` bytes owned
+        // by `self` until `Drop`.
         unsafe { slice::from_raw_parts(self.ptr.as_ptr(), self.len) }
     }
 }
 
 impl Drop for HeapBuf {
     fn drop(&mut self) {
+        // SAFETY: `self.ptr` was allocated by `nv_rs_clock_store_alloc` and `Drop::drop` runs
+        // once with exclusive ownership.
         let _ = unsafe { nv_rs_clock_store_free(self.ptr.as_ptr() as *mut c_void) };
     }
 }
@@ -218,6 +226,7 @@ impl<R: RegisterIo> clock_gating::Services for DevinitIo<'_, R> {
 impl<R: RegisterIo> flcn::Io for DevinitIo<'_, R> {
     type Timeout = u64;
     fn delay_us(&mut self, microseconds: u32) -> Result<(), NvStatus> {
+        // SAFETY: `nv_rs_os_busy_us` performs a stateless microsecond delay with no pointer arguments.
         unsafe { nv_rs_os_busy_us(microseconds) };
         Ok(())
     }
@@ -460,33 +469,41 @@ pub(crate) fn cold_post_if_needed(
             return Err(-5);
         }
     }
+    // SAFETY: `pci` came from the locked live GPU lease held by `guard`.
     unsafe { nv_rs_bringup_note(pci, NOTE_STAGE, 1) };
     let Some(Ok(loaded)) = firmware else {
+        // SAFETY: `pci` came from the locked live GPU lease held by `guard`.
         unsafe { nv_rs_bringup_note(pci, NOTE_STATUS, 0x8000_0001) };
         return setup_exit(retrying_unconfirmed);
     };
     let Ok(pack) = loaded.pack() else {
+        // SAFETY: `pci` came from the locked live GPU lease held by `guard`.
         unsafe { nv_rs_bringup_note(pci, NOTE_STATUS, 0x8000_0001) };
         return setup_exit(retrying_unconfirmed);
     };
 
     let Some(mut rom_buf) = HeapBuf::alloc(GV100_DEVINIT_PROM_BYTES) else {
+        // SAFETY: `pci` came from the locked live GPU lease held by `guard`.
         unsafe { nv_rs_bringup_note(pci, NOTE_STATUS, 0x8000_0002) };
         return setup_exit(retrying_unconfirmed);
     };
     let Some(mut code_stage) = HeapBuf::alloc(DMA_BUF_BYTES) else {
+        // SAFETY: `pci` came from the locked live GPU lease held by `guard`.
         unsafe { nv_rs_bringup_note(pci, NOTE_STATUS, 0x8000_0003) };
         return setup_exit(retrying_unconfirmed);
     };
     let Some(mut data_stage) = HeapBuf::alloc(DMA_BUF_BYTES) else {
+        // SAFETY: `pci` came from the locked live GPU lease held by `guard`.
         unsafe { nv_rs_bringup_note(pci, NOTE_STATUS, 0x8000_0004) };
         return setup_exit(retrying_unconfirmed);
     };
     let Some(mut scratch) = HeapBuf::alloc(SCRATCH_BYTES) else {
+        // SAFETY: `pci` came from the locked live GPU lease held by `guard`.
         unsafe { nv_rs_bringup_note(pci, NOTE_STATUS, 0x8000_0005) };
         return setup_exit(retrying_unconfirmed);
     };
     let Some(ws_buf) = HeapBuf::alloc(mem::size_of::<Workspace>()) else {
+        // SAFETY: `pci` came from the locked live GPU lease held by `guard`.
         unsafe { nv_rs_bringup_note(pci, NOTE_STATUS, 0x8000_0006) };
         return setup_exit(retrying_unconfirmed);
     };
@@ -495,6 +512,7 @@ pub(crate) fn cold_post_if_needed(
     let rom_slice = rom_buf.as_mut_slice();
     for (idx, chunk) in rom_slice.chunks_exact_mut(4).enumerate() {
         let Ok(w) = guard.read(rom::PROM_BASE + (idx as u32) * 4) else {
+            // SAFETY: `pci` came from the locked live GPU lease held by `guard`.
             unsafe { nv_rs_bringup_note(pci, NOTE_STATUS, 0x8000_0007) };
             return setup_exit(retrying_unconfirmed);
         };
@@ -504,6 +522,7 @@ pub(crate) fn cold_post_if_needed(
     let img = match vbios_devinit::parse_devinit_from_rom(rom_buf.as_slice()) {
         Ok(v) => v,
         Err(_) => {
+            // SAFETY: `pci` came from the locked live GPU lease held by `guard`.
             unsafe { nv_rs_bringup_note(pci, NOTE_STATUS, 0x8000_0008) };
             return setup_exit(retrying_unconfirmed);
         }
@@ -516,6 +535,7 @@ pub(crate) fn cold_post_if_needed(
     ) {
         Ok(v) => v,
         Err(_) => {
+            // SAFETY: `pci` came from the locked live GPU lease held by `guard`.
             unsafe { nv_rs_bringup_note(pci, NOTE_STATUS, 0x8000_0009) };
             return setup_exit(retrying_unconfirmed);
         }
@@ -523,23 +543,30 @@ pub(crate) fn cold_post_if_needed(
     let code_size = packed.code_buf_size as usize;
     let data_size = packed.data_buf_size as usize;
     if code_size == 0 || code_size > DMA_BUF_BYTES || data_size == 0 || data_size > DMA_BUF_BYTES {
+        // SAFETY: `pci` came from the locked live GPU lease held by `guard`.
         unsafe { nv_rs_bringup_note(pci, NOTE_STATUS, 0x8000_0009) };
         return setup_exit(retrying_unconfirmed);
     }
+    // SAFETY: `pci` came from the locked live GPU lease held by `guard`.
     unsafe { nv_rs_bringup_note(pci, NOTE_STAGE, 2) };
 
+    // SAFETY: `pci` came from the locked live GPU lease held by `guard`, and `dma` is closed or
+    // retained on `guard` before this function returns.
     let Ok(mut dma) = (unsafe { LinuxDma::from_owned_pci(pci, 32) }) else {
+        // SAFETY: `pci` came from the locked live GPU lease held by `guard`.
         unsafe { nv_rs_bringup_note(pci, NOTE_STATUS, 0x8000_000a) };
         return setup_exit(retrying_unconfirmed);
     };
     let Ok(code_backing) = dma.allocate(packed.code_buf_size as u64, 0x1000) else {
         let _ = dma.close();
+        // SAFETY: `pci` came from the locked live GPU lease held by `guard`.
         unsafe { nv_rs_bringup_note(pci, NOTE_STATUS, 0x8000_000b) };
         return setup_exit(retrying_unconfirmed);
     };
     let Ok(code_map) = dma.map(&code_backing) else {
         let _ = dma.release(&code_backing);
         let _ = dma.close();
+        // SAFETY: `pci` came from the locked live GPU lease held by `guard`.
         unsafe { nv_rs_bringup_note(pci, NOTE_STATUS, 0x8000_000c) };
         return setup_exit(retrying_unconfirmed);
     };
@@ -547,6 +574,7 @@ pub(crate) fn cold_post_if_needed(
         let _ = dma.unmap(&code_backing, &code_map);
         let _ = dma.release(&code_backing);
         let _ = dma.close();
+        // SAFETY: `pci` came from the locked live GPU lease held by `guard`.
         unsafe { nv_rs_bringup_note(pci, NOTE_STATUS, 0x8000_000d) };
         return setup_exit(retrying_unconfirmed);
     };
@@ -555,16 +583,21 @@ pub(crate) fn cold_post_if_needed(
         let _ = dma.unmap(&code_backing, &code_map);
         let _ = dma.release(&code_backing);
         let _ = dma.close();
+        // SAFETY: `pci` came from the locked live GPU lease held by `guard`.
         unsafe { nv_rs_bringup_note(pci, NOTE_STATUS, 0x8000_000e) };
         return setup_exit(retrying_unconfirmed);
     };
 
+    // SAFETY: `code_backing` was just allocated from `dma` for `code_size` bytes and is not yet
+    // visible to any device DMA.
     let dma_ready = unsafe {
         dma.write_backing(&code_backing, 0, &code_stage.as_slice()[..code_size])
             .is_ok()
     } && dma
         .sync_for_device(&code_backing, &code_map, 0, packed.code_buf_size as u64)
         .is_ok()
+        // SAFETY: `data_backing` was just allocated from `dma` for `data_size` bytes and is not yet
+        // visible to any device DMA.
         && unsafe {
             dma.write_backing(&data_backing, 0, &data_stage.as_slice()[..data_size])
                 .is_ok()
@@ -578,6 +611,7 @@ pub(crate) fn cold_post_if_needed(
         let _ = dma.unmap(&code_backing, &code_map);
         let _ = dma.release(&code_backing);
         let _ = dma.close();
+        // SAFETY: `pci` came from the locked live GPU lease held by `guard`.
         unsafe { nv_rs_bringup_note(pci, NOTE_STATUS, 0x8000_000f) };
         return setup_exit(retrying_unconfirmed);
     }
@@ -593,16 +627,19 @@ pub(crate) fn cold_post_if_needed(
         let _ = dma.unmap(&code_backing, &code_map);
         let _ = dma.release(&code_backing);
         let _ = dma.close();
+        // SAFETY: `pci` came from the locked live GPU lease held by `guard`.
         unsafe { nv_rs_bringup_note(pci, NOTE_STATUS, 0x8000_0010) };
         return setup_exit(retrying_unconfirmed);
     }
     let master_was_on = pci_cmd & 4 != 0;
+    // SAFETY: `pci` came from the locked live GPU lease held by `guard`.
     if !master_was_on && unsafe { nv_rs_pci_bus_master(pci, true) } != 0 {
         let _ = dma.unmap(&data_backing, &data_map);
         let _ = dma.release(&data_backing);
         let _ = dma.unmap(&code_backing, &code_map);
         let _ = dma.release(&code_backing);
         let _ = dma.close();
+        // SAFETY: `pci` came from the locked live GPU lease held by `guard`.
         unsafe { nv_rs_bringup_note(pci, NOTE_STATUS, 0x8000_0011) };
         return setup_exit(retrying_unconfirmed);
     }
@@ -661,6 +698,8 @@ pub(crate) fn cold_post_if_needed(
         stop_confirmed: false,
         descriptor_written: false,
     };
+    // SAFETY: `ws_buf` is a uniquely owned, heap-aligned, zero-initialized allocation of
+    // `size_of::<Workspace>()` bytes (`Workspace` is valid all-zero and lives for the scope of `ws`).
     let ws = unsafe { &mut *(ws_buf.ptr.as_ptr() as *mut Workspace) };
     let mut io = DevinitIo {
         guard,
@@ -682,6 +721,7 @@ pub(crate) fn cold_post_if_needed(
     let dma_addresses_published = pmu_state.dma_addresses_published;
     let post_after = io.guard.read(vbios_devinit::REG_DEVINIT_COMPLETED);
     let fb_after = io.guard.read(0x10_0ce0).unwrap_or(0);
+    // SAFETY: `pci` came from the locked live GPU lease held by `guard`.
     unsafe {
         nv_rs_bringup_note(pci, NOTE_STATUS, st);
         nv_rs_bringup_note(pci, NOTE_POST_REG, post_after.unwrap_or(0));
@@ -735,6 +775,8 @@ fn stage_devinit_dma(
             return Err(error);
         }
     };
+    // SAFETY: `backing` was just allocated from `dma` for `bytes.len()` bytes and is not yet
+    // visible to any device DMA.
     let result = unsafe { dma.write_backing(&backing, 0, bytes) }
         .and_then(|()| dma.sync_for_device(&backing, &mapping, 0, length));
     if let Err(error) = result {
@@ -915,6 +957,7 @@ fn run_gp104_devinit(
     );
     let halted = io.guard.read(acr_load::PMU_BASE + flcn::CPUCTL).is_ok_and(flcn::cpuctl_is_halted);
     let status = result.as_ref().map_or(0x8000_00ff, |status| status.0);
+    // SAFETY: `pci` came from the locked live GPU lease held by `guard`.
     unsafe { nv_rs_bringup_note(pci, NOTE_STATUS, status) };
     if !halted {
         io.guard
@@ -941,9 +984,12 @@ fn finish_gp104_bus(guard: &mut LockedGpuRegisters) -> Result<(), i32> {
     bus_stage::gp104_finish_devinit(
         &mut crate::adapter_start::McReset(guard),
         &mut mask,
-        |location, address, detail| unsafe {
-            for value in [location, address, detail] {
-                nv_rs_bringup_note(pci, 0x4449_00d0, value);
+        |location, address, detail| {
+            // SAFETY: `pci` came from the locked live GPU lease held by `guard`.
+            unsafe {
+                for value in [location, address, detail] {
+                    nv_rs_bringup_note(pci, 0x4449_00d0, value);
+                }
             }
         },
     )
@@ -1204,7 +1250,10 @@ fn gp104_cold_post(
     let scratch_bytes = acr_unload::loader_scratch_bytes(&pack).map_err(|_| -22)?;
     let mut scratch = HeapBuf::alloc(scratch_bytes).ok_or(-12)?;
     let workspace = HeapBuf::alloc(mem::size_of::<Workspace>()).ok_or(-12)?;
+    // SAFETY: `workspace` is a uniquely owned, heap-aligned, zero-initialized allocation of
+    // `size_of::<Workspace>()` bytes (`Workspace` is valid all-zero and lives for the scope of this ref).
     let workspace = unsafe { &mut *workspace.ptr.as_ptr().cast::<Workspace>() };
+    // SAFETY: `pci` came from the locked live GPU lease held by `guard`.
     unsafe { nv_rs_bringup_note(pci, NOTE_STAGE, 2) };
 
     let code_bytes = code
@@ -2003,6 +2052,7 @@ pub(crate) fn gp104_runtime_vram(
     firmware: &Result<LoadedPack, crate::firmware_pack::Error>,
 ) -> Result<Option<u64>, i32> {
     const GTX_1070: u16 = 0x1b81;
+    const TESLA_P40: u16 = 0x1b38;
     // Quadro P400 (GP107GL): never POSTed by the system BIOS when it is not the boot display.
     const QUADRO_P400: u16 = 0x1cb3;
     if vbios_devinit::is_gtx_1080(device) {
@@ -2053,10 +2103,9 @@ pub(crate) fn gp104_runtime_vram(
     }
     let posted = match prechecked_posted.or_else(|| vbios_devinit::gp104_posted(guard)) {
         Some(posted) => posted,
-        // An unreadable completion marker is not evidence of a cold board: on a P400 that this
-        // driver has not touched yet, fall back to the plain geometry probe (the pre-cold-POST
-        // behaviour). Only a readable "not posted" marker starts the cold POST.
-        None if device == QUADRO_P400
+        // Preserve the plain geometry probe on untouched P400 and P40 boards when
+        // the completion marker is unreadable. Only a clear marker starts cold POST.
+        None if matches!(device, QUADRO_P400 | TESLA_P40)
             && matches!(progress, DevinitProgress::Fresh | DevinitProgress::Idle) =>
         {
             return Ok(None);

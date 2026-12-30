@@ -39,6 +39,21 @@ Readback is outside the timing interval. A mismatch fails the benchmark.
 Compare the one-op times first, then `(50-op − 1-op) / 49` for incremental cost.
 These PyTorch graphs do not measure how many replays llama.cpp uses per token.
 
+### Interpreting GV100 utilization and throughput reports
+
+The [PG503-216 report (#2259)](https://github.com/nvdriver/nvdriver/issues/2259) measured about 80% GPU
+utilization on nvdriver v0.4.0 versus 99.5% on stock. [#2367](https://github.com/nvdriver/nvdriver/pull/2367)
+merged a correction: the GPU activity counter now includes copy-engine work as well as graphics/compute
+work. The corrected counter was not retested on that board in the issue, so it is unknown how much of the
+reported difference it explains. The decode runs also accepted different fractions of draft tokens.
+
+An [equal-clock follow-up](https://github.com/nvdriver/nvdriver/issues/2259#issuecomment-8091595880)
+compared stock `580.178.04` with a Dec 26 development build (`master` plus open GV100 changes) on a
+V100 PCIe 16 GB and a Quadro GV100. With llama.cpp, Llama 2 7B Q4_0 and no draft model, median 4,096-token
+prefill and generation rates were within 1.4% on both cards at 1,290 MHz. This does not resolve the
+original decode gap with a roughly 1M-token prompt on the PG503-216. A comparable retest would use the same card, prompt,
+core and memory clocks, and repeated runs with draft decoding disabled on both drivers.
+
 ## Bare-Metal Multi-GPU Tesla V100 Scaling & Production Runs (8× SXM2-32GB & 4× SXM2-16GB)
 
 | Workload | Measured on `nvidia_rs.ko` |
@@ -73,7 +88,7 @@ Measured on the same physical RTX 4060 (`10de:2882`, `8 GiB` GDDR6, 115 W limit)
 | GPU & Architecture | Measured Capability / Benchmark vs. Proprietary | Provenance |
 |---|---|---|
 | **Tesla P100** (`GP100`, 2× PCIe 16GB) | `p100_hbm_ndiv=62` (`837 MHz` HBM2): **+22% copy bandwidth** and **+7% 27B `llama.cpp` tok/s** vs. stock `580.178.04` (0/130 token diffs) | [#1](https://github.com/nvdriver/nvdriver/issues/1), [#141](https://github.com/nvdriver/nvdriver/issues/141) |
-| **GTX 1650** (`TU117`, 4GB, VFIO `master`) | `25/25` CUDA parity digests equal to stock `580.178.04`/`580.196.07`, H.264/HEVC NVENC/NVDEC bitstream parity, `3 GiB` CE-scrubbed `cuMemAlloc` in **`26 ms`** *(stock `26–28 ms`)*, 10/10 reloads | [field report](FIELD-REPORT-gtx1650-tu117-vfio.md) |
+| **GTX 1650** (`TU117`, 4GB, VFIO `master`) | `25/25` CUDA parity digests equal to stock `580.178.04`/`580.196.07`, H.264/HEVC NVENC/NVDEC functional passes, `3 GiB` CE-scrubbed `cuMemAlloc` in **`26 ms`** *(stock `26–28 ms`)*, 10/10 reloads | [field report](FIELD-REPORT-gtx1650-tu117-vfio.md) |
 | **RTX A4500** (`GA102GL`, 20GB, bare metal) | `llama.cpp` vs. stock `620.73.04`: Qwen3.8-27B **`1,064.87 / 32.73 tok/s`** (`+2.5% / +1.3%`), gemma-4-26B **`3,497.15 / 105.09 tok/s`** (`+1.2% / +0.8%`) | [field report](FIELD-REPORT-rtx-a4500-ga102gl.md) |
 | **RTX 3080 Ti** (`GA102`, bare metal) | Dual-4K@60Hz GNOME Wayland desktop (`DP-2` + `HDMI-1`), OpenGL `Xonotic` **`250 fps`**, Vulkan + sparse `Counter-Strike 2` *(Stage 1 modeset bridge)* | [#383](https://github.com/nvdriver/nvdriver/pull/383) |
 | **RTX 4070 Laptop** (`AD106M`, 8GB) | Cold CUDA `~0.28 s` vs. `~2.15 s` (**~7.7×**), 12/12 concurrent NVENC vs. 8/12 stock, `+12.8%` STREAM Triad at `+200/+2000` | [field report](FIELD-REPORT-rtx-4070-mobile-ad106.md) |

@@ -134,33 +134,25 @@ def evaluate_conformance(
         else []
     )
 
-    if modversions_enabled:
-        assert stock_ms_crcs is not None and stock_drm_crcs is not None and bridge_modvers is not None
-        stock_required_crcs = {**stock_drm_crcs, **stock_ms_crcs}
-        crc_mismatches = [
-            {"symbol": s, "stock_crc": stock_required_crcs.get(s), "bridge_crc": combined_symvers.get(s)}
-            for s in required_from_nvidia
-            if stock_required_crcs.get(s) != combined_symvers.get(s)
-        ]
-    elif modversions_mismatch:
-        stock_required_crcs = {**(stock_drm_crcs or {}), **(stock_ms_crcs or {})}
-        if bridge_modvers is not None:
-            crc_mismatches = [
-                {
-                    "symbol": s,
-                    "stock_crc": stock_required_crcs.get(s),
-                    "bridge_crc": combined_symvers.get(s),
-                }
-                for s in required_from_nvidia
-                if s in stock_required_crcs
-                and s in combined_symvers
-                and stock_required_crcs.get(s) != combined_symvers.get(s)
-            ]
-        else:
-            crc_mismatches = []
-    else:
-        stock_required_crcs = {}
-        crc_mismatches = []
+    stock_required_crcs = {}
+    crc_mismatches = []
+    for consumer, imports, crcs in (
+        ("stock_drm", stock_drm_und, stock_drm_crcs),
+        ("stock_modeset", stock_ms_und, stock_ms_crcs),
+    ):
+        if crcs is None or bridge_modvers is None:
+            continue
+        for symbol in sorted(imports & stock_nv_def):
+            stock_crc = crcs.get(symbol)
+            bridge_crc = combined_symvers.get(symbol)
+            if stock_crc is not None:
+                stock_required_crcs[symbol] = stock_crc
+            if not modversions_enabled and (stock_crc is None or bridge_crc is None):
+                continue
+            if stock_crc is None or stock_crc != bridge_crc:
+                crc_mismatches.append({
+                    "symbol": symbol, "consumer": consumer, "stock_crc": stock_crc, "bridge_crc": bridge_crc,
+                })
 
     missing_bridge_exports = [
         s for s in required_from_nvidia if s not in combined_symvers or s not in combined_def
@@ -249,7 +241,9 @@ def evaluate_conformance(
         "stock_drm_modeset_nvkmskapi_crc_mismatches": stock_pair_crc_mismatches,
         "required_symbol_count": len(required_from_nvidia),
         "bridge_exported_count": len(required_from_nvidia) - len(missing_bridge_exports),
-        "exact_crc_match_count": (len(required_from_nvidia) - len(crc_mismatches)) if modversions_enabled else 0,
+        "exact_crc_match_count": (
+            len(required_from_nvidia) - len({m["symbol"] for m in crc_mismatches}) if modversions_enabled else 0
+        ),
         "rust_ffi_backing_count": len(bridge_nv_rs_imports),
         "symbol_crcs": {
             s: {

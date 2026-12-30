@@ -12,6 +12,7 @@ import json
 import os
 from pathlib import Path
 import re
+import signal
 import subprocess
 import sys
 import tarfile
@@ -110,6 +111,43 @@ def read_capture(raw, expected_sha256):
     return surface, {"rpc_sequences": events, "adjacent_cpu_sync_observed": synced}
 
 
+def _run_bounded(cmd, *, cwd, timeout, capture_stdout=False):
+    proc = subprocess.Popen(
+        cmd,
+        cwd=cwd,
+        stdout=subprocess.PIPE if capture_stdout else None,
+        text=capture_stdout,
+        start_new_session=True,
+    )
+    try:
+        stdout, _ = proc.communicate(timeout=timeout)
+    except BaseException:
+        try:
+            try:
+                os.killpg(proc.pid, signal.SIGTERM)
+            except ProcessLookupError:
+                pass
+            try:
+                proc.communicate(timeout=5)
+            except (subprocess.TimeoutExpired, ValueError):
+                pass
+        finally:
+            try:
+                os.killpg(proc.pid, signal.SIGKILL)
+            except ProcessLookupError:
+                pass
+            if proc.stdout is not None:
+                proc.stdout.close()
+            try:
+                proc.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                pass
+        raise
+    if proc.returncode != 0:
+        raise subprocess.CalledProcessError(proc.returncode, cmd, output=stdout)
+    return stdout
+
+
 def decode_surface(surface):
     caller_dir = Path.cwd()
     os.chdir(ROOT)
@@ -117,17 +155,18 @@ def decode_surface(surface):
         rustc = str(resolve_rustc(None))
     finally:
         os.chdir(caller_dir)
-    libs = Path(subprocess.check_output(
-        [sys.executable, "tools/ensure_host_rlibs.py", "--rustc", rustc], cwd=ROOT, text=True
+    libs = Path(_run_bounded(
+        [sys.executable, "tools/ensure_host_rlibs.py", "--rustc", rustc],
+        cwd=ROOT, timeout=300, capture_stdout=True,
     ).strip())
     with tempfile.TemporaryDirectory() as tmp:
         reader = Path(tmp) / "vf_capture"
-        subprocess.run([
+        _run_bounded([
             rustc, "--edition=2024", "-Dwarnings",
             "-L", f"dependency={libs}", "--extern", f"nv_rs_core={libs}/libnv_rs_core.rlib",
             "tools/check_gv100_vf_capture.rs", "-o", reader,
-        ], cwd=ROOT, check=True)
-        return json.loads(subprocess.check_output([reader], input=surface))
+        ], cwd=ROOT, timeout=120)
+        return json.loads(subprocess.check_output([reader], input=surface, timeout=60))
 
 
 def main():
@@ -140,7 +179,10 @@ def main():
         provenance["archive_sha256"] = args.sha256.lower()
         provenance["snapshot_sha256"] = hashlib.sha256(surface).hexdigest()
         provenance["readback"] = decode_surface(surface)
-    except (OSError, ValueError, tarfile.TarError, subprocess.CalledProcessError) as error:
+    except (
+        OSError, ValueError, tarfile.TarError,
+        subprocess.CalledProcessError, subprocess.TimeoutExpired,
+    ) as error:
         parser.exit(1, f"{error}\n")
     print(json.dumps(provenance, sort_keys=True))
 

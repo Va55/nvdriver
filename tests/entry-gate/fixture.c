@@ -339,6 +339,11 @@ static void test_stress(void)
 }
 int main(void)
 {
+#ifdef NV_RS_GATE_TSAN
+    /* Bypass stdio buffering. From this point no error qualifies for a startup retry. */
+    static const char started[] = "entry_gate.c TSAN: entered main\n";
+    CHECK(write(STDERR_FILENO, started, sizeof(started) - 1) == (ssize_t)(sizeof(started) - 1));
+#endif
     alarm(60);
     init_result = -ENOMEM;
     CHECK(nv_rs_gate_init() == -ENOMEM);

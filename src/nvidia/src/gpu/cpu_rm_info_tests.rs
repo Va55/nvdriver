@@ -104,10 +104,14 @@ fn gpu_info_compr_bit_backing_copy_type_is_physical_on_turing_to_ada() {
         (Some(ArchFamily::Blackwell2), 1),
         (None, 1),
     ] {
-        let entries = [(0x3b, 0), (0x45, 1)];
+        let entries = [(0x3b, 0), (0x45, 1), (0x0100_0045, 1), (0x8000_0045, 1)];
         let mut b = list(&entries);
         patch_gpu_info_list(&mut b, 4, entries.len(), family);
-        assert_eq!((data(&b, 0), data(&b, 1)), (0, want), "{family:?}");
+        assert_eq!(
+            (data(&b, 0), data(&b, 1), data(&b, 2), data(&b, 3)),
+            (0, want, want, want),
+            "{family:?}"
+        );
     }
 }
 

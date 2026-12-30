@@ -20,7 +20,9 @@ pub const CMD_DEV_GPU_0294: u32 = 0x0080_0294;
 pub const CMD_DEV_GPU_0297: u32 = 0x0080_0297;
 /// `_nv022240rm` -> fwd `0x00802002` (32 B): GV100 REA-verified [T3_FORWARDER] (`st0=0x56`, `stA=0x56`).
 pub const CMD_DEV_FIFO_1107: u32 = 0x0080_1107;
-/// `_nv022242rm` -> fwd `0x00802003` (32 B): GV100 REA-verified [T3_FORWARDER] (`st0=0x56`, `stA=0x56`).
+/// `_nv022242rm` -> fwd `0x00802003` (32 B): `NV0080_CTRL_CMD_GR_SET_TPC_PARTITION_MODE`. Stock accepts it on a GV100
+/// (`gpu::tpc_partition`). Refused here, because no graphics context takes the mode yet
+/// (stock divergence SD-3868, #2570).
 pub const CMD_DEV_FIFO_1108: u32 = 0x0080_1108;
 /// `_nv022236rm` (48 B): GV100 REA-verified [T1_UNICORN] (`st0=0x40`, `stA=0x40`).
 pub const CMD_DEV_GR_CAPS_V2: u32 = 0x0080_1109;
@@ -48,7 +50,7 @@ pub const CMD_DEV_BSP_1C02: u32 = 0x0080_1c02;
 pub const CMD_DEV_MSENC_1F02: u32 = 0x0080_1f02;
 /// `_nv022223rm` (32 B): GV100 REA-verified [T2_INTERNAL_0x80] (`st0=0x56`, `stA=0x56`).
 pub const CMD_DEV_INTERNAL_2002: u32 = 0x0080_2002;
-/// `_nv022228rm` (32 B): GV100 REA-verified [T2_INTERNAL_0x80] (`st0=0x56`, `stA=0x56`).
+/// `_nv022228rm` (32 B): sends 0x00900101 to the channel group of [`CMD_DEV_FIFO_1108`]. Refused here for the same reason.
 pub const CMD_DEV_INTERNAL_2003: u32 = 0x0080_2003;
 /// `_nv022233rm` (0 B): GV100 REA-verified [T1_UNICORN] (`st0=0x3f`, `stA=0x3f`).
 pub const CMD_DEV_INTERNAL_2004: u32 = 0x0080_2004;
@@ -997,3 +999,7 @@ pub fn dispatch(cmd: u32, params: &mut [u8]) -> Option<NvStatus> {
     };
     Some(st)
 }
+
+#[cfg(test)]
+#[path = "ctrl_ext5_tests.rs"]
+mod tests;

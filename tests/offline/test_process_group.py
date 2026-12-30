@@ -223,6 +223,8 @@ class ProcessGroupTests(unittest.TestCase):
 
     def _interrupt_after_pipe_eof(self):
         self.assertEqual(os.getsid(0), os.getpid())
+        # Let the probe receive SIGINT when a background runner ignores it.
+        signal.signal(signal.SIGINT, signal.default_int_handler)
         gate, unlock = os.pipe()
         release, finish = os.pipe()
         stopped, writer = os.pipe()

@@ -11,6 +11,13 @@ On Tesla V100 (`GV100`), `nvdriver` ships default-on VBIOS-driven PMU VOLT dynam
 - **Core Linux driver:** Native `#![no_std]` Rust bring-up for Maxwell through Blackwell and Rubin. Handles PCI/MMU/Pre-GSP and GSP-RM boot, `nvidia-smi`/NVML, `/sys/class/hwmon` sensors, clocks/power/thermals, NVENC/NVDEC, multi-GPU P2P/NVLink/RDMA, S3/RTD3 suspend, and both `x86_64` and `arm64`.
 - **CUDA and compute:** Drop-in support for unmodified `libcuda.so`, UVM, PyTorch, cuDNN, NCCL, and `llama.cpp`, matching or beating the proprietary driver where hardware locks can be removed.
 - **3D graphics (Vulkan and OpenGL):** Full hardware-accelerated rendering and compute with unmodified Vulkan and OpenGL stacks, including headless and PRIME render offload on datacenter and mining cards.
+  Rendering support does not establish Vulkan direct-display support. On
+  `8a1d6efc`, [#2492](https://github.com/nvdriver/nvdriver/issues/2492)
+  documents that committed NVKMS `SET_MODE` and `FLIP` requests through
+  `/dev/nvidia-modeset` returned `ENODEV`; the DRM atomic path is separate.
+  The later [NVKMS client layout update (#3536)](https://github.com/nvdriver/nvdriver/pull/3536)
+  kept commit requests refused. [#3263](https://github.com/nvdriver/nvdriver/pull/3263)
+  tightened R580 `FLIP` dry-run checks without changing the commit result.
 - **Linux desktop (video output):** Native display output for Wayland and X11 through `nvidia_rs_modeset.ko` and `nvidia_rs_drm.ko`: VBIOS DCB connector enumeration, KMS CRTC/plane/encoder pipelines, DP/HDMI/eDP link training, EDID, hotplug, and VRR/G-Sync on display-capable cards.
 
 ## What it does today

@@ -91,7 +91,7 @@ void *eglGetProcAddress(const char *name) {
 }
 void *eglGetPlatformDisplay(unsigned int plat, void *nat, const intptr_t *attr) { (void)plat; (void)nat; (void)attr; return (void *)0x201; }
 unsigned int eglInitialize(void *dpy, int *maj, int *min) { (void)dpy; *maj = 1; *min = 5; return 1; }
-unsigned int eglTerminate(void *dpy) { (void)dpy; return 1; }
+unsigned int eglTerminate(void *dpy) { (void)dpy; return strcmp(scenario(), "terminate_failed") != 0; }
 const char *eglQueryString(void *dpy, int name) { (void)dpy; (void)name; return "MockVendor"; }
 unsigned int eglBindAPI(unsigned int api) { (void)api; return 1; }
 unsigned int eglChooseConfig(void *dpy, const int *attr, void **cfgs, int sz, int *n) { (void)dpy; (void)attr; (void)sz; cfgs[0] = (void *)0x301; *n = 1; return 1; }
@@ -110,6 +110,7 @@ unsigned int eglDestroySync(void *dpy, void *s) { (void)dpy; (void)s; return 1; 
 void glClearColor(float r, float g, float b, float a) { (void)r; (void)g; (void)b; (void)a; }
 void glClear(unsigned int mask) { (void)mask; }
 void glFinish(void) {}
+unsigned int glGetError(void) { return 0; }
 void glReadPixels(int x, int y, int w, int h, unsigned int fmt, unsigned int type, void *data) {
     (void)x; (void)y; (void)fmt; (void)type;
     uint8_t *px = (uint8_t *)data;
@@ -283,6 +284,9 @@ void *vkGetDeviceProcAddr(void *dev, const char *name) {
 }
 
 void *__wrap_dlsym(void *handle, const char *symbol) {
+    if (strcmp(scenario(), "missing_gl_get_error") == 0 && strcmp(symbol, "glGetError") == 0) {
+        return NULL;
+    }
     if (strcmp(scenario(), "missing_egl_destroy_sync") == 0 && strcmp(symbol, "eglDestroySync") == 0) {
         return NULL;
     }
@@ -351,6 +355,16 @@ class DesktopGlVkProbeSafetyTests(unittest.TestCase):
         self.assertEqual(counts["sync_create_calls"], 0)
         self.assertEqual(counts["dlopen_calls"], 2)
         self.assertEqual(counts["dlclose_calls"], 2)
+
+    def test_failed_gles_skips_vulkan_and_closes_both_libraries(self) -> None:
+        for scenario, rc in (("missing_gl_get_error", 4), ("terminate_failed", 7)):
+            with self.subTest(scenario=scenario):
+                proc, counts = self._run(["--egl-device", "--with-vk"], scenario)
+                self.assertEqual(proc.returncode, rc, msg=proc.stderr)
+                self.assertIn("gles_result=FAIL", proc.stdout)
+                self.assertIn("vk_result=SKIP reason=gles_failed", proc.stdout)
+                self.assertEqual(counts["dlopen_calls"], 2)
+                self.assertEqual(counts["dlclose_calls"], 2)
 
     def test_gbm_partial_dlopen_closes_already_opened_libraries(self) -> None:
         proc, counts = self._run([], "gbm_partial_dlopen")

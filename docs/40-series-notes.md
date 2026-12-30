@@ -6,6 +6,30 @@ For the full raw benchmark tables and architecture matrix, see [docs/PARITY_AND_
 
 ---
 
+## Runtime suspend on hybrid laptops
+
+On a Dell G15 5530 with an RTX 4060 Laptop GPU (`10de:28e0`), the reporter in
+[#1979](https://github.com/nvdriver/nvdriver/issues/1979) saw stock runtime-suspend
+the GPU, while nvdriver at `aa4ab868` stayed active at P8 even with `power/control=auto`.
+That build predates [#1932](https://github.com/nvdriver/nvdriver/pull/1932), which
+added opt-in coarse-grained runtime suspend (`rtd3_enable`, off by default).
+There is no follow-up result with it enabled on that laptop.
+
+The `/proc/driver/nvidia/gpus/<bdf>/power` label `Enabled (coarse-grained)` reports
+the configured policy, not the current PCI power state. Likewise, sysfs
+`power/runtime_status=suspended` does not distinguish D3hot from D3cold. See
+[SD-83](STOCK_DIVERGENCES.md#sd-83-runtime-d3-is-opt-in-and-works-only-while-no-client-has-the-gpu-open)
+for the open-client restrictions and how the PCI core selects the state.
+
+## Laptop power limits: requested versus enforced
+
+On the RTX 4060 Laptop GPU (`10de:28e0`) in [#2042](https://github.com/nvdriver/nvdriver/issues/2042),
+the tested build (`16895dc2` plus #1989) displayed `Armed` for 60 W and 80 W
+override requests while NVML continued to report a 115 W enforced limit.
+The later [NVPCF notification fix (#2136)](https://github.com/nvdriver/nvdriver/pull/2136)
+addresses live platform-profile changes with `nvidia-powerd`; that is separate
+from whether a manual TGP override takes effect.
+
 ## Performance vs. NVIDIA's Official Driver (RTX 4060)
 
 All comparisons were run on the **exact same physical RTX 4060** inside identical disposable Linux VFIO VMs, comparing `nvidia_rs.ko` against NVIDIA's stock `580.196.07` driver.
@@ -97,4 +121,14 @@ Verified live on physical RTX 4060 (`10de:2882`) across all four standalone kern
 - **CUDA & Video:** `77/77` CUDA Parity Suite, UVM prefetch/replayable faults/DMA-BUF export, 12-way concurrent NVENC, and bit-identical H.264 / HEVC / AV1 NVENC + NVDEC.
 - **3D Graphics:** Offscreen Vulkan 1.4 3D (`VkGraphicsPipeline` / SPIR-V draw, hash `0x30de46beb4c76a0d`) and EGL/GBM OpenGL ES 3.2 (`0xc17554c0c8fdbc65`), both bit-identical to stock `580.196.07`.
 - **Desktop Display:** Standalone `nvidia_rs_modeset` + `nvidia_rs_drm` driving physical `HDMI-A-2` at `3440×1440@50Hz` (`fb0`/KMS, zero `Xid 56`, hardware DISP vblanks) and **Weston 16** DRM Wayland compositor (`GL renderer: NVIDIA GeForce RTX 4060/PCIe/SSE2`, hardware cursor planes, explicit sync) ([#1027](https://github.com/nvdriver/nvdriver/pull/1027), [#1042](https://github.com/nvdriver/nvdriver/pull/1042#issuecomment-7533208463)).
-- **Other Ada dies:** RTX 4090 (`AD102`, [#236](https://github.com/nvdriver/nvdriver/issues/236)) and RTX 4060 Laptop ([#540](https://github.com/nvdriver/nvdriver/issues/540)) are verified for Core/CUDA; Graphics and Display silicon validation on `AD102`–`AD106` cards remains pending, so the RTX 40 Series matrix row is marked **75%** across all four columns.
+- **RTX 4070 SUPER (`AD104`, `10de:2783`), community report:** 37/37 CUDA parity with digests identical to stock, plus matching `llama.cpp` output and NVENC/NVDEC streams, on `6b5e116c`. Display and Vulkan were not tested. See the [summary and limits](FIELD_REPORTS.md#rtx-4070-super-ad104) and the [full report](https://github.com/nvdriver/nvdriver/issues/1616#issuecomment-8048652202).
+- **Other Ada dies:** RTX 4090 (`AD102`, [#236](https://github.com/nvdriver/nvdriver/issues/236)) and RTX 4060 Laptop ([#540](https://github.com/nvdriver/nvdriver/issues/540)) are verified for Core/CUDA; broader Graphics and Display validation remains pending beyond the AD106 report below, and the RTX 40 Series matrix row is marked **75%** across all four columns.
+- **RTX 4060 Ti 16GB (`AD106`, `10de:2805`), field report [#2095](https://github.com/nvdriver/nvdriver/issues/2095):** on `master` `ae1ea85` (bare metal, kernel 7.3.9, userspace `620.85.02`), GSP-RM boot, `nvidia-smi`, [one CUDA LLM inference workload, `vkcube` and two Proton games](https://github.com/nvdriver/nvdriver/issues/2095#issuecomment-8107390380) worked (one game only after a relaunch; cause unknown), with no RPC timeout, Xid or AER error in about 35 minutes.
+  - **Display not tested:** both monitors were connected to the AMD iGPU, and every connector of the NVIDIA card was disconnected.
+  - **Not run:** the CUDA parity suite, a Vulkan parity check and a long soak.
+  - **Earlier failure:** on `e415910`, the same machine had GSP-RM RPC timeouts about 2 minutes after boot and a distorted desktop. [Neither recurred](https://github.com/nvdriver/nvdriver/issues/2095#issuecomment-8106888978) on `ae1ea85`, but no root cause or fixing commit is known. The repeated DPCD probe logging seen in the retest is a separate issue ([#3592](https://github.com/nvdriver/nvdriver/issues/3592)).
+- **Dual RTX 4090 (`AD102`, `10de:2684`), [#1842](https://github.com/nvdriver/nvdriver/issues/1842):**
+  On one X670E host, the second GPU stopped responding and BAR0 read
+  `0xffffffff` both on `297b1ee` and with #1227 (`ca12ff9`) combined
+  with that revision. The first GPU remained responsive. The later R580
+  retest request in the issue is not a result on this machine.

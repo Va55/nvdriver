@@ -4,8 +4,15 @@ import json
 import os
 from pathlib import Path
 import shutil
-import subprocess
+import sys
 import tempfile
+
+# Each standalone script needs this bootstrap when loaded by file path
+# before the shared tools module is importable.
+_TOOLS_DIR = str(Path(__file__).resolve().parent)
+if _TOOLS_DIR not in sys.path:
+    sys.path.insert(0, _TOOLS_DIR)
+from _cargo_test_runner import run_cargo_test  # noqa: E402
 
 R = Path(__file__).resolve().parents[1]
 
@@ -82,7 +89,7 @@ fn descriptor()->[u8;84]{let mut d=[0;84];d[0x20..0x24].copy_from_slice(&1u32.to
             '[[test]]\nname="parent"\npath="test.rs"\n',
             encoding='utf-8',
         )
-        subprocess.run([find_cargo(), 'test', '--manifest-path', str(d / 'Cargo.toml')], check=True)
+        run_cargo_test(find_cargo(), d / 'Cargo.toml')
     print('64 whole-original selected028470 parent cases;9 unavailable children and register failure retention checks')
 
 

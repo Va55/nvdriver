@@ -5,7 +5,7 @@ Original machine-instruction image comparisons validate the resulting program.
 """
 from pathlib import Path
 from pycparser import c_parser,c_ast
-import re, json, hashlib, os, shutil, struct
+import re, json, hashlib, os, runpy, shutil, struct
 ROOT = Path(os.environ.get('NV_RS_ANALYSIS_ROOT', '/home/geodd/nvidia-driver/analysis-580.178.04'))
 source = next((ROOT / 'decompiled/kernel-rm-all/functions').glob('*/*__nv020153rm.c')).read_text()
 text=re.sub(r'/\*.*?\*/','',source,flags=re.S)
@@ -160,8 +160,8 @@ if not rustfmt:
     rustfmt = shutil.which('rustfmt')
 if not rustfmt:
     channel = re.search(r'channel\s*=\s*"([^"]+)"', (r / 'rust-toolchain.toml').read_text())[1]
-    rustup_home = Path(os.environ.get('RUSTUP_HOME', str(Path.home() / '.rustup')))
-    rustfmt = str(rustup_home / 'toolchains' / f'{channel}-x86_64-unknown-linux-gnu/bin/rustfmt')
+    paths = runpy.run_path(str(Path(__file__).resolve().with_name('_clock_rustfmt.py')))
+    rustfmt = str(paths['pinned_rustfmt'](channel))
 code = subprocess.run(
     [rustfmt, '--edition', '2024'],
     input=code,

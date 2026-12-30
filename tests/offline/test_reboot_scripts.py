@@ -7,6 +7,7 @@ import os
 import shlex
 import signal
 import subprocess
+import sys
 import tempfile
 import time
 import unittest
@@ -96,10 +97,18 @@ class RebootScriptOfflineTests(unittest.TestCase):
             copy = td / "emergency_reboot_copy.sh"
             copy.write_text(script)
             env = dict(os.environ, PATH=f"{fake_bin}:{os.environ.get('PATH', '')}")
+            # A background runner can pass SIG_IGN through exec. Restore
+            # terminal interrupt handling in the child before sh starts.
+            run_copy = [
+                sys.executable, "-c",
+                "import os, signal, sys; signal.signal(signal.SIGINT, signal.SIG_DFL); "
+                "os.execlp('sh', 'sh', *sys.argv[1:])",
+                str(copy), "--confirm",
+            ]
             for send_signal in (os.kill, os.killpg):
                 sleep_started.unlink(missing_ok=True)
                 with subprocess.Popen(
-                    ["sh", str(copy), "--confirm"],
+                    run_copy,
                     stdout=subprocess.PIPE,
                     stderr=subprocess.PIPE,
                     text=True,
@@ -156,7 +165,7 @@ class RebootScriptOfflineTests(unittest.TestCase):
                 f"#!/bin/sh\n: > {shlex.quote(str(marker))}\nexec /bin/sleep 15\n"
             )
             with subprocess.Popen(
-                ["sh", str(copy), "--confirm"],
+                run_copy,
                 stdout=subprocess.PIPE,
                 stderr=subprocess.PIPE,
                 text=True,

@@ -1,4 +1,5 @@
 import ctypes
+import errno
 import json
 import math
 import os
@@ -293,6 +294,8 @@ class HwmonTests(unittest.TestCase):
                 {
                     "temp1_input": 33000,
                     "power1_average": 50000000,
+                    "power_source": "legacy_unqualified",
+                    "power1_average_kind": "unqualified",
                     "in0_input": 825,
                     "gpc_clock_mhz": 1607,
                     "mem_clock_mhz": 5005,
@@ -303,6 +306,75 @@ class HwmonTests(unittest.TestCase):
             )
             self.assertNotIn("/", json.dumps(snap))
             self.assertNotIn("GPU-", json.dumps(snap))
+
+    def test_power_channels_stay_independent(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            hw = Path(tmp)
+            input_file = hw / "power1_input"
+            input_file.write_text("211300000\n", encoding="ascii")
+            self.assertEqual(
+                gate._read_hwmon_snapshot(None, tmp),
+                {"power1_input": 211300000, "power_source": "instantaneous"},
+            )
+            (hw / "power1_average").write_text("166000000\n", encoding="ascii")
+            cap_file = hw / "power1_cap"
+            cap_file.write_text("225000000\n", encoding="ascii")
+            expected = {
+                "power1_input": 211300000,
+                "power1_average": 166000000,
+                "power1_cap": 225000000,
+                "power_source": "instantaneous",
+                "power1_average_kind": "unqualified",
+                "power1_cap_kind": "reported",
+            }
+            self.assertEqual(gate._read_hwmon_snapshot(None, tmp), expected)
+            for raw, value in (("0", 0), ("-3", None), ("37 mW", None), ("", None)):
+                with self.subTest(raw=raw):
+                    input_file.write_text(raw + "\n", encoding="ascii")
+                    self.assertEqual(
+                        gate._read_hwmon_snapshot(None, tmp), dict(expected, power1_input=value)
+                    )
+
+            input_file.write_text("211300000\n", encoding="ascii")
+            read_text = Path.read_text
+            for target, code in (
+                (input_file, errno.ENODATA),
+                (cap_file, errno.ENODATA),
+                (input_file, errno.EACCES),
+                (input_file, errno.ENOENT),
+            ):
+                def failed_read(path, *args, unavailable=target, error=code, **kwargs):
+                    if path == unavailable:
+                        raise OSError(error, os.strerror(error))
+                    return read_text(path, *args, **kwargs)
+
+                with self.subTest(file=target.name, errno=code), mock.patch.object(Path, "read_text", failed_read):
+                    result = dict(expected)
+                    if code == errno.ENOENT:
+                        del result["power1_input"]
+                        result["power_source"] = "legacy_unqualified"
+                    else:
+                        result[target.name] = None
+                    self.assertEqual(gate._read_hwmon_snapshot(None, tmp), result)
+
+    def test_replay_gv100_board_totals(self):
+        # Channel 0 totals in mW from the PCIe GV100 captures. Only the board
+        # totals are needed to replay both filenames without the rail fixtures.
+        totals_mw = (
+            30243, 92649, 45974, 46170, 30439, 92454, 31663, 41629,
+            89249, 31858, 41809, 42004, 32462, 42886, 42984,
+        )
+        with tempfile.TemporaryDirectory() as tmp:
+            hw = Path(tmp)
+            for mw in totals_mw:
+                uw = mw * 1000
+                for file, source in (("power1_average", "legacy_unqualified"),
+                                     ("power1_input", "instantaneous")):
+                    with self.subTest(mw=mw, file=file):
+                        (hw / file).write_text(f"{uw}\n", encoding="ascii")
+                        snapshot = gate._read_hwmon_snapshot(None, tmp)
+                        self.assertEqual((snapshot[file], snapshot["power_source"]), (uw, source))
+                        (hw / file).unlink()
 
     def test_explicit_hwmon_dir_without_temp1_or_name(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -399,6 +471,23 @@ class GateTests(unittest.TestCase):
         )
         values.update(overrides)
         return SimpleNamespace(**values)
+
+    def test_power_observations_do_not_change_integrity_verdict(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            hw = Path(tmp)
+            (hw / "power1_average").write_text("170000000\n", encoding="ascii")
+            (hw / "power1_cap").write_text("190000000\n", encoding="ascii")
+            args = self._args(tmp, size_mib=1, d2d_iters=1)
+            for raw, source in ((None, "legacy_unqualified"), ("211300000", "instantaneous"),
+                                ("invalid", "instantaneous")):
+                if raw is not None:
+                    (hw / "power1_input").write_text(raw + "\n", encoding="ascii")
+                with self.subTest(raw=raw):
+                    good = gate.run_gate(FakeCuda(), args)
+                    bad = gate.run_gate(FakeCuda(corrupt_d2h=True), args)
+                    self.assertIs(good["passed"], True)
+                    self.assertIs(bad["passed"], False)
+                    self.assertEqual(good["hwmon_before"]["power_source"], source)
 
     def test_run_gate_schema_and_clean_pass(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -683,7 +772,12 @@ class GateTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             out = Path(tmp) / "out.json"
             fake = FakeCuda()
-            with mock.patch.object(gate, "_load_cuda", return_value=fake):
+            with (
+                mock.patch.object(gate, "_load_cuda", return_value=fake),
+                mock.patch.object(gate, "read_hwmon_snapshot", side_effect=[
+                    {"gpc_clock_mhz": None}, {"gpc_clock_mhz": 0},
+                ]),
+            ):
                 rc = gate.main(
                     [
                         "--size-mib",
@@ -705,6 +799,9 @@ class GateTests(unittest.TestCase):
             self.assertEqual(rc, 0)
             data = json.loads(out.read_text())
             self.assertIs(data["passed"], True)
+            self.assertIsNone(data["hwmon_before"]["gpc_clock_mhz"])
+            self.assertIs(type(data["hwmon_after"]["gpc_clock_mhz"]), int)
+            self.assertEqual(data["hwmon_after"]["gpc_clock_mhz"], 0)
 
             corrupt = FakeCuda(corrupt_d2h=True)
             out2 = Path(tmp) / "corrupt.json"

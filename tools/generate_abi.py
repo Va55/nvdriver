@@ -56,12 +56,18 @@ def find_rustfmt() -> str:
     which = shutil.which('rustfmt')
     if which:
         return which
-    candidates = []
+    # The standalone ABI fixture copies only this script and rustfmt.toml,
+    # so it cannot import the sibling _generator_paths module.
     cargo_home = os.environ.get('CARGO_HOME')
     if cargo_home:
-        candidates.append(Path(cargo_home) / 'bin/rustfmt')
-    candidates.append(Path.home() / '.cargo/bin/rustfmt')
-    for candidate in candidates:
+        candidate = Path(cargo_home) / 'bin/rustfmt'
+        if candidate.is_file():
+            return str(candidate)
+    try:
+        candidate = Path.home() / '.cargo/bin/rustfmt'
+    except RuntimeError:
+        pass
+    else:
         if candidate.is_file():
             return str(candidate)
     raise SystemExit('rustfmt not found; set RUSTFMT or add rustfmt to PATH')

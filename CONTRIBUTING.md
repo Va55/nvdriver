@@ -72,6 +72,12 @@ On a dedicated/disposable test machine where loading experimental kernel modules
 sh tools/validate_all.sh
 ```
 
+For a validation failure, start with the current invocation's `FAIL <step>`
+line. Step logs are under `target/validate-logs/` and use the exact step
+name: `modules` writes `modules.log`, and `generation_readiness` writes
+`generation_readiness.log`. `times.txt` records step timings. A run that
+stops early can leave logs from an earlier invocation in that directory.
+
 When modifying kernel C adapters (`kernel-open/`), DMA/IOMMU paths, or PCI/owner lifecycle code, also run the software QEMU EDU guest tests (no physical GPU required):
 
 ```sh
@@ -97,11 +103,19 @@ in the same patch. If it also fails on clean `master` with the same inputs,
 refresh the upstream ledger separately. When stock modules are available,
 `tools/validate_all.sh` runs this check first and stops on failure.
 
+The combined check prints a success message and a summary to stdout on
+exit 0. Missing required inputs or a pinned library digest mismatch exit
+2, failed strict checks exit 3, and missing or out-of-date generated
+reports exit 4. These diagnostics go to stderr.
+
 To see what a regenerated ledger actually changes, compare the two JSON files
 with `python3 tools/build_parity_ledger.py --semantic-diff OLD.json NEW.json`.
-It needs no stock inputs. It reports rows whose only change is a moved source
-line (`location_drift`, exit 0) separately from added or removed rows and from
-changed status, verification or evidence (`semantic`, exit 5). Rows of one file
+It needs no stock inputs and prints the comparison as JSON to stdout.
+Identical reports and source-line-only moves (`location_drift`) exit 0.
+Added or removed rows and changes to status, verification, evidence, or
+finding notes are semantic changes (exit 5). Unreadable inputs or inputs
+that fail ledger shape validation produce a diagnostic on stderr and
+exit 2 without a comparison. Rows of one file
 that share a masked id (several loops in that file) cannot be matched to one
 loop from the ledger; a line-only change among them is reported as
 `uncertain_correspondence` (`uncertain`, exit 6), not as drift.
@@ -138,11 +152,20 @@ GitHub may hold the first workflow run of a first-time contributor until a maint
 - Pull requests get `size/XS`..`size/XL` and `area/*` labels automatically after the Build gate has run. Changed lines in `reports/`, `captures/`, `analysis/`, `licenses/`, `HANDOFF.md`, `Cargo.lock` and `*.bin` files are not counted.
 - A maintainer may ask you to split a large PR (one topic per PR) or point out that another open PR touches the same files (`duplicate-candidate`). That is a question, not a verdict.
 - Open a PR as **Draft** while it is work in progress. Mark it ready when `build-gate` is green and you want a review.
+- **Soft WIP cap (#4365):** Keep at most **20** open non-draft PRs per contributor or automated pipeline at a time. Queue additional changes locally (or in Draft PRs) until existing PRs merge, and batch small related docs or cleanup edits so shared CI runners and review quotas stay responsive for everyone.
 - Nothing closes pull requests automatically at the moment.
 
 ## Run the gate locally
 
-The `Build gate` workflow runs these; run them before you push (Python 3.10 or newer):
+The `Build gate` workflow runs these; run them before you push. The offline
+Python suite supports Python 3.10, but on that version it skips tests that
+launch the VBIOS corpus parsers: their process-group support requires
+Python 3.11 or newer.
+Use Python 3.12 to match CI.
+
+`make check` also needs the host assembler and ELF tools from `binutils`:
+the kernel-module checker fixtures invoke tools such as `as` and `objdump`
+even when you are not building the driver module.
 
 ```sh
 make check                                           # cargo fmt, clippy, lib tests and generated-file checks
@@ -150,6 +173,7 @@ make modules KERNEL_OUTPUT=/path/to/kernel/headers   # builds nvidia_rs.ko; need
 pip install -r requirements-ci.txt                   # pinned ruff, actionlint and pyyaml
 python3 -m unittest discover -s tests/offline
 SHELLCHECK_OPTS='-e SC2012' actionlint               # same shellcheck option as CI
+python3 tools/check_workflow_policy.py               # policy checks for .yml and .yaml workflows
 ```
 
 CI also runs the `ruff` error subset below (the `lint` job in `.github/workflows/build.yml` is the authority for the exclusion list; the 12 `tools/` files in it still fail on master and are a baseline):

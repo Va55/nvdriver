@@ -206,6 +206,24 @@ What `./install.sh` does automatically:
    The boot binder is armed when `nvidia_rs` is expected to load at boot: with `AUTOLOAD=1`, or with `CONFIGURE_MODPROBE=0` (module loading managed outside the installer). Trial mode leaves it installed but disabled, and a rerun with `BIND_DEV_NODES=0` disables a unit an earlier run enabled, because nothing would create the control node at boot and the unit would wait 60 s before failing.
    Autoloading at boot is opt-in (`AUTOLOAD=1`). By default the installer loads the modules for the current boot only and writes no blacklist. Before rebooting into stock `nvidia`, check for manual overrides and a stale initramfs (Step 5).
 
+#### Loading modeset and DRM on headless hosts
+
+`./install.sh` installs `nvidia_rs_modeset.ko` and `nvidia_rs_drm.ko` when their
+build outputs exist (the DRM module requires kernel `CONFIG_DRM`). Loading them
+is a separate choice: `LOAD_DESKTOP_KMS` defaults to `STANDALONE_DESKTOP` (`1`),
+except when the installer sees NVIDIA PCI 3D controllers and no NVIDIA VGA
+controller, as on a headless V100-only host. In that case it defaults to `0`.
+Set `LOAD_DESKTOP_KMS=1` explicitly to have the installer load the available
+modules during the current run.
+
+For boot-time loading, `CONFIGURE_MODPROBE=1` (the default) and `AUTOLOAD=1`
+write `/etc/modules-load.d/nvdriver.conf`. The file lists each of the two modules
+only if `LOAD_DESKTOP_KMS=1` and its `.ko` exists. With `AUTOLOAD=0`, the installer
+removes its boot list but can still load the modules during the current run.
+With `CONFIGURE_MODPROBE=0`, it leaves existing boot policy alone, even if
+`AUTOLOAD=1`. A manual `modprobe` loads modules for the running boot only;
+if you manage loading yourself, check your boot configuration separately.
+
 #### Common `./install.sh` options
 
 | Environment Variable | Example | When to use |
@@ -445,7 +463,7 @@ Install the driver as in Step 4 and run `nvidia-smi` as in [Step 5](#verify-the-
 
 | Kernel log | Meaning | What to do |
 | :--- | :--- | :--- |
-| `GPU not started: its memory size cannot be measured` | The card looks as if nothing has initialized it since power-on. | See [Starting a Tesla P100 that no firmware initialized](#starting-a-tesla-p100-that-no-firmware-initialized). |
+| `GPU not started: its memory size cannot be measured` | The driver could not measure usable VRAM. One possible cause is that system firmware did not initialize the GPU. | For a Tesla P100, see [Starting a Tesla P100 that no firmware initialized](#starting-a-tesla-p100-that-no-firmware-initialized). For a GTX 960M (GM107M) with `4c470020 badf1201`, see [#2797](https://github.com/nvdriver/nvdriver/issues/2797). The Pascal cold-POST options do not apply to GM107M. |
 | `pre-gsp firmware: nvidia-rs/580.178.04/gp100.fw failed; extract with ...` | The driver goes on without the firmware pack. The number at the end is `-2` when there is no such file, and `-22` when the file is not a usable pack. | Nothing for `nvidia-smi`. The next part has the commands for the pack. |
 | `CUDA does not run on GP100 yet: ...` | Every P100 logs this. It is not a fault of your installation. | Nothing. |
 
@@ -507,6 +525,23 @@ When it does not own those nodes, `/sys/module/nvidia` does not exist unless pre
 
 ### `cuInit` returns 999 (CUDA_ERROR_UNKNOWN) in a VFIO guest
 
+If `nvidia-smi` works after a manual load (`AUTOLOAD=0`), follow the checks
+for the UVM implementation CUDA uses. The default standalone install builds
+the bridge (`BUILD_BRIDGES=1`) and binds `/dev/nvidia-uvm` to built-in UVM.
+
+- **Built-in UVM** — skip the bridge check and see the device-node repair below.
+- **Stock UVM** — check that both modules are loaded
+  (`lsmod | grep -E '^nvidia_(rs_uvm_bridge|uvm) '`). If the bridge is missing,
+  run `sudo modprobe nvidia_rs_uvm_bridge`. Loading the bridge does not load
+  stock `nvidia_uvm`. If that module is missing, run `sudo modprobe nvidia_uvm`
+  and verify it appears in `lsmod`. Use `ls -L -l /dev/nvidia-uvm` to check that
+  the node has minor 0 and the major registered by stock `nvidia_uvm` for
+  `nvidia-uvm` in `/proc/devices`.
+
+In either case, check that `/dev/nvidia-uvm` exists and is readable and writable
+by the account running CUDA. In the [CMP 70HX field report](https://github.com/nvdriver/nvdriver/issues/2669),
+the CUDA smoke test passed after the bridge and device access were in place.
+
 Stock `libcuda.so` probes `/sys/module/nvidia_uvm/initstate` during `cuInit`; when the access fails it
 asks `nvidia-modprobe -u` to load stock UVM, and if that cannot load (the usual VFIO guest with stock
 modules unloaded or masked) `cuInit` aborts with 999. When `nvidia_rs.ko` owns the major-195 nodes
@@ -514,11 +549,38 @@ modules unloaded or masked) `cuInit` aborts with 999. When `nvidia_rs.ko` owns t
 `/sys/module/nvidia_uvm` as a link to `/sys/module/nvidia_rs` so the probe sees `live` and uses the
 built-in UVM. This is on by default; load the module with `uvm_sysfs_compat=0` to turn the link off on
 a host where stock `nvidia_uvm` owns that name. Check with `cat /sys/module/nvidia_uvm/initstate`
-(prints `live`). The `/dev/nvidia-uvm` node must also reach nvdriver's UVM device
+(prints `live`).
+
+**Built-in UVM only.** The `/dev/nvidia-uvm` node must also reach nvdriver's UVM device
 (`/dev/nvidia-rs-uvm`, `tools/bind_dev_nodes.sh` / `tools/vm/run_vfio_guest.py` bind it). A stale
 stock `240:0` node left from a previous stock module load makes `cuInit` fail with 999 again even
 with the sysfs link present; replace it with the bind mount or symlink to `/dev/nvidia-rs-uvm`. When
 the UVM node has stock's kind of number (next section), `nvidia-modprobe` repairs a stale node itself.
+
+### `nvidia-smi` works but `cuInit(0)` returns 3 (CUDA_ERROR_NOT_INITIALIZED)
+
+Working NVML telemetry does not establish that CUDA initialization or UVM works.
+On current `master`, reproduce with the same `libcuda.so` and, for standalone
+`nvidia_rs`, confirm that `/dev/nvidia-uvm` reaches the built-in UVM device as
+described above. Record whether stock `nvidia_uvm` and the UVM bridge were loaded.
+
+Run the CUDA probe without tracing first. Keep its result and the kernel log
+from that attempt as the baseline. If the failure persists, repeat the probe
+with `strace -f -e trace=openat,ioctl` and save the kernel log for that run
+separately. As an unprivileged user, `strace -f` follows the setuid
+`nvidia-modprobe` helper that CUDA can invoke during UVM setup, including on
+the first start after boot. Tracing can prevent the helper from gaining root
+privileges. A helper or device-open failure seen only under tracing may be
+caused by the trace itself.
+
+Include the loaded `libcuda.so` path and version, the firmware version from the
+boot log, the commit, and the last failing RM or UVM operation, if known.
+The return code alone cannot distinguish a
+device-open failure from an RM or UVM initialization failure. In [#2447], the
+`0xc639` allocation failure appeared in only one of three runs that returned 3,
+and the tested revision predates the class support added in #1213.
+
+[#2447]: https://github.com/nvdriver/nvdriver/issues/2447
 
 ### The UVM node's device number and mode
 
@@ -552,7 +614,16 @@ sudo systemctl restart nvidia-cdi-refresh.service
 
 Some custom kernels (such as CachyOS or custom Gentoo kernels) disable `CONFIG_MODVERSIONS`. Update to the latest `master` (or pass `BUILD_BRIDGES=0 ./install.sh` to use `nvidia_rs.ko`'s built-in UVM).
 
-### Firmware file not found (`gv100.fw` / `gp10x.fw` / `gsp_*.bin`)
+### Firmware file not found (`gm20x.fw` / `gv100.fw` / `gp10x.fw` / `gsp_*.bin`)
+
+On Maxwell 2 cards such as the GTX 980 (GM204), `Direct firmware load for
+nvidia-rs/580.178.04/gm20x.fw failed with error -2` means the file was not found
+when the driver requested it. Check `/lib/firmware/nvidia-rs/580.178.04/gm20x.fw`.
+If the module loads from the initramfs, also check that the booted image contains
+the pack (on Arch, use `lsinitcpio` on that image). A copy on the root filesystem
+may not be available at that point. The log line alone does not explain a
+later CUDA error or missing display output: in [#743](https://github.com/nvdriver/nvdriver/issues/743),
+the DRM device registered after the failed firmware request.
 
 - **Pre-GSP cards (Maxwell / Pascal / Volta):** Extract the signed firmware packs from your installed 580.178.04 driver package. With another version installed, or none, run `sh tools/fetch_580_kernel_object.sh` first and add `--rm-object target/stock-580.178.04/nv-kernel.o_binary` to the first command:
   ```sh
@@ -576,7 +647,7 @@ The device and driver names differ with `simpledrm` (see `/sys/bus/platform/driv
 
 ### GP104 recovery after a Devinit DMA timeout
 
-If a GTX 1080 Ti, Tesla P4, GTX 1070, Quadro P400, or a board admitted by `pascal_cold_post_unverified` logs `Devinit DMA retained`, close its clients and unbind its PCI function from `nvidia_rs`. The driver keeps the DMA buffers and pins the module, so an unload attempt reports that the module is in use. For a connected function, cleanup checks for disabled bus mastering and drained PCIe transactions while it is unbound; physical disconnect also allows the retained owner to be released.
+If a GTX 1080 Ti, Tesla P40, Tesla P4, GTX 1070, Quadro P400, or a board admitted by `pascal_cold_post_unverified` logs `Devinit DMA retained`, close its clients and unbind its PCI function from `nvidia_rs`. The driver keeps the DMA buffers and pins the module, so an unload attempt reports that the module is in use. For a connected function, cleanup checks for disabled bus mastering and drained PCIe transactions while it is unbound; physical disconnect also allows the retained owner to be released.
 
 Binding the connected function to `nvidia_rs` retries the drain during PCI probe. The probe returns `EAGAIN` while the old owner finishes cleanup. Once the kernel logs `Devinit DMA cleanup complete; BAR0 released`, bind again; this line can also follow physical disconnect, when there is no function to bind. If the device remains connected and the drain keeps failing, arrange a maintenance power cycle.
 

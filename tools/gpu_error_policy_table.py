@@ -75,6 +75,8 @@ def main(argv=None) -> None:
         raise SystemExit(f'unexpected target section {sec_name!r} != .data')
     sec_data = raw_elf[sec_h[4]:sec_h[4] + sec_h[5]]
     offset = target[2] + r_addend
+    if offset < 0 or offset + 32 * 24 > len(sec_data):
+        raise SystemExit(f'error policy table at {offset:#x} does not fit in .data ({len(sec_data):#x} bytes)')
     rows = [struct.unpack_from('<6I', sec_data, offset + i * 24) for i in range(32)]
     matches = [(i, row) for i, row in enumerate(rows) if row[0] == 10]
     if matches != [(10, (10, 0, 8, 3, 0, 0))]:

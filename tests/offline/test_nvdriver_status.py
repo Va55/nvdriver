@@ -39,6 +39,7 @@ options nvidia_rs rm_api=620 ga10x_gsp_rm=620.85.02 driver_version=620.85.02 pri
                 "nvidia_rs: loaded",
                 "  loaded driver_version=615.71.09",
                 "  loaded gsp_abi=(module default)",
+                "  loaded ga10x_gsp=(unavailable)",
                 "  loaded ga10x_gsp_rm=615.71.09",
                 "Version options reported by kmod (not resolved): ga10x_gsp, ga10x_gsp_rm=580.178.04, "
                 "driver_version=580.178.04, ga10x_gsp_rm=620.85.02, driver_version=620.85.02",

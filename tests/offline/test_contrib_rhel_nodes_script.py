@@ -121,7 +121,7 @@ class TestContribRhelNodesScript(unittest.TestCase):
                     self.assertIn(f"{stage / m / 'initstate'}=old-live", seen)
 
                 # Open FDs still see old content (proving rename replacement, not in-place write).
-                for m, fh in old_fds:
+                for _m, fh in old_fds:
                     self.assertEqual(fh.read(), "old-live\n")
             finally:
                 for _, fh in old_fds:

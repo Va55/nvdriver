@@ -1,4 +1,4 @@
-"""The rt failure log samples noisy NOT_SUPPORTED pairs separately (#2354)."""
+"""The rt failure log samples noisy NOT_SUPPORTED pairs separately (#2354) and skips known wrong-size callers."""
 
 import shutil
 import subprocess
@@ -21,15 +21,20 @@ typedef uint32_t u32;
 #define pr_info(...) (logged = 2)
 #define pr_info_ratelimited(...) (logged = 1)
 
-static int logs(u32 command, u32 id, u32 st, int sample_window)
+static int logs_sized(u32 command, u32 id, u32 st, u32 size, int sample_window)
 {
     struct { u32 command; } request = { command };
-    unsigned char top[64] = { 0 };
+    u32 words[16] = { [6] = size }; /* paramsSize is the u32 at byte 24 */
+    unsigned char *top = (unsigned char *)words;
     int logged = 0;
 
     %s
-    (void)top;
     return logged;
+}
+
+static int logs(u32 command, u32 id, u32 st, int sample_window)
+{
+    return logs_sized(command, id, st, 0, sample_window);
 }
 
 int main(void)
@@ -60,6 +65,20 @@ int main(void)
         logs(0x2a, 0x2080a61d, 0x56, next_window) != 0 ||
         logs(0x2a, 0x2080a61d, 0x56, next_window + 1) != 2) {
         puts("sample budget must persist across calls and reset in the next window");
+        failed = 1;
+    }
+    /* The one-byte 0x20809037 refusal is skipped even when a sample slot is free; nothing near it is. */
+    static const struct { u32 id, st, size; int logged; } sized[] = {
+        { 0x20809037, 0x1f, 1, 0 }, { 0x20809037, 0x1f, 0, 1 }, { 0x20809037, 0x1f, 2, 1 },
+        { 0x20809037, 0x1f, 6024, 1 }, { 0x20809037, 0x56, 1, 1 }, { 0x20809036, 0x1f, 1, 1 },
+    };
+    int sized_failed = 0;
+
+    for (unsigned i = 0; i < sizeof(sized) / sizeof(sized[0]); i++)
+        if (logs_sized(0x2a, sized[i].id, sized[i].st, sized[i].size, next_window + 2 + i) != sized[i].logged)
+            sized_failed = 1;
+    if (sized_failed) {
+        puts("only the one-byte 0x20809037 refusal may be skipped");
         failed = 1;
     }
     return failed;

@@ -107,6 +107,7 @@ impl Fixture {
         // SAFETY: the fixture owns a fresh PCI object and pinned GPU storage for this test.
         unsafe {
             let boot_family = match device {
+                0x1b38 => 0x1320_0000,
                 0x1c03 => 0x1360_0000,
                 0x1c81 | 0x1cb3 => 0x1370_0000,
                 0x1d01 => 0x1380_0000,
@@ -349,6 +350,19 @@ fn option_admitted_unreadable_marker_falls_back_without_writes() {
 }
 
 #[test]
+fn p40_unreadable_marker_allows_geometry_probe_after_gp102_check() {
+    for state in [DevinitProgress::Fresh, DevinitProgress::Idle] {
+        let fixture = Fixture::new(0x1b38, state, 0, true);
+        for allow in [false, true] {
+            assert_eq!(fixture.run(0x1b38, allow), Ok(None));
+        }
+        fail_fixture_read(0);
+        assert_eq!(fixture.run(0x1b38, false), Err(-5));
+        assert_eq!(mmio_writes(), 0);
+    }
+}
+
+#[test]
 fn clear_marker_still_enters_cold_attempt() {
     for device in [0x1b82, 0x1c03, 0x1c81, 0x1d01] {
         for state in [DevinitProgress::Fresh, DevinitProgress::Idle] {
@@ -456,7 +470,7 @@ fn cold_post_real_halted_launch_requires_zero_status_and_valid_set_post() {
         let fixture = Fixture::new(0x1c81, DevinitProgress::Fresh, 0, false);
         for (offset, value) in [
             (0x1728, 0), (0x1724, 0x4000_0000), (0x1594, 0x5000),
-            (0x1598, 0x1000), (0x1584, 0), (0x10a100, 0),
+            (0x1598, 0x1000), (0x1584, 0x123), (0x10a100, 0), (0x9084, 1),
         ] {
             mmio_set(offset, value);
         }
@@ -488,6 +502,12 @@ fn cold_post_real_halted_launch_requires_zero_status_and_valid_set_post() {
             cold_post_if_needed(&mut guard, Some(&loaded))
         };
         assert_eq!(result, expected, "case={name}");
+        // Stock's GV100 order: `_nv031068rm` writes 0x1100 and 0x9084, then the PREOS hook `_nv052403rm` requests
+        // bit 9 of VBIOS scratch 1, also when the PMU is not halted. Without the GV100 hook, a cold V100 timed out.
+        for (offset, value) in [(0x1100, 0xe), (0x9084, 0), (0x1584, 0x323)] {
+            // SAFETY: the fixture accessor reads only its isolated register map.
+            assert_eq!(unsafe { fixture_mmio_get(offset) }, value, "case={name} offset={offset:#x}");
+        }
         assert_eq!(dma_counts(), (0, 2, 2, 1), "case={name}");
         let expected_progress = if matches!(name, "success") {
             DevinitProgress::Fresh

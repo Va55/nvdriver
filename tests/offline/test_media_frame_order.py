@@ -22,7 +22,12 @@ class MediaFrameOrderTests(unittest.TestCase):
             subprocess.run([*cc_cmd(), "-O2", "-Wall", "-Wextra", "-Werror", str(source),
                             "-ldl", "-o", str(probe)], check=True, timeout=SUBPROCESS_TIMEOUT)
             valid = ("original", "lossy")
-            invalid = ("repeat", "swap", "flat", "stale-u", "stale-v", "gray", "muted-u", "swap-uv")
+            damaged = {
+                "dark": "Y", "bright": "Y", "muted-y": "Y",
+                "high-u": "U", "low-u": "U", "tie-u": "U",
+                "high-v": "V", "low-v": "V",
+            }
+            invalid = ("repeat", "swap", "flat", "stale-u", "stale-v", "gray", "muted-u", "swap-uv", *damaged)
             for mode in valid + invalid:
                 with self.subTest(mode=mode):
                     result = subprocess.run(
@@ -33,3 +38,5 @@ class MediaFrameOrderTests(unittest.TestCase):
                         timeout=SUBPROCESS_TIMEOUT,
                     )
                     self.assertEqual(result.returncode, int(mode in invalid), result.stderr)
+                    if mode in damaged:
+                        self.assertIn(f"slot 2 does not match input {damaged[mode]}", result.stderr)

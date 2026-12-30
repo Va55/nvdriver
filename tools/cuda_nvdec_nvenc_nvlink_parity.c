@@ -312,6 +312,7 @@ int main(int argc, char **argv) {
     if (!p_cuInit || !p_cuDeviceGet || !p_cuDeviceGetName ||
         !p_cuCtxCreate || !p_cuCtxDestroy) {
         printf("{\"passed\":false,\"error\":\"missing_cuda_symbols\"}\n");
+        dlclose(libcuda);
         return 1;
     }
 
@@ -324,6 +325,7 @@ int main(int argc, char **argv) {
     if (cr == 0) cr = p_cuCtxCreate(&ctx, 0, dev);
     if (cr != 0) {
         printf("{\"passed\":false,\"error\":\"cuda_init_failed\",\"cu_rc\":%d}\n", cr);
+        dlclose(libcuda);
         return 1;
     }
 
@@ -366,7 +368,7 @@ int main(int argc, char **argv) {
 
         CUvideoctxlock lock = NULL;
         cuvid_lock_rc = p_lockCreate ? p_lockCreate(&lock, ctx) : -999;
-        if (cuvid_lock_rc == 0) {
+        if (cuvid_lock_rc == 0 && lock) {
             CUVIDDECODECREATEINFO_LOCAL dci;
             memset(&dci, 0, sizeof(dci));
             dci.ulWidth = 256;
@@ -400,6 +402,7 @@ int main(int argc, char **argv) {
             cuvid_destroy_rc != 0 || cuvid_lock_destroy_rc != 0) {
             passed = 0;
         }
+        dlclose(libcuvid);
     } else {
         passed = 0;
     }
@@ -499,6 +502,7 @@ int main(int argc, char **argv) {
             nvenc_guid_count_rc != 0 || nvenc_guids_rc != 0 || nvenc_destroy_rc != 0) {
             passed = 0;
         }
+        dlclose(libnvenc);
     } else {
         passed = 0;
     }
@@ -591,6 +595,7 @@ int main(int argc, char **argv) {
     if (ctx_destroy_rc != 0) {
         passed = 0;
     }
+    dlclose(libcuda);
 
     /* Emit compact single-line JSON for run_vfio_guest.py */
     printf("{\"passed\":%s,\"device\":\"%s\",\"ctx_destroy_rc\":%d,\"rm_free_rc\":%u,\"nvdec\":{\"loaded\":%s,\"lock_rc\":%d,\"create_rc\":%d,\"destroy_rc\":%d,\"lock_destroy_rc\":%d,\"caps\":{",

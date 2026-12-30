@@ -77,6 +77,12 @@ class InitApiOutcomeTests(unittest.TestCase):
     def test_observed_failure_survives_incomplete_capture(self):
         self.assertIs(self.outcome([ENTER, {**LEAVE, "result": 7}], truncated=True), False)
 
+    def test_invalid_call_identity_cannot_supply_a_status(self):
+        for identity in ({"tid": None}, {"tid": True}, {"name": ""}, {"name": []}):
+            with self.subTest(identity=identity):
+                self.assertIsNone(self.outcome([ENTER, LEAVE, {**LEAVE, **identity, "result": 999}]))
+                self.assertIsNone(self.outcome([{**ENTER, **identity}, {**LEAVE, **identity}]))
+
     def test_complete_success(self):
         self.assertIs(self.outcome([ENTER, LEAVE]), True)
 

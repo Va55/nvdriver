@@ -348,6 +348,23 @@ fn every_ad10x_chip_has_the_580_database() {
 }
 
 #[test]
+fn firmware_projection_requires_exclusive_gsp_or_vmmu_ownership() {
+    let db = ad10x_db_580(2).unwrap();
+    // AD102 580.178.04: each occurs in the firmware answer and neither
+    // stock NV0080 device class-list control includes any of them.
+    for class in [0xcbcc, 0xc310, 0xc58b] {
+        assert!(!retain_580_firmware_class(db, &Rtx4090, class));
+    }
+    for class in [0xb6b9, 0x95a1, PMU_CLASS, 0x90ec, 0xc9b0, 0xffff] {
+        assert!(retain_580_firmware_class(db, &Rtx4090, class));
+    }
+    let mixed = [(1, Eng::Gsp), (1, Eng::Gpu), (2, Eng::Sw), (2, Eng::Vmmu)];
+    for class in [1, 2] {
+        assert!(retain_580_firmware_class(&mixed, &Rtx4090, class));
+    }
+}
+
+#[test]
 fn removals_580_follow_the_engines() {
     let db = ad10x_db_580(6).unwrap();
     // ENG_INVALID rows are not in the database at all

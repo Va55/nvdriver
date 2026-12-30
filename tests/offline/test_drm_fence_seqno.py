@@ -129,7 +129,7 @@ static struct {
 	__typeof__(&cancel_waiter) semsurf_cancel_waiter;
 } nv_kms = { register_waiter, cancel_waiter };
 
-enum nv_rs_prime_sem_read { NV_RS_PRIME_SEM_READ, NV_RS_PRIME_SEM_GONE };
+enum nv_rs_prime_sem_read { NV_RS_PRIME_SEM_READ, NV_RS_PRIME_SEM_SUSPENDED, NV_RS_PRIME_SEM_GONE };
 static enum nv_rs_prime_sem_read nv_rs_prime_fence_read_sem(struct nv_rs_gem_object *c, u32 *out)
 {
 	(void)c;

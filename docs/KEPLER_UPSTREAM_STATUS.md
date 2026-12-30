@@ -302,8 +302,18 @@ The canonical `nvdriver/nvdriver` issue and PR lists were checked on
 | #1679 | merged | P106-090 VBIOS power-limit, SKU/brand, and thermal telemetry; no Kepler arm |
 | #1787 | merged | GP106 live memory-clock readback; no Kepler arm |
 | #1791 | merged | GM200 BLCG/SLCG tables and stock oracle, test-only; no production path or Kepler arm |
-| #1750 | open | GM200 idle clock/power-gating runtime work remains open; #1791 is test-only groundwork |
+| #1750 | open | GM200 idle board-power comparison remains incomplete; #1791 is test-only clock-gating groundwork and #2886 proposes runtime wiring |
 | #1762 | open | GP10x NAFLL decoding remains open; #1787 fixes only GP106 memory-clock readback |
+
+The [Tesla M40 idle measurements in #1750](https://github.com/nvdriver/nvdriver/issues/1750#issuecomment-7878988779)
+were taken on the reporter's branch: 94 W with gating off at 1088/3505 MHz,
+about 68 W with gating on at 1113/3505 MHz, and 53 W with gating on at
+810/3004 MHz and boot voltage. Because the operating points differ, these
+board-power readings do not isolate the effect of gating. The planned
+10-minute comparison was not reported, and the roughly 17 W stock P8 figure
+is a separate operating point. The [static stock analysis](https://github.com/nvdriver/nvdriver/issues/1750#issuecomment-8062670290)
+found that stock 580.178.04 does not use graphics engine power gating (ELPG)
+on GM200.
 
 **No Kepler runtime path exists.**  A fail-closed admission exists since #2092,
 but first open still returns `-EOPNOTSUPP` and no GK10x HAL domain is wired.

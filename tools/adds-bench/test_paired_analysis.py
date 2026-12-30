@@ -2,7 +2,7 @@
 import unittest
 from unittest.mock import patch
 from pathlib import Path
-from paired_analysis import median_ci, compare
+from paired_analysis import median_ci, compare, compare_plan
 
 class Tests(unittest.TestCase):
     def test_ci(self):
@@ -26,7 +26,7 @@ class PairedRunTests(unittest.TestCase):
             i=int(p.parent.name);arm=p.name
             b={"pci_bdf":"0000:01:00.0","pci_driver":"nvidia" if arm=="stock" else "nvidia_rs"}
             m={"status":"validated","returncode":0,"binding_before":b,"binding_after":b,"pair_id":i,"arm":arm,
-               "mode":"stream","waiters":1,"pattern":"idle","rounds":10,"matched_config":{"clocks":"fixed","stock_version":"580.178.04"},
+               "mode":"stream","waiters":1,"pattern":"idle","rounds":self.entries[i]["rounds"],"matched_config":{"clocks":"fixed","stock_version":"580.178.04"},
                "kernel":"k","binary_sha256":"b","source_sha256":"s","runner_sha256":"r","shader_sha256":None,
                "gpu_bdf_uuid_name_driver_util_clocks_temp":self.observed.get(
                    (i, arm), self.stock_gpu if arm == "stock" else None
@@ -42,6 +42,24 @@ class PairedRunTests(unittest.TestCase):
 
     def compare_runs(self, entries=None):
         return compare(self.entries if entries is None else entries, Path("/unused"), "stream-1-idle")
+
+    def test_analysis_requires_the_declared_schedule_for_this_case(self):
+        plan = {"entries": self.entries, "pairs_per_case": 8, "rounds_per_run": 10}
+        root = Path("/unused")
+        case = "stream-1-idle"
+        self.assertEqual(compare_plan(plan, root, case), self.compare_runs())
+        self.assertEqual(compare_plan({"entries": self.entries}, root, case), self.compare_runs())
+
+        # Eight balanced pairs pass the minimum but cannot complete a ten-pair plan.
+        other = dict(self.entries[-1], case="event-1-idle")
+        for changed in (dict(pairs_per_case=10, entries=self.entries + [other, other]),
+                        dict(entries=self.entries[:-1] + [dict(self.entries[-1], pair=8)]),
+                        dict(pairs_per_case=8.0)):
+            with self.subTest(changed=changed), self.assertRaisesRegex(ValueError, "pairs_per_case"):
+                compare_plan({**plan, **changed}, root, case)
+        for rounds in (11, 10.0, None):
+            with self.subTest(rounds=rounds), self.assertRaisesRegex(ValueError, "rounds_per_run"):
+                compare_plan(dict(plan, rounds_per_run=rounds), root, case)
 
     def test_pairs(self):
         # A dedicated nvdriver run can lack NVML telemetry entirely.
@@ -81,4 +99,10 @@ class PairedRunTests(unittest.TestCase):
         first[1] = "GPU-ffffffff-abcd-0000-cdef-0123456789ab"
         self.observed[0, "nvdriver"] = first
         with self.assertRaises(ValueError):
+            self.compare_runs()
+
+    def test_rejects_mixed_round_counts_across_pairs(self):
+        self.assertEqual(self.compare_runs()["pairs"], 8)
+        self.entries[-1]["rounds"] = 20
+        with self.assertRaisesRegex(ValueError, "unmatched configuration"):
             self.compare_runs()

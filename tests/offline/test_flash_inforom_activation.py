@@ -18,7 +18,7 @@ class FlashInfoRomActivationTests(unittest.TestCase):
         self.assertEqual(len(functions), 1, name)
         code = re.sub(r"//[^\n]*|/\*.*?\*/", "", functions[0].split(f"{name}(", 1)[1], flags=re.S)
         return re.findall(
-            r"\b((?:populate_live_inforom|refresh_flash_inforom|seed_legacy_inforom|read_legacy_inforom"
+            r"\b((?:populate_live_inforom_located|populate_live_inforom|refresh_flash_inforom|seed_legacy_inforom|read_legacy_inforom"
             r"|activate_tesla_clocks|activate_gp100_inforom|gp100_inforom_release_slot|run_without_node_lock|refresh_ecc_enabled"
             r"|apply_live_inforom_retired_pages|apply_gv100_retired_pages|engines\.activate|read_gv100_ecc_units)(?=\()"
             r"|facts\.vbios_tesla_clocks(?= = None;)|let Some\(function\) = function else"
@@ -60,7 +60,7 @@ class FlashInfoRomActivationTests(unittest.TestCase):
                 "read_legacy_inforom",
                 "refresh_ecc_modes(facts, ecc_report_disabled(), try_rd);",
                 "refresh_ecc_enabled",
-                "populate_live_inforom",
+                "populate_live_inforom_located",
                 "apply_live_inforom_retired_pages",
             ],
         )

@@ -26,11 +26,39 @@ typedef uint32_t u32;
 typedef uint64_t u64;
 struct work_struct { int unused; };
 typedef int atomic_t;
-#define atomic_read(a) (*(a))
+static int interleave_clear_mask;
+static inline int mock_atomic_read(atomic_t *a)
+{
+    int v = *a;
+    if (interleave_clear_mask) {
+        *a &= ~interleave_clear_mask;
+        interleave_clear_mask = 0;
+    }
+    return v;
+}
+static inline void mock_atomic_or(int v, atomic_t *a)
+{
+    if (interleave_clear_mask) {
+        *a &= ~interleave_clear_mask;
+        interleave_clear_mask = 0;
+    }
+    *a |= v;
+}
+static inline void mock_atomic_andnot(int v, atomic_t *a)
+{
+    if (interleave_clear_mask) {
+        *a &= ~interleave_clear_mask;
+        interleave_clear_mask = 0;
+    }
+    *a &= ~v;
+}
+#define atomic_read(a) mock_atomic_read(a)
 #define atomic_set(a, v) (*(a) = (v))
-#define atomic_andnot(v, a) (assert(node_locked), *(a) &= ~(v))
+#define atomic_or(v, a) mock_atomic_or((v), (a))
+#define atomic_andnot(v, a) (assert(!in_worker || node_locked), mock_atomic_andnot((v), (a)))
 #define ATOMIC_INIT(v) (v)
 static int nv_rs_uvm_fault_work, nv_rs_uvm_fault_legacy_mutex, nv_rs_uvm_fault_poll_mutex, nv_rs_uvm_lock;
+static u32 nv_rs_uvm_fault_poll_r620_count;
 static bool nv_rs_uvm_fault_poll_closed, node_locked, queued;
 /* The worker never takes the mutex of a stopper, which waits for it. */
 static bool in_worker;
@@ -132,6 +160,39 @@ int main(void)
     assert(queued && nv_rs_uvm_fault_poll_active == NV_RS_UVM_FAULT_POLL_BACKFILL);
     tick();
     assert(!queued && !nv_rs_uvm_fault_poll_active);
+    /* Concurrent worker CANCEL/BACKFILL clears must not be resurrected by LEGACY/R620 updates. */
+    nv_rs_uvm_fault_poll_cancels();
+    interleave_clear_mask = NV_RS_UVM_FAULT_POLL_CANCEL;
+    nv_rs_uvm_fault_poll_start();
+    assert(interleave_clear_mask == 0);
+    assert(nv_rs_uvm_fault_poll_active == NV_RS_UVM_FAULT_POLL_LEGACY);
+
+    nv_rs_uvm_fault_poll_backfill();
+    interleave_clear_mask = NV_RS_UVM_FAULT_POLL_BACKFILL;
+    nv_rs_uvm_fault_poll_r620(true);
+    assert(interleave_clear_mask == 0);
+    assert(nv_rs_uvm_fault_poll_active == (NV_RS_UVM_FAULT_POLL_LEGACY | NV_RS_UVM_FAULT_POLL_R620));
+
+    nv_rs_uvm_fault_poll_cancels();
+    interleave_clear_mask = NV_RS_UVM_FAULT_POLL_CANCEL;
+    nv_rs_uvm_fault_poll_stop();
+    assert(interleave_clear_mask == 0);
+    assert(nv_rs_uvm_fault_poll_active == NV_RS_UVM_FAULT_POLL_R620);
+
+    nv_rs_uvm_fault_poll_backfill();
+    interleave_clear_mask = NV_RS_UVM_FAULT_POLL_BACKFILL;
+    nv_rs_uvm_fault_poll_r620(false);
+    assert(interleave_clear_mask == 0);
+    assert(nv_rs_uvm_fault_poll_active == 0 && !queued);
+
+    nv_rs_uvm_fault_poll_r620(true);
+    assert(queued);
+    nv_rs_uvm_fault_poll_cancels();
+    interleave_clear_mask = NV_RS_UVM_FAULT_POLL_CANCEL;
+    nv_rs_uvm_fault_poll_r620_abandon();
+    assert(interleave_clear_mask == 0);
+    assert(nv_rs_uvm_fault_poll_active == 0 && queued);
+    queued = false;
     return 0;
 }
 """
@@ -157,7 +218,10 @@ class UvmFaultWorker(unittest.TestCase):
                 function("void nv_rs_uvm_fault_poll_start(void)"),
                 function("void nv_rs_uvm_fault_poll_cancels(void)"),
                 function("void nv_rs_uvm_fault_poll_backfill(void)"),
-                function("void nv_rs_uvm_fault_poll_stop(void)")]
+                function("void nv_rs_uvm_fault_poll_stop(void)"),
+                function("static void nv_rs_uvm_fault_poll_r620_update_locked(void)"),
+                function("void nv_rs_uvm_fault_poll_r620(bool on)"),
+                function("void nv_rs_uvm_fault_poll_r620_abandon(void)")]
         with tempfile.TemporaryDirectory() as tmp:
             exe = Path(tmp) / "uvm_fault_worker"
             subprocess.run(

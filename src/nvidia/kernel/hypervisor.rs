@@ -64,16 +64,64 @@ pub struct KernelSriovHostState {
 }
 
 impl KernelSriovHostState {
-    pub const fn unlocked_default(
-        total_vfs: u16,
-        vf_bar1_bytes: u64,
-        vf_bar2_bytes: u64,
-    ) -> Self {
+    pub const fn unlocked_default(total_vfs: u16, vf_bar1_bytes: u64, vf_bar2_bytes: u64) -> Self {
         Self {
             policy: UnlockedVirtualizationPolicy::UNLOCKED,
             mode: SriovModeConfig::unlocked_sriov_host(),
             sriov_cap: SriovCapConfig::new(0x100, total_vfs, vf_bar1_bytes, vf_bar2_bytes),
             rpc_versions: VgpuVersionRange::DEFAULT_580,
         }
+    }
+}
+
+#[cfg(test)]
+#[cfg(feature = "host")]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn build_product_roles_vgx_predicate_and_current_cfg() {
+        for dom0 in [false, true] {
+            for kvm in [false, true] {
+                for device_vm in [false, true] {
+                    let product = BuildProduct {
+                        dom0,
+                        kvm,
+                        device_vm,
+                    };
+                    assert_eq!(product.roles(), [dom0, kvm, device_vm]);
+                    assert_eq!(product.is_vgx_hyper(), dom0 || kvm || device_vm);
+                }
+            }
+        }
+
+        let unlocked = BuildProduct::unlocked_kvm_vgpu_host();
+        assert_eq!(unlocked.roles(), [false, true, false]);
+        assert!(unlocked.is_vgx_hyper());
+
+        if cfg!(nv_rs_build_product_resolved) {
+            assert_eq!(
+                BuildProduct::current(),
+                Ok(BuildProduct {
+                    dom0: cfg!(nv_rs_vgx_dom0),
+                    kvm: cfg!(nv_rs_vgx_kvm),
+                    device_vm: cfg!(nv_rs_vgx_device_vm),
+                })
+            );
+        } else {
+            assert_eq!(BuildProduct::current(), Err(UnresolvedBuildProduct));
+        }
+    }
+
+    #[test]
+    fn kernel_sriov_host_state_unlocked_default_sets_expected_fields() {
+        let state = KernelSriovHostState::unlocked_default(16, 256 * 1024 * 1024, 32 * 1024 * 1024);
+        assert_eq!(state.policy, UnlockedVirtualizationPolicy::UNLOCKED);
+        assert_eq!(state.mode, SriovModeConfig::unlocked_sriov_host());
+        assert_eq!(
+            state.sriov_cap,
+            SriovCapConfig::new(0x100, 16, 256 * 1024 * 1024, 32 * 1024 * 1024)
+        );
+        assert_eq!(state.rpc_versions, VgpuVersionRange::DEFAULT_580);
     }
 }

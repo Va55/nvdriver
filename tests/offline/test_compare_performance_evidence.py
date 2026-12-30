@@ -408,3 +408,22 @@ class EvidenceTest(unittest.TestCase):
             pair["stock"]["metrics"] = {"throughput": 100, "energy_j": 10}
             pair["candidate"]["metrics"] = {"throughput": 120, "energy_j": 9}
         self.assertTrue(p.compare(f)["passes_declared_checks"])
+
+    def test_cli_rejects_missing_metric_in_a_completed_pair(self):
+        manifest = fixture()
+        manifest["required_metrics"] = ["throughput", "energy_j"]
+        for pair in manifest["pairs"]:
+            pair["stock"]["metrics"] = {"throughput": 100, "energy_j": 10}
+            pair["candidate"]["metrics"] = {"throughput": 120, "energy_j": 9}
+        del manifest["pairs"][-1]["candidate"]["metrics"]["energy_j"]
+
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "manifest.json"
+            path.write_text(json.dumps(manifest), encoding="utf-8")
+            result = subprocess.run(
+                [sys.executable, p.__file__, str(path)],
+                capture_output=True, text=True, timeout=10,
+            )
+        self.assertEqual(result.returncode, 2, result.stderr)
+        self.assertIn("required metric missing", result.stderr)
+        self.assertEqual(result.stdout, "")

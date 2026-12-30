@@ -10,6 +10,10 @@ Verifies:
 4. nv_rs_drm_master_drop() clears the DRM master record and is wired on nv_rs_drm_driver.
 5. nv_rs_drm_master_drop() then turns the outputs off, unless there is a console framebuffer or the device is gone.
 6. nv_rs_drm_atomic_commit() makes later commits wait for the flip of a legacy cursor update that takes a full commit.
+7. With modeset=0, a GPU that is present gets its DRM device although its KMS open fails, with any error; a GPU that is
+   gone or being removed gets none, and neither does any GPU with modeset=1 (#1744).
+8. kms_query_bound_gpu() refuses a GPU whose removal has begun although the core still lists it, including when the
+   core removal flag is set but no modeset removal callback has arrived.
 """
 
 from pathlib import Path
@@ -26,6 +30,7 @@ from cc_helper import cc_cmd, run_probe  # noqa: E402
 
 
 DRM_SOURCE = Path(__file__).resolve().parents[2] / "kernel-open/nvidia-drm/nvidia_rs_drm.c"
+MODESET_SOURCE = Path(__file__).resolve().parents[2] / "kernel-open/nvidia-modeset/nvidia_rs_modeset.c"
 
 
 def extract_function(source: str, signature_prefix: str) -> str:
@@ -97,6 +102,7 @@ struct list_head {
 static inline void INIT_LIST_HEAD(struct list_head *l) { l->next = l; l->prev = l; }
 struct completion { bool done; };
 static inline void init_completion(struct completion *c) { c->done = false; }
+static inline void complete_all(struct completion *c) { c->done = true; }
 typedef struct { bool inited; } wait_queue_head_t;
 static inline void init_waitqueue_head(wait_queue_head_t *wq) { wq->inited = true; }
 static inline void list_add_tail(struct list_head *n, struct list_head *h) {
@@ -236,12 +242,38 @@ static void record_set_master(u32 gpu_id, u32 pid, u64 start_time) {
 static struct pci_dev g_live_pdev = { .dev = { .bus = &pci_bus_type }, .refs = 1 };
 static bool g_next_open_is_live = false;
 
+static int g_open_error; /* of every KMS open while set */
+static bool g_core_lists_gpu, g_core_removing, g_gpu_removing;
+static u32 g_kms_closes;
+
+static struct mutex nv_rs_kms_lock;
+static bool kms_gpu_removing_locked(u32 gpu_id) {
+    (void)gpu_id;
+    assert(nv_rs_kms_lock.dummy);
+    return g_gpu_removing;
+}
+static int nv_rs_modeset_query_bound_gpu_caps(u32 gpu_id, void *out) {
+    struct nv_rs_kms_gpu_caps *caps = out;
+
+    (void)gpu_id;
+    assert(!nv_rs_kms_lock.dummy);
+    /* the core still has the caps of a listed GPU while its removal has begun, but does not answer them as bound */
+    if (!g_core_lists_gpu || g_core_removing)
+        return -ENODEV;
+    caps->os_device_ptr = (u64)(uintptr_t)&g_live_pdev.dev;
+    caps->display_present = true;
+    return 0;
+}
+/* kms_query_bound_gpu() */
+
 static int stub_open_device(u32 gpu_id, void **out_kms) {
     (void)gpu_id;
+    if (g_open_error)
+        return g_open_error;
     *out_kms = malloc(8);
     return *out_kms ? 0 : -ENOMEM;
 }
-static void stub_close_device(void *kms) { free(kms); }
+static void stub_close_device(void *kms) { assert(kms); g_kms_closes++; free(kms); }
 static int stub_get_gpu_caps(void *kms, struct nv_rs_kms_gpu_caps *caps) {
     (void)kms;
     memset(caps, 0, sizeof(*caps));
@@ -258,6 +290,7 @@ struct nv_kms_ops {
     int (*get_gpu_caps)(void *kms, struct nv_rs_kms_gpu_caps *caps);
     void (*set_drm_master)(u32 gpu_id, u32 pid, u64 start_time);
     void (*release_issuer_permissions)(u64 issuer_id);
+    int (*query_bound_gpu)(u32 gpu_id, struct nv_rs_kms_gpu_caps *caps);
 };
 static struct nv_kms_ops nv_kms = {
     .open_device = stub_open_device,
@@ -265,6 +298,7 @@ static struct nv_kms_ops nv_kms = {
     .get_gpu_caps = stub_get_gpu_caps,
     .set_drm_master = record_set_master,
     .release_issuer_permissions = NULL,
+    .query_bound_gpu = kms_query_bound_gpu,
 };
 
 /* The removal's KMS detach (nv_rs_drm_detach_kms) without GEM objects: the device goes at the unplug. */
@@ -494,7 +528,59 @@ static void test_removing_blocks_commit_master_and_master_drop_clears(void) {
     nv_rs_drm_cb_gpu_remove(GPU_ID);
 }
 
+/* Whether a GPU gets a render node follows from the GPU being there, not from the error of its KMS open (#1744). */
+static void test_render_node_without_kms_device(void) {
+    static const int errors[] = { -ENODEV, -EIO, -EBUSY, -ENOMEM };
+    const u32 GPU_ID = 0x10de0005;
+    const int pdev_refs = g_live_pdev.refs;
+    struct nv_rs_drm_device *nv_dev;
+
+    g_kms_closes = 0;
+    for (size_t i = 0; i < sizeof(errors) / sizeof(errors[0]); i++) {
+        g_open_error = errors[i];
+
+        /* present and bound */
+        g_core_lists_gpu = true;
+        assert(nv_rs_drm_register_gpu(GPU_ID, NULL) == 0);
+        nv_dev = find_device(GPU_ID);
+        assert(nv_dev && nv_dev->dev && !nv_dev->kms_dev && !nv_dev->is_placeholder);
+        assert(nv_dev->pdev == &g_live_pdev && g_live_pdev.refs == pdev_refs + 1);
+        /* a GEM object freed before the removal must not wait for a KMS detach */
+        assert(nv_dev->kms_detached.done);
+        /* its removal takes the device off, without a KMS device to close */
+        reset_events();
+        nv_rs_drm_cb_gpu_remove(GPU_ID);
+        assert(g_events[g_event_count - 1].kind == EV_UNPLUG);
+        assert(!find_device(GPU_ID) && g_live_pdev.refs == pdev_refs);
+
+        /* being removed, and still listed by the core */
+        g_gpu_removing = true;
+        assert(nv_rs_drm_register_gpu(GPU_ID, NULL) == errors[i] && !find_device(GPU_ID));
+        g_gpu_removing = false;
+
+        /* core removal has begun and the core still lists the GPU, so caps remain, but no modeset removal callback
+         * has arrived */
+        g_core_removing = true;
+        assert(g_core_lists_gpu && !g_gpu_removing);
+        assert(nv_rs_drm_register_gpu(GPU_ID, NULL) == errors[i] && !find_device(GPU_ID));
+        g_core_removing = false;
+
+        /* gone */
+        g_core_lists_gpu = false;
+        assert(nv_rs_drm_register_gpu(GPU_ID, NULL) == errors[i] && !find_device(GPU_ID));
+
+        /* modeset=1 needs the KMS device, as in stock */
+        g_core_lists_gpu = modeset = true;
+        assert(nv_rs_drm_register_gpu(GPU_ID, NULL) == errors[i] && !find_device(GPU_ID));
+        g_core_lists_gpu = modeset = false;
+        assert(g_live_pdev.refs == pdev_refs);
+    }
+    assert(g_kms_closes == 0);
+    g_open_error = 0;
+}
+
 int main(void) {
+    test_render_node_without_kms_device();
     test_placeholder_replacement_clears_master();
     test_removing_blocks_commit_master_and_master_drop_clears();
     test_master_drop_turns_outputs_off();
@@ -507,6 +593,9 @@ int main(void) {
 class TestDrmMasterLifecycle(unittest.TestCase):
     def test_compiled_drm_master_lifecycle(self) -> None:
         source = DRM_SOURCE.read_text(encoding="utf-8")
+        query = extract_function(
+            MODESET_SOURCE.read_text(encoding="utf-8"), "static int kms_query_bound_gpu("
+        )
         funcs = "\n".join(
             [
                 extract_function(source, "static u64 nv_rs_drm_current_start_time("),
@@ -529,7 +618,7 @@ class TestDrmMasterLifecycle(unittest.TestCase):
             src_path = Path(tmpdir) / "test_drm_master.c"
             bin_path = Path(tmpdir) / "test_drm_master"
             src_path.write_text(
-                HARNESS_PREFIX + "\n" + funcs + "\n" + HARNESS_MAIN,
+                HARNESS_PREFIX.replace("/* kms_query_bound_gpu() */", query) + "\n" + funcs + "\n" + HARNESS_MAIN,
                 encoding="utf-8",
             )
             compile_res = subprocess.run(

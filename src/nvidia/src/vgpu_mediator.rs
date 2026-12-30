@@ -47,6 +47,9 @@ pub const NV_VGPU_GSP_CAPS_MCTP_EVENTS_SUPPORTED: u32 = 1 << 2;
 pub const VGX_MAJOR_VERSION_NUMBER_620: u32 = 0x30;
 pub const VGX_MINOR_VERSION_NUMBER_620: u32 = 0x0c;
 
+/// `NV01_EVENT_CLIENT_RM` (`nvos.h:445`): the event is notified to RM, not to a user client.
+pub const NV01_EVENT_CLIENT_RM: u32 = 0x0400_0000;
+
 /// `NV2080_CTRL_GR_INFO_INDEX_SM_VERSION` (`ctrl0080gr.h:114`).
 pub const GR_INFO_INDEX_SM_VERSION: u32 = 0x0c;
 /// `NV2080_CTRL_GR_INFO_SM_VERSION_8_6` (`ctrl2080gr.h:318`).
@@ -74,6 +77,8 @@ pub const CTRL_CMD_TSG_GPFIFO_SCHEDULE: u32 = 0xa06c_0101;
 pub const CTRL_CMD_CH_GPFIFO_SCHEDULE: u32 = 0xa06f_0103;
 /// `NVA06C_CTRL_CMD_PREEMPT` (`0xa06c0105`).
 pub const CTRL_CMD_TSG_PREEMPT: u32 = 0xa06c_0105;
+/// `NVA06C_CTRL_CMD_INTERNAL_PROMOTE_FAULT_METHOD_BUFFERS` (`0xa06c010a`).
+pub const CTRL_CMD_TSG_INTERNAL_PROMOTE_FAULT_METHOD_BUFFERS: u32 = 0xa06c_010a;
 /// `NV2080_CTRL_CMD_GPU_PROMOTE_CTX` (`0x2080012b`).
 pub const CTRL_CMD_GPU_PROMOTE_CTX: u32 = 0x2080_012b;
 /// `NV2080_CTRL_CMD_GPU_EVICT_CTX` (`0x2080012c`).
@@ -90,6 +95,10 @@ pub const CTRL_CMD_KGR_GET_CTX_BUFFER_PTES: u32 = 0x2080_0a28;
 pub const CTRL_CMD_FB_GET_FS_INFO: u32 = 0x2080_1346;
 /// `NV2080_CTRL_CMD_GRMGR_GET_GR_FS_INFO` (`0x20803801`).
 pub const CTRL_CMD_GRMGR_GET_GR_FS_INFO: u32 = 0x2080_3801;
+/// `NV0080_CTRL_CMD_DMA_SET_PAGE_DIRECTORY` (`0x00801813`).
+pub const CTRL_CMD_DMA_SET_PAGE_DIRECTORY: u32 = 0x0080_1813;
+/// `NV0080_CTRL_CMD_DMA_UNSET_PAGE_DIRECTORY` (`0x00801814`).
+pub const CTRL_CMD_DMA_UNSET_PAGE_DIRECTORY: u32 = 0x0080_1814;
 /// `NV2080_CTRL_CMD_CE_GET_CE_PCE_MASK` (`0x20802a02`).
 pub const CTRL_CMD_CE_GET_CE_PCE_MASK: u32 = 0x2080_2a02;
 /// `NV9096_CTRL_CMD_GET_ZBC_CLEAR_TABLE` (`0x90960103`).
@@ -251,6 +260,7 @@ pub mod vgpu_func {
     pub const GET_CONSOLIDATED_GR_STATIC_INFO: u32 = 156;
     pub const REGISTER_VIRTUAL_EVENT_BUFFER: u32 = 169;
     pub const CTRL_EVENT_BUFFER_UPDATE_GET: u32 = 170;
+    pub const CTRL_INTERNAL_PROMOTE_FAULT_METHOD_BUFFERS: u32 = 175;
     pub const CTRL_GPFIFO_GET_WORK_SUBMIT_TOKEN: u32 = 186;
     pub const CTRL_GPFIFO_SET_WORK_SUBMIT_TOKEN_NOTIF_INDEX: u32 = 187;
     pub const CTRL_MASTER_GET_VIRTUAL_FUNCTION_ERROR_CONT_INTR_MASK: u32 = 189;
@@ -266,7 +276,10 @@ pub mod vgpu_func {
 /// RPC result codes from `rpc_headers.h:79-159`.
 pub mod rpc_result {
     pub const SUCCESS: u32 = 0x0000_0000;
+    pub const INVALID_ADDRESS: u32 = 0x0000_001e;
     pub const INVALID_ARGUMENT: u32 = 0x0000_001f;
+    pub const INVALID_OBJECT_HANDLE: u32 = 0x0000_0033;
+    pub const INVALID_PARAM_STRUCT: u32 = 0x0000_003a;
     pub const NOT_SUPPORTED: u32 = 0x0000_0056;
     pub const INVALID_STATE: u32 = 0x0000_002b;
     pub const GENERIC: u32 = 0x0000_ffff;
@@ -726,6 +739,13 @@ impl VgpuStaticProfile {
     }
 }
 
+/// Errno (`-EADDRNOTAVAIL`) returned when a deferred RAMFC USERD follow determines that a
+/// channel's moved USERD is invalid (`userd_lost`). The channel stays fenced until channel
+/// teardown while the mediator rewrites the saved `SUCCESS` control reply to
+/// [`rpc_result::INVALID_ADDRESS`] and delivers that definitive result to the guest without
+/// resending the control.
+pub const CONTROL_PUBLICATION_INVALID_ADDRESS: i32 = -99;
+
 /// Host backend implemented by either a mock (unit tests), `ControlNode` fallback,
 /// or live PF `GspRpcSession` + VFIO DMA (`vgpu_ffi.rs`).
 pub trait VgpuHostBackend {
@@ -925,6 +945,179 @@ pub struct VgpuSessionStats {
     pub class_translations: u32,
 }
 
+/// The replies the mediator still owes the guest, each kept under its own request ID until the guest has it: the
+/// saved reply of the last dispatched request, FREEs executed while that reply waits for publication, and the error
+/// replies to newer requests refused unadmitted. A retry of any of them is answered from its own entry, and no
+/// entry's retry or refusal touches another. An entry goes when its own acknowledgment completes, when the guest
+/// acknowledges a newer one, or when a newer request is admitted, each of which shows the guest moved on from it.
+/// A request whose reply the queue cannot keep is refused before anything is written, so no owed reply is replaced.
+#[cfg_attr(not(test), allow(dead_code))]
+#[derive(Clone, Copy)]
+struct RpcReplies {
+    owed: [Option<OwedReply>; RPC_OWED_REPLIES],
+    short_errors: [[u8; SHORT_ERROR_INLINE_BYTES]; RPC_OWED_REPLIES],
+    next_age: u64,
+}
+
+/// One owed reply and the order in which it was recorded.
+#[cfg_attr(not(test), allow(dead_code))]
+#[derive(Clone, Copy)]
+struct OwedReply {
+    reply: PendingRpcReply,
+    body: ReplyBody,
+    age: u64,
+}
+
+#[cfg_attr(not(test), allow(dead_code))]
+const SHORT_ERROR_INLINE_BYTES: usize = RPC_HEADER_BYTES + 0x28 + 32;
+
+/// Where an owed reply's bytes live: a dispatched reply and an executed FREE keep their whole frame, an error reply is
+/// its header alone. Only a saved reply waits for a control publication: a FREE publishes nothing, so its reply goes
+/// at once whatever publication is still pending, which keeps fencing the next request's admission.
+#[cfg_attr(not(test), allow(dead_code))]
+#[derive(Clone, Copy)]
+enum ReplyBody {
+    Saved(usize),
+    Free(usize),
+    Error([u8; RPC_HEADER_BYTES]),
+    ShortError,
+    FrameError(usize),
+}
+
+#[cfg_attr(not(test), allow(dead_code))]
+impl ReplyBody {
+    /// The reply to a request the dispatcher ran in `frame`.
+    const fn dispatched(function: u32, frame: usize) -> Self {
+        if function == vgpu_func::FREE {
+            Self::Free(frame)
+        } else {
+            Self::Saved(frame)
+        }
+    }
+
+    const fn frame(&self) -> Option<usize> {
+        match *self {
+            Self::Saved(frame) | Self::Free(frame) | Self::FrameError(frame) => Some(frame),
+            Self::Error(_) | Self::ShortError => None,
+        }
+    }
+}
+
+#[cfg_attr(not(test), allow(dead_code))]
+impl RpcReplies {
+    const NONE: Self = Self {
+        owed: [None; RPC_OWED_REPLIES],
+        short_errors: [[0u8; SHORT_ERROR_INLINE_BYTES]; RPC_OWED_REPLIES],
+        next_age: 0,
+    };
+
+    fn pending(&self) -> bool {
+        self.owed.iter().any(Option::is_some)
+    }
+
+    fn has_room(&self) -> bool {
+        self.owed.iter().any(Option::is_none)
+    }
+
+    /// Drops every owed reply by its tag alone, so the entries' payloads are never filled; true if any was owed.
+    fn clear(&mut self) -> bool {
+        self.drop_where(|_| true)
+    }
+
+    /// Drops the entries `abandoned` selects; true if any was owed.
+    fn drop_where(&mut self, abandoned: impl Fn(&OwedReply) -> bool) -> bool {
+        let mut dropped = false;
+        for slot in &mut self.owed {
+            if slot.as_ref().is_some_and(&abandoned) {
+                *slot = None;
+                dropped = true;
+            }
+        }
+        dropped
+    }
+
+    fn insert(
+        &mut self,
+        reply: PendingRpcReply,
+        body: ReplyBody,
+        inline: Option<&[u8]>,
+    ) -> Result<usize, i32> {
+        let slot = self.owed.iter().position(Option::is_none).ok_or(-16)?;
+        if let Some(bytes) = inline {
+            crate::le::idx::copy(&mut self.short_errors[slot][..bytes.len()], bytes);
+        }
+        self.owed[slot] = Some(OwedReply {
+            reply,
+            body,
+            age: self.next_age,
+        });
+        self.next_age += 1;
+        Ok(slot)
+    }
+    /// Records a reply, or refuses it when the queue is full.
+    fn record(&mut self, reply: PendingRpcReply, body: ReplyBody) -> Result<usize, i32> {
+        self.insert(reply, body, None)
+    }
+    /// Records a bounded inline error reply directly into the slot's parallel buffer, or refuses it when full.
+    fn record_short_error(&mut self, reply: PendingRpcReply, bytes: &[u8]) -> Result<usize, i32> {
+        if bytes.len() > SHORT_ERROR_INLINE_BYTES || reply.reply_len != bytes.len() {
+            return Err(-22);
+        }
+        self.insert(reply, ReplyBody::ShortError, Some(bytes))
+    }
+
+    /// The guest has the reply in `slot`: it goes, and so does every reply recorded before it, except that a FREE
+    /// runs behind the saved reply while that reply waits for its publication, so the FREE's reply leaves it. True
+    /// if any older reply was still owed.
+    fn acknowledged(&mut self, slot: usize) -> bool {
+        let Some((age, free)) = self
+            .owed
+            .get(slot)
+            .and_then(Option::as_ref)
+            .map(|o| (o.age, matches!(o.body, ReplyBody::Free(_))))
+        else {
+            return false;
+        };
+        self.owed[slot] = None;
+        self.drop_where(|o| o.age < age && !(free && matches!(o.body, ReplyBody::Saved(_))))
+    }
+
+    fn find(&self, request_id: u32) -> Option<usize> {
+        self.owed
+            .iter()
+            .position(|o| o.as_ref().is_some_and(|o| o.reply.request_id == request_id))
+    }
+
+    fn saved(&self) -> Option<usize> {
+        self.owed.iter().position(|o| {
+            o.as_ref()
+                .is_some_and(|o| matches!(o.body, ReplyBody::Saved(_)))
+        })
+    }
+
+    /// Whether an owed reply holds `frame`.
+    fn holds(&self, frame: usize) -> bool {
+        self.owed
+            .iter()
+            .any(|o| o.as_ref().is_some_and(|o| o.body.frame() == Some(frame)))
+    }
+
+    fn spare_frames(&self) -> impl Iterator<Item = usize> + '_ {
+        (0..RPC_FRAMES).filter(|&frame| !self.holds(frame))
+    }
+}
+
+/// The session's request frames. Each owed reply that keeps its frame (the saved reply, and each FREE executed behind
+/// it) holds its own, as a partly read continuation does, and a request is read only into a frame none of them holds,
+/// its continuation records into the continuation's: with none spare, a new request waits (`-16`) until the guest has
+/// one of those replies or completes the continuation, while a retry of any of them is still answered.
+#[cfg_attr(not(test), allow(dead_code))]
+const RPC_FRAMES: usize = 3;
+
+/// The replies owed at once: the saved reply, a recorded FREE, and error replies to the requests refused after them.
+#[cfg_attr(not(test), allow(dead_code))]
+const RPC_OWED_REPLIES: usize = 4;
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct PendingRpcReply {
     request_id: u32,
@@ -932,6 +1125,150 @@ struct PendingRpcReply {
     stat_func: u32,
     stat_seq: u32,
     status: u32,
+}
+
+/// `NVOS00_PARAMETERS_v03_00`, a FREE's payload: hRoot, hObjectParent, hObjectOld, status.
+const FREE_PARAMS_BYTES: usize = 16;
+
+/// A single request frame the mediator reads whole: at least its header, within the negotiated `msgBuf` and the
+/// largest frame.
+const fn frame_len_valid(len: usize, msg_buf_bytes: usize) -> bool {
+    len >= RPC_HEADER_BYTES && len <= msg_buf_bytes && len <= VGPU_MAX_RPC_FRAME_BYTES
+}
+
+/// A FREE frame carries its parameters; trailing bytes past them are allowed, as the dispatcher allows them.
+#[cfg_attr(not(test), allow(dead_code))]
+const fn free_frame_valid(len: usize, msg_buf_bytes: usize) -> bool {
+    frame_len_valid(len, msg_buf_bytes) && len - RPC_HEADER_BYTES >= FREE_PARAMS_BYTES
+}
+
+/// Whether `function` is a recognized vGPU RPC function handled by `dispatch_vrpc`.
+#[cfg_attr(not(test), allow(dead_code))]
+const fn is_known_rpc_function(function: u32) -> bool {
+    matches!(
+        function,
+        vgpu_func::NOP
+            | vgpu_func::SET_GUEST_SYSTEM_INFO
+            | vgpu_func::SET_GUEST_SYSTEM_INFO_EXT
+            | vgpu_func::GET_STATIC_DATA
+            | vgpu_func::GET_CONSOLIDATED_GR_STATIC_INFO
+            | vgpu_func::GET_GSP_STATIC_INFO
+            | vgpu_func::GET_STATIC_INFO
+            | vgpu_func::GET_STATIC_INFO2
+            | vgpu_func::GET_STATIC_PSTATE_INFO
+            | vgpu_func::ALLOC_ROOT
+            | vgpu_func::ALLOC_SHARE_DEVICE
+            | vgpu_func::ALLOC_SUBDEVICE
+            | vgpu_func::ALLOC_OBJECT
+            | vgpu_func::ALLOC_EVENT
+            | vgpu_func::GSP_RM_ALLOC
+            | vgpu_func::FREE
+            | vgpu_func::DUP_OBJECT
+            | vgpu_func::GSP_RM_CONTROL
+            | vgpu_func::RM_API_CONTROL
+            | vgpu_func::UPDATE_BAR_PDE
+            | vgpu_func::SET_SEMA_MEM_VALIDATION_STATE
+            | vgpu_func::MAP_MEMORY_DMA
+            | vgpu_func::UNMAP_MEMORY_DMA
+            | vgpu_func::ALLOC_MEMORY
+            | vgpu_func::MAP_MEMORY
+            | vgpu_func::UNMAP_MEMORY
+            | vgpu_func::IDLE_CHANNELS
+            | vgpu_func::ALLOC_CHANNEL_DMA
+            | vgpu_func::GET_BRAND_CAPS
+            | vgpu_func::CTRL_GPFIFO_SCHEDULE
+            | vgpu_func::CTRL_GPU_GET_INFO_V2
+            | vgpu_func::CTRL_GPFIFO_GET_WORK_SUBMIT_TOKEN
+            | vgpu_func::CTRL_GPFIFO_SET_WORK_SUBMIT_TOKEN_NOTIF_INDEX
+            | vgpu_func::CTRL_PREEMPT
+            | vgpu_func::CTRL_GPU_PROMOTE_CTX
+            | vgpu_func::CTRL_GPU_INITIALIZE_CTX
+            | vgpu_func::CTRL_GPU_EVICT_CTX
+            | vgpu_func::CTRL_FB_GET_INFO_V2
+            | vgpu_func::CTRL_GR_GET_CTX_BUFFER_INFO
+            | vgpu_func::CTRL_KGR_GET_CTX_BUFFER_PTES
+            | vgpu_func::CTRL_FB_GET_FS_INFO
+            | vgpu_func::CTRL_GRMGR_GET_GR_FS_INFO
+            | vgpu_func::CTRL_GET_CE_PCE_MASK
+            | vgpu_func::CTRL_GET_ZBC_CLEAR_TABLE
+            | vgpu_func::CTRL_MASTER_GET_VIRTUAL_FUNCTION_ERROR_CONT_INTR_MASK
+            | vgpu_func::CTRL_MC_SERVICE_INTERRUPTS
+            | vgpu_func::CTRL_VASPACE_COPY_SERVER_RESERVED_PDES
+            | vgpu_func::CTRL_DMA_SET_DEFAULT_VASPACE
+            | vgpu_func::CTRL_STOP_CHANNEL
+            | vgpu_func::CTRL_FIFO_SETUP_VF_ZOMBIE_SUBCTX_PDB
+            | vgpu_func::SET_PAGE_DIRECTORY
+            | vgpu_func::UNSET_PAGE_DIRECTORY
+            | vgpu_func::LOG
+            | vgpu_func::ALLOC_VIDMEM
+            | vgpu_func::ALLOC_VIRTMEM
+            | vgpu_func::ALLOC_CTX_DMA
+            | vgpu_func::DMA_CONTROL
+            | vgpu_func::DMA_FILL_PTE_MEM
+            | vgpu_func::UPDATE_PDE_2
+            | vgpu_func::UPDATE_GPU_PDES
+            | vgpu_func::REGISTER_VIRTUAL_EVENT_BUFFER
+            | vgpu_func::CTRL_EVENT_BUFFER_UPDATE_GET
+            | vgpu_func::CTRL_FIFO_VGPU_SWRUNLIST_SUBMIT
+            | vgpu_func::CTRL_FIFO_VGPU_SWRUNLIST_CHANNEL_UPDATE
+            | vgpu_func::INVALIDATE_TLB
+            | vgpu_func::UNLOADING_GUEST_DRIVER
+    )
+}
+
+/// Minimum payload bytes required by `dispatch_vrpc` for `function`.
+#[cfg_attr(not(test), allow(dead_code))]
+const fn min_payload_bytes(function: u32) -> usize {
+    match function {
+        vgpu_func::GET_BRAND_CAPS => 4,
+        vgpu_func::SET_GUEST_SYSTEM_INFO
+        | vgpu_func::GET_STATIC_DATA
+        | vgpu_func::GET_CONSOLIDATED_GR_STATIC_INFO
+        | vgpu_func::ALLOC_ROOT
+        | vgpu_func::CTRL_GPU_GET_INFO_V2
+        | vgpu_func::CTRL_GPFIFO_GET_WORK_SUBMIT_TOKEN
+        | vgpu_func::CTRL_GPFIFO_SET_WORK_SUBMIT_TOKEN_NOTIF_INDEX
+        | vgpu_func::CTRL_PREEMPT
+        | vgpu_func::CTRL_GPU_PROMOTE_CTX
+        | vgpu_func::CTRL_GPU_INITIALIZE_CTX
+        | vgpu_func::CTRL_GPU_EVICT_CTX
+        | vgpu_func::CTRL_FB_GET_INFO_V2
+        | vgpu_func::CTRL_GR_GET_CTX_BUFFER_INFO
+        | vgpu_func::CTRL_KGR_GET_CTX_BUFFER_PTES
+        | vgpu_func::CTRL_FB_GET_FS_INFO
+        | vgpu_func::CTRL_GRMGR_GET_GR_FS_INFO
+        | vgpu_func::CTRL_GET_CE_PCE_MASK
+        | vgpu_func::CTRL_GET_ZBC_CLEAR_TABLE
+        | vgpu_func::CTRL_MASTER_GET_VIRTUAL_FUNCTION_ERROR_CONT_INTR_MASK
+        | vgpu_func::CTRL_MC_SERVICE_INTERRUPTS
+        | vgpu_func::CTRL_VASPACE_COPY_SERVER_RESERVED_PDES
+        | vgpu_func::CTRL_DMA_SET_DEFAULT_VASPACE
+        | vgpu_func::CTRL_STOP_CHANNEL
+        | vgpu_func::CTRL_FIFO_SETUP_VF_ZOMBIE_SUBCTX_PDB => 8,
+        vgpu_func::INVALIDATE_TLB => 12,
+        vgpu_func::CTRL_GPFIFO_SCHEDULE => 0x0d,
+        vgpu_func::ALLOC_SHARE_DEVICE => 0x10,
+        vgpu_func::FREE => FREE_PARAMS_BYTES,
+        vgpu_func::ALLOC_OBJECT | vgpu_func::UPDATE_BAR_PDE => 24,
+        vgpu_func::DUP_OBJECT => 28,
+        vgpu_func::GSP_RM_ALLOC | vgpu_func::RM_API_CONTROL => 0x20,
+        vgpu_func::ALLOC_SUBDEVICE => 36,
+        vgpu_func::GSP_RM_CONTROL => 0x28,
+        vgpu_func::UNMAP_MEMORY_DMA => 0x2c,
+        vgpu_func::MAP_MEMORY_DMA => 0x38,
+        vgpu_func::ALLOC_MEMORY => 0x40,
+        vgpu_func::ALLOC_CHANNEL_DMA => 0xf4,
+        vgpu_func::SET_GUEST_SYSTEM_INFO_EXT => 0x10c,
+        _ => 0,
+    }
+}
+
+/// A request frame the dispatcher admits: its length is within bounds and carries at least the
+/// minimum payload required by `dispatch_vrpc`, so a short/malformed frame is refused unadmitted
+/// instead of superseding the owed replies before the dispatcher rejects it.
+#[cfg_attr(not(test), allow(dead_code))]
+const fn request_frame_valid(function: u32, len: usize, msg_buf_bytes: usize) -> bool {
+    frame_len_valid(len, msg_buf_bytes) && len - RPC_HEADER_BYTES >= min_payload_bytes(function)
 }
 
 /// Per-VF vGPU-GSP mediator state machine (`VGPU_GSP_CTRL_BUF_V1` v2 + raw `"VRPC"`).
@@ -2106,10 +2443,7 @@ impl VgpuSession {
 
         self.large_rpc_active = false;
         let frame_len = rpc.length as usize;
-        if frame_len < RPC_HEADER_BYTES
-            || frame_len > msg_buf_bytes
-            || frame_len > VGPU_MAX_RPC_FRAME_BYTES
-        {
+        if !frame_len_valid(frame_len, msg_buf_bytes) {
             return self.write_rpc_error_and_ack(
                 backend,
                 msg_ap,
@@ -2488,7 +2822,7 @@ impl VgpuSession {
 
             vgpu_func::FREE => {
                 // `NVOS00_PARAMETERS_v03_00`: hRoot, hObjectParent, hObjectOld, status
-                if payload.len() < 16 {
+                if payload.len() < FREE_PARAMS_BYTES {
                     return rpc_result::RPC_INVALID_MESSAGE_FORMAT;
                 }
                 let h_root = rd_u32(payload, 0);
@@ -5291,5 +5625,157 @@ mod tests {
             .unwrap();
         assert_eq!(fb.retire_count, 2);
         assert_eq!(fb.retire_events[1], (1, true));
+    }
+
+    #[test]
+    fn rpc_replies_lifecycle_and_frame_tracking() {
+        use vgpu_func as vf;
+        let mk = |id, len, func| PendingRpcReply {
+            request_id: id,
+            reply_len: len,
+            stat_func: func,
+            stat_seq: id,
+            status: rpc_result::SUCCESS,
+        };
+        let err = ReplyBody::Error([0u8; RPC_HEADER_BYTES]);
+        let mut r = RpcReplies::NONE;
+        assert!(!r.pending() && r.has_room() && r.saved().is_none() && r.find(10).is_none());
+        assert!(!r.holds(0) && !r.clear() && !r.acknowledged(0) && !r.acknowledged(99));
+        assert!(r.spare_frames().eq([0, 1, 2]));
+
+        let saved = ReplyBody::dispatched(vf::GSP_RM_CONTROL, 0);
+        let free = ReplyBody::dispatched(vf::FREE, 1);
+        assert_eq!((saved.frame(), free.frame()), (Some(0), Some(1)));
+        assert_eq!((err.frame(), ReplyBody::ShortError.frame()), (None, None));
+        assert_eq!(ReplyBody::FrameError(2).frame(), Some(2));
+
+        let s0 = r.record(mk(10, 96, vf::GSP_RM_CONTROL), saved).unwrap();
+        let s1 = r.record(mk(11, 72, vf::FREE), free).unwrap();
+        let short = [0xa5u8; RPC_HEADER_BYTES + 8];
+        let s2 = r
+            .record_short_error(mk(12, short.len(), vf::ALLOC_OBJECT), &short)
+            .unwrap();
+        assert_eq!(&r.short_errors[s2][..short.len()], &short[..]);
+        let s3 = r
+            .record(mk(13, 300, vf::GSP_RM_ALLOC), ReplyBody::FrameError(2))
+            .unwrap();
+
+        assert!(r.pending() && !r.has_room() && r.saved() == Some(s0));
+        assert_eq!(
+            (r.find(10), r.find(11), r.find(12), r.find(13)),
+            (Some(s0), Some(s1), Some(s2), Some(s3))
+        );
+        assert!(r.holds(0) && r.holds(1) && r.holds(2) && r.spare_frames().count() == 0);
+        assert_eq!(r.record(mk(14, RPC_HEADER_BYTES, vf::NOP), err), Err(-16));
+        assert_eq!(
+            r.record_short_error(mk(14, short.len(), vf::NOP), &short),
+            Err(-16)
+        );
+
+        // Acknowledging FREE preserves the older Saved reply waiting on publication.
+        assert!(
+            !r.acknowledged(s1) && r.has_room() && r.saved() == Some(s0) && r.find(11).is_none()
+        );
+        assert!(r.spare_frames().eq([1]));
+
+        // Oversized or mismatched-length inline error is rejected with -EINVAL without consuming a slot.
+        let big = [0u8; SHORT_ERROR_INLINE_BYTES + 1];
+        assert_eq!(
+            r.record_short_error(mk(15, big.len(), vf::GSP_RM_CONTROL), &big),
+            Err(-22)
+        );
+        assert_eq!(
+            r.record_short_error(mk(15, short.len() + 4, vf::GSP_RM_CONTROL), &short),
+            Err(-22)
+        );
+        assert!(r.acknowledged(s2) && r.saved().is_none() && r.find(10).is_none());
+        assert_eq!((r.find(12), r.find(13)), (None, Some(s3)));
+        assert!(r.spare_frames().eq([0, 1]));
+        let tiny = [0x3cu8; RPC_HEADER_BYTES];
+        let s_reuse = r
+            .record_short_error(mk(16, tiny.len(), vf::NOP), &tiny)
+            .unwrap();
+        assert!(s_reuse < s3 && r.short_errors[s_reuse][..tiny.len()] == tiny[..]);
+        assert!(r.acknowledged(s_reuse) && r.find(13).is_none() && !r.pending());
+        assert!(!r.drop_where(|o| o.reply.request_id == 999));
+        let s_drop = r.record(mk(17, 64, vf::NOP), err).unwrap();
+        assert!(
+            r.find(17) == Some(s_drop)
+                && r.drop_where(|o| o.reply.request_id == 17)
+                && !r.pending()
+        );
+        let err_hdr = [0x5au8; RPC_HEADER_BYTES];
+        let s4 = r
+            .record(mk(20, RPC_HEADER_BYTES, vf::NOP), ReplyBody::Error(err_hdr))
+            .unwrap();
+        assert!(matches!(
+            r.owed[s4].unwrap().body,
+            ReplyBody::Error(b) if b == err_hdr
+        ));
+        assert!(r.clear() && !r.pending());
+    }
+
+    #[test]
+    fn rpc_frame_validation_and_constants() {
+        use vgpu_func as vf;
+        let (buf, max) = (4096, VGPU_MAX_RPC_FRAME_BYTES);
+        assert!(!frame_len_valid(RPC_HEADER_BYTES - 1, buf) && !frame_len_valid(buf + 1, buf));
+        assert!(frame_len_valid(RPC_HEADER_BYTES, buf) && frame_len_valid(buf, buf));
+        assert!(frame_len_valid(max, max * 2) && !frame_len_valid(max + 1, max * 2));
+
+        let min_free = RPC_HEADER_BYTES + FREE_PARAMS_BYTES;
+        assert!(!free_frame_valid(min_free - 1, buf) && !free_frame_valid(buf + 1, buf));
+        assert!(free_frame_valid(min_free, buf) && free_frame_valid(min_free + 64, buf));
+
+        for f in [
+            vf::NOP,
+            vf::FREE,
+            vf::GSP_RM_CONTROL,
+            vf::UNLOADING_GUEST_DRIVER,
+        ] {
+            assert!(is_known_rpc_function(f));
+        }
+        for f in [
+            vf::CONTINUATION_RECORD,
+            vf::ALLOC_DEVICE,
+            vf::CTRL_INTERNAL_PROMOTE_FAULT_METHOD_BUFFERS,
+            0xdead_beef,
+        ] {
+            assert!(!is_known_rpc_function(f));
+        }
+
+        for &(func, min_p) in &[
+            (vf::NOP, 0),
+            (vf::GET_BRAND_CAPS, 4),
+            (vf::ALLOC_ROOT, 8),
+            (vf::INVALIDATE_TLB, 12),
+            (vf::CTRL_GPFIFO_SCHEDULE, 0x0d),
+            (vf::FREE, FREE_PARAMS_BYTES),
+            (vf::GSP_RM_CONTROL, 0x28),
+            (vf::SET_PAGE_DIRECTORY, 0),
+            (vf::CTRL_INTERNAL_PROMOTE_FAULT_METHOD_BUFFERS, 0),
+            (vf::ALLOC_CHANNEL_DMA, 0xf4),
+            (vf::SET_GUEST_SYSTEM_INFO_EXT, 0x10c),
+            (0xdead_beef, 0),
+        ] {
+            assert_eq!(min_payload_bytes(func), min_p);
+            let min_f = RPC_HEADER_BYTES + min_p;
+            assert!(!request_frame_valid(func, min_f - 1, buf));
+            assert!(request_frame_valid(func, min_f, buf));
+            assert!(request_frame_valid(func, min_f + 16, buf));
+            assert!(!request_frame_valid(func, buf + 1, buf));
+        }
+
+        assert_eq!(NV01_EVENT_CLIENT_RM, 0x0400_0000);
+        assert_eq!(
+            CTRL_CMD_TSG_INTERNAL_PROMOTE_FAULT_METHOD_BUFFERS,
+            0xa06c_010a
+        );
+        assert_eq!(CTRL_CMD_DMA_SET_PAGE_DIRECTORY, 0x0080_1813);
+        assert_eq!(CTRL_CMD_DMA_UNSET_PAGE_DIRECTORY, 0x0080_1814);
+        assert_eq!(rpc_result::INVALID_ADDRESS, 0x0000_001e);
+        assert_eq!(rpc_result::INVALID_OBJECT_HANDLE, 0x0000_0033);
+        assert_eq!(rpc_result::INVALID_PARAM_STRUCT, 0x0000_003a);
+        assert_eq!(CONTROL_PUBLICATION_INVALID_ADDRESS, -99);
     }
 }

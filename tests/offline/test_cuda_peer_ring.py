@@ -2,24 +2,191 @@
 import json
 import os
 from pathlib import Path
+import signal
 import subprocess
+import sys
 import tempfile
+import time
 import unittest
 
+try:
+    from ._compiler import cc_cmd
+    from ._process_group import run_process_group
+except ImportError:
+    from _compiler import cc_cmd
+    from _process_group import run_process_group
+
 ROOT = Path(__file__).resolve().parents[2]
+
+
+def _pid_is_live(pid):
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    try:
+        stat = Path(f"/proc/{pid}/stat").read_text(encoding="utf-8")
+    except (FileNotFoundError, ProcessLookupError):
+        return False
+    rparen = stat.rfind(")")
+    if rparen != -1:
+        fields = stat[rparen + 2:].split()
+        if fields and fields[0] in ("Z", "X", "x"):
+            return False
+    return True
 
 
 def build_probe(directory, name):
     probe = Path(directory) / name
     source = ROOT / "tools" / (name + ".c")
     stub = Path(__file__).with_name("cuda_peer_ring_stub.c")
-    cc = os.environ.get("CC", "cc")
-    subprocess.run(
-        [cc, "-O2", "-rdynamic", "-Wl,--wrap=dlopen", str(source), str(stub),
+    run_process_group(
+        [*cc_cmd(), "-O2", "-rdynamic", "-Wl,--wrap=dlopen", str(source), str(stub),
          "-ldl", "-o", str(probe)],
         check=True,
+        timeout=60,
+        forward_termination=True,
     )
     return probe
+
+
+class CompilerTests(unittest.TestCase):
+    @staticmethod
+    def _write_fake_compiler(directory, body):
+        compiler = Path(directory) / "fake compiler"
+        compiler.write_text("#!/bin/sh\n" + body, encoding="utf-8")
+        compiler.chmod(0o700)
+        return compiler
+
+    @staticmethod
+    def _run_build_unittest(directory, compiler):
+        script = """
+import signal
+import unittest
+from pathlib import Path
+from test_cuda_peer_ring import build_probe
+
+# Background jobs can inherit SIG_IGN. Exercise SIGINT during teardown.
+signal.signal(signal.SIGINT, signal.default_int_handler)
+
+class Build(unittest.TestCase):
+    def test_build(self):
+        build_probe(".", "probe")
+
+    def test_later(self):
+        Path("continued").touch()
+
+unittest.main()
+"""
+        return run_process_group(
+            [sys.executable, "-c", script],
+            cwd=directory,
+            env=dict(os.environ, CC=str(compiler), PYTHONPATH=str(Path(__file__).resolve().parent)),
+            capture_output=True,
+            timeout=10,
+        )
+
+    def test_sigterm_during_build_stops_unittest(self):
+        with tempfile.TemporaryDirectory() as directory:
+            compiler = self._write_fake_compiler(
+                directory,
+                "trap 'touch received; exit 0' TERM\n"
+                "kill -TERM \"$PPID\"\n"
+                "sleep 3 &\n"
+                "wait\n",
+            )
+            result = self._run_build_unittest(directory, compiler)
+            self.assertEqual(result.returncode, -signal.SIGTERM, result.stderr)
+            self.assertTrue((Path(directory) / "received").exists())
+            self.assertFalse((Path(directory) / "continued").exists())
+
+    def test_sigint_during_sigterm_cleanup_reaps_compiler_group(self):
+        with tempfile.TemporaryDirectory() as directory:
+            compiler = self._write_fake_compiler(
+                directory,
+                "trap 'touch received; kill -INT \"$PPID\"; sleep 30' TERM\n"
+                "sleep 30 </dev/null >/dev/null 2>&1 &\n"
+                "child=$!\n"
+                "printf '%s %s\\n' \"$$\" \"$child\" > pids\n"
+                "exec >/dev/null 2>&1\n"
+                "kill -TERM \"$PPID\"\n"
+                "wait\n",
+            )
+            try:
+                result = self._run_build_unittest(directory, compiler)
+                self.assertEqual(result.returncode, -signal.SIGTERM, result.stderr)
+                self.assertTrue((Path(directory) / "received").exists())
+                self.assertFalse((Path(directory) / "continued").exists())
+                pids = [int(p) for p in (Path(directory) / "pids").read_text(encoding="utf-8").split()]
+                self.assertEqual(len(pids), 2)
+                deadline = time.monotonic() + 2.0
+                for pid in pids:
+                    while _pid_is_live(pid):
+                        if time.monotonic() >= deadline:
+                            self.fail(f"compiler group pid {pid} survived")
+                        time.sleep(0.02)
+            finally:
+                pids_file = Path(directory) / "pids"
+                if pids_file.exists():
+                    for pid in (int(p) for p in pids_file.read_text(encoding="utf-8").split()):
+                        try:
+                            os.kill(pid, signal.SIGKILL)
+                        except ProcessLookupError:
+                            pass
+
+    def test_sigint_during_grace_cleanup_is_deferred_and_resent(self):
+        with tempfile.TemporaryDirectory() as directory:
+            compiler = self._write_fake_compiler(
+                directory,
+                "trap 'touch received; kill -INT \"$PPID\"; sleep 30' TERM\n"
+                "sleep 30 &\n"
+                "wait\n",
+            )
+            script = """
+import os, select, signal, sys
+from pathlib import Path
+from _process_group import run_process_group
+
+# Require Ctrl-C delivery in this child even if the outer runner ignores it.
+signal.signal(signal.SIGINT, signal.default_int_handler)
+read_fd, write_fd = os.pipe()
+try:
+    try:
+        run_process_group(
+            [sys.argv[1]],
+            timeout=0.4,
+            termination_grace=0.5,
+            pass_fds=(write_fd,),
+        )
+    except KeyboardInterrupt:
+        os.close(write_fd)
+        write_fd = None
+        if not Path("received").exists():
+            raise AssertionError("child did not receive SIGTERM")
+        readable, _, _ = select.select([read_fd], [], [], 0.5)
+        if readable != [read_fd] or os.read(read_fd, 1) != b"":
+            raise AssertionError("child group survived deferred SIGINT")
+        Path("resent_after_reap").touch()
+    else:
+        raise AssertionError("expected deferred KeyboardInterrupt after cleanup")
+finally:
+    if write_fd is not None:
+        os.close(write_fd)
+    os.close(read_fd)
+"""
+            result = run_process_group(
+                [sys.executable, "-c", script, str(compiler)],
+                cwd=directory,
+                env=dict(os.environ, PYTHONPATH=str(Path(__file__).resolve().parent)),
+                capture_output=True,
+                text=True,
+                timeout=10,
+            )
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertTrue((Path(directory) / "received").exists())
+            self.assertTrue((Path(directory) / "resent_after_reap").exists())
 
 
 class PeerRingTests(unittest.TestCase):
@@ -32,7 +199,7 @@ class PeerRingTests(unittest.TestCase):
                     env = {}
                     if flag:
                         env[flag] = "1"
-                    result = subprocess.run([str(probe)], capture_output=True, text=True, env=env, timeout=10)
+                    result = subprocess.run([str(probe)], capture_output=True, text=True, env=env, timeout=10, check=False)
                     report = json.loads(result.stdout)
                     self.assertEqual(report["rc"], code)
                     self.assertEqual(report["passed"], code == 0)
@@ -54,7 +221,7 @@ class PeerRingTests(unittest.TestCase):
             probe = build_probe(directory, "cuda_multigpu_parity")
             for env in ({"FAIL_PEER_CONTEXT": "1"}, {"FAIL_PEER_CONTEXT": "2"}, {"PEER_UNSUPPORTED": "1"}):
                 with self.subTest(env=env):
-                    result = subprocess.run([str(probe)], capture_output=True, text=True, env=env, timeout=10)
+                    result = subprocess.run([str(probe)], capture_output=True, text=True, env=env, timeout=10, check=False)
                     self.assertNotIn("enable after failed context selection", result.stderr)
                     self.assertEqual(result.returncode, 1)
                     report = json.loads(result.stdout)
@@ -75,7 +242,7 @@ class PeerRingTests(unittest.TestCase):
             probe = build_probe(directory, "cuda_multigpu_parity")
 
             def run(fault="", at=0):
-                result = subprocess.run([str(probe)], capture_output=True, text=True, timeout=10,
+                result = subprocess.run([str(probe)], capture_output=True, text=True, timeout=10, check=False,
                                         env={"FAULT": fault, "AT": str(at)})
                 report = json.loads(result.stdout)
                 self.assertEqual(result.returncode, int(bool(fault)), result.stderr)

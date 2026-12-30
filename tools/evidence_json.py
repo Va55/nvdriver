@@ -3,6 +3,11 @@ import json
 import math
 
 
+def require(condition, message):
+    if not condition:
+        raise ValueError(message)
+
+
 def _object(pairs):
     result = {}
     for key, value in pairs:

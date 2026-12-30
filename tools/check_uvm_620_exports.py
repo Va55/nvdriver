@@ -24,8 +24,8 @@ def syms(path, kind):
             continue
         name = p[-1]
         if kind == "T":
-            # an export is a __ksymtab_ entry, not just a defined function
-            if name.startswith("__ksymtab_nvUvmInterface"):
+            # A defined export entry has an address in nm's default output.
+            if len(p) == 3 and name.startswith("__ksymtab_nvUvmInterface"):
                 out.add(name[len("__ksymtab_"):])
         elif len(p) >= 2 and name.startswith("nvUvmInterface") and p[-2] == "U":
             out.add(name)

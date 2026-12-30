@@ -104,7 +104,7 @@ TRACE_EVENT(kms_flip,
 		  __entry->a, __entry->b, __entry->status)
 );
 
-/* An RM_ALLOC or RM_CONTROL ioctl that ended with an RM error: id = class or command. */
+/* An RM_ALLOC, RM_CONTROL or RM_VID_HEAP_CONTROL ioctl that ended with an RM error: id = class, command or function. */
 TRACE_EVENT(rm_op,
 	TP_PROTO(u32 client, u32 escape, u32 id, u32 status),
 	TP_ARGS(client, escape, id, status),

@@ -33,6 +33,7 @@ use crate::rmapi::backing_set::BackingSet;
 use crate::rmapi::channel::Engine;
 use crate::rmapi::slab::{DefaultAlloc, DynVec, HandleIndex, RmAlloc, Slab};
 use crate::rmapi::status;
+use core::sync::atomic::{fence, AtomicU64, Ordering};
 use nv_rs_abi::NvStatus;
 
 pub const CLASS_VIDEO: u32 = 0x40;
@@ -854,10 +855,7 @@ fn sort_extents_for_merge<A: RmAlloc>(
         }
     }
     if !in_extents {
-        // Per-element copy so LLVM does not emit memcpy (same as the video-cache fill).
-        for k in 0..n {
-            extents[k] = core::hint::black_box(buf[k]);
-        }
+        crate::le::idx::copy_slice(extents, buf);
     }
     passes
 }
@@ -923,26 +921,319 @@ fn merge_sorted_extents(extents: &mut [Extent]) -> usize {
 /// between concurrent clients such as a game and the Wayland compositor).
 const VIRT_CACHE_SLOTS: usize = 4;
 
-fn push_video_alias<A: RmAlloc>(
-    aliases: &mut DynVec<Extent, A>,
-    len: &mut usize,
-    overflow: &mut bool,
-    ext: Extent,
-) {
-    if *overflow {
-        return;
-    }
-    if *len == aliases.len() && !aliases.try_push(ext) {
-        *overflow = true;
-        return;
-    }
-    aliases.as_mut_slice()[*len] = ext;
-    *len += 1;
-}
-
 #[inline(always)]
 fn dma_base_key(base: u64) -> u32 {
     (base as u32) ^ ((base >> 32) as u32)
+}
+
+/// Visits complete free gaps of the client heap that intersect `window`.
+/// The occupied union is sorted and disjoint. Only relevant extents are walked.
+fn visit_client_gaps(
+    occupied: &[Extent],
+    region: Extent,
+    window: Extent,
+    mut visit: impl FnMut(u64, u64) -> bool,
+) -> bool {
+    let low = window.base.max(region.base);
+    let high = window.last.min(region.last);
+    if low > high {
+        return true;
+    }
+    let first = occupied.partition_point(|ext| ext.last < low);
+    let mut start = occupied[..first]
+        .last()
+        .map_or(region.base, |ext| region.base.max(ext.last + 1));
+    let limit = region.last + 1;
+    for ext in &occupied[first..] {
+        let end = ext.base.min(limit);
+        if end > low && start < end && !visit(start, end) {
+            return false;
+        }
+        if end > high || ext.last >= high {
+            return true;
+        }
+        start = ext.last + 1;
+    }
+    start >= limit || visit(start, limit)
+}
+
+/// Multiplicities of free gap lengths, sorted by length. Extent changes update
+/// only the gaps they touch. Equal lengths share one entry.
+struct ClientGaps<A: RmAlloc> {
+    region: Option<Extent>,
+    sizes: DynVec<(u64, usize), A>,
+    free: u64,
+    valid: bool,
+}
+
+impl<A: RmAlloc> ClientGaps<A> {
+    const fn new() -> Self {
+        Self {
+            region: None,
+            sizes: DynVec::new(),
+            free: 0,
+            valid: false,
+        }
+    }
+
+    fn adjust(&mut self, size: u64, add: bool) -> bool {
+        let pos = self.sizes.partition_point(|entry| entry.0 < size);
+        let existing = self.sizes.get_mut(pos).filter(|entry| entry.0 == size);
+        if add {
+            let Some(free) = self.free.checked_add(size) else {
+                return false;
+            };
+            if let Some(entry) = existing {
+                entry.1 += 1;
+            } else {
+                if !self.sizes.try_push((size, 1)) {
+                    return false;
+                }
+                let sizes = self.sizes.as_mut_slice();
+                crate::le::idx::copy_within(sizes, pos, sizes.len() - pos - 1, pos + 1);
+                sizes[pos] = (size, 1);
+            }
+            self.free = free;
+        } else {
+            let Some(entry) = existing else {
+                return false;
+            };
+            let Some(free) = self.free.checked_sub(size) else {
+                return false;
+            };
+            entry.1 -= 1;
+            if entry.1 == 0 {
+                let sizes = self.sizes.as_mut_slice();
+                crate::le::idx::copy_within(sizes, pos + 1, sizes.len() - pos - 1, pos);
+                self.sizes.pop();
+            }
+            self.free = free;
+        }
+        true
+    }
+
+    fn update(&mut self, occupied: &[Extent], ext: Extent, add: bool) {
+        if let Some(region) = self.region.filter(|_| self.valid) {
+            // An allocation can split a gap, and a free can join both adjacent gaps.
+            let window = Extent {
+                base: ext.base.saturating_sub(1),
+                last: ext.last.saturating_add(1),
+            };
+            self.valid = visit_client_gaps(occupied, region, window, |start, end| {
+                self.adjust(end - start, add)
+            });
+        }
+    }
+
+    fn rebuild(&mut self, occupied: &[Extent], region: Extent) -> bool {
+        self.region = Some(region);
+        self.sizes.clear();
+        self.free = 0;
+        self.valid = visit_client_gaps(occupied, region, region, |start, end| {
+            self.adjust(end - start, true)
+        });
+        self.valid
+    }
+
+    fn counts(&self) -> (u64, u64) {
+        (self.free, self.sizes.last().map_or(0, |entry| entry.0))
+    }
+
+    /// Subtracts the occupied parts of sorted, disjoint BAR1 pin ranges from
+    /// the base gaps. Whole unaffected gaps keep their original multiplicities.
+    fn with_pins(
+        &self,
+        occupied: &[Extent],
+        pins: &[Extent],
+        changed: &mut DynVec<u64, A>,
+    ) -> Option<(u64, u64)> {
+        let region = self.region?;
+        let mut free = self.free;
+        let mut largest = 0;
+        let mut previous_start = u64::MAX;
+        let mut previous_end = 0;
+        let mut cursor = 0;
+        changed.clear();
+        for &pin in pins {
+            if !visit_client_gaps(occupied, region, pin, |start, end| {
+                if start != previous_start {
+                    largest = largest.max(previous_end - cursor);
+                    previous_start = start;
+                    previous_end = end;
+                    cursor = start;
+                    if !changed.try_push(end - start) {
+                        return false;
+                    }
+                }
+                let start = start.max(pin.base);
+                let end = end.min(pin.last.saturating_add(1));
+                largest = largest.max(start - cursor);
+                let Some(remaining) = free.checked_sub(end - start) else {
+                    return false;
+                };
+                free = remaining;
+                cursor = end;
+                true
+            }) {
+                return None;
+            }
+        }
+        largest = largest.max(previous_end - cursor);
+        heapsort_by_key(changed.as_mut_slice(), |&size| size);
+        let mut remaining = changed.as_slice();
+        for &(size, count) in self.sizes.iter().rev() {
+            let start = remaining.partition_point(|&removed| removed < size);
+            if remaining.len() - start < count {
+                largest = largest.max(size);
+                break;
+            }
+            remaining = &remaining[..start];
+        }
+        Some((free, largest))
+    }
+}
+
+/// A GPU's sorted, disjoint occupied video extents and the alias information needed for incremental frees.
+/// The union describes physical occupancy. Each caller supplies its current heap bounds.
+struct VideoCache<A: RmAlloc> {
+    gpu: u32,
+    valid: bool,
+    len: usize,
+    extents: DynVec<Extent, A>,
+    aliases: DynVec<Extent, A>,
+    aliases_len: usize,
+    aliases_overflow: bool,
+    client_gaps: ClientGaps<A>,
+}
+
+impl<A: RmAlloc> VideoCache<A> {
+    const fn new(gpu: u32) -> Self {
+        Self {
+            gpu,
+            valid: false,
+            len: 0,
+            extents: DynVec::new(),
+            aliases: DynVec::new(),
+            aliases_len: 0,
+            aliases_overflow: false,
+            client_gaps: ClientGaps::new(),
+        }
+    }
+
+    fn as_slice(&self) -> &[Extent] {
+        &self.extents.as_slice()[..self.len]
+    }
+
+    fn record_alias(&mut self, ext: Extent) {
+        if self.aliases_overflow {
+            return;
+        }
+        if self.aliases_len == self.aliases.len() && !self.aliases.try_push(ext) {
+            self.aliases_overflow = true;
+            return;
+        }
+        self.aliases[self.aliases_len] = ext;
+        self.aliases_len += 1;
+    }
+
+    fn update_client_gaps(&mut self, ext: Extent, add: bool) {
+        if self.valid {
+            self.client_gaps
+                .update(&self.extents.as_slice()[..self.len], ext, add);
+        }
+    }
+
+    fn add_extent(&mut self, ext: Extent) {
+        let cur_len = self.len;
+        let pos = self
+            .as_slice()
+            .partition_point(|e| e.last.checked_add(1).is_some_and(|next| next < ext.base));
+        if pos < cur_len {
+            let cur = self.extents.as_slice()[pos];
+            if cur.base <= ext.base && cur.last >= ext.last {
+                self.record_alias(ext);
+                return;
+            }
+        }
+        self.update_client_gaps(ext, false);
+        let mut overlapped = false;
+        video_cache_insert_extent(
+            &mut self.extents,
+            &mut self.len,
+            &mut self.valid,
+            &mut overlapped,
+            ext,
+        );
+        self.update_client_gaps(ext, true);
+        if overlapped {
+            self.aliases_overflow = true;
+        }
+    }
+
+    fn remove_extent(&mut self, ext: Extent) {
+        let alen = self.aliases_len;
+        for i in 0..alen {
+            let a = self.aliases.as_slice()[i];
+            if a.base == ext.base && a.last == ext.last {
+                self.aliases.as_mut_slice()[i] = self.aliases.as_slice()[alen - 1];
+                self.aliases_len = alen - 1;
+                return;
+            }
+        }
+        if self.aliases_overflow {
+            self.valid = false;
+            return;
+        }
+        for i in 0..alen {
+            let a = self.aliases.as_slice()[i];
+            if a.base <= ext.last && a.last >= ext.base {
+                self.valid = false;
+                return;
+            }
+        }
+        self.update_client_gaps(ext, false);
+        video_cache_remove_extent(
+            &mut self.extents,
+            &mut self.len,
+            &mut self.valid,
+            false,
+            ext,
+        );
+        self.update_client_gaps(ext, true);
+    }
+
+    fn rebuild(&mut self, scratch: &mut [Extent], shared_scatter: bool) -> Result<(), NvStatus> {
+        self.client_gaps.valid = false;
+        sort_extents_by_base(scratch);
+        self.aliases_len = 0;
+        self.aliases_overflow = shared_scatter;
+        let mut max_last = 0u64;
+        for (i, &ext) in scratch.iter().enumerate() {
+            if i > 0 && ext.base <= max_last {
+                if ext.last <= max_last {
+                    self.record_alias(ext);
+                } else {
+                    self.aliases_overflow = true;
+                }
+            }
+            if i == 0 || ext.last > max_last {
+                max_last = ext.last;
+            }
+        }
+        let merged_len = merge_sorted_extents(scratch);
+        while self.extents.len() < merged_len {
+            if !self.extents.try_push(Extent { base: 0, last: 0 }) {
+                return Err(status::INSUFFICIENT_RESOURCES);
+            }
+        }
+        crate::le::idx::copy_slice(
+            &mut self.extents.as_mut_slice()[..merged_len],
+            &scratch[..merged_len],
+        );
+        self.len = merged_len;
+        self.valid = true;
+        Ok(())
+    }
 }
 
 struct VirtCacheSlot<A: RmAlloc = DefaultAlloc> {
@@ -1335,10 +1626,11 @@ fn for_each_unique_pfn(lists: &[&[u32]], mut f: impl FnMut(u32)) {
     }
 }
 
-fn push_scatter_chain_extents<A: RmAlloc>(
+fn visit_scatter_chain<A: RmAlloc>(
     scatters: &Slab<ScatterSegment, 0, A>,
     scatter_id: u32,
-    out: &mut DynVec<Extent, A>,
+    missing: Result<(), NvStatus>,
+    mut visit: impl FnMut(Extent) -> Result<(), NvStatus>,
 ) -> Result<(), NvStatus> {
     let mut id = scatter_id;
     let mut guard = scatters.len();
@@ -1349,14 +1641,31 @@ fn push_scatter_chain_extents<A: RmAlloc>(
             .get((id - 1) as usize)
             .and_then(|s| s.as_ref())
         else {
-            break;
+            return missing;
         };
-        if !out.try_push(seg.extent) {
-            return Err(status::INSUFFICIENT_RESOURCES);
-        }
+        visit(seg.extent)?;
         id = seg.next;
     }
     Ok(())
+}
+
+fn visit_video_backing<A: RmAlloc>(
+    scatters: &Slab<ScatterSegment, 0, A>,
+    offset: u64,
+    bytes: u64,
+    scatter_id: u32,
+    mut visit: impl FnMut(Extent) -> Result<(), NvStatus>,
+) -> Result<(), NvStatus> {
+    if bytes == 0 {
+        return Ok(());
+    }
+    if scatter_id == 0 {
+        return visit(Extent {
+            base: offset,
+            last: offset.saturating_add(bytes - 1),
+        });
+    }
+    visit_scatter_chain(scatters, scatter_id, Err(status::INVALID_STATE), visit)
 }
 
 /// Forward-only cursor over a `0x40` video allocation's physical backing (contiguous or scatter
@@ -1758,6 +2067,123 @@ pub struct VideoRegion {
     pub last: u64,
 }
 
+/// Byte counts from the physical allocator's client extent.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ClientVramBytes {
+    pub effective_total: u64,
+    pub heap_total: u64,
+    pub heap_free: u64,
+    pub largest_free: u64,
+}
+
+/// A stable publication from one binding, with an even, nonzero revision.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ClientVramSnapshot {
+    pub revision: u64,
+    pub bytes: ClientVramBytes,
+}
+
+// Shared across slots so a BDF returning on a different RM minor cannot
+// publish a revision used by its previous binding.
+static CLIENT_VRAM_REVISION: AtomicU64 = AtomicU64::new(0);
+
+/// Atomic storage for a fixed device slot. The RM node serializes its writers;
+/// readers attempt one copy and return a gap if they overlap a publication.
+pub struct ClientVramPublication {
+    revision: AtomicU64,
+    generation: AtomicU64,
+    effective_total: AtomicU64,
+    heap_total: AtomicU64,
+    heap_free: AtomicU64,
+    largest_free: AtomicU64,
+}
+
+impl ClientVramPublication {
+    /// Constructs a publication with no saved snapshot.
+    pub const fn empty() -> Self {
+        Self {
+            revision: AtomicU64::new(0),
+            generation: AtomicU64::new(0),
+            effective_total: AtomicU64::new(0),
+            heap_total: AtomicU64::new(0),
+            heap_free: AtomicU64::new(0),
+            largest_free: AtomicU64::new(0),
+        }
+    }
+
+    fn load_bytes(&self) -> ClientVramBytes {
+        ClientVramBytes {
+            effective_total: self.effective_total.load(Ordering::Relaxed),
+            heap_total: self.heap_total.load(Ordering::Relaxed),
+            heap_free: self.heap_free.load(Ordering::Relaxed),
+            largest_free: self.largest_free.load(Ordering::Relaxed),
+        }
+    }
+
+    /// Requires the same external writer serialization for every call. A zero
+    /// generation or absent byte counts withdraws the snapshot.
+    pub fn commit(&self, generation: u64, bytes: Option<ClientVramBytes>) {
+        self.commit_with_clock(&CLIENT_VRAM_REVISION, generation, bytes);
+    }
+
+    fn commit_with_clock(
+        &self,
+        clock: &AtomicU64,
+        generation: u64,
+        bytes: Option<ClientVramBytes>,
+    ) {
+        let generation = if bytes.is_some() { generation } else { 0 };
+        if self.generation.load(Ordering::Relaxed) == generation
+            && (generation == 0 || bytes == Some(self.load_bytes()))
+        {
+            return;
+        }
+        let seq = self.revision.load(Ordering::Relaxed);
+        if seq == u64::MAX {
+            return;
+        }
+        // Exhaust a changed slot before any sequence can alias old reads.
+        let Ok(previous) = clock.try_update(Ordering::Relaxed, Ordering::Relaxed, |seq| {
+            seq.checked_add(2)
+        }) else {
+            self.revision.store(u64::MAX, Ordering::Relaxed);
+            return;
+        };
+        self.revision.store(seq + 1, Ordering::Relaxed);
+        fence(Ordering::Release);
+        if let Some(bytes) = bytes {
+            self.effective_total
+                .store(bytes.effective_total, Ordering::Relaxed);
+            self.heap_total.store(bytes.heap_total, Ordering::Relaxed);
+            self.heap_free.store(bytes.heap_free, Ordering::Relaxed);
+            self.largest_free
+                .store(bytes.largest_free, Ordering::Relaxed);
+        }
+        self.generation.store(generation, Ordering::Relaxed);
+        self.revision.store(previous + 2, Ordering::Release);
+    }
+
+    pub fn read(&self, generation: u64) -> Option<ClientVramSnapshot> {
+        let revision = self.revision.load(Ordering::Acquire);
+        if revision == 0
+            || revision & 1 != 0
+            || generation == 0
+            || self.generation.load(Ordering::Relaxed) != generation
+        {
+            return None;
+        }
+        let bytes = self.load_bytes();
+        // If any field came from a later write, its release fence and this
+        // acquire fence order the final revision read after that writer's odd
+        // marker. An unchanged revision therefore validates the whole tuple.
+        fence(Ordering::Acquire);
+        (self.revision.load(Ordering::Relaxed) == revision)
+            .then_some(ClientVramSnapshot { revision, bytes })
+    }
+}
+
 /// What a video memory request was granted.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Video {
@@ -2045,7 +2471,6 @@ pub type MapUsers<'a> = (&'a [u32], u32);
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Stay {
     /// The request named a place, a protection, a display use, or contiguous memory; or it was made without `gtt_evict`.
-    /// Or a memory mapper has mapped it.
     Requested = 1,
     /// Compressed.
     PageKind,
@@ -2092,6 +2517,11 @@ impl Params {
             && self.attr2 & 0x5_0000 == 0 // ISO or NISO_DISPLAY
             && (self.attr >> 12) & 3 != 1
     }
+}
+
+/// False for a grant that answers as video memory from lent system pages (`gtt`): refused for a new display image.
+pub fn display_readable(object: &Object) -> bool {
+    !matches!(object.backing, Backing::System { spilled: true, .. })
 }
 
 /// Largest user VRAM allocation that is kept inside the static BAR1 identity window when one
@@ -3394,6 +3824,14 @@ pub trait OsMemory {
     ) -> NvStatus {
         status::NOT_SUPPORTED
     }
+    /// Whether a kernel write is already handled by the provider in one call
+    /// (including providers that make overlapping DMA unmaps non-destructive).
+    /// Semaphore-surface callers must not multiply a provider's wait/retry work.
+    /// Providers that return transient BUSY_RETRY without handling it use the
+    /// bounded caller retry path instead.
+    fn kernel_write_retries_busy(&self) -> bool {
+        false
+    }
     /// Reads `bytes.len()` bytes from byte `offset` of a page allocation through its kernel
     /// mapping (`memdescGetKernelMapping`), or answers `NOT_SUPPORTED` if unavailable.
     fn kernel_read(
@@ -3472,6 +3910,10 @@ pub trait OsMemory {
     fn read_kernel_callback_ex(&self, _addr: u64) -> Option<(u64, u64)> {
         None
     }
+    fn supports_semsurf_callbacks(&self, _gpu: u32) -> bool {
+        false
+    }
+    fn schedule_semsurf_work(&mut self) {}
     /// Notifies the OS/kernel layer that a kernel callback event registration (`0x78`/`0x7e`)
     /// is being destroyed so queued callbacks for `(client, handle)` can be neutralized/drained.
     fn cancel_kernel_event(&mut self, _gpu: u32, _client: u32, _handle: u32) {}
@@ -4159,7 +4601,7 @@ pub struct Table<A: RmAlloc = DefaultAlloc> {
     // Only displaced grants that have never been exposed through their host token.
     promotions: DynVec<(usize, OsToken, Backing), A>,
     /// Per-`objects`-slot count of live `dma_mappings` referencing that object (as `dma` or
-    /// `memory`), allowing `remove()` to skip scanning `dma_mappings` when zero.
+    /// `memory`) and of the binds of it by memory mappers, allowing `remove()` to skip scanning `dma_mappings` when zero.
     dma_refs: DynVec<u32, A>,
     dma_refs_disabled: bool,
     /// Per-`objects`-slot cached VA-space root stamp for `Backing::Virtual` and
@@ -4227,18 +4669,10 @@ pub struct Table<A: RmAlloc = DefaultAlloc> {
     scatter_id_scratch: DynVec<u32, A>,
     /// Per-GPU retired 4 KiB physical VRAM page byte addresses (from InfoROM `PBL`, #1683).
     retired_pages: DynVec<(u32, u64), A>,
-    /// Cached sorted, disjoint, maximally-merged occupied video extents for `video_cache_gpu`.
-    /// When `video_cache_valid` is true, `video_cache[..video_cache_len]` matches the exact
-    /// output of `collect_video_extents + sort_extents_by_base + merge_sorted_extents`.
-    video_cache_gpu: u32,
-    video_cache_valid: bool,
-    video_cache_len: usize,
-    video_cache: DynVec<Extent, A>,
-    /// Duplicate/overlapping video extents (e.g. Wayland DMA-BUF swapchain dupes/pins) kept
-    /// separately so freeing unrelated allocations or dupes never triggers a full cache rebuild.
-    video_aliases: DynVec<Extent, A>,
-    video_aliases_len: usize,
-    video_aliases_overflow: bool,
+    /// Scratch lengths of free gaps intersected by pins during a client snapshot.
+    client_changed_gaps: DynVec<u64, A>,
+    /// Lazily built occupancy unions for GPUs queried during their current lifetime.
+    video_caches: DynVec<VideoCache<A>, A>,
     /// Counts every change of any GPU's occupied video memory ([`Self::video_epoch`]).
     video_epoch: u64,
     /// 4-slot LRU cache of sorted, disjoint, maximally-merged occupied virtual extents per
@@ -4432,14 +4866,9 @@ impl<A: RmAlloc> Table<A> {
             sort_buf: DynVec::new(),
             scatter_id_scratch: DynVec::new(),
             retired_pages: DynVec::new(),
-            video_cache_gpu: 0,
-            video_cache_valid: false,
-            video_cache_len: 0,
-            video_cache: DynVec::new(),
-            video_aliases: DynVec::new(),
-            video_aliases_len: 0,
+            client_changed_gaps: DynVec::new(),
+            video_caches: DynVec::new(),
             video_epoch: 0,
-            video_aliases_overflow: false,
             virt_caches: [
                 VirtCacheSlot::new(),
                 VirtCacheSlot::new(),
@@ -4608,38 +5037,24 @@ impl<A: RmAlloc> Table<A> {
         offset: u64,
         bytes: u64,
         scatter_id: u32,
-        mut visit: impl FnMut(Extent) -> Result<(), NvStatus>,
+        visit: impl FnMut(Extent) -> Result<(), NvStatus>,
     ) -> Result<(), NvStatus> {
-        if bytes == 0 {
-            return Ok(());
-        }
-        if scatter_id == 0 {
-            return visit(Extent {
-                base: offset,
-                last: offset.saturating_add(bytes - 1),
-            });
-        }
-        let mut id = scatter_id;
-        let mut guard = self.scatter_segments.len();
-        while id != 0 && guard > 0 {
-            guard -= 1;
-            let Some(seg) = self
-                .scatter_segments
-                .as_slice()
-                .get((id - 1) as usize)
-                .and_then(|s| s.as_ref())
-            else {
-                return Err(status::INVALID_STATE);
-            };
-            visit(seg.extent)?;
-            id = seg.next;
-        }
-        Ok(())
+        visit_video_backing(&self.scatter_segments, offset, bytes, scatter_id, visit)
     }
 
     /// Pins a backing referenced by an FD export slot so freeing the source handle does not
     /// release OS pages / VRAM / user-page locks before a peer imports it.
     pub fn pin_export(&mut self, gpu: u32, backing: Backing) -> bool {
+        let pinned = self.pin_bind(gpu, backing);
+        if pinned {
+            self.end_return(backing);
+        }
+        pinned
+    }
+
+    /// [`Self::pin_export`] for a bind of a memory mapper, whose record a return finds: memory that is away still
+    /// returns.
+    pub(super) fn pin_bind(&mut self, gpu: u32, backing: Backing) -> bool {
         #[cfg(test)]
         {
             self.pin_export_calls += 1;
@@ -4652,8 +5067,7 @@ impl<A: RmAlloc> Table<A> {
             self.export_pin_index.insert(k0, k1, idx);
             self.export_pins_live += 1;
         }
-        self.end_return(backing);
-        self.video_cache_on_add(gpu, backing);
+        self.video_cache_on_change(gpu, backing, true);
         true
     }
 
@@ -4669,7 +5083,7 @@ impl<A: RmAlloc> Table<A> {
         if let Some(entry) = self.cpu_map_pins.get_mut(slot) {
             *entry = Some((owner, gpu, backing));
             self.end_return(backing);
-            self.video_cache_on_add(gpu, backing);
+            self.video_cache_on_change(gpu, backing, true);
         }
     }
 
@@ -4685,7 +5099,7 @@ impl<A: RmAlloc> Table<A> {
             let Some((_, gpu, backing)) = self.cpu_map_pins.clear_slot(i) else {
                 continue;
             };
-            self.video_cache_on_remove(gpu, backing);
+            self.video_cache_on_change(gpu, backing, false);
             if !self.has_backing_ref(gpu, backing) {
                 super::channel::release_video_final(self, engine, gpu, backing);
             }
@@ -4777,7 +5191,7 @@ impl<A: RmAlloc> Table<A> {
             if let Some((pin_gpu, pin_backing)) = self.export_pins.clear_slot(idx) {
                 self.export_pin_index.remove(k0, k1, idx);
                 self.export_pins_live = self.export_pins_live.saturating_sub(1);
-                self.video_cache_on_remove(pin_gpu, pin_backing);
+                self.video_cache_on_change(pin_gpu, pin_backing, false);
             }
         }
     }
@@ -4787,75 +5201,9 @@ impl<A: RmAlloc> Table<A> {
         self.export_pins.iter().flatten().count()
     }
 
-    fn video_cache_add_extent(&mut self, ext: Extent) {
-        if !self.video_cache_valid {
-            return;
-        }
-        let cur_len = self.video_cache_len;
-        let pos = self.video_cache.as_slice()[..cur_len]
-            .partition_point(|e| e.last.checked_add(1).is_some_and(|next| next < ext.base));
-        if pos < cur_len {
-            let cur = self.video_cache.as_slice()[pos];
-            if cur.base <= ext.base && cur.last >= ext.last {
-                push_video_alias(
-                    &mut self.video_aliases,
-                    &mut self.video_aliases_len,
-                    &mut self.video_aliases_overflow,
-                    ext,
-                );
-                return;
-            }
-        }
-        let mut overlapped = false;
-        video_cache_insert_extent(
-            &mut self.video_cache,
-            &mut self.video_cache_len,
-            &mut self.video_cache_valid,
-            &mut overlapped,
-            ext,
-        );
-        if overlapped {
-            self.video_aliases_overflow = true;
-        }
-    }
-
-    fn video_cache_remove_one(&mut self, ext: Extent) {
-        if !self.video_cache_valid {
-            return;
-        }
-        let alen = self.video_aliases_len;
-        for i in 0..alen {
-            let a = self.video_aliases.as_slice()[i];
-            if a.base == ext.base && a.last == ext.last {
-                self.video_aliases.as_mut_slice()[i] = self.video_aliases.as_slice()[alen - 1];
-                self.video_aliases_len = alen - 1;
-                return;
-            }
-        }
-        if self.video_aliases_overflow {
-            self.video_cache_valid = false;
-            return;
-        }
-        for i in 0..alen {
-            let a = self.video_aliases.as_slice()[i];
-            if a.base <= ext.last && a.last >= ext.base {
-                self.video_cache_valid = false;
-                return;
-            }
-        }
-        video_cache_remove_extent(
-            &mut self.video_cache,
-            &mut self.video_cache_len,
-            &mut self.video_cache_valid,
-            false,
-            ext,
-        );
-    }
-
     /// `backing`'s `(offset, bytes, scatter_id)` when it occupies video memory, which an object, export pin or CPU
-    /// map pin taking or giving it back changes: counted in [`Self::video_epoch`] whether or not `video_cache` holds
-    /// the GPU. `None` for system, register, user and virtual memory and an empty video range, which leave the
-    /// heap (and RUSD's `pmaMemoryInfo`) as it was.
+    /// map pin taking or giving it back changes. [`Self::video_epoch`] counts the change even before the GPU's cache
+    /// is built. System, register, user and virtual memory and empty video ranges leave the heap unchanged.
     fn video_change(&mut self, backing: Backing) -> Option<(u64, u64, u32)> {
         let Backing::Video {
             offset,
@@ -4875,79 +5223,68 @@ impl<A: RmAlloc> Table<A> {
 
     /// A new user of `backing` other than the kernel's own pins ends the return of that memory: a system alias, export
     /// or CPU pin may outlive its RM handle.
-    fn end_return(&mut self, backing: Backing) {
+    pub(super) fn end_return(&mut self, backing: Backing) {
         if let Backing::System { pages, .. } = backing {
             self.forget_promotion(|_, token| token == pages);
         }
     }
 
-    fn video_cache_on_add(&mut self, gpu: u32, backing: Backing) {
-        let Some((offset, bytes, scatter_id)) = self.video_change(backing) else {
-            return;
-        };
-        if !self.video_cache_valid || self.video_cache_gpu != gpu {
-            return;
-        }
-        if scatter_id == 0 {
-            self.video_cache_add_extent(Extent {
-                base: offset,
-                last: offset.saturating_add(bytes - 1),
-            });
-            return;
-        }
-        let mut id = scatter_id;
-        let mut guard = self.scatter_segments.len();
-        while id != 0 && guard > 0 && self.video_cache_valid {
-            guard -= 1;
-            let Some(seg) = self
-                .scatter_segments
-                .as_slice()
-                .get((id - 1) as usize)
-                .and_then(|s| s.as_ref())
-            else {
-                self.video_cache_valid = false;
-                return;
-            };
-            let ext = seg.extent;
-            id = seg.next;
-            self.video_cache_add_extent(ext);
+    fn video_cache_index(&self, gpu: u32) -> Option<usize> {
+        self.video_caches.iter().position(|cache| cache.gpu == gpu)
+    }
+
+    fn invalidate_video_cache(&mut self, gpu: u32) {
+        if let Some(slot) = self.video_cache_index(gpu) {
+            self.video_caches[slot].valid = false;
         }
     }
 
-    fn video_cache_on_remove(&mut self, gpu: u32, backing: Backing) {
+    /// Releases derived occupancy for a removed PCI device. Live backings and pins still
+    /// retained by teardown remain in their owner tables and will be read on a rebuild.
+    pub fn drop_video_cache(&mut self, gpu: u32) {
+        if let Some(slot) = self.video_cache_index(gpu) {
+            let last = self.video_caches.pop().unwrap();
+            if slot < self.video_caches.len() {
+                self.video_caches[slot] = last;
+            }
+            if self.video_caches.is_empty() {
+                self.video_caches.clear_and_free();
+                self.client_changed_gaps.clear_and_free();
+            }
+        }
+    }
+
+    fn video_cache_on_change(&mut self, gpu: u32, backing: Backing, add: bool) {
         let Some((offset, bytes, scatter_id)) = self.video_change(backing) else {
             return;
         };
-        if !self.video_cache_valid || self.video_cache_gpu != gpu {
+        let Some(slot) = self.video_cache_index(gpu) else {
+            return;
+        };
+        let cache = &mut self.video_caches[slot];
+        if !cache.valid {
             return;
         }
-        if scatter_id == 0 {
-            self.video_cache_remove_one(Extent {
-                base: offset,
-                last: offset.saturating_add(bytes - 1),
-            });
+        if !add && scatter_id != 0 && cache.aliases_overflow {
+            cache.valid = false;
             return;
         }
-        if self.video_aliases_overflow {
-            self.video_cache_valid = false;
-            return;
-        }
-        let mut id = scatter_id;
-        let mut guard = self.scatter_segments.len();
-        while id != 0 && guard > 0 && self.video_cache_valid {
-            guard -= 1;
-            let Some(seg) = self
-                .scatter_segments
-                .as_slice()
-                .get((id - 1) as usize)
-                .and_then(|s| s.as_ref())
-            else {
-                self.video_cache_valid = false;
-                return;
-            };
-            let ext = seg.extent;
-            id = seg.next;
-            self.video_cache_remove_one(ext);
+        if visit_video_backing(&self.scatter_segments, offset, bytes, scatter_id, |ext| {
+            if add {
+                cache.add_extent(ext);
+            } else {
+                cache.remove_extent(ext);
+            }
+            // A failed incremental update leaves this GPU to rebuild from the backing tables.
+            if cache.valid {
+                Ok(())
+            } else {
+                Err(status::INVALID_STATE)
+            }
+        })
+        .is_err()
+        {
+            cache.valid = false;
         }
     }
 
@@ -4958,7 +5295,7 @@ impl<A: RmAlloc> Table<A> {
     /// (`_nv035534rm`, `_nv035539rm`) skip no zero, only the count limits the list.
     ///
     /// Reserves storage before mutating the ledger so an OOM error leaves both the
-    /// existing retired-page list and `video_cache` coherent.
+    /// existing retired-page list and occupancy cache coherent.
     pub fn set_retired_pfns(&mut self, gpu: u32, pfns: &[u32]) -> Result<(), NvStatus> {
         self.set_retired_pfn_lists(gpu, &[pfns])
     }
@@ -4982,9 +5319,7 @@ impl<A: RmAlloc> Table<A> {
             return Err(status::NO_MEMORY);
         }
         self.video_epoch = self.video_epoch.wrapping_add(1);
-        if self.video_cache_gpu == gpu {
-            self.video_cache_valid = false;
-        }
+        self.invalidate_video_cache(gpu);
         let mut write = 0usize;
         let len = self.retired_pages.len();
         for read in 0..len {
@@ -5059,7 +5394,13 @@ impl<A: RmAlloc> Table<A> {
         for &id in self.scatter_id_scratch.as_slice() {
             if id != prev_id {
                 prev_id = id;
-                push_scatter_chain_extents(&self.scatter_segments, id, &mut self.scratch)?;
+                // Collection tolerates a missing tail. Video backing validation rejects it.
+                visit_scatter_chain(&self.scatter_segments, id, Ok(()), |extent| {
+                    self.scratch
+                        .try_push(extent)
+                        .then_some(())
+                        .ok_or(status::INSUFFICIENT_RESOURCES)
+                })?;
             } else {
                 shared_scatter = true;
             }
@@ -5127,50 +5468,28 @@ impl<A: RmAlloc> Table<A> {
             .all(|span| visit(span.extent()))
     }
 
-    /// Ensures `self.video_cache[..self.video_cache_len]` holds the exact sorted, disjoint,
-    /// maximally-merged occupied video extents for `gpu`.
-    fn ensure_video_cache(&mut self, gpu: u32) -> Result<(), NvStatus> {
-        if self.video_cache_valid && self.video_cache_gpu == gpu {
-            return Ok(());
+    /// Returns the index of the GPU's exact occupancy union, rebuilding only that entry on a miss.
+    fn ensure_video_cache(&mut self, gpu: u32) -> Result<usize, NvStatus> {
+        let slot = self.video_cache_index(gpu);
+        if let Some(slot) = slot {
+            if self.video_caches[slot].valid {
+                return Ok(slot);
+            }
         }
         let shared_scatter = self.collect_video_extents(gpu)?;
-        sort_extents_by_base(self.scratch.as_mut_slice());
-        self.video_aliases_len = 0;
-        self.video_aliases_overflow = shared_scatter;
-        let mut max_last = 0u64;
-        for (i, &ext) in self.scratch.as_slice().iter().enumerate() {
-            if i > 0 && ext.base <= max_last {
-                if ext.last <= max_last {
-                    push_video_alias(
-                        &mut self.video_aliases,
-                        &mut self.video_aliases_len,
-                        &mut self.video_aliases_overflow,
-                        ext,
-                    );
-                } else {
-                    self.video_aliases_overflow = true;
-                }
-            }
-            if i == 0 || ext.last > max_last {
-                max_last = ext.last;
-            }
-        }
-        let merged_len = merge_sorted_extents(self.scratch.as_mut_slice());
-        while self.video_cache.len() < merged_len {
-            if !self.video_cache.try_push(Extent { base: 0, last: 0 }) {
-                self.video_cache_valid = false;
+        let slot = if let Some(slot) = slot {
+            self.video_caches[slot].rebuild(self.scratch.as_mut_slice(), shared_scatter)?;
+            slot
+        } else {
+            let mut cache = VideoCache::new(gpu);
+            cache.rebuild(self.scratch.as_mut_slice(), shared_scatter)?;
+            let slot = self.video_caches.len();
+            if !self.video_caches.try_push(cache) {
                 return Err(status::INSUFFICIENT_RESOURCES);
             }
-        }
-        let src = self.scratch.as_slice();
-        let dst = self.video_cache.as_mut_slice();
-        for i in 0..merged_len {
-            dst[i] = core::hint::black_box(src[i]);
-        }
-        self.video_cache_len = merged_len;
-        self.video_cache_gpu = gpu;
-        self.video_cache_valid = true;
-        Ok(())
+            slot
+        };
+        Ok(slot)
     }
     #[inline(never)]
     fn collect_occupied_with_engine(
@@ -5178,10 +5497,9 @@ impl<A: RmAlloc> Table<A> {
         engine: &dyn super::channel::Engine,
         gpu: u32,
     ) -> Result<usize, NvStatus> {
-        self.ensure_video_cache(gpu)?;
+        let cache_slot = self.ensure_video_cache(gpu)?;
         self.scratch.clear();
-        for i in 0..self.video_cache_len {
-            let ext = self.video_cache.as_slice()[i];
+        for &ext in self.video_caches[cache_slot].as_slice() {
             if !self.scratch.try_push(ext) {
                 return Err(status::INSUFFICIENT_RESOURCES);
             }
@@ -5284,7 +5602,7 @@ impl<A: RmAlloc> Table<A> {
                 .try_push((user, pages, noted(source.backing)));
         }
         self.video_epoch = self.video_epoch.wrapping_add(1);
-        self.video_cache_valid = false;
+        self.invalidate_video_cache(source.gpu);
         Ok(())
     }
 
@@ -5311,7 +5629,7 @@ impl<A: RmAlloc> Table<A> {
             self.touch_video(slot);
         }
         self.video_epoch = self.video_epoch.wrapping_add(1);
-        self.video_cache_valid = false;
+        self.invalidate_video_cache(source.gpu);
         Ok(())
     }
 
@@ -5349,7 +5667,7 @@ impl<A: RmAlloc> Table<A> {
 
     /// The first mapped object from note `next` on that [`Table::retarget_mapped`], or [`Table::commit_eviction`] before
     /// it was mapped, took from video memory: the object, its old place, and in `pins` its mappings' pins. Any other user
-    /// it got since then has ended its note. `exclude` sees the object as it was there and refuses pins that are not of
+    /// it got since then, except the binds of a memory mapper, has ended its note. `exclude` sees the object as it was there and refuses pins that are not of
     /// mappings. `next` is then the note after it. None while the number of mappings is not known: one more would keep
     /// pointing to the system pages.
     pub(super) fn select_return(
@@ -5449,16 +5767,6 @@ impl<A: RmAlloc> Table<A> {
         }
         self.video_use[slot] = 1;
         self.touch_video(slot);
-    }
-
-    /// The memory of `backing` stays where it is from now on: page table entries point to it that have no record.
-    /// `pin_export` has already ended its return to video memory.
-    pub(super) fn keep_in_place(&mut self, gpu: u32, backing: Backing) {
-        for (object, stamp) in self.objects.iter().zip(self.video_use.iter_mut()) {
-            if object.is_some_and(|o| backing_shares_resource(o.gpu, o.backing, gpu, backing)) {
-                *stamp = 0;
-            }
-        }
     }
 
     fn forget_promotion(&mut self, matches: impl Fn(usize, OsToken) -> bool) {
@@ -5892,33 +6200,25 @@ impl<A: RmAlloc> Table<A> {
         if self.video_held(gpu) {
             return Err(status::INSUFFICIENT_RESOURCES);
         }
-        self.ensure_video_cache(gpu)?;
-        let merged = self.rebuild_scrub_occupied(gpu)?;
+        let cache_slot = self.ensure_video_cache(gpu)?;
+        let merged = self.rebuild_scrub_occupied(cache_slot)?;
         let mut params = Params::read(block);
         let mappable_end = self.bar1_mappable_end(gpu);
-        let result = if merged {
-            video_request(
-                &mut params,
-                region,
-                Some(&self.scrub_block.as_slice()[..self.scrub_block_len]),
-                None,
-                Some(&mut self.scatter_segments),
-                turing_plus,
-                geom,
-                mappable_end,
-            )
+        let occupied = if merged {
+            &self.scrub_block.as_slice()[..self.scrub_block_len]
         } else {
-            video_request(
-                &mut params,
-                region,
-                Some(&self.video_cache.as_slice()[..self.video_cache_len]),
-                None,
-                Some(&mut self.scatter_segments),
-                turing_plus,
-                geom,
-                mappable_end,
-            )
+            self.video_caches[cache_slot].as_slice()
         };
+        let result = video_request(
+            &mut params,
+            region,
+            Some(occupied),
+            None,
+            Some(&mut self.scatter_segments),
+            turing_plus,
+            geom,
+            mappable_end,
+        );
         if result.is_ok() {
             params.write(block);
         }
@@ -6048,9 +6348,9 @@ impl<A: RmAlloc> Table<A> {
         heap: VideoRegion,
         from: u64,
     ) -> Result<Option<Extent>, NvStatus> {
-        self.ensure_video_cache(gpu)?;
+        let cache_slot = self.ensure_video_cache(gpu)?;
         let mut cur = from.max(heap.base);
-        let occupied = &self.video_cache.as_slice()[..self.video_cache_len];
+        let occupied = self.video_caches[cache_slot].as_slice();
         for ext in &occupied[occupied.partition_point(|e| e.last < cur)..] {
             if cur > heap.last {
                 return Ok(None);
@@ -6684,9 +6984,10 @@ impl<A: RmAlloc> Table<A> {
     }
 
     /// Builds `scrub_block` as the occupied cache plus visible SCRUBBING spans.
-    /// False: nothing scrubbing is visible, so the caller uses `video_cache` unchanged.
+    /// False: nothing scrubbing is visible, so the caller uses the occupancy cache directly.
     #[inline(never)]
-    fn rebuild_scrub_occupied(&mut self, gpu: u32) -> Result<bool, NvStatus> {
+    fn rebuild_scrub_occupied(&mut self, cache_slot: usize) -> Result<bool, NvStatus> {
+        let gpu = self.video_caches[cache_slot].gpu;
         let hide = self.scrub_hide;
         let pins = self.bar1_pin_count(gpu);
         let visible = if hide.is_some() {
@@ -6699,7 +7000,7 @@ impl<A: RmAlloc> Table<A> {
             return Ok(false);
         }
         self.scrub_block.clear();
-        let occupied = &self.video_cache.as_slice()[..self.video_cache_len];
+        let occupied = self.video_caches[cache_slot].as_slice();
         // A probe leaves spans out. It takes the others one by one, so that the union stays whole for the next placement.
         let pending = if hide.is_some() {
             &[]
@@ -6910,11 +7211,10 @@ impl<A: RmAlloc> Table<A> {
                 return Err(status::INSUFFICIENT_RESOURCES);
             }
         }
-        let src = self.scratch.as_slice();
-        let dst = slot.extents.as_mut_slice();
-        for i in 0..merged_len {
-            dst[i] = core::hint::black_box(src[i]);
-        }
+        crate::le::idx::copy_slice(
+            &mut slot.extents.as_mut_slice()[..merged_len],
+            &self.scratch.as_slice()[..merged_len],
+        );
         slot.len = merged_len;
         slot.client = client;
         slot.space = space;
@@ -6924,7 +7224,8 @@ impl<A: RmAlloc> Table<A> {
         Ok(victim)
     }
 
-    fn bump_dma_ref(&mut self, client: u32, handle: u32, delta: i32) {
+    /// Does not end the return of memory that is away.
+    pub(super) fn bump_dma_ref(&mut self, client: u32, handle: u32, delta: i32) {
         if self.dma_refs_disabled || handle == 0 {
             return;
         }
@@ -6938,7 +7239,6 @@ impl<A: RmAlloc> Table<A> {
             }
         }
         if delta > 0 {
-            self.touch_video(slot);
             self.dma_refs[slot] = self.dma_refs[slot].saturating_add(1);
         } else {
             self.dma_refs[slot] = self.dma_refs[slot].saturating_sub(1);
@@ -7815,6 +8115,7 @@ impl<A: RmAlloc> Table<A> {
         if m.memory != m.dma {
             self.bump_dma_ref(m.client, m.memory, 1);
         }
+        self.touch_object(m.client, m.memory);
         if m.reserves_va {
             if m.root_stamped {
                 let ext = Extent {
@@ -8937,7 +9238,7 @@ impl<A: RmAlloc> Table<A> {
         if object.client != 0 {
             self.end_return(object.backing);
         }
-        self.video_cache_on_add(object.gpu, object.backing);
+        self.video_cache_on_change(object.gpu, object.backing, true);
         match object.backing {
             Backing::Virtual {
                 space,
@@ -9038,7 +9339,7 @@ impl<A: RmAlloc> Table<A> {
         if !self.dma_refs_disabled && slot < self.dma_refs.len() {
             self.dma_refs[slot] = 0;
         }
-        self.video_cache_on_remove(removed.gpu, removed.backing);
+        self.video_cache_on_change(removed.gpu, removed.backing, false);
         self.unlink_virt_object_slot(slot, &removed);
         if let Backing::Virtual {
             space,
@@ -9273,7 +9574,7 @@ impl<A: RmAlloc> Table<A> {
                                     self.backing_objects_live =
                                         self.backing_objects_live.saturating_sub(1);
                                 }
-                                self.video_cache_on_remove(removed.gpu, removed.backing);
+                                self.video_cache_on_change(removed.gpu, removed.backing, false);
                                 if scatter_id != 0 {
                                     released = Some(removed.backing);
                                 }
@@ -9369,9 +9670,9 @@ impl<A: RmAlloc> Table<A> {
     /// Total distinct bytes of video memory currently allocated on `gpu` using the cached
     /// sorted merged occupied extents (duped or IPC-aliased handles are counted once).
     pub fn video_allocated_bytes(&mut self, gpu: u32) -> Result<u64, NvStatus> {
-        self.ensure_video_cache(gpu)?;
+        let cache_slot = self.ensure_video_cache(gpu)?;
         Ok(Self::sum_extents_bytes(
-            &self.video_cache.as_slice()[..self.video_cache_len],
+            self.video_caches[cache_slot].as_slice(),
         ))
     }
     /// Like [`Self::video_allocated_bytes`], retrying pending dynamic BAR1 unmaps and counting
@@ -9415,12 +9716,60 @@ impl<A: RmAlloc> Table<A> {
         if region.base > region.last {
             return Ok((0, 0, region.base));
         }
-        self.ensure_video_cache(gpu)?;
+        let cache_slot = self.ensure_video_cache(gpu)?;
         Ok(Self::heap_stats_for_extents(
-            &self.video_cache.as_slice()[..self.video_cache_len],
+            self.video_caches[cache_slot].as_slice(),
             region,
         ))
     }
+    /// Prepares byte counts at the writer's commit point. A cold cache, new
+    /// layout, or invalidated union is rebuilt from the owner ledgers here.
+    /// BAR1 translations are observed as pins without retrying any unmaps.
+    #[inline(never)]
+    pub fn client_vram_bytes(
+        &mut self,
+        engine: &dyn Engine,
+        gpu: u32,
+        effective_total: u64,
+        region: Extent,
+    ) -> Option<ClientVramBytes> {
+        let end = region.last.checked_add(1)?;
+        let heap_total = end.checked_sub(region.base)?;
+        if heap_total == 0 || heap_total > effective_total || self.video_held(gpu) {
+            return None;
+        }
+        let slot = self.ensure_video_cache(gpu).ok()?;
+        let cache = &mut self.video_caches[slot];
+        if (!cache.client_gaps.valid || cache.client_gaps.region != Some(region))
+            && !cache
+                .client_gaps
+                .rebuild(&cache.extents.as_slice()[..cache.len], region)
+        {
+            return None;
+        }
+        let (heap_free, largest_free) = if engine.has_bar1_pinned_vram(gpu) || self.has_pinned(gpu)
+        {
+            self.scratch.clear();
+            self.append_video_pins(engine, gpu).ok()?;
+            sort_extents_for_merge(self.scratch.as_mut_slice(), &mut self.sort_buf);
+            let len = merge_sorted_extents(self.scratch.as_mut_slice());
+            let cache = &self.video_caches[slot];
+            cache.client_gaps.with_pins(
+                cache.as_slice(),
+                &self.scratch.as_slice()[..len],
+                &mut self.client_changed_gaps,
+            )?
+        } else {
+            self.video_caches[slot].client_gaps.counts()
+        };
+        (largest_free <= heap_free && heap_free <= heap_total).then_some(ClientVramBytes {
+            effective_total,
+            heap_total,
+            heap_free,
+            largest_free,
+        })
+    }
+
     /// Like [`Self::video_heap_stats_with_base`], retrying pending dynamic BAR1 unmaps and
     /// accounting for any VRAM range still pinned by a live or quarantined dynamic BAR1
     /// hardware translation.
@@ -9443,6 +9792,47 @@ impl<A: RmAlloc> Table<A> {
             &self.scratch.as_slice()[..merged_len],
             region,
         ))
+    }
+    /// True when `region` on `gpu` is completely free for VF admission:
+    /// no scrub hold, no live video objects, export pins, CPU-map pins, live or
+    /// quarantined dynamic BAR1 mappings (after retrying pending unmaps), pinned
+    /// scrub spans, or queued/parked CE scrub spans overlap `region`.
+    /// Settles any scrub fault and collects scrub spans reached by the current
+    /// scrub fence before checking for overlap.
+    #[inline(never)]
+    pub fn video_region_free_for_vf(
+        &mut self,
+        engine: &mut dyn super::channel::Engine,
+        gpu: u32,
+        region: Extent,
+    ) -> bool {
+        if region.base > region.last {
+            return false;
+        }
+        if !self
+            .video_heap_stats_with_base_and_engine(engine, gpu, region)
+            .is_ok_and(|(used, _, _)| used == 0)
+        {
+            return false;
+        }
+        // Settle before collect, matching `scrub_freed_video`: a faulted or held
+        // scrubber must not drop spans via a stale semaphore sample. Keep the hold
+        // check afterwards because `scrub_hold_overflow` survives `clear_video_hold`.
+        if matches!(
+            super::channel::settle_scrub_fault(self, engine, gpu),
+            super::channel::ScrubSettle::Held
+        ) || self.video_held(gpu)
+        {
+            return false;
+        }
+        if let Some(done) = engine.video_scrub_sample(gpu) {
+            self.collect_scrubbed(gpu, done);
+        }
+        !self
+            .scrub_spans
+            .iter()
+            .flatten()
+            .any(|span| span.gpu == gpu && span.base <= region.last && region.base <= span.last)
     }
     /// Calls `each(pid, bytes, share)` for every video memory object on `gpu`: what
     /// `_gpuCollectMemInfo` adds up for `NV2080_CTRL_CMD_GPU_GET_PID_INFO`. `bytes` is the
@@ -10082,18 +10472,15 @@ pub fn usable_on_gpu(obj: &Object, gpu: u32) -> bool {
     obj.gpu == gpu
 }
 
-/// Per-UID share divisor for `NV_MEMORY_MAPPER` tables (`1/4` of `total`): preserves strict
-/// multi-tenant isolation (two non-kernel UIDs can hold at most `50%` of the table, matching the
-/// original quota on both the 2,048-slot mapper table -> 512 mappers/UID and the 4,096-node
-/// pending queue -> 1,024 queued ops/UID).
+/// Per-UID share divisor for `NV_MEMORY_MAPPER` (`1/4` of `total`): two non-kernel UIDs hold at most half of the
+/// 2,048-slot mapper table (512 mappers/UID) and of the RAM budget of the mappers' rings.
 pub const MEM_MAPPER_OWNER_SHARE: usize = 4;
 /// Kernel-modeset headroom strictly reserved at shared-table admission (`total / 16`, clamped to
-/// `[1, 64]`), so even 4+ concurrent non-kernel UIDs cannot exhaust the last `64` mapper slots or
-/// `64` pending queue nodes needed by kernel modeset.
+/// `[1, 64]`), so even 4+ concurrent non-kernel UIDs cannot exhaust the last `64` mapper slots.
 pub const MEM_MAPPER_KERNEL_RESERVE_DIV: usize = 16;
 pub const MEM_MAPPER_KERNEL_RESERVE_MAX: usize = 64;
 
-/// Entries strictly reserved for kernel modeset in a shared mapper or queue table of size `total`.
+/// Units strictly reserved for kernel modeset in a shared mapper table or ring budget of size `total`.
 pub fn mem_mapper_kernel_reserve(total: usize) -> usize {
     if total == 0 {
         return 0;
@@ -10111,15 +10498,14 @@ pub fn mem_mapper_non_kernel_cap(total: usize) -> usize {
     total.saturating_sub(mem_mapper_kernel_reserve(total))
 }
 
-/// Maximum entries (mapper slots or queued ops) one non-kernel UID may hold in a table of size `total`.
+/// Maximum units (mapper slots or ring bytes) one non-kernel UID may hold of `total`.
 pub fn mem_mapper_owner_cap(total: usize) -> usize {
     (total / MEM_MAPPER_OWNER_SHARE).min(mem_mapper_non_kernel_cap(total))
 }
 
-/// Whether a caller holding `owner_used` entries may take one more entry in a shared table of
-/// `total` entries where all non-kernel tenants together currently hold `non_kernel_used` entries.
-/// The kernel's own owner (`kernel`) is not limited; non-kernel callers must stay within both
-/// their per-UID share (`total / 4`) and the collective non-kernel cap (`total - kernel_reserve`).
+/// Whether a caller holding `owner_used` units of a shared `total` (mapper slots, or bytes of rings), of which all
+/// non-kernel callers hold `non_kernel_used`, may take one more: within its share (`total / 4`) and the non-kernel
+/// cap (`total - kernel_reserve`). The kernel's own owner (`kernel`) is not limited.
 pub fn mem_mapper_owner_may_take(
     owner_used: usize,
     non_kernel_used: usize,
@@ -10132,7 +10518,7 @@ pub fn mem_mapper_owner_may_take(
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use super::*;
     use crate::rmapi::channel::NoEngine;
     extern crate std;
@@ -11394,7 +11780,12 @@ mod tests {
         );
     }
 
-    fn make_video_block(size: u64, physicality: u32, flags: u32, align: u64) -> [u8; PARAMS] {
+    pub(in crate::rmapi) fn make_video_block(
+        size: u64,
+        physicality: u32,
+        flags: u32,
+        align: u64,
+    ) -> [u8; PARAMS] {
         let mut block = [0u8; PARAMS];
         put(&mut block, 0, 0xc1d0_0001);
         put(&mut block, 8, flags);
@@ -11402,6 +11793,22 @@ mod tests {
         put_quad(&mut block, 64, size);
         put_quad(&mut block, 72, align);
         block
+    }
+
+    #[test]
+    fn a_display_reads_video_and_real_system_memory_but_no_lent_pages() {
+        let video = video_object(7, 10, 0x4000, 0x4000, 0);
+        let system = |pte_kind, spilled| Object {
+            backing: System::gtt(0x4000).backing(1, pte_kind, spilled),
+            ..video
+        };
+        assert!(display_readable(&video));
+        for pte_kind in [0, 6] {
+            assert!(
+                display_readable(&system(pte_kind, false))
+                    && !display_readable(&system(pte_kind, true))
+            );
+        }
     }
 
     fn eviction_video(offset: u64, bytes: u64) -> Backing {
@@ -13504,6 +13911,10 @@ mod tests {
         assert_eq!(Params::read(&block).physicality(), 1);
     }
 
+    fn cached_video(table: &Table, gpu: u32) -> &VideoCache<DefaultAlloc> {
+        &table.video_caches[table.video_cache_index(gpu).unwrap()]
+    }
+
     #[test]
     fn video_cache_matches_exact_rebuild_across_mutations() {
         let mut table: Table = Table::new();
@@ -13524,8 +13935,8 @@ mod tests {
             },
         };
         let check = |table: &mut Table, gpu: u32| {
-            table.ensure_video_cache(gpu).unwrap();
-            let cached = table.video_cache.as_slice()[..table.video_cache_len].to_vec();
+            let slot = table.ensure_video_cache(gpu).unwrap();
+            let cached = table.video_caches[slot].as_slice().to_vec();
             let _ = table.collect_video_extents(gpu).unwrap();
             sort_extents_by_base(table.scratch.as_mut_slice());
             let merged_len = merge_sorted_extents(table.scratch.as_mut_slice());
@@ -13553,19 +13964,19 @@ mod tests {
             .insert(make_vid(1, 3, 0, 0x12_0000, 0x1_0000))
             .unwrap();
         // Should coalesce into 1 merged extent.
-        assert_eq!(table.video_cache_len, 1);
+        assert_eq!(cached_video(&table, 0).len, 1);
         check(&mut table, 0);
 
         // Middle removal splits into 2 extents.
         table.remove(1, 2).unwrap();
-        assert_eq!(table.video_cache_len, 2);
+        assert_eq!(cached_video(&table, 0).len, 2);
         check(&mut table, 0);
 
         // Re-inserting bridges both back into 1 extent.
         table
             .insert(make_vid(1, 2, 0, 0x11_0000, 0x1_0000))
             .unwrap();
-        assert_eq!(table.video_cache_len, 1);
+        assert_eq!(cached_video(&table, 0).len, 1);
         check(&mut table, 0);
 
         // Head shrink, tail shrink, and full delete.
@@ -13574,7 +13985,7 @@ mod tests {
         table.remove(1, 3).unwrap();
         check(&mut table, 0);
         table.remove(1, 2).unwrap();
-        assert_eq!(table.video_cache_len, 0);
+        assert_eq!(cached_video(&table, 0).len, 0);
         check(&mut table, 0);
 
         // Duped / aliased handles + export pin + unpin + remove: stays valid without rebuild!
@@ -13591,31 +14002,31 @@ mod tests {
         table
             .insert(make_vid(2, 11, 0, 0x20_0000, 0x2_0000))
             .unwrap();
-        assert_eq!(table.video_aliases_len, 1);
+        assert_eq!(cached_video(&table, 0).aliases_len, 1);
         assert!(table.pin_export(0, b));
-        assert_eq!(table.video_aliases_len, 2);
-        // Unrelated allocation + free while aliases exist must NOT invalidate video_cache.
+        assert_eq!(cached_video(&table, 0).aliases_len, 2);
+        // An unrelated allocation and free must leave GPU 0's cache valid while aliases exist.
         table
             .insert(make_vid(1, 12, 0, 0x40_0000, 0x1_0000))
             .unwrap();
         table.remove(1, 12).unwrap();
-        assert!(table.video_cache_valid);
+        assert!(cached_video(&table, 0).valid);
         check(&mut table, 0);
         // Freeing original before dup/pin pops alias without rebuilding.
         table.remove(1, 10).unwrap();
-        assert!(table.video_cache_valid);
-        assert_eq!(table.video_aliases_len, 1);
+        assert!(cached_video(&table, 0).valid);
+        assert_eq!(cached_video(&table, 0).aliases_len, 1);
         check(&mut table, 0);
         table.unpin_export(0, b);
-        assert!(table.video_cache_valid);
-        assert_eq!(table.video_aliases_len, 0);
+        assert!(cached_video(&table, 0).valid);
+        assert_eq!(cached_video(&table, 0).aliases_len, 0);
         check(&mut table, 0);
         table.remove(2, 11).unwrap();
-        assert!(table.video_cache_valid);
-        assert_eq!(table.video_cache_len, 0);
+        assert!(cached_video(&table, 0).valid);
+        assert_eq!(cached_video(&table, 0).len, 0);
         check(&mut table, 0);
 
-        // Multi-GPU switching rebuilds cleanly.
+        // Alternating queries still agree with a fresh collection.
         table
             .insert(make_vid(1, 20, 1, 0x30_0000, 0x4_0000))
             .unwrap();
@@ -13624,15 +14035,27 @@ mod tests {
     }
 
     fn video_object(gpu: u32, handle: u32, offset: u64, bytes: u64, scatter_id: u32) -> Object {
+        video_object_with_page(gpu, 1, handle, offset, bytes, scatter_id, PAGE_2M)
+    }
+
+    pub(in crate::rmapi) fn video_object_with_page(
+        gpu: u32,
+        client: u32,
+        handle: u32,
+        offset: u64,
+        bytes: u64,
+        scatter_id: u32,
+        page: u64,
+    ) -> Object {
         Object {
-            client: 1,
+            client,
             handle,
             gpu,
             size: bytes,
             backing: Backing::Video {
                 offset,
                 bytes,
-                page: PAGE_2M,
+                page,
                 pte_kind: 0,
                 scatter_id,
             },
@@ -13640,6 +14063,202 @@ mod tests {
             device_read_only: false,
             duped: false,
         }
+    }
+
+    #[test]
+    fn alternating_video_queries_keep_both_caches_and_apply_current_heap_bounds() {
+        use crate::rmapi::slab::fail;
+
+        let mut table: Table = Table::new();
+        let wide = Extent {
+            base: 0,
+            last: 0x7fff,
+        };
+        let moved = Extent {
+            base: 0x1800,
+            last: 0x47ff,
+        };
+        table.insert(video_object(0, 1, 0x1000, 0x1000, 0)).unwrap();
+        table.insert(video_object(7, 2, 0x5000, 0x2000, 0)).unwrap();
+        assert_eq!(
+            table.video_heap_stats_with_base(0, wide),
+            Ok((0x1000, 0x6000, 0x2000))
+        );
+        assert_eq!(
+            table.video_heap_stats_with_base(7, wide),
+            Ok((0x2000, 0x5000, 0))
+        );
+
+        // Any rebuild would have to collect at least one extent through the denied allocator.
+        fail::set(Some(core::any::type_name::<Extent>()));
+        for gpu in [0, 0, 7, 0, 7, 7] {
+            let expected = if gpu == 0 {
+                (0x800, 0x2800, 0x2000)
+            } else {
+                (0, 0x3000, 0x1800)
+            };
+            assert_eq!(table.video_heap_stats_with_base(gpu, moved), Ok(expected));
+        }
+        assert_eq!(fail::hits(), 0);
+        fail::set(None);
+
+        table.set_retired_pfns(0, &[3]).unwrap();
+        assert!(!cached_video(&table, 0).valid);
+        assert!(cached_video(&table, 7).valid);
+        assert_eq!(
+            table.video_heap_stats_with_base(0, moved),
+            Ok((0x1800, 0x1000, 0x2000))
+        );
+        assert_eq!(
+            table.video_heap_stats_with_base(7, wide),
+            Ok((0x2000, 0x5000, 0))
+        );
+    }
+
+    #[test]
+    fn video_eviction_and_remap_invalidate_only_the_changed_gpu() {
+        let (mut table, a, b) = tracked_eviction_pair();
+        table
+            .insert(video_object(8, 11, 0x4000, 0x1000, 0))
+            .unwrap();
+        assert_eq!(table.video_allocated_bytes(7), Ok(a.size + b.size));
+        assert_eq!(table.video_allocated_bytes(8), Ok(0x1000));
+
+        let host = System::gtt(a.size).backing(0x77, 0, true);
+        table.commit_eviction(a, host).unwrap();
+        assert!(!cached_video(&table, 7).valid);
+        assert!(cached_video(&table, 8).valid);
+        assert_eq!(table.video_allocated_bytes(7), Ok(b.size));
+
+        let pin = table.pin_object(b.client, b.handle).unwrap();
+        let host = System::gtt(b.size).backing(0x78, 0, true);
+        table.retarget_mapped(b, host, &[pin]).unwrap();
+        assert!(!cached_video(&table, 7).valid);
+        assert!(cached_video(&table, 8).valid);
+        assert_eq!(table.video_allocated_bytes(7), Ok(0));
+
+        let moved = table.find(b.client, b.handle).unwrap();
+        table.retarget_mapped(moved, b.backing, &[pin]).unwrap();
+        assert_eq!(table.video_allocated_bytes(8), Ok(0x1000));
+        assert_eq!(table.video_allocated_bytes(7), Ok(b.size));
+    }
+
+    #[test]
+    fn retired_video_cache_rebuilds_on_id_reuse_from_live_owners() {
+        let mut table: Table = Table::new();
+        let old = video_object(7, 1, 0x1000, 0x1000, 0);
+        table.insert(old).unwrap();
+        assert!(table.pin_export(7, old.backing));
+        table.set_retired_pfns(7, &[2]).unwrap();
+        table.insert(video_object(8, 2, 0x1000, 0x1000, 0)).unwrap();
+        assert_eq!(table.video_allocated_bytes(7), Ok(0x2000));
+        assert_eq!(table.video_allocated_bytes(8), Ok(0x1000));
+
+        // The device and its handles are gone, but an export still owns physical memory.
+        table.remove_client_gpu(&mut NoOs, old.client, 7);
+        table.drop_video_cache(7);
+        assert_eq!(table.video_cache_index(7), None);
+        table.drop_video_cache(7);
+        assert!(cached_video(&table, 8).valid);
+        assert_eq!(table.retired_pages(), &[(7, 0x2000)]);
+        assert!(table.has_backing_ref(7, old.backing));
+
+        // PCI add resets retired pages for the reused ID. The export is still charged.
+        table.set_retired_pfns(7, &[]).unwrap();
+        table.insert(video_object(7, 1, 0x4000, 0x3000, 0)).unwrap();
+        assert_eq!(table.video_allocated_bytes(7), Ok(0x4000));
+        table.unpin_export(7, old.backing);
+        assert_eq!(table.video_allocated_bytes(8), Ok(0x1000));
+        assert_eq!(table.video_allocated_bytes(7), Ok(0x3000));
+    }
+
+    #[test]
+    fn video_cache_allocation_failure_leaves_peer_and_backing_state_intact() {
+        use crate::rmapi::slab::fail;
+
+        let mut table: Table = Table::new();
+        table.insert(video_object(7, 1, 0x1000, 0x1000, 0)).unwrap();
+        table.insert(video_object(8, 2, 0x1000, 0x1000, 0)).unwrap();
+        assert_eq!(table.video_allocated_bytes(7), Ok(0x1000));
+        fail::set(Some("VideoCache<"));
+        assert_eq!(
+            table.video_allocated_bytes(8),
+            Err(status::INSUFFICIENT_RESOURCES)
+        );
+        assert_eq!(fail::hits(), 1);
+        fail::set(None);
+        assert_eq!(table.video_cache_index(8), None);
+        assert!(cached_video(&table, 7).valid);
+        assert_eq!(table.video_allocated_bytes(8), Ok(0x1000));
+
+        fail::set(Some(core::any::type_name::<Extent>()));
+        let new = video_object(8, 3, 0x4000, 0x1000, 0);
+        assert_eq!(table.insert(new), Ok(()));
+        assert!(!cached_video(&table, 8).valid);
+        assert_eq!(
+            table.video_allocated_bytes(8),
+            Err(status::INSUFFICIENT_RESOURCES)
+        );
+        assert_eq!(table.video_allocated_bytes(7), Ok(0x1000));
+        assert_eq!(fail::hits(), 2);
+        fail::set(None);
+        assert_eq!(table.find(new.client, new.handle), Some(new));
+        assert_eq!(table.video_allocated_bytes(8), Ok(0x2000));
+    }
+
+    #[test]
+    fn client_vram_gap_allocation_failure_withdraws_the_snapshot() {
+        use crate::rmapi::{channel::NoEngine, slab::fail};
+
+        let mut table: Table = Table::new();
+        let region = Extent {
+            base: 0,
+            last: 0xffff,
+        };
+        let slot = ClientVramPublication::empty();
+        slot.commit(1, table.client_vram_bytes(&NoEngine, 7, 0x10000, region));
+        assert_eq!(slot.read(1).unwrap().bytes.heap_free, 0x10000);
+
+        // One gap splits into two distinct sizes. Exhaust the gap summary's
+        // growth while allowing the object and occupied cache to commit.
+        fail::set(Some(core::any::type_name::<(u64, usize)>()));
+        assert_eq!(table.insert(video_object(7, 1, 0x2000, 0x1000, 0)), Ok(()));
+        slot.commit(1, table.client_vram_bytes(&NoEngine, 7, 0x10000, region));
+        assert!(slot.read(1).is_none());
+        assert!(fail::hits() > 0);
+        fail::set(None);
+
+        slot.commit(1, table.client_vram_bytes(&NoEngine, 7, 0x10000, region));
+        let recovered = slot.read(1).unwrap().bytes;
+        assert_eq!(
+            (recovered.heap_free, recovered.largest_free),
+            (0xf000, 0xd000)
+        );
+    }
+
+    #[test]
+    fn client_vram_never_reuses_an_exhausted_revision() {
+        let slot = ClientVramPublication::empty();
+        let bytes = ClientVramBytes {
+            effective_total: 128,
+            heap_total: 64,
+            heap_free: 32,
+            largest_free: 16,
+        };
+        let clock = AtomicU64::new(u64::MAX - 7);
+        slot.commit_with_clock(&clock, 1, Some(bytes));
+        let old = slot.read(1).unwrap().revision;
+        slot.commit_with_clock(&clock, 0, None);
+        assert!(slot.read(1).is_none());
+
+        let moved = ClientVramPublication::empty();
+        moved.commit_with_clock(&clock, 2, Some(bytes));
+        let new = moved.read(2).unwrap().revision;
+        assert_eq!(new, u64::MAX - 1);
+        assert!(new > old);
+        moved.commit_with_clock(&clock, 3, Some(bytes));
+        assert!(moved.read(2).is_none());
+        assert!(moved.read(3).is_none());
     }
 
     #[test]
@@ -13665,8 +14284,8 @@ mod tests {
             }
         };
         let cached = |table: &mut Table| {
-            table.ensure_video_cache(7).unwrap();
-            table.video_cache.as_slice()[..table.video_cache_len].to_vec()
+            let slot = table.ensure_video_cache(7).unwrap();
+            table.video_caches[slot].as_slice().to_vec()
         };
         let rebuilt = |table: &mut Table| {
             let _ = table.collect_video_extents(7).unwrap();
@@ -13679,8 +14298,8 @@ mod tests {
         let mut table: Table = Table::new();
         table.ensure_video_cache(7).unwrap();
         fill(&mut table);
-        assert!(table.video_cache_valid && !table.video_aliases_overflow);
-        assert_eq!(table.video_aliases_len, 2 * BUFFERS as usize);
+        assert!(cached_video(&table, 7).valid && !cached_video(&table, 7).aliases_overflow);
+        assert_eq!(cached_video(&table, 7).aliases_len, 2 * BUFFERS as usize);
         assert_eq!(cached(&mut table), rebuilt(&mut table));
         for i in 0..BUFFERS {
             table.remove(1, 1 + i).unwrap();
@@ -13690,7 +14309,7 @@ mod tests {
             if i % 5 == 0 {
                 table.remove(1, 0x1000 + i).unwrap();
             }
-            assert!(table.video_cache_valid);
+            assert!(cached_video(&table, 7).valid);
             assert_eq!(cached(&mut table), rebuilt(&mut table));
         }
 
@@ -13698,32 +14317,32 @@ mod tests {
         let mut table: Table = Table::new();
         fill(&mut table);
         assert_eq!(cached(&mut table), rebuilt(&mut table));
-        assert!(!table.video_aliases_overflow);
-        assert_eq!(table.video_aliases_len, 2 * BUFFERS as usize);
+        assert!(!cached_video(&table, 7).aliases_overflow);
+        assert_eq!(cached_video(&table, 7).aliases_len, 2 * BUFFERS as usize);
         table.remove(1, 1).unwrap();
         table.unpin_export(7, backing(0));
-        assert!(table.video_cache_valid);
+        assert!(cached_video(&table, 7).valid);
         assert_eq!(cached(&mut table), rebuilt(&mut table));
         table.remove(1, 0x1000).unwrap();
-        assert!(table.video_cache_valid);
-        assert_eq!(table.video_cache_len, BUFFERS as usize - 1);
+        assert!(cached_video(&table, 7).valid);
+        assert_eq!(cached_video(&table, 7).len, BUFFERS as usize - 1);
         assert_eq!(cached(&mut table), rebuilt(&mut table));
 
         // An overlap the alias list cannot describe still ends in the exact rebuild.
         table
             .insert(video_object(7, 0x9000, 0x50_0000, 0x20_0000, 0))
             .unwrap();
-        assert!(table.video_cache_valid && table.video_aliases_overflow);
+        assert!(cached_video(&table, 7).valid && cached_video(&table, 7).aliases_overflow);
         table.remove(1, 3).unwrap();
         table.remove(1, 0x1002).unwrap();
-        assert!(table.video_cache_valid);
+        assert!(cached_video(&table, 7).valid);
         table.unpin_export(7, backing(2));
-        assert!(!table.video_cache_valid);
+        assert!(!cached_video(&table, 7).valid);
         assert_eq!(cached(&mut table), rebuilt(&mut table));
         table.remove(1, 0x9000).unwrap();
-        assert!(!table.video_cache_valid);
+        assert!(!cached_video(&table, 7).valid);
         assert_eq!(cached(&mut table), rebuilt(&mut table));
-        assert!(!table.video_aliases_overflow);
+        assert!(!cached_video(&table, 7).aliases_overflow);
         // A freed buffer that still covers a smaller live one does too.
         table
             .insert(video_object(7, 0x9001, 0x5000_0000, 0x10_0000, 0))
@@ -13732,7 +14351,7 @@ mod tests {
             .insert(video_object(7, 0x9002, 0x5000_0000, 0x1_0000, 0))
             .unwrap();
         table.remove(1, 0x9001).unwrap();
-        assert!(!table.video_cache_valid);
+        assert!(!cached_video(&table, 7).valid);
         assert_eq!(cached(&mut table), rebuilt(&mut table));
     }
 
@@ -14028,11 +14647,11 @@ mod tests {
                 let last = base + PAGE_64K - 1;
                 assert!(table.bar1_pins.try_push(Extent { base, last }));
             }
-            table.ensure_video_cache(gpu).unwrap();
+            let slot = table.ensure_video_cache(gpu).unwrap();
             table.scrub_hide = hide;
-            let merged = table.rebuild_scrub_occupied(gpu).unwrap();
+            let merged = table.rebuild_scrub_occupied(slot).unwrap();
             table.scrub_hide = None;
-            let mut live = table.video_cache.as_slice()[..table.video_cache_len].to_vec();
+            let mut live = table.video_caches[slot].as_slice().to_vec();
             if gpu == 7 {
                 live.extend_from_slice(table.bar1_pins.as_slice());
             }
@@ -14043,10 +14662,7 @@ mod tests {
                     expected
                 );
             } else {
-                assert_eq!(
-                    &table.video_cache.as_slice()[..table.video_cache_len],
-                    expected
-                );
+                assert_eq!(table.video_caches[slot].as_slice(), expected);
             }
             placements += 1;
             hidden += usize::from(hide.is_some());
@@ -15557,8 +16173,8 @@ mod tests {
         let mut table: Table = Table::new();
         // Retire physical 4 KiB page at 0x0010_0000 (pfn = 0x100) on GPU 7.
         table.set_retired_pfns(7, &[0x100, 0x100]).unwrap();
-        table.ensure_video_cache(7).unwrap();
-        let cached = &table.video_cache.as_slice()[..table.video_cache_len];
+        let slot = table.ensure_video_cache(7).unwrap();
+        let cached = table.video_caches[slot].as_slice();
         let retired = Extent {
             base: 0x0010_0000,
             last: 0x0010_0fff,
@@ -15566,16 +16182,16 @@ mod tests {
         assert_eq!(cached, &[retired]);
         // Page 0 is a retired page too, not padding: the count of the list says what is valid.
         table.set_retired_pfns(7, &[0x100, 0]).unwrap();
-        table.ensure_video_cache(7).unwrap();
-        let cached = &table.video_cache.as_slice()[..table.video_cache_len];
+        let slot = table.ensure_video_cache(7).unwrap();
+        let cached = table.video_caches[slot].as_slice();
         let page_zero = Extent {
             base: 0,
             last: 0xfff,
         };
         assert_eq!(cached, &[page_zero, retired]);
         // Unrelated GPU 8 sees no retired pages from GPU 7.
-        table.ensure_video_cache(8).unwrap();
-        assert_eq!(table.video_cache_len, 0);
+        let slot = table.ensure_video_cache(8).unwrap();
+        assert!(table.video_caches[slot].as_slice().is_empty());
     }
 
     /// Pages that a client holds when a list names them stay with that client. After the free they

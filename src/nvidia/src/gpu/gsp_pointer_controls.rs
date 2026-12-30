@@ -198,6 +198,16 @@ pub fn forwards_flat(abi: GspAbiVersion, cmd: u32) -> bool {
     !holds_user_pointer(abi, cmd)
 }
 
+/// The ROUTE_TO_PHYSICAL controls stock forwards flat although they hold an `NvP64` (module doc).
+pub const FLAT_NVP64_CONTROLS: [u32; 3] = [0x5080_0101, 0x5080_0104, 0xb06f_010d];
+
+/// Whether a VF guest's control `cmd` may go to GSP-RM as its flat block under `abi`: only when it
+/// holds no `NvP64` at all. The PF's flat exceptions are refused too, since stock copies their
+/// buffer in first and the VF mediator converts no pointer.
+pub fn vf_forwards_flat(abi: GspAbiVersion, cmd: u32) -> bool {
+    forwards_flat(abi, cmd) && !FLAT_NVP64_CONTROLS.contains(&cmd)
+}
+
 /// The check `gsp_bringup::forward_escape` makes before it forwards an escape: whether the escape
 /// `escape` with the top-level block `top` may go to GSP-RM flat under `abi`. Only
 /// `NV_ESC_RM_CONTROL` with a full `NVOS54_PARAMETERS` block (0x20 bytes, the command at +8) is

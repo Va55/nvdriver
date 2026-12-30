@@ -129,6 +129,17 @@ class ProbePlanTests(unittest.TestCase):
             self.assertFalse(partial['lock_hold_available'])
             self.assertNotIn('@wrapper_hold_ns', p.program(partial, 30))
 
+    def test_missing_and_duplicate_hold_wrappers_are_distinct(self):
+        symbol = 'nv_rs_rmapi_node_trylock'
+        line = f'0002 T {symbol}\n'
+        missing = p.resolve(LOCK_SYMBOLS.replace(line, ''))
+        duplicate = p.resolve(LOCK_SYMBOLS + line)
+        self.assertEqual(missing['lock_hold_targets'], duplicate['lock_hold_targets'])
+        self.assertEqual(missing['lock_hold_missing'], ['trylock'])
+        self.assertEqual(missing['lock_hold_ambiguous'], {})
+        self.assertEqual(duplicate['lock_hold_missing'], [])
+        self.assertEqual(duplicate['lock_hold_ambiguous'], {'trylock': [symbol, symbol]})
+
     def test_lock_group_names_every_wrapper_of_the_source(self):
         source = (Path(__file__).resolve().parents[2] / 'kernel-open/nvidia/rmapi_node.c').read_text()
         found = re.findall(r'^\w+ (nv_rs_rmapi_node_(?:\w*lock\w*))\(void\)$', source, re.M)

@@ -14,6 +14,25 @@ SOURCE = Path(__file__).resolve().parents[2] / "tools/mock_gv100_diff.py"
 
 
 class OracleReportTests(unittest.TestCase):
+    def test_incomplete_or_invalid_subprocess_report_fails(self):
+        tree = ast.parse(SOURCE.read_text())
+        function = next(node for node in tree.body if isinstance(node, ast.FunctionDef)
+                        and node.name == "check_rm_multistate_subprocess")
+        ns = dict(__file__=str(SOURCE), ORACLE_SUBPROCESS_TIMEOUT=300,
+                  json=json, subprocess=subprocess, sys=sys, Path=Path)
+        exec(compile(ast.Module(body=[function], type_ignores=[]), str(SOURCE), "exec"), ns)
+        coverage = {"name": "rm_controls_multistate_unicorn_coverage", "passed": True}
+        parity = {"name": "rm_controls_multistate_rust_parity", "passed": True}
+        for output in ("", "[", "{}", "[]", json.dumps([coverage]),
+                       json.dumps([coverage, coverage]),
+                       json.dumps([coverage, {"name": parity["name"]}])):
+            with self.subTest(output=output), patch.object(
+                    subprocess, "run", return_value=subprocess.CompletedProcess([], 0, output, "")):
+                self.assertIs(ns[function.name]()[0]["passed"], False)
+        with patch.object(subprocess, "run", return_value=subprocess.CompletedProcess(
+                [], 0, json.dumps([coverage, parity]), "")):
+            self.assertEqual(ns[function.name](), [coverage, parity])
+
     def test_timeout_keeps_completed_checks_and_writes_report(self):
         # Run the real report path with synthetic checks: this must not run a stock oracle.
         tree = ast.parse(SOURCE.read_text())

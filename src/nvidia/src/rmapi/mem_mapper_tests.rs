@@ -151,12 +151,75 @@ impl MapperFixture {
             phys_backing: Some(phys.backing),
             pending_cleanup: false,
             hw_mapped: true,
-            mem_mapper_cleanup: false,
+            mem_mapper: false,
             dma_sparse: false,
             made: None,
         };
         assert_eq!(self.node.classes.record_dma_map(record), Ok(None));
         record
+    }
+
+    /// Binds `size` bytes of `PHYS` from page `page` at `va`.
+    fn bind_in(&mut self, va: u64, size: u64, page: u32, sparse: bool) {
+        let phys = self.phys(PHYS);
+        let pin = self
+            .node
+            .admit_mem_mapper_dma_map(
+                &mut self.os,
+                &mut self.engine,
+                self.client,
+                DMA,
+                GPU,
+                PDB,
+                SPACE,
+                va,
+                size,
+                phys.gpu,
+                phys.size,
+                phys.backing,
+            )
+            .unwrap();
+        let bound = BoundMemory {
+            memory: PHYS,
+            resolved_mem: PHYS,
+            made: DmaMapMade::new(u64::from(page) << 12, 0, 0),
+        };
+        let done = self.node.complete_mem_mapper_dma_map(
+            &mut self.os,
+            &mut self.engine,
+            pin,
+            sparse,
+            Ok(bound),
+        );
+        assert_eq!(done, Ok(true));
+    }
+
+    fn bind(&mut self, va: u64, size: u64, page: u32) {
+        self.bind_in(va, size, page, true);
+    }
+
+    fn unbind(&mut self, va: u64, end: u64, unmapped: Result<(), u32>) -> Result<(), u32> {
+        self.node.unbind_mem_mapper(
+            &mut self.os,
+            &mut self.engine,
+            (self.client, DMA),
+            (GPU, PDB, SPACE),
+            va..end,
+            || unmapped,
+        )
+    }
+
+    /// Address, size and first page of each bind, by address.
+    fn binds(&self) -> Vec<(u64, u64, u32)> {
+        let phys = self.phys(PHYS);
+        let mut binds: Vec<_> = self
+            .node
+            .classes
+            .dma_maps_of(&phys)
+            .map(|rec| (rec.va, rec.size, rec.made.unwrap().page))
+            .collect();
+        binds.sort_unstable();
+        binds
     }
 
     fn release(&mut self, pin: MemMapperMapPin) {
@@ -281,41 +344,23 @@ fn round15_mem_mapper_rejects_live_dma_map_overlap_and_matches_shared_space_id()
 }
 
 #[test]
-fn mem_mapper_unmap_rejects_live_rmapi_dma_overlap_and_allows_sparse_mapper_ranges() {
+fn mem_mapper_unmap_rejects_live_rmapi_dma_overlap() {
     let mut f = MapperFixture::new();
     let record = f.record_live_dma_map();
-    for dma in [DMA, DMA + 1] {
-        assert_eq!(
-            f.node.check_mem_mapper_dma_ownership(
-                f.client,
-                dma,
-                GPU,
-                PDB,
-                SPACE,
-                VA + 0x1000..VA + SPAN,
-            ),
-            Err(status::INVALID_ARGUMENT)
+    f.bind(VA + SPAN, SPAN, 0);
+    // Met through the address space or through the virtual object alone.
+    for (dma, pdb) in [(DMA, PDB), (DMA + 1, PDB), (DMA, PDB + 0x1000)] {
+        let refused = f.node.unbind_mem_mapper(
+            &mut f.os,
+            &mut f.engine,
+            (f.client, dma),
+            (GPU, pdb, SPACE),
+            VA + 0x1000..VA + 2 * SPAN,
+            || panic!("reached the hardware"),
         );
+        assert_eq!(refused, Err(status::INVALID_ARGUMENT.0));
     }
-
-    let adjacent = VA + SPAN;
-    let pin = f.admit(f.client, DMA, adjacent, PHYS).unwrap();
-    assert_eq!(
-        f.node
-            .complete_mem_mapper_dma_map(&mut f.os, &mut f.engine, pin, true, Ok(())),
-        Ok(true)
-    );
-    assert_eq!(
-        f.node.check_mem_mapper_dma_ownership(
-            f.client,
-            DMA,
-            GPU,
-            PDB,
-            SPACE,
-            adjacent..adjacent + SPAN
-        ),
-        Ok(())
-    );
+    assert_eq!(f.unbind(VA + SPAN, VA + 2 * SPAN, Ok(())), Ok(()));
     assert_eq!(
         f.node.classes.find_dma_map(f.client, DMA, PHYS, VA),
         Some(record)
@@ -323,47 +368,104 @@ fn mem_mapper_unmap_rejects_live_rmapi_dma_overlap_and_allows_sparse_mapper_rang
     assert_eq!(f.node.classes.memory.export_pin_count(), 1);
 }
 
+/// As stock's `serverInterUnmapInternal`: what the range leaves of a bind stays on record. A second bind there is
+/// refused, as by `_gvaspaceMappingInsert`.
 #[test]
-fn memory_that_the_mapper_has_mapped_is_not_evicted() {
-    const VIDEO: u32 = 0x3e02;
-    for (outcome, stays) in [(Ok(()), true), (Err((status::NO_MEMORY, 0, true)), false)] {
+fn an_unbind_cuts_its_range_out_of_the_binds() {
+    const P: u64 = 0x1000;
+    let end = VA + 3 * SPAN;
+    for (range, want) in [
+        ((VA, end), vec![]),
+        ((VA - P, VA + SPAN), vec![(VA + SPAN, SPAN, 1), (VA + 2 * SPAN, SPAN, 2)]),
+        (
+            (VA + P, VA + SPAN + P),
+            vec![(VA, P, 0), (VA + SPAN + P, P, 2), (VA + 2 * SPAN, SPAN, 2)],
+        ),
+        ((VA + P, end - P), vec![(VA, P, 0), (end - P, P, 3)]),
+    ] {
         let mut f = MapperFixture::new();
-        let video = memory::Object {
-            handle: VIDEO,
-            backing: Backing::Video {
-                offset: 0x1000_0000,
-                bytes: 0x4000,
-                page: 0x1000,
-                pte_kind: 6,
-                scatter_id: 0,
-            },
-            ..f.phys(PHYS)
-        };
-        let memory = &mut f.node.classes.memory;
-        memory.insert(video).unwrap();
-        memory.enable_eviction_tracking();
-        memory.track_video(f.client, VIDEO, &[0; memory::PARAMS], true);
-        let victim = |f: &mut MapperFixture| {
-            let memory = &mut f.node.classes.memory;
-            memory
-                .select_eviction_victim(&NoEngine, GPU, |_| false)
-                .unwrap()
-        };
-        assert_eq!(victim(&mut f), Some(video));
-        let pin = f.admit(f.client, DMA, VA, VIDEO).unwrap();
-        assert_eq!(victim(&mut f), None, "pinned while the entries are written");
-        let _ = f
-            .node
-            .complete_mem_mapper_dma_map(&mut f.os, &mut f.engine, pin, false, outcome);
+        for i in 0..3 {
+            f.bind(VA + u64::from(i) * SPAN, SPAN, i);
+        }
+        let all = f.binds();
+        assert_eq!(f.unbind(range.0, range.1, Err(5)), Err(5));
+        assert_eq!(f.binds(), all, "a failed unmap changes no record");
+        assert_eq!(f.unbind(range.0, range.1, Ok(())), Ok(()));
+        assert_eq!(f.binds(), want);
+        assert_eq!(f.node.classes.memory.export_pin_count(), want.len());
+        let again = f.admit(f.client, DMA, VA, PHYS).map(|pin| f.release(pin));
+        let free = want.iter().all(|&(va, ..)| va >= VA + SPAN);
+        assert_eq!(again.is_ok(), free);
+        f.free(f.device, PHYS);
         assert_eq!(f.node.classes.memory.export_pin_count(), 0);
-        assert_eq!(victim(&mut f), (!stays).then_some(video));
-        f.node.classes.memory.touch_object(f.client, VIDEO);
-        assert_eq!(
-            victim(&mut f),
-            (!stays).then_some(video),
-            "a later use does not make it movable again"
-        );
     }
+}
+
+/// An unbind inside a bind makes two of it, before the unmap. Without room for the second nothing changes.
+#[test]
+fn an_unbind_inside_a_bind_leaves_both_ends() {
+    const P: u64 = 0x1000;
+    let mut f = MapperFixture::new();
+    f.bind(VA, 4 * P, 0);
+    f.node.classes.fail_dma_map_record = true;
+    let full = Err(status::NO_MEMORY.0);
+    assert_eq!(f.unbind(VA + P, VA + 2 * P, Ok(())), full);
+    assert_eq!(f.binds(), [(VA, 4 * P, 0)]);
+    assert_eq!(f.node.classes.memory.export_pin_count(), 1);
+
+    f.node.classes.fail_dma_map_record = false;
+    assert_eq!(f.unbind(VA + P, VA + 2 * P, Err(5)), Err(5));
+    assert_eq!(f.binds(), [(VA, 4 * P, 0)], "one bind again");
+    assert_eq!(f.node.classes.memory.export_pin_count(), 1);
+    assert_eq!(f.unbind(VA + P, VA + 2 * P, Ok(())), Ok(()));
+    assert_eq!(f.binds(), [(VA, P, 0), (VA + 2 * P, 2 * P, 2)]);
+    assert_eq!(f.node.classes.memory.export_pin_count(), 2);
+}
+
+#[test]
+fn a_free_of_the_virtual_object_unmaps_its_binds() {
+    for sparse in [false, true] {
+    let mut f = MapperFixture::new();
+    f.bind_in(VA, SPAN, 0, sparse);
+    let object = crate::rmapi::server::ObjectRef {
+        client: f.client,
+        handle: DMA,
+        parent: f.device,
+        class: 0x50a0,
+        internal_class: 0x50a0,
+    };
+    let mut bound = Bound {
+        classes: &mut f.node.classes,
+        gpus: &mut f.node.gpus,
+        nice: &mut f.node.gpu_nice,
+        os: &mut f.os,
+        engine: &mut f.engine,
+        nested: &mut [],
+    };
+    crate::rmapi::server::Objects::destruct(&mut bound, &object);
+    assert_eq!(f.engine.unmap_space_ids, [(GPU, PDB, SPACE, VA, SPAN)]);
+    assert_eq!(f.binds(), []);
+    assert_eq!(f.node.classes.memory.export_pin_count(), 0);
+    }
+}
+
+/// As stock, where a bind is a mapping record like that of `NV_ESC_RM_MAP_MEMORY_DMA`: no entry outlives the memory.
+#[test]
+fn a_free_of_bound_memory_unmaps_it_first() {
+    let mut f = MapperFixture::new();
+    let log = DmaCleanupLog::default();
+    f.os.dma_cleanup_log = Some(log.clone());
+    f.engine.dma_cleanup_log = Some(log.clone());
+    let pages = f.backing_pages();
+    f.bind(VA, SPAN, 0);
+    f.free(f.device, PHYS);
+    assert_eq!(
+        *log.borrow(),
+        [
+            DmaCleanupEvent::Unmap(GPU, PDB, SPACE, VA, SPAN),
+            DmaCleanupEvent::Free(pages)
+        ]
+    );
 }
 
 #[test]

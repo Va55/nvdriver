@@ -129,8 +129,9 @@ class TestSummarizeNativeHello(unittest.TestCase):
                 "cuMemcpyDtoH_v2", "cuMemFree_v2", "cuModuleUnload", "cuCtxDestroy_v2",
             ]
             base_leaves = [
-                {"type": "send", "payload": {"kind": "cuda_leave", "name": name, "result": 0}}
+                {"type": "send", "payload": {"kind": kind, "name": name, "tid": 42, "result": 0}}
                 for name in expected
+                for kind in ("cuda_enter", "cuda_leave")
             ]
 
             null_stdout = td_path / "null_stdout.json"

@@ -27,6 +27,8 @@ def find_rm_object() -> Path:
 def load_symbols(raw: bytes, sections, sym_idx: int):
     _, h = sections[sym_idx]
     entsize = h[9] or 24
+    if entsize < 24 or h[5] % entsize or h[4] + h[5] > len(raw):
+        raise ValueError("incomplete or invalid ELF symbol table")
     ext = None
     for _, sh in sections:
         if sh[1] == 18 and sh[6] == sym_idx:

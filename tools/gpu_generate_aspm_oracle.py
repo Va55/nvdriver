@@ -22,7 +22,7 @@ def _require_json_equal(path: Path, expected: dict, label: str) -> None:
         actual = json.loads(path.read_text())
     except ValueError as exc:
         raise SystemExit(f"Invalid JSON in {label} ({path}): {exc}") from exc
-    if actual != expected:
+    if json.dumps(actual, sort_keys=True) != json.dumps(expected, sort_keys=True):
         raise SystemExit(f"Stale {label}: {path}")
 
 

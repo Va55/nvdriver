@@ -49,6 +49,14 @@ class FixtureTests(unittest.TestCase):
     def test_r1_fail(self):
         self.check("r1_fail.c", True)
 
+    def test_r1_timeout_after_long_comment(self):
+        comment = "/* " + "explanation " * 8 + "*/"
+        for prefix, suffix in (("return", ";"), ("ret =", ";"), ("if (ret ==", ") return 0;")):
+            with self.subTest(prefix=prefix):
+                source = f"int f(int ret) {{ {prefix} {comment}\n(-ETIMEDOUT){suffix} }}"
+                expected = [] if prefix.startswith("if") else [(2, "R1")]
+                self.assertEqual([(line, rule) for line, rule, _ in cse.scan_c(source)], expected)
+
     def test_r2_pass(self):
         self.check("r2_pass.c", False)
 

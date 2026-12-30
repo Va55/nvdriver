@@ -1278,6 +1278,30 @@ class TestNodeLockOrder(unittest.TestCase):
             ["mutex_lock", "close", "gpu_release", "mutex_unlock"],
         )
 
+    def test_hwmon_removal_leaves_registration_lock_before_draining(self):
+        source = (ROOT / "kernel-open/nvidia/hwmon_adapter.c").read_text(encoding="utf-8")
+        body = c_body(without_comments(source, nested_block_comments=False), "nv_rs_hwmon_unregister_dev")
+        events = re.findall(
+            r"WRITE_ONCE\(slot->removing, true\)"
+            r"|mutex_(?:lock|unlock)\(&(?:nv_rs_hwmon_lock|slot->poll_lock)\)"
+            r"|hwmon_device_unregister\(hwmon\)|cancel_delayed_work_sync\(&slot->observe_work\)"
+            r"|nv_rs_hwmon_release_slot\(slot, false\)",
+            body,
+        )
+        self.assertEqual(events, [
+            "mutex_lock(&nv_rs_hwmon_lock)",
+            "WRITE_ONCE(slot->removing, true)",
+            "mutex_unlock(&nv_rs_hwmon_lock)",
+            "hwmon_device_unregister(hwmon)",
+            "cancel_delayed_work_sync(&slot->observe_work)",
+            "mutex_lock(&slot->poll_lock)",
+            "mutex_unlock(&slot->poll_lock)",
+            "mutex_lock(&nv_rs_hwmon_lock)",
+            "nv_rs_hwmon_release_slot(slot, false)",
+            "mutex_unlock(&nv_rs_hwmon_lock)",
+            "mutex_unlock(&nv_rs_hwmon_lock)",
+        ])
+
     def test_every_wait_for_the_node_mutex_is_counted(self):
         # nv_rs_rmapi_lock_is_contended() ends the spin for a GSP-RM reply after 50 us; it sees only the waits of
         # nv_rs_rmapi_lock_acquire() and nv_rs_rmapi_lock_acquire_interruptible()
@@ -2561,6 +2585,7 @@ static void wake_up(wait_queue_head_t *q) { (void)q; }
 #define max(a, b) ((a) > (b) ? (a) : (b))
 #define min_t(t, a, b) ((t)(a) < (t)(b) ? (t)(a) : (t)(b))
 #define pr_err_ratelimited(...) do { } while (0)
+#define pr_debug(...) do { } while (0)
 static void *kvzalloc(unsigned long size, int gfp) { (void)gfp; return calloc(1, size); }
 static void mmap_read_lock(struct mm_struct *mm) { (void)mm; }
 static int mmap_read_trylock(struct mm_struct *mm) { (void)mm; return 1; }

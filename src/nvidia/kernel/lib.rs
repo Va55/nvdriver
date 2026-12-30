@@ -173,10 +173,12 @@ use protocol::{Device, File};
 #[panic_handler]
 fn panic(_: &core::panic::PanicInfo<'_>) -> ! {
     #[cfg(target_arch = "x86_64")]
+    // SAFETY: `ud2` is a defined trap instruction in kernel panic context and never returns.
     unsafe {
         core::arch::asm!("ud2", options(noreturn, nostack))
     }
     #[cfg(target_arch = "aarch64")]
+    // SAFETY: `brk #0` is a defined trap instruction in kernel panic context and never returns.
     unsafe {
         core::arch::asm!("brk #0", options(noreturn, nostack))
     }
@@ -210,6 +212,8 @@ fn valid<T>(p: *mut T) -> bool {
 // user pointer is dereferenced in the Rust layer.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn nv_rs_device_init(p: *mut Device) -> i32 {
+    // SAFETY: Caller supplies exclusively owned, `size_of::<Device>()`-byte storage; `valid(p)`
+    // checks non-null and alignment before writing zero bytes across `Device`.
     unsafe {
         if !valid(p) {
             return -22;
@@ -224,6 +228,9 @@ pub unsafe extern "C" fn nv_rs_device_init(p: *mut Device) -> i32 {
 }
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn nv_rs_file_open(d: *mut Device, f: *mut File) -> i32 {
+    // SAFETY: C (`nv_rs_open`) holds `nv_rs_device_lock` for initialized `d` and passes freshly
+    // allocated, not-yet-published `File` storage `f` (`context->state`), giving exclusive access
+    // to both; `valid(d)` and `valid(f)` check non-null and alignment.
     unsafe {
         if !valid(d) || !valid(f) {
             return -22;
@@ -246,6 +253,8 @@ pub unsafe extern "C" fn nv_rs_file_open(d: *mut Device, f: *mut File) -> i32 {
 }
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn nv_rs_file_close(d: *mut Device, f: *mut File) -> i32 {
+    // SAFETY: C holds the device/file mutexes and provides initialized, exclusively owned `Device`
+    // and `File` pointers; `valid(d)` and `valid(f)` check non-null and alignment.
     unsafe {
         if !valid(d) || !valid(f) {
             return -22;
@@ -261,6 +270,8 @@ pub unsafe extern "C" fn nv_rs_ioctl(
     data: *mut u8,
     length: usize,
 ) -> i32 {
+    // SAFETY: C holds the device/file mutexes and provides initialized `d`/`f` plus a writable
+    // kernel buffer `data[..length]`; pointer null/alignment and `length <= OUTER_MAX` are checked.
     unsafe {
         if !valid(d) || !valid(f) || data.is_null() || length > protocol::OUTER_MAX {
             return -22;
@@ -299,6 +310,8 @@ pub unsafe extern "C" fn nv_rs_nested_plan(
     pointer: *mut u64,
     size: *mut usize,
 ) -> i32 {
+    // SAFETY: C provides readable `data[..length]` and writable out-pointers `pointer`/`size`;
+    // null/alignment and `length <= OUTER_MAX` are checked before access.
     unsafe {
         if data.is_null() || !valid(pointer) || !valid(size) || length > protocol::OUTER_MAX {
             return -22;
@@ -323,6 +336,9 @@ pub unsafe extern "C" fn nv_rs_rm_ioctl(
     nested: *mut u8,
     nested_length: usize,
 ) -> i32 {
+    // SAFETY: C holds device/file mutexes and provides initialized `d`/`f` plus disjoint writable
+    // kernel buffers `data[..length]` and (when `nested_length > 0`) `nested[..nested_length]`;
+    // null, alignment, and length bounds are checked before creating references.
     unsafe {
         if !valid(d)
             || !valid(f)
@@ -356,6 +372,8 @@ pub unsafe extern "C" fn nv_rs_rm_preflight(
     data: *mut u8,
     length: usize,
 ) -> i32 {
+    // SAFETY: C holds device/file mutexes and provides initialized `d`/`f` plus writable
+    // `data[..length]`; null, alignment, and `length <= OUTER_MAX` are checked before access.
     unsafe {
         if !valid(d) || !valid(f) || data.is_null() || length > protocol::OUTER_MAX {
             return -22;
@@ -370,6 +388,8 @@ pub unsafe extern "C" fn nv_rs_nested_copy_error(
     length: usize,
     output: bool,
 ) -> i32 {
+    // SAFETY: C provides a writable kernel buffer `data[..length]`; null and `length <= OUTER_MAX`
+    // are checked before constructing the mutable slice.
     unsafe {
         if data.is_null() || length > protocol::OUTER_MAX {
             return -22;
@@ -425,6 +445,8 @@ pub extern "C" fn nv_rs_software_manager_shutdown() -> i32 {
 /// is held by the parent RM procedure. This constructs CPU state only.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn nv_rs_gpu_software_prepare(storage: *mut gpu::KernelGpu) -> i32 {
+    // SAFETY: Caller owns a live managed `KernelGpu` storage slot; `acquire_pinned` validates
+    // and pins the storage before constructing CPU-only adapter state.
     unsafe {
         let lease = match gpu::GpuLease::acquire_pinned(storage) {
             Ok(lease) => lease,
@@ -497,6 +519,7 @@ pub extern "C" fn nv_rs_ga10x_hwmon_session(gpu_id: u32) -> u32 {
 #[unsafe(no_mangle)]
 pub extern "C" fn nv_rs_ga10x_nvpcf_event() {
     #[cfg(not(nv_rs_edu_guest))]
+    // SAFETY: Caller holds `nv_rs_rmapi_node_lock` per the C FFI contract above.
     unsafe {
         rmapi_node::ga10x_nvpcf_event();
     }

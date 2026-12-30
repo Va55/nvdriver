@@ -83,6 +83,7 @@ class TestModeset0x40Nvos02Flags(unittest.TestCase):
                 extract_function(source, "static void kms_free_memory_entry("),
                 extract_function(source, "static bool kms_bind_fb_ctxdma("),
                 extract_function(source, "static struct nv_rs_kms_memory *kms_alloc_memory("),
+                "static void kms_bar1_restore_cursor_del_locked(struct nv_rs_kms_device *d, struct nv_rs_kms_mem_entry *e) { (void)d; (void)e; }",
                 extract_function(source, "static void kms_free_memory("),
             ]
         )
@@ -196,6 +197,7 @@ struct nv_rs_kms_memory {
     u8 block_linear; u8 compressible; u8 is_vidmem; u8 no_scanout;
     u64 vram_offset; u64 vram_token; u64 bar1_phys; u64 bar1_cookie;
     bool bar1_revoked; bool bar1_zap_done;
+    bool bar1_drain_failed; bool bar1_suspended; bool bar1_peer_suspended;
     struct mutex bar1_lock; struct mutex bar1_revoke_lock;
     struct list_head bar1_revokers;
     u32 rm_mem_handle; u32 rm_ctxdma_handle;
@@ -214,8 +216,26 @@ struct nv_rs_kms_mem_entry {
     bool dma_unconfirmed;
     bool rm_pending;
     bool consumer_held;
+    struct list_head bar1_put_link;
+    struct nv_rs_kms_device *bar1_put_dev;
+    unsigned int bar1_deferred_puts;
+    bool bar1_put_queued;
+    u32 quarantine_gpu_id;
+    u32 quarantine_h_client;
 };
 static spinlock_t nv_rs_kms_disowned_lock;
+static spinlock_t nv_rs_kms_quarantined_lock;
+static struct list_head nv_rs_kms_quarantined_vidmem = {
+    &nv_rs_kms_quarantined_vidmem, &nv_rs_kms_quarantined_vidmem
+};
+static bool kms_quarantine_exiting;
+static void *nv_rs_kms_wq;
+static int kms_quarantine_work;
+#define msecs_to_jiffies(ms) ((unsigned long)(ms))
+#define queue_delayed_work(wq, w, d) do { (void)(wq); (void)(w); (void)(d); } while (0)
+static unsigned long jiffies = 0;
+#define HZ 250UL
+#define pr_err(...) do { } while (0)
 struct nv_rs_kms_gpu_caps { u64 bar1_phys; u32 generic_page_kind; u32 window_channel_class; };
 struct nv_rs_kms_device {
     u32 gpu_id; u32 h_client;
@@ -226,6 +246,7 @@ struct nv_rs_kms_device {
     spinlock_t retained_mem_lock;
     struct list_head retained_mem_list;
     u64 bar1_revoke_epoch;
+    bool bar1_quiesced;
     struct ida fb_slot_ida;
 };
 
@@ -280,7 +301,14 @@ static struct nv_rs_kms_device *mock_active_dev = NULL;
 static u32 mock_rm_free_mem_rc = 0U;
 static u32 mock_rm_free_ctx_rc = 0U;
 
-static void kms_zap_mem_bar1_revokers(struct nv_rs_kms_memory *m) { m->bar1_revoked = true; }
+static int kms_zap_mem_bar1_revokers_until(struct nv_rs_kms_memory *m,
+                                           unsigned long deadline,
+                                           bool permanent) {
+    (void)deadline;
+    (void)permanent;
+    m->bar1_revoked = true;
+    return 0;
+}
 static void kms_release_sysmem_dma(struct nv_rs_kms_mem_entry *e) { (void)e; }
 static void kms_release_sysmem_pages(struct nv_rs_kms_mem_entry *e) {
     /* Each entry owns the array; the pages themselves are static. */

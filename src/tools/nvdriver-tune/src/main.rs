@@ -8,7 +8,7 @@ use std::process::ExitCode;
 use nvdriver_tune::calibrate::{
     calibrate_gpus, reconcile_and_apply, reset_profiles, run_watch_loop, LinuxBackend, TuneBackend,
 };
-use nvdriver_tune::gpu::normalize_bdf;
+use nvdriver_tune::gpu::{normalize_bdf, BoardPower};
 use nvdriver_tune::profile::{ProfileStore, StateLock, DEFAULT_STATE_PATH};
 
 const DEFAULT_POLICY_PATH: &str = "/etc/default/nvdriver-tune";
@@ -106,8 +106,13 @@ fn cmd_status(state_path: &Path) -> ExitCode {
         let hbm_ndiv = prof.map_or(0, |p| p.hbm_ndiv);
         let gpc_ndiv = prof.map_or(0, |p| p.gpc_ndiv);
         let demotions = prof.map_or(0, |p| p.demotions);
+        let (power_mw, power_source) = match hw.power {
+            Some(BoardPower::Instantaneous(mw)) => (mw.to_string(), "instantaneous"),
+            Some(BoardPower::LegacyUnqualified(mw)) => (mw.to_string(), "legacy_unqualified"),
+            None => ("-".into(), "unavailable"),
+        };
         println!(
-            "{} id={} family={} dev=0x{:04x} status={} busy={} hbm_ndiv={} gpc_ndiv={} demotions={} gpc_mhz={} mem_mhz={} temp_c={}",
+            "{} id={} family={} dev=0x{:04x} status={} busy={} hbm_ndiv={} gpc_ndiv={} demotions={} gpc_mhz={} mem_mhz={} temp_c={} power_mw={power_mw} power_source={power_source}",
             gpu.bdf,
             gpu.id,
             gpu.family.as_str(),

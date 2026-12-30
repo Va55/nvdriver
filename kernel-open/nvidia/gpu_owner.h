@@ -58,6 +58,10 @@ bool nv_rs_uvm_pma_window_enabled(void);
 bool nv_rs_unlock_ada_tensor(void);
 bool nv_rs_gsp_sleep_selftest(void);
 void nv_rs_ada_tensor_unlock_log(u32 gpu_id, u8 status, u32 plm, u32 ss0, u32 ss1);
+bool nv_rs_unlock_ada_tpc(void);
+u32 nv_rs_ada_tpc_drop_ms(void);
+void nv_rs_ada_tpc_unlock_log(u32 gpu_id, u8 status, u32 plm, u32 active_tpcs,
+                              u32 candidate_tpcs, u32 detail);
 bool nv_rs_unlock_nvenc_sessions(void);
 bool nv_rs_disable_cuda_p2(void);
 struct nv_rs_gsp_clk_snapshot {
@@ -145,10 +149,17 @@ int nv_rs_gpu_owner_runtime_start(struct nv_rs_gpu_owner *owner);
 int nv_rs_gpu_owner_runtime_stop(struct nv_rs_gpu_owner *owner);
 bool nv_rs_gpu_owner_runtime_stop_bounded(struct nv_rs_gpu_owner *owner, unsigned int timeout_ms);
 bool nv_rs_gpu_owner_runtime_active(struct nv_rs_gpu_owner *owner);
+/* Snapshot of the dedicated worker lifecycle. The caller holds the owner alive. */
+const char *nv_rs_gpu_owner_worker_state(const struct nv_rs_gpu_owner *owner);
 /* Set while the runtime worker is parked: it holds its GpuLease, but no runtime-PM reference. The
  * worker clears it before it drops the lease, so read it after the reference count. */
 const bool *nv_rs_gpu_owner_runtime_pm_parked(struct nv_rs_gpu_owner *owner);
 void nv_rs_gpu_owner_set_aer_recovering(struct nv_rs_gpu_owner *owner, bool recovering);
+bool nv_rs_gpu_owner_aer_recovering(const struct nv_rs_gpu_owner *owner);
+void nv_rs_gpu_owner_set_modeset_resume_pending(struct nv_rs_gpu_owner *owner);
+bool nv_rs_gpu_owner_take_modeset_resume_pending(struct nv_rs_gpu_owner *owner);
+void nv_rs_gpu_owner_set_aer_drain_ok(struct nv_rs_gpu_owner *owner, bool ok);
+bool nv_rs_gpu_owner_aer_drain_ok(struct nv_rs_gpu_owner *owner);
 int nv_rs_runtime_park(struct nv_rs_pci *pci);
 int nv_rs_runtime_park_wait(struct nv_rs_pci *pci);
 void nv_rs_runtime_set_short_wait(struct nv_rs_pci *pci, bool fast);
@@ -176,6 +187,7 @@ u32 nv_rs_pci_upstream_max_gen(struct nv_rs_pci *pci);
 int nv_rs_pci_upstream_get_target_gen(struct nv_rs_pci *pci);
 int nv_rs_pci_upstream_set_target_gen(struct nv_rs_pci *pci, u32 target_gen);
 u32 nv_rs_gddr5x_timing_profile(void);
+u32 nv_rs_gm107_cg(void);
 size_t nv_rs_gddr5x_timing_map_copy(u8 *out, size_t cap);
 void nv_rs_gddr5x_timing_log(u32 profile, u32 from_t0, u32 to_t0, u32 from_t1, u32 to_t1);
 unsigned int nv_rs_gp102_events(void);

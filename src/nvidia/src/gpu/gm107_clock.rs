@@ -3,7 +3,8 @@
 //! In stock 580.178.04 `nv-kernel.o_binary`, `_nv005865rm+0x1387` (`0xb401f7`,
 //! chip-tag bitmask `0x1f00_0000` = `0x18..=0x1c`) wires all five Maxwell chips
 //! (`GM107`, `GM108`, `GM200`, `GM204`, `GM206`) to the same MCLK PLL register
-//! reader `_nv020507rm` (`0x132000`/`0x132004`, `0x132020..=0x132030`).
+//! lookup `_nv020507rm` (`0x132000`/`0x132004`, `0x132020`/`0x132024`).
+//! `_nv012829rm` computes the clock from these registers.
 //!
 //! GP102, GP104, GP106 and GP107 share that crystal/reference/memory PLL block:
 //! [O] on a P106-090 (`10de:1c09`, VBIOS `86.06.5B.00.0A`) under stock
@@ -75,7 +76,7 @@ pub enum MemoryClockRoute {
 
 /// Read-only snapshot of the crystal-fed GM107–GM206 memory clock registers.
 ///
-/// The raw fields are the prior state observed by `_nv020507rm`; this type
+/// The raw fields are the prior state observed by `_nv012829rm`; this type
 /// carries no transition order, timing-table values or write policy.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct MemoryClockState {
@@ -364,6 +365,39 @@ mod tests {
             (REFERENCE_PLL_FRACTION, 0x1000_0003),
         ];
         assert_eq!(sample(&regs), Some(405_000));
+    }
+
+    /// The clocks that the executed original computes on each Maxwell chip
+    /// (`tools/generate_maxwell_mclk_oracle.py`), with the 3004 and 3505 MHz PLL words of a Tesla M40.
+    #[test]
+    fn maxwell_clocks_match_the_original() {
+        let mut clocks = 0;
+        for line in include_str!("gm107_clock_vectors.txt")
+            .lines()
+            .filter(|line| !line.starts_with('#'))
+        {
+            let (words, khz) = line.split_once(" = ").unwrap();
+            let mut words = words
+                .split(' ')
+                .map(|word| u32::from_str_radix(word, 16).unwrap());
+            // Keep the fixture's stock offsets independent of the decoder.
+            let regs = [
+                0x13_73f4, 0x13_2020, 0x13_2024, 0x13_202c, 0x13_2030, 0x13_2000, 0x13_2004,
+            ]
+            .map(|reg| (reg, words.next().unwrap()));
+            let read = |off| match off {
+                0x10_1000 => Some(0x8040_008a),
+                0x13_7320 => Some(0),
+                _ => regs
+                    .iter()
+                    .find(|&&(reg, _)| reg == off)
+                    .map(|&(_, word)| word),
+            };
+            let expected = khz.parse::<u32>().unwrap();
+            assert_eq!(live_mclk_khz(read), Some(expected), "{line}");
+            clocks += 1;
+        }
+        assert_eq!(clocks, 10);
     }
 
     // [O] P106-090 (GP106, 10de:1c09, VBIOS 86.06.5B.00.0A), stock 580.196.07

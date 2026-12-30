@@ -27,6 +27,20 @@ class DesktopSmokeResultTests(unittest.TestCase):
                 self.assertIsNone(read_smoke_result(invalid, errors))
                 self.assertTrue(errors)
 
+    def test_skipped_nvkms_cannot_be_a_full_smoke_pass(self):
+        for fields, expected in (
+            ({"passed": True, "nvkms_skipped": True}, ["desktop smoke result cannot pass with nvkms_skipped=true"]),
+            ({"passed": True, "nvkms_skipped": False}, []),
+            ({"passed": True}, []),
+            ({"passed": False, "nvkms_skipped": True}, []),
+        ):
+            with self.subTest(fields=fields):
+                result = {**fields, "checks": {"atomic_modeset_vblank": True}}
+                serial = "NV_RS_DESKTOP_JSON " + json.dumps(result)
+                errors = []
+                self.assertEqual(read_smoke_result(serial, errors), result)
+                self.assertEqual(errors, expected)
+
     def test_requires_one_object_with_a_boolean_passed_field(self):
         for payload in ('{"passed":"false"}', '{"passed":1}', '{}', '[1]', 'null',
                         'invalid', '{"passed":false}\nNV_RS_DESKTOP_JSON {"passed":true}'):
@@ -37,6 +51,30 @@ class DesktopSmokeResultTests(unittest.TestCase):
         errors = []
         self.assertIsNone(read_smoke_result("no result\n", errors))
         self.assertTrue(errors)
+
+    def test_one_smoke_result_cannot_cover_a_second_guest_boot(self):
+        boot = "NV_RS_DESKTOP_VM_START\nNV_RS_DESKTOP_MODULES_LOADED\n"
+        result = (
+            'NV_RS_DESKTOP_JSON {"passed":true,"checks":{"atomic_modeset_vblank":true},'
+            '"counts":{"crtcs":1,"encoders":1,"connectors":1}}\n'
+            "NV_RS_DESKTOP_SMOKE_OK\nNV_RS_DESKTOP_OUTPUT card0-DP-1 connected 1920x1080\n"
+            "NV_RS_DESKTOP_CLEAN_UNLOAD\n"
+        )
+        complete = boot + result
+        interrupted = boot.replace("VM_START", "VM[    1.234567] message\n_START")
+        for serial in (complete + boot, complete + interrupted + "NV_RS_DESKTOP_JSON ",
+                       boot + complete, result + boot):
+            with self.subTest(serial=serial):
+                errors = []
+                self.assertIsNone(read_smoke_result(serial, errors, expected_heads=1))
+                self.assertTrue(errors)
+        for preamble in ("", "driver: NV_RS_DESKTOP_VM_START", "NV_RS_DESKTOP_VM_START_PENDING",
+                         "NV_RS_DESKTOP_VM_START pending", "NV_RS_DESKTOP_DIAGNOSTIC ready"):
+            with self.subTest(preamble=preamble):
+                errors = []
+                serial = preamble + "\n" + interrupted + result
+                self.assertTrue(read_smoke_result(serial, errors, expected_heads=1)["passed"])
+                self.assertEqual(errors, [])
 
     @staticmethod
     def route(index, rc=3, **changes):

@@ -11,4 +11,10 @@ Inputs are hexadecimal BOOT42 architecture:implementation identifiers, not PCI I
 
 The initial comparison covers MMU, primary compute/3D/channel/copy/usermode classes and GSP firmware selection metadata. Board/fuse topology, protocol versions, other engines, resource dependencies, and physical qualification remain outside this tool's current scope. Existing generated driver profiles remain the authority for release-specific ABI layouts. Future contributions should extend this report using verified component contracts and evidence rather than introduce a second production dispatch path.
 
+The [stock Windows RM captures in #2134](https://github.com/nvdriver/nvdriver/issues/2134)
+are inventory evidence for the RTX 3070 Ti (`10de:2482`) and GTX 1060 6GB
+(`10de:1c03`). Their engine and class lists can inform metadata comparisons.
+Neither capture ran `nvidia_rs.ko` on Linux, enumerated a Vulkan device under
+nvdriver, or tested rendering under it.
+
 Refs #1034 and #401.

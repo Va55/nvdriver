@@ -37,15 +37,17 @@ impl SleepBuffer {
 
     /// The 4 KiB at `offset`. No copy may use the buffer meanwhile.
     fn page(&mut self, offset: u64) -> Result<&mut [u32], i32> {
-        if offset >= self.bytes {
+        if !valid_page_offset(offset, self.bytes) {
             return Err(EINVAL);
         }
-        // SAFETY: `handle` is live, and the buffer has whole pages.
+        // SAFETY: `handle` is live, `offset` is 4 KiB-aligned, and `[offset, offset + 0x1000)`
+        // lies within the buffer's whole-page chunks.
         let page = unsafe { nv_rs_sleep_buffer_at(self.handle, offset) };
         if page.is_null() {
             return Err(EINVAL);
         }
-        // SAFETY: 4 KiB of the buffer, borrowed for as long as `self`.
+        // SAFETY: `nv_rs_sleep_buffer_at` returned a page-aligned 4 KiB window within a single
+        // chunk (1024 `u32` words), borrowed exclusively via `&mut self`.
         Ok(unsafe { core::slice::from_raw_parts_mut(page.cast::<u32>(), 1024) })
     }
 
@@ -207,13 +209,121 @@ struct Saved {
     pte_clears: u64,
 }
 
+const PAGE_BYTES: u64 = 0x1000;
+
+/// Returns `true` when `offset` is 4 KiB-aligned and `[offset, offset + 4 KiB)` fits within
+/// `bytes` without overflow.
+#[inline(always)]
+fn valid_page_offset(offset: u64, bytes: u64) -> bool {
+    (offset & (PAGE_BYTES - 1)) == 0
+        && offset
+            .checked_add(PAGE_BYTES)
+            .is_some_and(|end| end <= bytes)
+}
+
 /// What [`sleep`] saved for [`wake`].
 struct Asleep(core::cell::UnsafeCell<Option<(u32, Saved)>>);
 // SAFETY: used only under the RM API node's lock.
 unsafe impl Sync for Asleep {}
 static ASLEEP: Asleep = Asleep(core::cell::UnsafeCell::new(None));
-/// The memory for it, from [`reserve`].
-static RESERVED: Asleep = Asleep(core::cell::UnsafeCell::new(None));
+
+/// Reservation slot protected by `NodeLockGuard`, tracking a per-attempt token across the
+/// unlocked `SleepBuffer` allocation window so overlapping or superseded attempts never clobber
+/// another reservation or release a newer attempt's GSP save area.
+struct ReserveSlot<T> {
+    saved: Option<(u32, T)>,
+    in_flight: Option<(u32, u64)>,
+    next_token: u64,
+}
+
+#[derive(Debug, Eq, PartialEq)]
+enum BeginReserve<T> {
+    Claimed { token: u64, replaced: Option<T> },
+    AlreadyReserved,
+    Busy,
+}
+
+#[derive(Debug, Eq, PartialEq)]
+enum FinishReserve<T> {
+    Stored { replaced: Option<T> },
+    ReleaseGsp { discarded: Option<T> },
+    Superseded { discarded: Option<T> },
+}
+
+impl<T> ReserveSlot<T> {
+    const fn new() -> Self {
+        Self {
+            saved: None,
+            in_flight: None,
+            next_token: 0,
+        }
+    }
+
+    fn reserved_for_other(&self, gpu_id: u32) -> bool {
+        self.saved.as_ref().is_some_and(|(id, _)| *id != gpu_id)
+    }
+
+    /// Starts an unlocked reservation attempt for `gpu_id`. Refuses if another GPU holds a
+    /// reservation or any attempt (same or other GPU) is already in flight, and keeps an
+    /// existing same-GPU reservation intact when `matches_existing` returns `true`.
+    fn begin(&mut self, gpu_id: u32, matches_existing: impl FnOnce(&T) -> bool) -> BeginReserve<T> {
+        if self.reserved_for_other(gpu_id) || self.in_flight.is_some() {
+            return BeginReserve::Busy;
+        }
+        if let Some((_, existing)) = self.saved.as_ref() {
+            if matches_existing(existing) {
+                return BeginReserve::AlreadyReserved;
+            }
+        }
+        let replaced = self.saved.take().map(|(_, saved)| saved);
+        self.next_token = self.next_token.wrapping_add(1).max(1);
+        let token = self.next_token;
+        self.in_flight = Some((gpu_id, token));
+        BeginReserve::Claimed { token, replaced }
+    }
+
+    /// Completes the attempt identified by `(gpu_id, token)` after reacquiring the lock.
+    fn finish(
+        &mut self,
+        gpu_id: u32,
+        token: u64,
+        candidate: Option<T>,
+        gpu_present: bool,
+    ) -> FinishReserve<T> {
+        if self.in_flight != Some((gpu_id, token)) {
+            return FinishReserve::Superseded {
+                discarded: candidate,
+            };
+        }
+        self.in_flight = None;
+        if gpu_present && !self.reserved_for_other(gpu_id) {
+            if let Some(saved) = candidate {
+                let replaced = self.saved.replace((gpu_id, saved)).map(|(_, old)| old);
+                return FinishReserve::Stored { replaced };
+            }
+        }
+        FinishReserve::ReleaseGsp {
+            discarded: candidate,
+        }
+    }
+
+    /// Takes any stored reservation for `gpu_id` and invalidates any in-flight attempt for
+    /// `gpu_id` so a racing [`reserve`] cannot commit stale buffers afterwards.
+    fn take(&mut self, gpu_id: u32) -> Option<T> {
+        if self.in_flight.is_some_and(|(id, _)| id == gpu_id) {
+            self.in_flight = None;
+        }
+        self.saved
+            .take_if(|(id, _)| *id == gpu_id)
+            .map(|(_, saved)| saved)
+    }
+}
+
+struct ReservedCell(core::cell::UnsafeCell<ReserveSlot<Saved>>);
+// SAFETY: used only under the RM API node's lock.
+unsafe impl Sync for ReservedCell {}
+/// The memory for a pending sleep, from [`reserve`].
+static RESERVED: ReservedCell = ReservedCell(core::cell::UnsafeCell::new(ReserveSlot::new()));
 
 /// The bytes of the kernel side's area; `None` when the video memory cannot be saved.
 fn area_bytes(g: &Ga10xGpu) -> Option<u64> {
@@ -230,50 +340,89 @@ const MORE_BYTES: u64 = 256 << 20;
 /// counts the pages of its image. Without it the GPU is not saved.
 #[cfg(not(test))]
 pub(crate) fn reserve(gpu_id: u32) {
-    let sizes = {
+    let (claimed, replaced) = {
         let _guard = crate::gsp_quarantine::NodeLockGuard::acquire();
-        if reserved_for_other(gpu_id) {
+        // SAFETY: the lock is held.
+        let slot = unsafe { &mut *RESERVED.0.get() };
+        if slot.reserved_for_other(gpu_id) || slot.in_flight.is_some() {
             return;
         }
-        crate::ga10x::get(gpu_id).and_then(|g| {
-            let sizes = area_bytes(g).and_then(|area| {
-                // under the lock: it is small, and the size of the save follows from it
-                let mut used = UsedPages::new(Extent { base: g.mem.client_base, last: g.mem.client_last })?;
-                let most = used.heap.last - used.heap.base + 1;
-                let client = (used.fill(gpu_id)? + MORE_BYTES).min(most).next_multiple_of(PAGE);
-                Some((used, client, area))
-            });
-            let Some(sizes) = sizes else {
-                ga10x_gsp::error(
-                    g.pci,
-                    b"sleep: video memory cannot be saved (scrubber active, zero FB, lent by the heap), or none left to list it\0",
-                    u64::from(is_active(g)),
-                    u64::from(g.mem.zero_fb),
-                    u64::from(g.mem.any_lent()),
-                    0,
-                );
-                return None;
-            };
-            match g.sleep_reserve_gsp() {
-                Ok(request) => Some((g.pci, sizes, request)),
-                Err(e) => {
-                    ga10x_gsp::error(g.pci, b"sleep: GSP-RM's save area not prepared (errno)\0", e as u64, 0, 0, 0);
-                    None
+        let Some(g) = crate::ga10x::get(gpu_id) else {
+            return;
+        };
+        let sizes = area_bytes(g).and_then(|area| {
+            // under the lock: it is small, and the size of the save follows from it
+            let mut used = UsedPages::new(Extent { base: g.mem.client_base, last: g.mem.client_last })?;
+            let most = used.heap.last - used.heap.base + 1;
+            let client = (used.fill(gpu_id)? + MORE_BYTES).min(most).next_multiple_of(PAGE);
+            Some((used, client, area))
+        });
+        let Some((used, client, area)) = sizes else {
+            ga10x_gsp::error(
+                g.pci,
+                b"sleep: video memory cannot be saved (scrubber active, zero FB, lent by the heap), or none left to list it\0",
+                u64::from(is_active(g)),
+                u64::from(g.mem.zero_fb),
+                u64::from(g.mem.any_lent()),
+                0,
+            );
+            return;
+        };
+        let BeginReserve::Claimed { token, replaced } = slot.begin(gpu_id, |existing| {
+            existing.client.bytes == client
+                && existing.area.bytes == area
+                && existing.used.heap == used.heap
+                && existing.used.seen.0.len() >= used.seen.0.len()
+        }) else {
+            return;
+        };
+        let claimed = match g.sleep_reserve_gsp() {
+            Ok(request) => Some((g.pci, (used, client, area), request, token)),
+            Err(e) => {
+                ga10x_gsp::error(g.pci, b"sleep: GSP-RM's save area not prepared (errno)\0", e as u64, 0, 0, 0);
+                if let FinishReserve::ReleaseGsp { .. } = slot.finish(gpu_id, token, None, false) {
+                    g.sleep_release_gsp();
                 }
+                None
             }
-        })
+        };
+        (claimed, replaced)
     };
-    let Some((pci, (used, client, area), request)) = sizes else {
+    drop(replaced);
+    let Some((pci, (used, client, area), request, token)) = claimed else {
         return;
     };
     // not under the lock, which the programs still need: the caller keeps the GPU bound
-    if let (Ok(client), Ok(area)) = (SleepBuffer::new(pci, client), SleepBuffer::new(pci, area)) {
+    let candidate = match (SleepBuffer::new(pci, client), SleepBuffer::new(pci, area)) {
+        (Ok(client), Ok(area)) => Some(Saved {
+            client,
+            used,
+            area,
+            request,
+            pte_clears: 0,
+        }),
+        _ => {
+            ga10x_gsp::error(pci, b"sleep: too little free system memory for the save (bytes)\0", client, area, 0, 0);
+            None
+        }
+    };
+    let discarded = {
         let _guard = crate::gsp_quarantine::NodeLockGuard::acquire();
         // SAFETY: the lock is held.
-        unsafe { *RESERVED.0.get() = Some((gpu_id, Saved { client, used, area, request, pte_clears: 0 })) };
-    } else {
-        ga10x_gsp::error(pci, b"sleep: too little free system memory for the save (bytes)\0", client, area, 0, 0);
-    }
+        let slot = unsafe { &mut *RESERVED.0.get() };
+        let gpu_present = crate::ga10x::get(gpu_id).is_some();
+        match slot.finish(gpu_id, token, candidate, gpu_present) {
+            FinishReserve::Stored { replaced } => replaced,
+            FinishReserve::ReleaseGsp { discarded } => {
+                if let Some(g) = crate::ga10x::get(gpu_id) {
+                    g.sleep_release_gsp();
+                }
+                discarded
+            }
+            FinishReserve::Superseded { discarded } => discarded,
+        }
+    };
+    drop(discarded);
 }
 
 /// Whether the programs, now frozen, use more than [`reserve`] left room for: [`save`] would fail.
@@ -281,7 +430,7 @@ pub(crate) fn reserve(gpu_id: u32) {
 pub(crate) fn outgrown(gpu_id: u32) -> bool {
     let _guard = crate::gsp_quarantine::NodeLockGuard::acquire();
     // SAFETY: the lock is held.
-    match unsafe { &mut *RESERVED.0.get() } {
+    match unsafe { &mut *RESERVED.0.get() }.saved.as_mut() {
         Some((id, saved)) if *id == gpu_id => saved.used.fill(gpu_id).is_none_or(|bytes| bytes > saved.client.bytes),
         _ => false,
     }
@@ -290,24 +439,21 @@ pub(crate) fn outgrown(gpu_id: u32) -> bool {
 /// Gives back what [`reserve`] allocated and no sleep used.
 #[cfg(not(test))]
 pub(crate) fn unreserve(gpu_id: u32) {
-    let _guard = crate::gsp_quarantine::NodeLockGuard::acquire();
-    drop(take_reserved(gpu_id));
-    if let Some(g) = crate::ga10x::get(gpu_id) {
-        g.sleep_release_gsp();
-    }
-}
-
-/// Whether the memory is reserved for another GPU, which is then the one that is saved. The caller holds the RM API
-/// node's lock.
-fn reserved_for_other(gpu_id: u32) -> bool {
-    // SAFETY: the caller's lock.
-    unsafe { &*RESERVED.0.get() }.as_ref().is_some_and(|(id, _)| *id != gpu_id)
+    let removed = {
+        let _guard = crate::gsp_quarantine::NodeLockGuard::acquire();
+        let removed = take_reserved(gpu_id);
+        if let Some(g) = crate::ga10x::get(gpu_id) {
+            g.sleep_release_gsp();
+        }
+        removed
+    };
+    drop(removed);
 }
 
 /// The caller holds the RM API node's lock.
 fn take_reserved(gpu_id: u32) -> Option<Saved> {
     // SAFETY: the caller's lock.
-    unsafe { &mut *RESERVED.0.get() }.take_if(|(id, _)| *id == gpu_id).map(|(_, saved)| saved)
+    unsafe { &mut *RESERVED.0.get() }.take(gpu_id)
 }
 
 /// Pauses the programs, saves the used video memory and lets GSP-RM save itself. After an error the GPU has to be torn
@@ -550,4 +696,120 @@ pub(crate) fn selftest(g: &mut Ga10xGpu, vram: u64, bytes: u64) -> bool {
         (t2 - t1) / 1000,
     );
     wrong == 0
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn valid_page_offset_and_sleep_buffer_page_enforce_alignment_and_bounds() {
+        // Valid first and last 4 KiB pages of an 8 KiB buffer.
+        assert!(valid_page_offset(0, 0x2000));
+        assert!(valid_page_offset(0x1000, 0x2000));
+        // Past end, misaligned, truncated tail (< 4 KiB), and u64 overflow are rejected.
+        assert!(!valid_page_offset(0x2000, 0x2000));
+        assert!(!valid_page_offset(4, 0x2000));
+        assert!(!valid_page_offset(0x0fff, 0x2000));
+        assert!(!valid_page_offset(0x1000, 0x1800));
+        assert!(!valid_page_offset(0, 0x0fff));
+        assert!(!valid_page_offset(u64::MAX - 0xfff, u64::MAX));
+        assert!(!valid_page_offset(u64::MAX, u64::MAX));
+
+        // `SleepBuffer::page` rejects every invalid offset with `EINVAL` before calling
+        // `nv_rs_sleep_buffer_at` (which aborts on unexpected calls in the unit harness).
+        let mut buf = SleepBuffer {
+            handle: core::ptr::null_mut(),
+            bytes: 0x2000,
+        };
+        assert_eq!(buf.page(4), Err(EINVAL));
+        assert_eq!(buf.page(0x1004), Err(EINVAL));
+        assert_eq!(buf.page(0x2000), Err(EINVAL));
+        assert_eq!(buf.page(u64::MAX - 0xfff), Err(EINVAL));
+        buf.bytes = 0x1800;
+        assert_eq!(buf.page(0x1000), Err(EINVAL));
+    }
+
+    #[test]
+    fn reserve_slot_handles_failure_replacement_and_overlapping_attempts() {
+        let mut slot = ReserveSlot::<(u64, u64)>::new();
+
+        // Initial reservation succeeds and stores the entry.
+        let BeginReserve::Claimed { token: t1, replaced } = slot.begin(1, |_| false) else {
+            panic!("expected Claimed");
+        };
+        assert_eq!(replaced, None);
+
+        // Concurrent same-GPU and cross-GPU attempts while `t1` is in flight are refused.
+        assert_eq!(slot.begin(1, |_| false), BeginReserve::Busy);
+        assert_eq!(slot.begin(2, |_| false), BeginReserve::Busy);
+
+        assert_eq!(
+            slot.finish(1, t1, Some((0x2000, 0x1000)), true),
+            FinishReserve::Stored { replaced: None }
+        );
+
+        // Repeating `reserve` with matching sizes leaves the live reservation untouched.
+        assert_eq!(
+            slot.begin(1, |&(c, a)| c == 0x2000 && a == 0x1000),
+            BeginReserve::AlreadyReserved
+        );
+        // Another GPU cannot claim while GPU 1 holds a reservation.
+        assert_eq!(slot.begin(2, |_| false), BeginReserve::Busy);
+
+        // Size change replaces the old entry; if allocation then fails, only the failed
+        // attempt's GSP save area is released.
+        let BeginReserve::Claimed { token: t2, replaced } =
+            slot.begin(1, |&(c, a)| c == 0x4000 && a == 0x1000)
+        else {
+            panic!("expected Claimed for resized reservation");
+        };
+        assert_eq!(replaced, Some((0x2000, 0x1000)));
+        assert_eq!(
+            slot.finish(1, t2, None, true),
+            FinishReserve::ReleaseGsp { discarded: None }
+        );
+
+        // If `take` (from `unreserve` / `sleep`) runs during the unlocked window, the old
+        // attempt is superseded and cannot clobber a newer reservation or release its GSP state.
+        let BeginReserve::Claimed { token: t3, replaced } = slot.begin(1, |_| false) else {
+            panic!("expected Claimed");
+        };
+        assert_eq!(replaced, None);
+        assert_eq!(slot.take(1), None);
+
+        let BeginReserve::Claimed { token: t4, replaced } = slot.begin(1, |_| false) else {
+            panic!("expected Claimed after take");
+        };
+        assert_eq!(replaced, None);
+        assert_eq!(
+            slot.finish(1, t4, Some((0x8000, 0x1000)), true),
+            FinishReserve::Stored { replaced: None }
+        );
+        assert_eq!(
+            slot.finish(1, t3, Some((0x2000, 0x1000)), true),
+            FinishReserve::Superseded {
+                discarded: Some((0x2000, 0x1000)),
+            }
+        );
+        assert_eq!(
+            slot.finish(1, t3, None, true),
+            FinishReserve::Superseded { discarded: None }
+        );
+        // Newer reservation survived intact.
+        assert_eq!(slot.take(1), Some((0x8000, 0x1000)));
+
+        // GPU removed while unlocked: discards buffers and does not store.
+        let BeginReserve::Claimed { token: t5, replaced } = slot.begin(1, |_| false) else {
+            panic!("expected Claimed");
+        };
+        assert_eq!(replaced, None);
+        assert_eq!(
+            slot.finish(1, t5, Some((0x1000, 0x1000)), false),
+            FinishReserve::ReleaseGsp {
+                discarded: Some((0x1000, 0x1000)),
+            }
+        );
+        assert_eq!(slot.take(1), None);
+    }
 }

@@ -64,7 +64,7 @@ impl Bar0 for Mock {
 
 fn routing() -> Routing {
     let t = ptop();
-    Routing::from_ptop(|i| t[i as usize], 0x07)
+    Routing::from_ptop(|i| Some(t[i as usize]), 0x07).expect("valid PTOP")
 }
 
 /// Registers with plain write semantics plus W1C on `NV_PFIFO_INTR_0` and the PBDMA status
@@ -219,10 +219,10 @@ fn pci_present_mask_limits_lces_to_the_pcie_p100_only() {
     assert_eq!(pci_present_mask(u32::MAX), u32::MAX);
     assert_eq!(pci_present_mask(0), u32::MAX);
     let t = ptop();
-    let read = |i: u32| t[i as usize];
-    let p100 = Routing::from_ptop(read, pci_present_mask(0x15f8_10de));
+    let read = |i: u32| Some(t[i as usize]);
+    let p100 = Routing::from_ptop(read, pci_present_mask(0x15f8_10de)).expect("valid PTOP");
     assert_eq!(&p100.ce_bit[..4], &[5, 6, 7, u32::MAX]);
-    let other = Routing::from_ptop(read, pci_present_mask(0x15f9_10de));
+    let other = Routing::from_ptop(read, pci_present_mask(0x15f9_10de)).expect("valid PTOP");
     assert_eq!(other.ce_bit[..6], [5, 6, 7, 10, 11, 13]);
     assert_eq!(other.ce_bit[6..], [u32::MAX, u32::MAX, u32::MAX]);
     assert_eq!(p100.gr_bit, other.gr_bit);
@@ -240,13 +240,10 @@ fn ptop_decodes_gr_and_present_lces_only() {
 }
 
 #[test]
-fn ptop_all_ones_or_empty_decodes_nothing() {
-    let r = Routing::from_ptop(|_| u32::MAX, 0x07);
-    assert_eq!(r, Routing::NONE);
-    assert_eq!(r.nonstall_mask(), 0);
-    assert_eq!(r.gr_stall_mask(), 0);
-    assert_eq!(r.stall_mask(), PFIFO_STALL_BIT);
-    let r = Routing::from_ptop(|_| 0, 0x07);
+fn ptop_all_ones_fails_closed_and_empty_table_decodes_nothing() {
+    let r = Routing::from_ptop(|_| Some(u32::MAX), 0x07);
+    assert_eq!(r, Err(PtopError::Bar0Failed));
+    let r = Routing::from_ptop(|_| Some(0), 0x07).expect("empty table");
     assert_eq!(r, Routing::NONE);
 }
 

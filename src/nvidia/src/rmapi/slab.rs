@@ -139,6 +139,30 @@ pub mod fail {
 }
 
 #[cfg(test)]
+std::thread_local! {
+    static GROWTH_FROZEN: core::cell::Cell<bool> = const { core::cell::Cell::new(false) };
+}
+
+/// Runs `f` with every [`HostAlloc`] table on this thread unable to grow.
+#[cfg(test)]
+pub fn without_growth<R>(f: impl FnOnce() -> R) -> R {
+    struct Reset(bool);
+    impl Drop for Reset {
+        fn drop(&mut self) {
+            GROWTH_FROZEN.set(self.0);
+        }
+    }
+    let _reset = Reset(GROWTH_FROZEN.replace(true));
+    f()
+}
+
+#[cfg(test)]
+fn host_reserve<T>(vec: &mut std::vec::Vec<T>, additional: usize) -> bool {
+    vec.capacity() - vec.len() >= additional
+        || (!GROWTH_FROZEN.get() && vec.try_reserve(additional).is_ok())
+}
+
+#[cfg(test)]
 impl<T> SlotStorage<T> for std::vec::Vec<Option<T>> {
     const EMPTY: Self = Self::new();
     #[inline]
@@ -154,7 +178,7 @@ impl<T> SlotStorage<T> for std::vec::Vec<Option<T>> {
         if fail::refused::<Self>() {
             return None;
         }
-        self.try_reserve(1).ok()?;
+        host_reserve(self, 1).then_some(())?;
         let idx = self.len();
         self.push(None);
         Some(idx)
@@ -187,7 +211,7 @@ impl<T> VecStorage<T> for std::vec::Vec<T> {
     }
     #[inline]
     fn try_push(&mut self, value: T) -> bool {
-        if fail::refused::<Self>() || self.try_reserve(1).is_err() {
+        if fail::refused::<Self>() || !host_reserve(self, 1) {
             return false;
         }
         self.push(value);
@@ -199,10 +223,7 @@ impl<T> VecStorage<T> for std::vec::Vec<T> {
     }
     #[inline]
     fn reserve_total(&mut self, min_cap: usize) -> bool {
-        if self.capacity() >= min_cap {
-            return true;
-        }
-        self.try_reserve(min_cap - self.len()).is_ok()
+        self.capacity() >= min_cap || host_reserve(self, min_cap - self.len())
     }
 }
 
@@ -1007,5 +1028,21 @@ mod tests {
         slab.clear_slot(1);
         assert_eq!(slab.alloc_slot_in_place(), Some(1));
         assert_eq!(slab.len(), 4);
+    }
+
+    #[test]
+    fn without_growth_blocks_host_alloc_growth_and_restores_on_exit() {
+        let mut slab: Slab<u32> = Slab::new();
+        let mut vec: super::DynVec<u32> = super::DynVec::new();
+        without_growth(|| {
+            assert_eq!(slab.insert(1), None);
+            assert!(!vec.try_push(1));
+            assert!(!vec.reserve_total(4));
+        });
+        assert!(slab.insert(1).is_some());
+        assert!(vec.reserve_total(4));
+        without_growth(|| {
+            assert!(vec.try_push(1));
+        });
     }
 }

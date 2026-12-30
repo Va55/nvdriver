@@ -14,6 +14,7 @@ failed attempt behind `nv_rs_rmapi_dma_map_unmap_pending_unlock`) against minima
 
 The lifecycle harness replaces `nv_rs_dma_addr_needs_sync` by a probe that counts its calls. A second harness compiles
 the production predicate and the sync checks over a model of the kernel's DMA layer.
+The width test compares the default DMA check used by UVM with a separate width lookup and negotiation.
 """
 
 from __future__ import annotations
@@ -297,6 +298,7 @@ struct nv_rs_rmapi_dma_map {
     struct sg_table sgt;
     struct page *sg_pad_page;
     u64 sg_pad_charge;
+    bool unlocked;
     bool sg_mapped;
     u64 map_bytes;
     bool coherent;
@@ -1882,11 +1884,93 @@ int main(void)
 """
 
 
+WIDTH_KERNEL = r"""
+#define NV_RS_RMAPI_MAX_GPUS 2
+#define DMA_BIT_MASK(n) (UINT64_MAX >> (64 - (n)))
+static struct mutex nv_rs_rmapi_gpu_dev_lock;
+static unsigned int lookups, widened;
+#define spin_lock_irqsave(l, f) do { mutex_lock(l); (f) = ++lookups; } while (0)
+#define spin_unlock_irqrestore(l, f) do { assert((f) == lookups); mutex_unlock(l); } while (0)
+static struct device gpu;
+static u64 mask;
+static struct nv_rs_pci { int refs; } pci;
+static struct {
+    bool live;
+    u32 gpu_id, dma_bits;
+    struct device *dev;
+    struct nv_rs_pci *owner;
+} nv_rs_rmapi_gpu_nodes[NV_RS_RMAPI_MAX_GPUS] = {
+    {true, 1, 32, NULL, NULL}, {true, 2, 0, &gpu, &pci}
+};
+static u64 dma_get_mask(struct device *dev)
+{
+    assert(dev == &gpu && nv_rs_rmapi_gpu_dev_lock.locked);
+    return mask;
+}
+static struct nv_rs_pci *nv_rs_gpu_owner_pci_get(struct nv_rs_pci *p)
+{
+    assert(p == &pci && nv_rs_rmapi_gpu_dev_lock.locked);
+    p->refs++;
+    return p;
+}
+static int nv_rs_pci_widen_dma(struct nv_rs_pci *p, unsigned int bits)
+{
+    assert(p == &pci && p->refs == 1 && !nv_rs_rmapi_gpu_dev_lock.locked);
+    widened = bits;
+    return 0;
+}
+static void nv_rs_pci_put(struct nv_rs_pci *p) { assert(p == &pci && p->refs == 1); p->refs--; }
+"""
+
+WIDTH_MAIN = r"""
+int main(void)
+{
+    const struct { unsigned int bits, widen_from_32; } widths[] = {
+        {0, 47}, {32, 0}, {40, 40}, {47, 47}, {64, 64}
+    };
+    for (size_t i = 0; i < ARRAY_SIZE(widths); i++) {
+        nv_rs_rmapi_gpu_nodes[1].dma_bits = widths[i].bits;
+        for (int ready = 0; ready < 2; ready++) {
+            unsigned int expected = ready ? 0 : widths[i].widen_from_32;
+            mask = ready ? UINT64_MAX : DMA_BIT_MASK(32);
+            lookups = widened = 0;
+            nv_rs_rmapi_gpu_negotiate_dma(2, nv_rs_rmapi_gpu_dma_bits(2));
+            assert(lookups == 2 && widened == expected && !pci.refs);
+            lookups = widened = 0;
+            nv_rs_rmapi_gpu_ensure_default_dma(2);
+            assert(lookups == 1 && widened == expected && !pci.refs);
+        }
+    }
+    /* The node was removed after the caller acquired its device reference. */
+    nv_rs_rmapi_gpu_nodes[1].live = false;
+    mask = lookups = widened = 0;
+    nv_rs_rmapi_gpu_ensure_default_dma(2);
+    assert(lookups == 1 && !widened && !pci.refs && !nv_rs_rmapi_gpu_dev_lock.locked);
+    return 0;
+}
+"""
+
+
 class TestRmapiDmaO1SyncAndSingleSeg(unittest.TestCase):
+    def test_default_dma_width(self) -> None:
+        source = RMAPI_NODE_C.read_text(encoding="utf-8")
+        extracted = "\n\n".join(
+            extract_c_function(source, fn, static_only=False)
+            for fn in (
+                "nv_rs_rmapi_gpu_dma_bits",
+                "nv_rs_rmapi_gpu_negotiate_dma_width",
+                "nv_rs_rmapi_gpu_negotiate_dma",
+                "nv_rs_rmapi_gpu_ensure_default_dma",
+            )
+        )
+        self._compile_and_run("\n".join((HARNESS_TYPES, WIDTH_KERNEL, extracted, WIDTH_MAIN)),
+                              ["-Wno-unused-function"])
+
     def _run_lifecycle_harness(self, extra_cflags: list[str]) -> None:
         source = RMAPI_NODE_C.read_text(encoding="utf-8")
         cleanup_fns = (
             "nv_rs_rmapi_dma_free_sg_pad",
+            "nv_rs_rmapi_dma_sg_uncharge",
             "nv_rs_rmapi_dma_drop_sgt_locked",
             "nv_rs_rmapi_return_map_charge",
             "nv_rs_rmapi_dma_map_free_locked",

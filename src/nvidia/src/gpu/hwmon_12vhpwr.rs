@@ -83,12 +83,37 @@ const IT8915FN_MAX_CURR_MA: u32 = 25_000;
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct PwrRailChannelMap {
     pub channels: [u8; PIN_COUNT],
+    /// Slots bound so far, including temporarily absent rails.
     pub count: u8,
+    descriptors: [u16; PIN_COUNT],
+    confirmed: u8,
 }
 
 impl PwrRailChannelMap {
     pub const fn is_empty(&self) -> bool {
-        self.count == 0
+        self.confirmed == 0
+    }
+
+    /// Keep existing slots and append newly advertised shunts to unused slots.
+    /// Only refresh bindings that match the latest complete R580 GET_INFO.
+    pub fn rediscovered(mut self, buf: &[u8]) -> Option<(u32, Self)> {
+        use super::hwmon_telemetry as ht;
+        if buf.len() != ht::LEN_PMGR_PWR_MONITOR_GET_INFO {
+            return None;
+        }
+        let mask = ht::parse_pwr_monitor_info(buf).unwrap_or(0);
+        let mut unbound = mask;
+        self.confirmed = 0;
+        for i in 0..usize::from(self.count).min(PIN_COUNT) {
+            let ch = self.channels[i];
+            if shunt_descriptor(buf, mask, ch) == Some(self.descriptors[i]) {
+                self.confirmed |= 1 << i;
+            }
+            // A changed descriptor must not gain a second slot for this channel.
+            unbound &= !1u32.checked_shl(u32::from(ch)).unwrap_or(0);
+        }
+        append_unbound_shunts(&mut self, buf, unbound);
+        Some((mask, self))
     }
 }
 
@@ -189,46 +214,49 @@ pub fn evaluate_pin_guard(snap: &PinTelemetrySnapshot) -> u8 {
     flags
 }
 
+/// The low byte is the channel type and the high byte is the power rail.
+fn shunt_descriptor(buf: &[u8], mask: u32, ch: u8) -> Option<u16> {
+    if !super::gv100_pmu_tables::e32_contains(mask, ch) {
+        return None;
+    }
+    let off = PWR_MON_INFO_CHANNELS_OFF + usize::from(ch) * PWR_MON_INFO_CHANNEL_STRIDE;
+    let descriptor = get::u16(buf, off)?;
+    (!matches!(descriptor as u8, 0 | PWR_CH_TYPE_SUMMATION)).then_some(descriptor)
+}
+
 /// Parses up to 6 electrical sensor channels from a `0x2080_a612` (`PMGR_PWR_MONITOR_GET_INFO`)
 /// reply. Prefers input power rails (`pwrRail >= 0xe0`, e.g. 12VHPWR / 8-pin / PEX12V / total
 /// board input) with real electrical sensors (`type != 0 && type != SUMMATION`), then fills
 /// remaining slots with other non-summation sensor channels (e.g. `OUTPUT_NVVDD` / `FBVDDQ`).
 pub fn parse_pwr_monitor_rail_channels(buf: &[u8]) -> PwrRailChannelMap {
     let mut map = PwrRailChannelMap::default();
-    let mask8 = get::u32(buf, 0x08).unwrap_or(0);
-    let mask = if mask8 != 0 {
-        mask8
-    } else {
-        get::u32(buf, 0x04).unwrap_or(0)
-    };
-    if mask == 0 {
-        return map;
+    if let Some(mask) = super::hwmon_telemetry::parse_pwr_monitor_info(buf) {
+        append_unbound_shunts(&mut map, buf, mask);
     }
+    map
+}
 
+fn append_unbound_shunts(map: &mut PwrRailChannelMap, buf: &[u8], mask: u32) {
     // Pass 1: input 12V / external / board-input electrical sensors.
     // Pass 2: remaining non-summation electrical sensors (e.g. NVVDD / FBVDDQ).
     let mut pass = 0u8;
-    while pass < 2 && usize::from(map.count) < PIN_COUNT {
+    while mask != 0 && pass < 2 && usize::from(map.count) < PIN_COUNT {
         let mut ch = 0u8;
         while ch < 32 && usize::from(map.count) < PIN_COUNT {
-            if (mask & (1u32 << ch)) != 0 {
-                let off = PWR_MON_INFO_CHANNELS_OFF + usize::from(ch) * PWR_MON_INFO_CHANNEL_STRIDE;
-                if off + 2 <= buf.len() {
-                    let ch_type = buf[off];
-                    let pwr_rail = buf[off + 1];
-                    let is_sensor = ch_type != 0 && ch_type != PWR_CH_TYPE_SUMMATION;
-                    let is_input = pwr_rail >= PWR_RAIL_INPUT_MIN;
-                    if is_sensor && ((pass == 0 && is_input) || (pass == 1 && !is_input)) {
-                        map.channels[usize::from(map.count)] = ch;
-                        map.count += 1;
-                    }
+            if let Some(descriptor) = shunt_descriptor(buf, mask, ch) {
+                let is_input = (descriptor >> 8) as u8 >= PWR_RAIL_INPUT_MIN;
+                if is_input == (pass == 0) {
+                    let i = usize::from(map.count);
+                    map.channels[i] = ch;
+                    map.descriptors[i] = descriptor;
+                    map.confirmed |= 1 << i;
+                    map.count += 1;
                 }
             }
             ch += 1;
         }
         pass += 1;
     }
-    map
 }
 
 /// Decodes multi-rail currents (mA) and voltages (mV) from a `0x2080_a613`
@@ -246,7 +274,9 @@ pub fn decode_pwr_monitor_rail_status(buf: &[u8], map: &PwrRailChannelMap) -> Pi
     let mut i = 0usize;
     while i < n {
         let ch = map.channels[i];
-        if ch < 32 && (reply_mask == 0 || (reply_mask & (1u32 << ch)) != 0) {
+        // The header can supply board power without selecting any rail.
+        // Only refresh a shunt from its selected status record.
+        if map.confirmed & (1 << i) != 0 && super::gv100_pmu_tables::e32_contains(reply_mask, ch) {
             let base =
                 PWR_MON_STATUS_CHANNELS_OFF + usize::from(ch) * PWR_MON_STATUS_CHANNEL_STRIDE;
             if let (Some(curr_ma), Some(volt_uv)) = (
@@ -603,6 +633,8 @@ mod tests {
 
     #[test]
     fn parses_captured_580_pmgr_rails_and_decodes_current_voltage() {
+        use crate::gpu::hwmon_telemetry as ht;
+
         let mut info = [0u8; 11_680];
         assert_eq!(nvml_ctrl::pmgr_pwr_monitor_info(&mut info), NvStatus(0));
         let map = parse_pwr_monitor_rail_channels(&info);
@@ -628,6 +660,108 @@ mod tests {
         assert_eq!(snap.volt_mv[0], 12_288);
         assert_eq!(snap.curr_ma[1], 49_096);
         assert_eq!(snap.volt_mv[1], 750);
+
+        // The mirror must carry board power and both shunts in the same sample.
+        let mut sample = ht::HwmonSample::default();
+        assert!(ht::mirror_control_reply_with_rails(
+            ht::CMD_PMGR_PWR_MONITOR_GET_STATUS,
+            &status,
+            ht::ThermalChannelMap::default(),
+            None,
+            Some(&map),
+            &mut sample,
+        ));
+        assert_eq!(sample.valid_mask, ht::VALID_POWER | ht::VALID_PIN_TELEMETRY);
+        assert_eq!(sample.power_uw, 39_500_000);
+        assert_eq!(sample.pin_source, PIN_SOURCE_PMGR_RAIL);
+        assert_eq!(sample.pin_valid_mask, 0b11);
+        assert_eq!(sample.curr_pin_ma, snap.curr_ma);
+        assert_eq!(sample.in_pin_mv, snap.volt_mv);
+
+        // Vary only the reply mask, leaving both shunts populated. A partial
+        // reply keeps the selected rail in its original hwmon slot.
+        set::u32(&mut status, 4, 0x02);
+        let partial = decode_pwr_monitor_rail_status(&status, &map);
+        assert_eq!(partial.valid_mask, 0b10);
+        assert_eq!(&partial.curr_ma[..2], &[0, 49_096]);
+        assert_eq!(&partial.volt_mv[..2], &[0, 750]);
+
+        // Neither the summation channel alone nor an empty selection supplies
+        // a rail sample. The independent board total remains available.
+        for mask in [0x80, 0] {
+            set::u32(&mut status, 4, mask);
+            let mut sample = ht::HwmonSample::default();
+            assert!(ht::mirror_control_reply_with_rails(
+                ht::CMD_PMGR_PWR_MONITOR_GET_STATUS,
+                &status,
+                ht::ThermalChannelMap::default(),
+                None,
+                Some(&map),
+                &mut sample,
+            ));
+            assert_eq!(sample.valid_mask, ht::VALID_POWER, "mask {mask:#x}");
+            assert_eq!(sample.power_uw, 39_500_000);
+            assert_eq!(sample.pin_source, PIN_SOURCE_NONE);
+            assert_eq!(sample.pin_valid_mask, 0);
+        }
+    }
+
+    #[test]
+    fn pmgr_rediscovery_adds_only_unbound_channels() {
+        use crate::gpu::hwmon_telemetry as ht;
+
+        // AD102 R580 shunt descriptors and readings. The narrower discovery
+        // masks and the temporary change of rail at channel 19 are synthetic.
+        let mut info = [0u8; ht::LEN_PMGR_PWR_MONITOR_GET_INFO];
+        let mut status = [0u8; ht::LEN_PMGR_PWR_MONITOR_GET_STATUS];
+        for (ch, descriptor, ma, uv) in [
+            (3, 0xf705, 0, 0),
+            (4, 0xff05, 0, 0),
+            (5, 0xda05, 200, 0),
+            (9, 0xe005, 0, 0),
+            (10, 0xfe02, 0, 12_000_000),
+            (18, 0x0103, 28_486, 975_000),
+            (19, 0x0103, 28_616, 975_000),
+        ] {
+            set::u16(&mut info, 0x1c + ch * 316, descriptor);
+            let base = 0x0c + ch * 0x204;
+            set::u32(&mut status, base + 8, ma);
+            set::u32(&mut status, base + 12, uv);
+        }
+        set::u32(&mut info, 8, 1 << 19);
+        let first = parse_pwr_monitor_rail_channels(&info);
+        set::u32(&mut info, 8, (1 << 19) | (1 << 10));
+        let rail = 0x1c + 19 * 316 + 1;
+        info[rail] = 2;
+        let (_, next) = first.rediscovered(&info).unwrap();
+        assert_eq!(next.count, 2);
+        assert_eq!(&next.channels[..2], &[19, 10]);
+        assert_eq!(next.confirmed, 0b10);
+
+        // Restoring 19 must not move it or let 18 with the same descriptor
+        // take its place. Fill only the four remaining slots, inputs first.
+        info[rail] = 1;
+        let shunts = 0xc0638;
+        set::u32(&mut info, 8, shunts);
+        let (_, full) = next.rediscovered(&info).unwrap();
+        assert_eq!(full.channels, [19, 10, 3, 4, 9, 5]);
+        set::u32(&mut status, 4, shunts);
+        let snap = decode_pwr_monitor_rail_status(&status, &full);
+        assert_eq!(snap.valid_mask, 0b100011);
+        assert_eq!(snap.curr_ma, [28_616, 0, 0, 0, 0, 200]);
+        assert_eq!(snap.volt_mv, [975, 12_000, 0, 0, 0, 0]);
+        set::u32(&mut status, 4, 1 << 18);
+        assert_eq!(decode_pwr_monitor_rail_status(&status, &full).valid_mask, 0);
+
+        // Even with a waiting seventh channel, absence does not free a slot.
+        let subset = shunts & !(1 << 19);
+        set::u32(&mut info, 8, subset);
+        let (mask, reduced) = full.rediscovered(&info).unwrap();
+        assert_eq!(mask, subset);
+        assert_eq!(reduced.channels, full.channels);
+        assert_eq!(reduced.confirmed, 0x3e);
+        set::u32(&mut info, 8, shunts);
+        assert_eq!(reduced.rediscovered(&info), Some((shunts, full)));
     }
 
     #[test]

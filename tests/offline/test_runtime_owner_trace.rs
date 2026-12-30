@@ -5,9 +5,11 @@ use crate as bar1_bringup;
 type NvStatus = u32;
 type Pci = *mut core::ffi::c_void;
 
+// SAFETY: The signatures match the synchronous C fixture and its worker excerpt.
 unsafe extern "C" {
     fn run_cases();
     fn nv_rs_runtime_park_wait(pci: Pci) -> i32;
+    fn nv_rs_hwmon_publish_gv100_thermal_limits(pci: Pci, max_mc: i32, crit_mc: i32, thermal1_sets_max: bool);
     fn nv_rs_runtime_gr_reset_complete(pci: Pci, status: i32);
     fn nv_rs_runtime_hshub_get_args(pci: Pci, cfg: *mut u32);
     fn nv_rs_runtime_hshub_complete(pci: Pci, status: i32);
@@ -27,6 +29,12 @@ mod rmapi_engine {
 
 struct Io {
     registers: Pci,
+}
+
+struct Limits {
+    max_mc: i32,
+    crit_mc: i32,
+    thermal1_sets_max: bool,
 }
 
 fn outcome<T: Default + Eq>(status: T) -> Result<(), T> {
@@ -60,7 +68,9 @@ unsafe extern "C" fn mock_hold(
         event(p, b'H');
         !fail_hshub
     };
-    let startup = outcome(activate);
+    let startup = outcome(activate).map(|()| Some(Limits {
+        max_mc: 88_031, crit_mc: 90_062, thermal1_sets_max: true,
+    }));
     // SAFETY: callbacks use the same live token. get_args writes exactly four u32s.
     // DISPATCH
     event(pci, b'D');

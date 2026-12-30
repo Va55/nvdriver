@@ -16,13 +16,17 @@ from __future__ import annotations
 
 import json
 import os
+import selectors
 import shutil
+import signal
 import struct
 import subprocess
 import sys
+import time
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
+CARGO_TEST_TIMEOUT = 300
 sys.path.insert(0, str(ROOT / "tools"))
 from rmapi_binary_emulator import Emulator, read_original_section  # noqa: E402
 
@@ -673,6 +677,91 @@ def _resolve_cargo() -> str:
     return "cargo"
 
 
+def _wait_leader_unreaped(pid: int, grace: float, check_cancel=None) -> bool:
+    deadline = time.monotonic() + grace
+    while True:
+        if check_cancel is not None:
+            check_cancel()
+        res = os.waitid(os.P_PID, pid, os.WEXITED | os.WNOHANG | os.WNOWAIT)
+        if res is not None:
+            return True
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            return False
+        time.sleep(min(0.02, remaining))
+
+
+def _collect_unreaped(
+    proc: subprocess.Popen[bytes], cmd: list[str], timeout: float, check_cancel
+) -> tuple[str, str]:
+    """Read stdout/stderr and wait for leader exit without reaping the leader PID."""
+    deadline = time.monotonic() + timeout
+    chunks: dict[str, list[bytes]] = {"stdout": [], "stderr": []}
+
+    def expired():
+        return subprocess.TimeoutExpired(
+            cmd,
+            timeout,
+            output=b"".join(chunks["stdout"]),
+            stderr=b"".join(chunks["stderr"]),
+        )
+
+    with selectors.DefaultSelector() as sel:
+        if proc.stdout is not None:
+            sel.register(proc.stdout, selectors.EVENT_READ, "stdout")
+        if proc.stderr is not None:
+            sel.register(proc.stderr, selectors.EVENT_READ, "stderr")
+        while sel.get_map():
+            check_cancel()
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise expired()
+            events = sel.select(timeout=min(remaining, 0.1))
+            for key, _ in events:
+                data = os.read(key.fd, 65536)
+                if not data:
+                    sel.unregister(key.fileobj)
+                else:
+                    chunks[key.data].append(data)
+
+    remaining = max(0.0, deadline - time.monotonic())
+    if not _wait_leader_unreaped(proc.pid, remaining, check_cancel):
+        raise expired()
+    stdout = b"".join(chunks["stdout"]).decode("utf-8", errors="replace").replace("\r\n", "\n").replace("\r", "\n")
+    stderr = b"".join(chunks["stderr"]).decode("utf-8", errors="replace").replace("\r\n", "\n").replace("\r", "\n")
+    return stdout, stderr
+
+
+def _terminate_process_group(proc: subprocess.Popen[bytes], grace: float = 2.0) -> None:
+    def send_group(sig):
+        # A successful WNOWAIT probe pins the PID until our own reap.
+        _wait_leader_unreaped(proc.pid, 0)
+        try:
+            os.killpg(proc.pid, sig)
+        except ProcessLookupError:
+            pass
+
+    try:
+        if proc.returncode is None:
+            send_group(signal.SIGTERM)
+            try:
+                _wait_leader_unreaped(proc.pid, grace)
+            finally:
+                send_group(signal.SIGKILL)
+    except ChildProcessError:
+        # Another waiter consumed the leader. Its group ID may be recycled.
+        pass
+    finally:
+        for stream in (proc.stdout, proc.stderr):
+            if stream is not None:
+                stream.close()
+        if proc.returncode is None:
+            try:
+                proc.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                pass
+
+
 def check_e2e_boot_to_kms_rust() -> dict:
     """Execute real Rust `e2e_boot_to_kms_full_pipeline` and `advanced_display_*` tests."""
     cargo = _resolve_cargo()
@@ -685,12 +774,70 @@ def check_e2e_boot_to_kms_rust() -> dict:
         "--lib",
         "gpu::display::display_channels::tests",
     ]
-    proc = subprocess.run(cmd, env=env, capture_output=True, text=True)
     diffs = []
+    cancelled = None
+    reaping = False
+    handlers = {}
+
+    def cancel(signum, _frame):
+        nonlocal cancelled
+        cancelled = cancelled or signum
+        if reaping:
+            # Avoid Popen.wait() handling KeyboardInterrupt by reaping early.
+            raise SystemExit(128 + signum)
+
+    def check_cancel():
+        if cancelled == signal.SIGINT:
+            raise KeyboardInterrupt
+        if cancelled == signal.SIGTERM:
+            raise SystemExit(128 + signal.SIGTERM)
+
+    # Defer exceptions across spawn and cleanup so ownership is
+    # established before cancellation and a second signal cannot interrupt cleanup.
+    try:
+        for sig in (signal.SIGINT, signal.SIGTERM):
+            previous = signal.getsignal(sig)
+            if previous in (signal.SIG_DFL, signal.default_int_handler):
+                handlers[sig] = signal.signal(sig, cancel)
+        if signal.getsignal(signal.SIGCHLD) == signal.SIG_IGN:
+            handlers[signal.SIGCHLD] = signal.signal(signal.SIGCHLD, signal.SIG_DFL)
+        check_cancel()
+        proc = subprocess.Popen(
+            cmd,
+            env=env,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            start_new_session=True,
+        )
+        try:
+            check_cancel()
+            stdout, stderr = _collect_unreaped(proc, cmd, CARGO_TEST_TIMEOUT, check_cancel)
+            for stream in (proc.stdout, proc.stderr):
+                if stream is not None:
+                    stream.close()
+            reaping = True
+            check_cancel()
+            proc.wait()
+            reaping = False
+        except BaseException:
+            reaping = False
+            _terminate_process_group(proc)
+            raise
+    except subprocess.TimeoutExpired:
+        return {
+            "name": "e2e_boot_to_kms_rust_pipeline",
+            "passed": False,
+            "cases": 5,
+            "diffs": [{"timeout_seconds": CARGO_TEST_TIMEOUT}],
+        }
+    finally:
+        for sig, previous in handlers.items():
+            signal.signal(sig, previous)
+        check_cancel()
     if proc.returncode != 0:
-        diffs.append({"returncode": proc.returncode, "stderr": proc.stderr[-500:], "stdout": proc.stdout[-500:]})
+        diffs.append({"returncode": proc.returncode, "stderr": stderr[-500:], "stdout": stdout[-500:]})
     for must_pass in ("e2e_boot_to_kms_full_pipeline", "advanced_display_dp_mst_vrr_hdr10_and_unlocked_framelock"):
-        if f"{must_pass} ... ok" not in proc.stdout:
+        if f"{must_pass} ... ok" not in stdout:
             diffs.append({"missing_passed_test": must_pass})
     return {
         "name": "e2e_boot_to_kms_rust_pipeline",

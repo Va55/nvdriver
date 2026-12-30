@@ -89,9 +89,13 @@ fn failed_top() -> Top {
     }
 }
 
+fn decode(io: &mut impl Bar0, present: u32) -> Result<Routing, PtopError> {
+    Routing::from_ptop(|i| super::rd_checked(io, PTOP_DEVICE_INFO + i * 4), present)
+}
+
 fn routing() -> Routing {
     let mut m = ptop_mock(&ptop());
-    Routing::from_ptop(&mut m, GP102_CE_PRESENT).expect("valid synthetic PTOP fixture")
+    decode(&mut m, GP102_CE_PRESENT).expect("valid synthetic PTOP fixture")
 }
 
 #[test]
@@ -111,11 +115,11 @@ fn ptop_decodes_gr_and_gp102_present_lces_only() {
 fn ptop_all_ones_errors_and_empty_table_decodes_none() {
     let mut m_ones = ptop_mock(&[u32::MAX; 64]);
     assert_eq!(
-        Routing::from_ptop(&mut m_ones, GP102_CE_PRESENT),
+        decode(&mut m_ones, GP102_CE_PRESENT),
         Err(PtopError::Bar0Failed)
     );
     let mut m_zero = Mock::default();
-    let r = Routing::from_ptop(&mut m_zero, GP102_CE_PRESENT).expect("all-zero table is valid");
+    let r = decode(&mut m_zero, GP102_CE_PRESENT).expect("all-zero table is valid");
     assert_eq!(r, Routing::NONE);
     assert_eq!(r.nonstall_mask(), 0);
     assert_eq!(r.gr_stall_mask(), 0);
@@ -864,7 +868,7 @@ fn ptop_pri_fault_mid_descriptor_returns_bar0_failed() {
     table.resize(64, 0);
     let mut m1 = ptop_mock(&table);
     assert_eq!(
-        Routing::from_ptop(&mut m1, GP102_CE_PRESENT),
+        decode(&mut m1, GP102_CE_PRESENT),
         Err(PtopError::Bar0Failed)
     );
 
@@ -872,7 +876,7 @@ fn ptop_pri_fault_mid_descriptor_returns_bar0_failed() {
     table2[3] = 0xbadf_1200;
     let mut m2 = ptop_mock(&table2);
     assert_eq!(
-        Routing::from_ptop(&mut m2, GP102_CE_PRESENT),
+        decode(&mut m2, GP102_CE_PRESENT),
         Err(PtopError::Bar0Failed)
     );
 }
@@ -1020,7 +1024,7 @@ fn ptop_rejects_incomplete_lce_descriptor_and_out_of_range_instance() {
     ];
     table.resize(64, 0);
     let mut m = ptop_mock(&table);
-    let r = Routing::from_ptop(&mut m, 0xffff).expect("valid descriptors");
+    let r = decode(&mut m, 0xffff).expect("valid descriptors");
     assert_eq!(
         r.ce_bit[0], 5,
         "incomplete LCE descriptor must not overwrite CE0"
@@ -1106,7 +1110,7 @@ fn ptop_returns_none_on_bar0_transport_failure_returning_zero() {
         reads: Vec::new(),
         failed: false,
     };
-    let r = Routing::from_ptop(&mut io, GP102_CE_PRESENT);
+    let r = decode(&mut io, GP102_CE_PRESENT);
     assert_eq!(
         r,
         Err(PtopError::Bar0Failed),
@@ -1243,7 +1247,7 @@ fn ptop_decodes_raw_nouveau_hex_descriptors_independently_of_helpers() {
         0x0004_800a,
     ];
     let mut m = ptop_mock(&raw);
-    let r = Routing::from_ptop(&mut m, GP102_CE_PRESENT).expect("valid raw PTOP fixture");
+    let r = decode(&mut m, GP102_CE_PRESENT).expect("valid raw PTOP fixture");
     assert_eq!(r.gr_bit, 12);
     assert_eq!(
         r.ce_bit[0], 5,
@@ -1261,7 +1265,7 @@ fn ptop_decodes_raw_nouveau_hex_descriptors_independently_of_helpers() {
     // index 63) returns Err(PtopError::IncompleteChain) rather than Ok(Routing::NONE).
     let mut m_trunc = ptop_mock(&[0x8000_0003, 0x8000_0001, 0x0006_000a, 0x8000_004f]);
     assert_eq!(
-        Routing::from_ptop(&mut m_trunc, GP102_CE_PRESENT),
+        decode(&mut m_trunc, GP102_CE_PRESENT),
         Err(PtopError::IncompleteChain)
     );
     let mut boundary = [0u32; 64];
@@ -1271,7 +1275,7 @@ fn ptop_decodes_raw_nouveau_hex_descriptors_independently_of_helpers() {
     boundary[63] = 0x8000_004f;
     let mut m_boundary = ptop_mock(&boundary);
     assert_eq!(
-        Routing::from_ptop(&mut m_boundary, GP102_CE_PRESENT),
+        decode(&mut m_boundary, GP102_CE_PRESENT),
         Err(PtopError::IncompleteChain)
     );
 }
@@ -1429,7 +1433,7 @@ fn top_sparse_ce_present_mask_addresses_hardware_instance_id_not_packed_index() 
     // Only CE0 and CE2 present (CE1 absent): ce_bit[1] stays u32::MAX and CE2 must read/W1C
     // CE_INTR_STATUS + 2 * CE_STRIDE and report slot_of_lce(2), never touching CE1 (+ CE_STRIDE).
     let mut ptop_io = ptop_mock(&ptop());
-    let r = Routing::from_ptop(&mut ptop_io, (1 << 0) | (1 << 2)).expect("valid PTOP");
+    let r = decode(&mut ptop_io, (1 << 0) | (1 << 2)).expect("valid PTOP");
     assert_eq!(r.ce_bit[0], 5);
     assert_eq!(r.ce_bit[1], u32::MAX);
     assert_eq!(r.ce_bit[2], 7);
@@ -1579,7 +1583,7 @@ fn ptop_rejects_gr_descriptor_without_data_and_preserves_prior_gr_route() {
         0x0002_800a,
     ];
     let mut m = ptop_mock(&raw);
-    let r = Routing::from_ptop(&mut m, GP102_CE_PRESENT).expect("valid chains");
+    let r = decode(&mut m, GP102_CE_PRESENT).expect("valid chains");
     assert_eq!(
         r.gr_bit, 12,
         "GR descriptor without DATA must not overwrite valid gr_bit"

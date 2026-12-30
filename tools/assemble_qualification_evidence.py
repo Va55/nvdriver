@@ -6,12 +6,8 @@ import json
 from pathlib import Path
 import sys
 
+from evidence_json import require
 from qualify_composable_hardware import COMMIT, HEX, checked_report, qualify
-
-
-def require(condition, message):
-    if not condition:
-        raise ValueError(message)
 
 
 def reference(root, name):

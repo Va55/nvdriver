@@ -31,7 +31,7 @@ class ModesetCoreNotifierBindTests(unittest.TestCase):
 
         bind_pos = branch.find("nv_rs_modeset_gsp_bind_ctxdma(")
         push_pos = branch.find("NVDISP_CORE_SET_CONTEXT_DMA_NOTIFIER")
-        c9_else_pos = branch.find("NVDISP_CORE_SET_NOTIFIER_ADDR_HI")
+        c9_else_pos = branch.find("kms_push_notifier_addr_c9(")
 
         self.assertGreater(
             bind_pos,
@@ -62,6 +62,11 @@ class ModesetCoreNotifierBindTests(unittest.TestCase):
         self.assertIn("notifier_ok = false;", branch[push_pos:c9_else_pos])
         self.assertGreater(gate_pos, 0)
         self.assertGreater(kickoff_pos, gate_pos)
+
+        # kms_core_update_sync() relies on it: no notifier, no hw_channels_ready.
+        self.assertEqual(re.findall(r"core_init_ok = (\w+)", init_fn), ["false", "nvdisp_pb_wait_idle"])
+        self.assertLess(init_fn.index("if (dev->notify_ready && dev->disp_bar0 &&"), not_c9_pos)
+        self.assertEqual(re.findall(r"hw_channels_ready = (\w+);", source), ["core_init_ok", "false"])
 
 
 if __name__ == "__main__":

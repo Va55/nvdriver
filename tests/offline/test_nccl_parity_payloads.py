@@ -121,6 +121,20 @@ class TestNcclParityPayloads(unittest.TestCase):
     def test_graph_mismatch_fails_even_with_synced_collectives(self):
         self.assertTrue(self.run_gate(1, graph_matches=False)["all_synced"])
 
+    def test_finiteness_covers_trainable_parameter_gradients(self):
+        weight = types.SimpleNamespace(requires_grad=True, grad=object())
+        bias = types.SimpleNamespace(requires_grad=True, grad=object())
+        frozen = types.SimpleNamespace(requires_grad=False, grad=None)
+        conv = types.SimpleNamespace(parameters=lambda: iter((weight, frozen, bias)))
+        output = object()
+        with mock.patch.object(self.tool, "_all_finite", return_value=False) as finite:
+            self.assertFalse(self.tool._all_finite_with_gradients(conv, output))
+            finite.assert_called_once_with(output, weight.grad, bias.grad)
+            finite.return_value = True
+            self.assertTrue(self.tool._all_finite_with_gradients(conv, output))
+            bias.grad = None
+            self.assertFalse(self.tool._all_finite_with_gradients(conv, output))
+
     def test_nonfinite_single_gpu_output_fails_with_synced_collectives(self):
         self.assertTrue(self.run_gate(1, finite=False)["all_synced"])
 

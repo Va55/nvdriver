@@ -474,14 +474,44 @@ pub(crate) struct GspWorkspace {
 
 struct HeapWorkspace(NonNull<GspWorkspace>);
 
+const _: () = assert!(!mem::needs_drop::<GspWorkspace>());
+
+/// Allocates zeroed kernel storage suitable for a `T` via `nv_rs_clock_store_alloc`.
+fn alloc_zeroed<T>() -> Result<NonNull<T>, i32> {
+    // SAFETY: `nv_rs_clock_store_alloc` returns zeroed (`kvzalloc`), suitably
+    // aligned storage of at least `size_of::<T>()` bytes, or null on OOM.
+    let raw = unsafe { nv_rs_clock_store_alloc(mem::size_of::<T>()) }.cast::<T>();
+    NonNull::new(raw).ok_or(-12)
+}
+
 impl HeapWorkspace {
     fn allocate() -> Result<Self, i32> {
-        let raw = unsafe { nv_rs_clock_store_alloc(mem::size_of::<GspWorkspace>()) }
-            .cast::<GspWorkspace>();
-        NonNull::new(raw).map(Self).ok_or(-12)
+        let ptr = alloc_zeroed::<GspWorkspace>()?;
+        let raw = ptr.as_ptr();
+        // SAFETY: `alloc_zeroed` zeroed all integer/array fields
+        // (`GspFwWprMeta`, byte/dword arrays, `PageRun`, `LegacyObjectTable`,
+        // `GspCeScrubWorkspace`), for which all-zeroes is a valid state.
+        // `Option<DmaBuffer>` uses `Backing::coherent: bool`'s niche so
+        // all-zeroes represents `Some(zeroed)` instead of `None`; initialize
+        // every `Option` field via raw pointer writes before forming `&mut`.
+        unsafe {
+            ptr::addr_of_mut!((*raw).radix3_dma).write(None);
+            let chunks = ptr::addr_of_mut!((*raw).radix3_data).cast::<Option<DmaBuffer>>();
+            let mut i = 0;
+            while i < GSP_RADIX3_MAX_CHUNKS {
+                chunks.add(i).write(None);
+                i += 1;
+            }
+            ptr::addr_of_mut!((*raw).signature_dma).write(None);
+            ptr::addr_of_mut!((*raw).crash_report_dma).write(None);
+            ptr::addr_of_mut!((*raw).bootloader_dma).write(None);
+        }
+        Ok(Self(ptr))
     }
 
     fn as_mut(&mut self) -> &mut GspWorkspace {
+        // SAFETY: `self.0` was allocated and fully initialized in `allocate`
+        // and is uniquely owned by `&mut self`.
         unsafe { self.0.as_mut() }
     }
 
@@ -494,6 +524,9 @@ impl HeapWorkspace {
 
 impl Drop for HeapWorkspace {
     fn drop(&mut self) {
+        // SAFETY: `self.0` was allocated by `nv_rs_clock_store_alloc` in
+        // `allocate`, `GspWorkspace` has no `Drop` fields (asserted above),
+        // and this is the sole release of the allocation.
         let _ = unsafe { nv_rs_clock_store_free(self.0.as_ptr().cast()) };
     }
 }
@@ -3036,6 +3069,11 @@ fn is_legacy_gsp_gr_class(class: u32) -> bool {
 /// Returns `true` if any Turing–Blackwell GPU has an active live GSP-RM RPC session.
 pub fn any_active_session() -> bool {
     unsafe { (*ptr::addr_of!(GSP_SESSIONS)).any_active() }
+}
+
+pub fn has_live_session(gpu_id: u32) -> bool {
+    let pool = unsafe { &mut *ptr::addr_of_mut!(GSP_SESSIONS) };
+    pool.by_gpu_mut(gpu_id).is_some()
 }
 
 /// Sends `UNLOADING_GUEST_DRIVER` (`0x2f`) and tears down the live GSP-RM session for `gpu_id`.
@@ -6841,5 +6879,16 @@ mod tests {
         assert_eq!(outcome_part, SchedSyncOutcome::PartialUnknown);
         assert_eq!(rec_part, Some(SchedSyncOutcome::PartialUnknown));
         assert_eq!(eng.indices.next_seq, seq_part + 2);
+    }
+
+    #[test]
+    fn heap_workspace_allocate_initializes_option_dma_fields_to_none() {
+        let mut heap = HeapWorkspace::allocate().unwrap();
+        let ws = heap.as_mut();
+        assert!(ws.radix3_dma.is_none());
+        assert!(ws.radix3_data.iter().all(Option::is_none));
+        assert!(ws.signature_dma.is_none());
+        assert!(ws.crash_report_dma.is_none());
+        assert!(ws.bootloader_dma.is_none());
     }
 }

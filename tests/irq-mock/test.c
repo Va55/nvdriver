@@ -20,7 +20,14 @@ static int unmask_temporary(void *x)
 static unsigned int top(void*x,unsigned int i){struct ctx*c=x;(void)i;c->tops++;return c->top_result;}
 static void thread(void*x,unsigned int i){struct ctx*c=x;(void)i;c->threads++;}
 static const struct nv_rs_irq_ops ops={mask,unmask,top,thread};
-static void reset(void){assert(module_refs==0&&allocated_vectors==0&&requested_handlers==0);memset(handlers,0,sizeof(handlers));syncs=enables=disables=intx_disabled=intx_enabled=0;attempt_count=rejected_modes=0;fail_alloc=0;fail_request=-1;vector_result=2;choose_mode=PCI_IRQ_MSIX;module_available=1;runtime_kthread=false;on_enable_irq=NULL;temporary_owner=NULL;}
+static void reset(void){assert(module_refs==0&&allocated_vectors==0&&requested_handlers==0);memset(handlers,0,sizeof(handlers));syncs=hard_syncs=enables=disables=nosync_disables=intx_disabled=intx_enabled=top_lock_acquires=0;top_lock_hook=NULL;attempt_count=rejected_modes=0;fail_alloc=0;fail_request=-1;vector_result=2;choose_mode=PCI_IRQ_MSIX;module_available=1;runtime_kthread=false;on_enable_irq=NULL;temporary_owner=NULL;}
+static struct nv_rs_irq *quiesce_race_irq;
+static void disarm_before_top_lock(spinlock_t *lock)
+{
+    (void)lock;
+    assert(quiesce_race_irq != NULL);
+    assert(!nv_rs_irq_quiesce_hardirq_lost(quiesce_race_irq));
+}
 static void assert_armed_on_enable(int irq){struct handler*h=&handlers[irq-100];assert(h->used&&h->top(irq,h->cookie)==IRQ_WAKE_THREAD);}
 static unsigned int retire_calls;
 
@@ -36,6 +43,7 @@ static void retire(void *owner)
     assert(nv_rs_irq_arm(o) == -ENODEV);
     assert(nv_rs_irq_arm_with(o, unmask, unmask_temporary) == -ENODEV);
     assert(nv_rs_irq_quiesce(o) == -ENODEV);
+    assert(nv_rs_irq_quiesce_hardirq_lost(o) == -ENODEV);
     assert(nv_rs_irq_bind(o, &ops, o->context ? o->context : (void *)1) == -ENODEV);
     assert(nv_rs_irq_fail_closed(o) == -ENODEV);
     retire_calls++;
@@ -113,6 +121,16 @@ int main(void){unsigned tests=0;struct nv_rs_pci pci={.refs=1};struct ctx c={.to
  assert(handlers[0].thread(100, handlers[0].cookie) == IRQ_NONE);
  assert(enables == 0 && !nv_rs_irq_close(irq));
  assert(pci.refs == 1 && syncs >= 2);
+ tests++;
+
+ reset();
+ assert(!nv_rs_irq_register_cold_pci(&pci, 1, 2, true, true, &irq));
+ c.mask_error = -ESTALE;
+ assert(nv_rs_irq_bind(irq, &ops, &c) == -ESTALE);
+ assert(irq->mask_required && nv_rs_irq_arm(irq) == -EOPNOTSUPP);
+ assert(nv_rs_irq_close(irq) == -EIO && requested_handlers == 2);
+ c.mask_error = 0;
+ assert(!nv_rs_irq_close(irq) && pci.refs == 1);
  tests++;
 
  reset();
@@ -603,5 +621,43 @@ int main(void){unsigned tests=0;struct nv_rs_pci pci={.refs=1};struct ctx c={.to
  tests++;
 
  reset();
- return tests == 45 ? 0 : 1;
+ c.mask_error = 0;
+ assert(!nv_rs_irq_prepare(&pci, 7, 4, &ops, &c, &irq));
+ assert(!nv_rs_irq_arm(irq));
+ masks = c.masks;
+ c.mask_error = -EIO;
+ assert(!nv_rs_irq_quiesce_hardirq_lost(irq));
+ assert(c.masks == masks && nosync_disables == 2 && hard_syncs == 2 && disables == 0 && syncs == 0);
+ assert(handlers[0].top(100, handlers[0].cookie) == IRQ_NONE);
+ assert(requested_handlers == 2 && allocated_vectors == 2 && pci.refs == 2);
+ /* Idempotent: second hardirq quiesce must not double-disable lines. */
+ assert(!nv_rs_irq_quiesce_hardirq_lost(irq));
+ assert(nosync_disables == 2 && hard_syncs == 4 && disables == 0 && syncs == 0);
+ /* Deferred close joins IRQ threads without disabling already-disabled lines. */
+ assert(!nv_rs_irq_close_lost(irq));
+ assert(c.masks == masks && disables == 0 && nosync_disables == 2 && syncs >= 2);
+ assert(pci.refs == 1 && requested_handlers == 0 && allocated_vectors == 0);
+ c.mask_error = 0;
+ tests++;
+
+ /* Simulate forced IRQ threading: nv_rs_irq_top passes the unlocked armed check,
+  * then nv_rs_irq_quiesce_hardirq_lost runs and disarms under top_lock before
+  * nv_rs_irq_top acquires top_lock. The recheck inside top_lock must prevent
+  * ops.top from running. */
+ reset();
+ c.mask_error = 0;
+ c.tops = 0;
+ assert(!nv_rs_irq_prepare(&pci, 7, 4, &ops, &c, &irq));
+ assert(!nv_rs_irq_arm(irq));
+ quiesce_race_irq = irq;
+ top_lock_hook = disarm_before_top_lock;
+ assert(handlers[0].top(100, handlers[0].cookie) == IRQ_NONE);
+ assert(c.tops == 0 && top_lock_acquires == 2 && nosync_disables == 2 && hard_syncs == 2);
+ quiesce_race_irq = NULL;
+ assert(!nv_rs_irq_close_lost(irq));
+ assert(pci.refs == 1 && requested_handlers == 0 && allocated_vectors == 0);
+ tests++;
+
+ reset();
+ return tests == 48 ? 0 : 1;
 }

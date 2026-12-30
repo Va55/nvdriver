@@ -1276,6 +1276,15 @@ pub trait ScrubCeHw {
     fn hbm_owns_sched_disable(&self, _runlist: u32) -> bool {
         false
     }
+    /// Clears `NV_PFB_PRI_MMU_FAULT_STATUS` (`0x100e60`). Implementations that own live
+    /// non-replayable HUB MMU fault capture override this to capture/retain any latched
+    /// fault before W1C-clearing `VALID` instead of erasing an unreported fault.
+    fn clear_mmu_fault_status(&mut self) {
+        let fstat = self.rd32(REG_MMU_FAULT_STATUS);
+        if fstat != 0 && fstat != u32::MAX {
+            self.wr32(REG_MMU_FAULT_STATUS, 0x8000_0000);
+        }
+    }
 }
 
 #[inline]
@@ -1435,10 +1444,7 @@ pub fn clear_pfifo_pbdma_mmu_intrs<H: ScrubCeHw>(hw: &mut H) {
     if rl_evt != 0 && rl_evt != u32::MAX {
         hw.wr32(REG_PFIFO_RUNLIST_EVENT, rl_evt);
     }
-    let fstat = hw.rd32(REG_MMU_FAULT_STATUS);
-    if fstat != 0 && fstat != u32::MAX {
-        hw.wr32(REG_MMU_FAULT_STATUS, 0x8000_0000);
-    }
+    hw.clear_mmu_fault_status();
     let fid = hw.rd32(REG_PFIFO_INTR_MMU_FAULT_ID);
     if fid != 0 && fid != u32::MAX {
         hw.wr32(REG_PFIFO_INTR_MMU_FAULT_ID, fid);

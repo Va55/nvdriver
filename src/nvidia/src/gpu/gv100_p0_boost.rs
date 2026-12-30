@@ -379,13 +379,10 @@ pub const fn boot_volt_lower_rail_cap(pwm0: u32, pwm1: u32) -> Option<u16> {
     }
 }
 
-/// Effective boot-voltage GPC NDIV ceiling for a live `(VID0_PWM_0, VID0_PWM_1)` reading.
+/// Boot-voltage ceiling. Use the 555 MHz floor when the rail cannot be confirmed (SD-200).
 #[inline]
-pub const fn boot_volt_max_gpc_ndiv_for_pwm(pwm0: u32, pwm1: u32) -> u16 {
-    match boot_volt_lower_rail_cap(pwm0, pwm1) {
-        Some(cap) => cap,
-        None => BOOT_VOLT_MAX_GPC_NDIV,
-    }
+pub fn boot_volt_max_gpc_ndiv_for_pwm(pwm0: u32, pwm1: u32) -> u16 {
+    settled_pwm_gpc_cap(pwm0, pwm1, BOOT_VOLT_MAX_GPC_NDIV, 0).unwrap_or(MIN_SAFE_GPC_NDIV)
 }
 
 /// Whether a clock raise has to fall back to the live `VID0_PWM` reading, and how far below
@@ -434,6 +431,19 @@ pub fn pwm_fallback_gpc_cap(
     }
     .min(boot_volt_cap);
     (hw_cap >= MIN_SAFE_GPC_NDIV).then_some(hw_cap)
+}
+
+/// A cap for a clock request based on settled PWM alone.
+pub fn settled_pwm_gpc_cap(
+    pwm0: u32,
+    pwm1: u32,
+    boot_volt_cap: u16,
+    margin_uv: u32,
+) -> Option<u16> {
+    pmu_volt::PwmVoltScale::STANDARD
+        .decode_sample(pwm0, pwm1)
+        .settled()?;
+    pwm_fallback_gpc_cap(pwm0, pwm1, boot_volt_cap, margin_uv)
 }
 
 /// XBAR, NVD, and SYS ceiling that goes with a GPC cap from [`pwm_fallback_gpc_cap`]
@@ -1093,7 +1103,8 @@ fn write_vid_pwm<R: RegisterIo, D: FnMut(u32)>(
     VidWriteResult::PostWriteAmbiguous
 }
 
-fn ramp_ndiv(word: u32) -> Option<u16> {
+/// Decode a GV100 clock request down to the 135 MHz idle floor.
+pub fn ramp_ndiv(word: u32) -> Option<u16> {
     let ndiv = ((word & NAFLL_NDIV_MASK) >> 4) as u16;
     (!is_bus_error(word) && (MIN_IDLE_GPC_NDIV..=MAX_NAFLL_NDIV).contains(&ndiv)).then_some(ndiv)
 }
@@ -3475,7 +3486,10 @@ mod tests {
         assert_eq!(vid_pwm_to_rail_uv(0xa0, 0x43), Some(V100_BOOT_RAIL_UV));
         assert_eq!(boot_volt_lower_rail_cap(0xa0, 0x43), None);
         assert_eq!(boot_volt_max_gpc_ndiv_for_pwm(0xa0, 0x43), 172);
-        // Invalid/uninitialized PWM readings preserve the default cap rather than underflowing.
+        for pwm1 in [0, 55, 56, VID_PWM_TRIGGER | 67, u32::MAX] {
+            assert_eq!(boot_volt_max_gpc_ndiv_for_pwm(160, pwm1), MIN_SAFE_GPC_NDIV);
+        }
+        // Invalid/uninitialized PWM readings cannot certify a rail.
         assert_eq!(vid_pwm_to_rail_uv(0x360, 0), None);
         assert_eq!(vid_pwm_to_rail_uv(u32::MAX, 0x43), None);
         assert_eq!(boot_volt_lower_rail_cap(0x360, 0), None);
@@ -3642,6 +3656,8 @@ mod tests {
     fn retune_with_cap_retains_lower_effective_ndiv_from_boost() {
         // Writable VID0_PWM rail starting at Tesla V100 boot voltage (0x43 = 67 -> cap 172).
         let mut gpu = MockGv100::new(BOOT0_GV100);
+        gpu.regs.insert(VID0_PWM_0, P0_VID_PERIOD);
+        gpu.regs.insert(VID0_PWM_1, V100_BOOT_VID_DUTY);
         let boot_cap =
             boot_volt_max_gpc_ndiv_for_pwm(rd(&mut gpu, VID0_PWM_0), rd(&mut gpu, VID0_PWM_1));
         assert_eq!(boot_cap, 172);

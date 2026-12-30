@@ -20,6 +20,8 @@ cc -std=c11 -I kernel-open/common -Wall -Wextra -Werror -DNV_RS_HAVE_VIDEO_IS_PR
 "$TASK_OUT/rebar-fixture-video"
 cc -std=c11 -I kernel-open/common -Wall -Wextra -Werror -DNV_RS_HAVE_VIDEO_IS_PRIMARY_DEVICE -I src/nvidia/kernel tests/pci-mock/rebar_fixture.c -o "$TASK_OUT/rebar-fixture-vga"
 "$TASK_OUT/rebar-fixture-vga"
+cc -std=c11 -I kernel-open/common -Wall -Wextra -Werror -I src/nvidia/kernel tests/pci-mock/sriov_bar1_fixture.c -o "$TASK_OUT/sriov-bar1-fixture"
+"$TASK_OUT/sriov-bar1-fixture"
 cc -std=c11 -I kernel-open/common -Wall -Wextra -Werror -I src/nvidia/kernel tests/pci-mock/relaxed_ordering_fixture.c -o "$TASK_OUT/relaxed-ordering-fixture"
 "$TASK_OUT/relaxed-ordering-fixture"
 cc -std=c11 -I kernel-open/common -Wall -Wextra -Werror -I kernel-open/nvidia tests/platform-mock/platform_fixture.c -o "$TASK_OUT/platform-fixture"

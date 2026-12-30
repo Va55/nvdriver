@@ -724,6 +724,28 @@ impl ReplayableFaultRing {
         self.cancelled_ready_len = 0;
     }
 
+    /// Resets all software state to match [`Self::new`] in place, avoiding large
+    /// aggregate zero-stores that LLVM can lower to `memset`/`memcpy` in kernel builds.
+    pub fn reset(&mut self) {
+        self.enabled = false;
+        self.max_entries = 0;
+        self.cached_get = 0;
+        self.cached_put = 0;
+        self.total_fetched = 0;
+        self.total_coalesced = 0;
+        self.total_pages_mapped = 0;
+        self.total_replays = 0;
+        self.total_cancels = 0;
+        self.overflow_count = 0;
+        self.clear_pending_replay_start();
+        self.clear_pending_cancel();
+        self.pending_get_sync = false;
+        for slot in &mut self.cancelled_queue {
+            slot.inst_ptr = core::hint::black_box(0);
+            slot.page_va = core::hint::black_box(0);
+        }
+    }
+
     /// Remaining free slots in the cancelled-fault recovery queue.
     #[inline]
     pub fn free_cancel_slots(&self) -> usize {

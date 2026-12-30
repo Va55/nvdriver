@@ -136,3 +136,221 @@ pub fn fs_info(volta: bool, layout: Option<&L2Layout>, params: &mut [u8]) -> NvS
     }
     status::OK
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::le::idx::{put_u16, u64 as get_u64};
+
+    fn sample_regs(offset: u64, fbpa_ok: bool) -> Option<u32> {
+        match offset {
+            NUM_FBPS => Some(4),
+            NUM_LTC_PER_FBP => Some(2),
+            CBC_PARAM => Some(4 << 28), // 4 slices/LTC * 2 LTCs = 8 slices -> mask 0xff
+            FUSE_FBP => Some(0b0100),   // FBP 2 disabled; FBPs 0, 1, 3 present -> mask 0b1011
+            x if x == FUSE_LTC_FBP => Some(0b00), // FBP 0: both LTCs enabled -> 0b11
+            x if x == FUSE_LTC_FBP + 4 => Some(0b01), // FBP 1: LTC 0 disabled -> 0b10
+            x if x == FUSE_LTC_FBP + 8 => Some(0b11), // FBP 2: both LTCs disabled -> 0b00
+            x if x == FUSE_LTC_FBP + 12 => Some(0b10), // FBP 3: LTC 1 disabled -> 0b01
+            NUM_FBPAS => fbpa_ok.then_some(8),
+            NUM_FBPA_PER_FBP => fbpa_ok.then_some(2),
+            FUSE_FBIO => fbpa_ok.then_some(0b0010_0100), // enabled: 0b1101_1011
+            _ => None,
+        }
+    }
+
+    #[test]
+    fn read_validates_arch_registers_bounds_and_decodes_partitions() {
+        // Unsupported architecture returns None without reading registers.
+        assert_eq!(L2Layout::read(0x110, |_| panic!("should not read")), None);
+        assert_eq!(L2Layout::read(0x160, |_| panic!("should not read")), None);
+
+        // PRI fault (0xbad.....) and u32::MAX on fuse registers are rejected independently of
+        // count/slice bounds.
+        for reg in [FUSE_FBP, FUSE_LTC_FBP] {
+            for fault in [0xbadf_1200, u32::MAX] {
+                assert_eq!(
+                    L2Layout::read(0x140, |o| if o == reg {
+                        Some(fault)
+                    } else {
+                        sample_regs(o, true)
+                    }),
+                    None
+                );
+            }
+        }
+        assert_eq!(
+            L2Layout::read(0x140, |o| match o {
+                NUM_FBPS => Some(0),
+                _ => sample_regs(o, true),
+            }),
+            None
+        );
+        assert_eq!(
+            L2Layout::read(0x140, |o| match o {
+                NUM_FBPS => Some(9),
+                _ => sample_regs(o, true),
+            }),
+            None
+        );
+        assert_eq!(
+            L2Layout::read(0x140, |o| match o {
+                NUM_LTC_PER_FBP => Some(9),
+                CBC_PARAM => Some(3 << 28), // 27 slices (< 32) so only ltcs > 8 rejects
+                _ => sample_regs(o, true),
+            }),
+            None
+        );
+        assert_eq!(
+            L2Layout::read(0x140, |o| match o {
+                CBC_PARAM => Some(0),
+                _ => sample_regs(o, true),
+            }),
+            None
+        );
+
+        // Valid GV100 read with FBPA registers present.
+        let layout = L2Layout::read(0x140, |o| sample_regs(o, true)).unwrap();
+        assert_eq!(layout.partition(0), [0b11, 0xff]);
+        // Disabled LTC in FBP 1 does not change the slice mask.
+        assert_eq!(layout.partition(1), [0b10, 0xff]);
+        // Disabled FBP 2 has 0 slice mask.
+        assert_eq!(layout.partition(2), [0b00, 0]);
+        assert_eq!(layout.partition(3), [0b01, 0xff]);
+        assert_eq!(layout.partition(8), [0, 0]);
+
+        // Disabled FBP suppresses slice_mask to 0 even if its LTC fuse still shows an enabled bit.
+        let disabled_fbp = L2Layout::read(0x140, |o| match o {
+            x if x == FUSE_LTC_FBP + 8 => Some(0b10),
+            _ => sample_regs(o, true),
+        })
+        .unwrap();
+        assert_eq!(disabled_fbp.partition(2), [0b01, 0]);
+
+        // FBPAs enabled = !0b0010_0100 & 0xff = 0b1101_1011 -> pairs [11, 10, 01, 11]
+        assert_eq!(layout.partition_fbpas(0), Some(0b11));
+        assert_eq!(layout.partition_fbpas(1), Some(0b10));
+        assert_eq!(layout.partition_fbpas(2), Some(0b01));
+        assert_eq!(layout.partition_fbpas(3), Some(0b11));
+
+        // Missing FBPA reads still yield a valid layout with fbpas = None.
+        let no_fbpa = L2Layout::read(0x130, |o| sample_regs(o, false)).unwrap();
+        assert_eq!(no_fbpa.partition(0), [0b11, 0xff]);
+        assert_eq!(no_fbpa.partition_fbpas(0), None);
+    }
+
+    #[test]
+    fn fs_info_validates_header_and_dispatches_all_query_kinds() {
+        let layout = L2Layout::read(0x140, |o| sample_regs(o, true)).unwrap();
+        let no_fbpa = L2Layout::read(0x120, |o| sample_regs(o, false)).unwrap();
+
+        // Count == 0 -> NV_WARN_NOTHING_TO_DO (0x10006).
+        let mut empty = [0u8; 8];
+        assert_eq!(fs_info(true, Some(&layout), &mut empty), NvStatus(0x10006));
+
+        // Count > 0x78 (with a full-sized buffer) or undersized buffer -> INVALID_ARGUMENT.
+        let mut bad_count = [0u8; 8 + 0x20 * 0x79];
+        put_u16(&mut bad_count, 0, 0x79);
+        assert_eq!(
+            fs_info(true, Some(&layout), &mut bad_count),
+            status::INVALID_ARGUMENT
+        );
+        let mut short = [0u8; 8 + 0x1f];
+        put_u16(&mut short, 0, 1);
+        assert_eq!(
+            fs_info(true, Some(&layout), &mut short),
+            status::INVALID_ARGUMENT
+        );
+
+        // Batch of queries on non-Volta with valid layout: kinds 1, 2, 3, 4, 5, 0x12, 0xa, 0xc, 0xf(empty fbp), 6, 0xb, 0x11.
+        const KINDS: &[(u16, u32)] = &[
+            (1, 0),
+            (2, 1),
+            (3, 1),
+            (4, 1),
+            (5, 3),
+            (0x12, 0),
+            (0xa, 0),
+            (0xc, 0),
+            (0xf, 2), // FBP 2 has ltcs == 0 -> OK and u64 0
+            (6, 0),
+            (0xb, 0),
+            (0x11, 0),
+        ];
+        let mut params = [0xaau8; 8 + 0x20 * KINDS.len()];
+        put_u16(&mut params, 0, KINDS.len() as u16);
+        for (i, &(kind, fbp)) in KINDS.iter().enumerate() {
+            let at = 8 + i * 0x20;
+            put_u16(&mut params, at, kind);
+            put_u32(&mut params, at + 8, fbp);
+        }
+        assert_eq!(fs_info(false, Some(&layout), &mut params), status::OK);
+
+        let q = |i: usize| &params[8 + i * 0x20..8 + (i + 1) * 0x20];
+        assert_eq!((u32(q(0), 4), get_u64(q(0), 0x10)), (status::OK.0, 0b1011));
+        assert_eq!((u32(q(1), 4), u32(q(1), 0xc)), (status::OK.0, 0b10));
+        assert_eq!((u32(q(2), 4), u32(q(2), 0xc)), (status::OK.0, 0xff));
+        assert_eq!((u32(q(3), 4), u32(q(3), 0xc)), (status::OK.0, 0b10));
+        assert_eq!((u32(q(4), 4), u32(q(4), 0xc)), (status::OK.0, 0b01));
+        assert_eq!((u32(q(5), 4), get_u64(q(5), 0x10)), (status::OK.0, 1));
+        assert_eq!((u32(q(6), 4), u32(q(6), 0xc)), (status::INVALID_STATE.0, 0));
+        assert_eq!(u32(q(7), 4), status::INVALID_STATE.0);
+        assert_eq!((u32(q(8), 4), get_u64(q(8), 0x10)), (status::OK.0, 0));
+        assert_eq!(
+            (u32(q(9), 4), u32(q(9), 0x10)),
+            (status::NOT_SUPPORTED.0, 0)
+        );
+        assert_eq!(
+            (u32(q(10), 4), get_u64(q(10), 0x10)),
+            (status::NOT_SUPPORTED.0, 0)
+        );
+        assert_eq!(u32(q(11), 4), status::NOT_SUPPORTED.0);
+
+        // On Volta, 0xa and 0xc return NOT_SUPPORTED; kind 4 with fbpas=None returns NOT_SUPPORTED;
+        // kind 0xf with ltcs != 0 aborts the whole control with NOT_SUPPORTED before later entries.
+        let mut volta_params = [0u8; 8 + 0x20 * 3];
+        put_u16(&mut volta_params, 0, 3);
+        put_u16(&mut volta_params, 8, 0xa);
+        put_u16(&mut volta_params, 8 + 0x20, 0xc);
+        put_u16(&mut volta_params, 8 + 0x40, 4);
+        assert_eq!(fs_info(true, Some(&no_fbpa), &mut volta_params), status::OK);
+        assert_eq!(u32(&volta_params, 8 + 4), status::NOT_SUPPORTED.0);
+        assert_eq!(u32(&volta_params, 8 + 0x20 + 4), status::NOT_SUPPORTED.0);
+        assert_eq!(u32(&volta_params, 8 + 0x40 + 4), status::NOT_SUPPORTED.0);
+
+        let mut abort_0xf = [0xaau8; 8 + 0x20 * 2];
+        put_u16(&mut abort_0xf, 0, 2);
+        put_u16(&mut abort_0xf, 8, 0xf);
+        put_u32(&mut abort_0xf, 8 + 8, 0); // FBP 0 has ltcs = 0b11 != 0
+        put_u16(&mut abort_0xf, 8 + 0x20, 1); // valid query that must remain untouched
+        assert_eq!(
+            fs_info(true, Some(&layout), &mut abort_0xf),
+            status::NOT_SUPPORTED
+        );
+        assert!(abort_0xf[8 + 0x20 + 2..].iter().all(|&b| b == 0xaa));
+
+        // GM107/GM108 fallback (layout == None): kind 1 -> 0, kind 2 -> 1, kind 3 -> 0, kind 4 -> 0.
+        let mut gm107 = [0xaau8; 8 + 0x20 * 4];
+        put_u16(&mut gm107, 0, 4);
+        for (i, kind) in [1u16, 2, 3, 4].iter().enumerate() {
+            put_u16(&mut gm107, 8 + i * 0x20, *kind);
+        }
+        assert_eq!(fs_info(false, None, &mut gm107), status::OK);
+        assert_eq!(
+            (u32(&gm107, 8 + 4), get_u64(&gm107, 8 + 0x10)),
+            (status::OK.0, 0)
+        );
+        assert_eq!(
+            (u32(&gm107, 8 + 0x20 + 4), u32(&gm107, 8 + 0x20 + 0xc)),
+            (status::OK.0, 1)
+        );
+        assert_eq!(
+            (u32(&gm107, 8 + 0x40 + 4), u32(&gm107, 8 + 0x40 + 0xc)),
+            (status::OK.0, 0)
+        );
+        assert_eq!(
+            (u32(&gm107, 8 + 0x60 + 4), u32(&gm107, 8 + 0x60 + 0xc)),
+            (status::OK.0, 0)
+        );
+    }
+}

@@ -59,7 +59,9 @@ and not acceptable as a normal feature).
       frequency, min/max/base and boot microvolts, and offset scale. Its scope is GV100.
   - `src/nvidia/src/gpu/hwmon_telemetry.rs` picks the primary rail from
     `0x2080_b201` (`NV2080_CTRL_CMD_VOLT_RAILS_GET_INFO`): the first rail reported in the
-    logic domain or, if none is, the lowest-numbered rail. It mirrors
+    logic domain or, if none is, the lowest-numbered rail. Once a GPU reports
+    a logic rail, hwmon keeps that selection and its polling mask until another
+    reply identifies a logic rail or the GPU runtime ends. It mirrors
     `0x2080_b202` (`VOLT_RAILS_GET_STATUS`) into the hwmon sample; the Linux adapter
     (`kernel-open/nvidia/hwmon_adapter.c`) publishes `in0_input` in millivolts. The
     attribute exists whenever the hwmon device is registered, valid reading or not: a read

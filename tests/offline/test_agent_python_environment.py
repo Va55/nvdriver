@@ -72,7 +72,12 @@ class AgentPythonEnvironmentTests(unittest.TestCase):
             bindir = root / "bin"
             bindir.mkdir()
             node = bindir / "node"
-            node.write_text('#!/bin/sh\n[ "${NODE_OK:-0}" = 1 ]\n')
+            node.write_text(
+                '#!/bin/sh\n'
+                '[ "$1" = -e ] || exit 99\n'
+                """[ "$2" = 'if (Number(process.versions.node.split(".")[0]) < 20) process.exit(1)' ] || exit 99\n"""
+                '[ "${NODE_VERSION%%.*}" -ge 20 ]\n'
+            )
             node.chmod(0o755)
             npm = bindir / "npm"
             npm.write_text(
@@ -86,16 +91,18 @@ class AgentPythonEnvironmentTests(unittest.TestCase):
             npm.chmod(0o755)
             env = dict(os.environ, HOME=str(root), PATH=f"{root}/.local/bin:{bindir}:/usr/bin:/bin")
 
-            def run(ok):
+            def run(version):
                 return subprocess.run(
                     ["bash", "-c", f"set -e; {fragment}"], cwd=root,
-                    env=dict(env, NODE_OK=str(ok)), text=True, capture_output=True, check=False,
+                    env=dict(env, NODE_VERSION=version), text=True, capture_output=True, check=False,
                 )
 
-            self.assertNotEqual(run(0).returncode, 0)
+            rejected = run("19.99.0")
+            self.assertEqual(rejected.returncode, 1, rejected.stderr)
+            self.assertIn("Node.js 20 or newer is required for GitNexus", rejected.stderr)
             self.assertFalse((root / "installs").exists())
-            self.assertEqual(run(1).returncode, 0)
-            self.assertEqual(run(1).returncode, 0)
+            self.assertEqual(run("20.0.0").returncode, 0)
+            self.assertEqual(run("20.0.0").returncode, 0)
             self.assertEqual((root / "installs").read_text().splitlines(), ["installed"])
             self.assertFalse((root / ".gemini").exists())
 

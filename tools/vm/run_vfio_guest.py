@@ -15,7 +15,7 @@ Trust model: the checkout and its owner are trusted, as for any `sudo python3` r
 The guest and other local users are not: the checkout is exported read-only, every run writes only
 into its own fresh 0700 directory, and the generated init loads only the module copies this tool staged and hashed
 (a guest script may still name the live kernel-open/nvidia_rs.ko, which is digested before and after the run; the
-stock arm's drm.ko is read from the host /usr export and the helper modules are not hashed).
+stock arm's helper modules—including drm.ko when built as a module—are staged from the host and not hashed).
 Anything only a hostile owner of the checkout can do is out of scope.
 """
 from __future__ import annotations
@@ -75,13 +75,15 @@ KMODS_ORDER = [
     ("9p", "kernel/fs/9p/9p.ko", True),
 ]
 
-# Stock `nvidia.ko` (580.x) links against the kernel's ECDH helpers for its SPDM/confidential
-# computing code (`crypto_ecdh_shared_secret`, `ecc_*`). Distribution kernels such as Ubuntu's
-# build them as modules, so the stock arm stages them (when not built in) ahead of nvidia.ko.
+# Stock `nvidia.ko` (580.x+) links against the kernel's ECDH helpers for its SPDM/confidential
+# computing code (`crypto_ecdh_shared_secret`, `ecc_*`), and against `drm` (`drm_gem_object_free`).
+# Distribution kernels build them as (often compressed: `.ko.xz`/`.ko.zst`/`.ko.gz`) modules, so the
+# stock arm stages and decompresses them (when not built in) ahead of nvidia.ko.
 STOCK_KMODS = [
     ("ecc", "kernel/crypto/ecc.ko"),
     ("ecdh_generic", "kernel/crypto/ecdh_generic.ko"),
 ]
+STOCK_DRM_KMOD = ("drm", "kernel/drivers/gpu/drm/drm.ko")
 
 def resolve_host_kmod(kbase: Path, rel: str) -> Path | None:
     """Locate a host kernel module whether uncompressed (.ko) or compressed (.ko.zst/.xz/.gz)."""
@@ -278,7 +280,8 @@ def stage_stock_modules(override: Optional[Path], kver: str, dst_dir: Path,
     The source directory (the override, else dkms then target/stock-580-kmods) is opened once and every
     module is opened relative to that fd with O_NOFOLLOW. nvidia.ko is required. nvidia-uvm.ko is required
     for an automatically selected source and whenever `require_uvm`; an explicitly chosen directory may lack
-    it otherwise, and the record then says `uvm_loaded: false`. A missing directory moves on to the next
+    it otherwise, and the record then says `uvm_staged: false, uvm_loaded: false` (when staged, `uvm_loaded`
+    stays None until the guest emits `NV_RS_VFIO_UVM_LOADED`). A missing directory moves on to the next
     default source; any other error opening it is reported, not skipped.
     Returns the report record: source kind, directory, per-module SHA-256 of the staged bytes, version."""
     default = [Path(f"/usr/lib/modules/{kver}/updates/dkms"), ROOT / "target/stock-580-kmods"]
@@ -313,8 +316,10 @@ def stage_stock_modules(override: Optional[Path], kver: str, dst_dir: Path,
                     mods[ko.name] = digest
         finally:
             os.close(dfd)
+        uvm_staged = "nvidia-uvm.ko" in mods
         return {"source": "override" if override else "default", "dir": str(d), "modules": mods,
-                "uvm_loaded": "nvidia-uvm.ko" in mods,
+                "uvm_staged": uvm_staged,
+                "uvm_loaded": False if not uvm_staged else None,
                 "version": module_version(dst_dir / "nvidia.ko")}
     raise ValueError("no stock nvidia.ko the guest can load (--stock-kmods-dir, dkms, target/stock-580-kmods)")
 
@@ -612,7 +617,8 @@ def target_gpu_dev_nodes(
     and its DRM nodes from `/sys/bus/pci/devices/<bdf>/drm` and `/dev/dri/by-path/pci-<bdf>-*`,
     avoiding false rejections when another GPU on a multi-GPU host is busy. Shared control nodes
     (`/dev/nvidiactl`, `/dev/nvidia-modeset`, `/dev/nvidia-uvm*`) are included only when `bdf` is
-    the sole NVIDIA GPU under `/proc/driver/nvidia/gpus` (e.g. an Optimus laptop).
+    the sole NVIDIA GPU under `/proc/driver/nvidia/gpus` (e.g. an Optimus laptop). When the minor
+    cannot be resolved, every `/dev/nvidia*` node is included instead.
     """
     nodes: list[str] = []
     seen: set[str] = set()
@@ -653,15 +659,16 @@ def target_gpu_dev_nodes(
         for p in sorted(by_path.glob(f"pci-{bdf}-*")):
             add_node(p)
 
-    # Include shared NVIDIA control/modeset nodes only when this is the sole NVIDIA GPU
-    # (on multi-GPU hosts, another GPU's client legitimately holds /dev/nvidiactl).
-    if len(gpu_dirs) == 1 and target_info is not None:
-        for shared in ("nvidiactl", "nvidia-modeset", "nvidia-uvm", "nvidia-uvm-tools"):
-            add_node(dev_root / shared)
-    elif not minor_found and not gpu_dirs and dev_root.exists():
-        # Procfs unavailable: fall back conservatively to all nvidia* nodes if no minor was resolved.
+    if not minor_found:
+        # Which /dev/nvidia<minor> is the target's is unknown (no procfs, no `information` or no minor in it):
+        # check every nvidia* node, so a client of the target is never missed. Another GPU's client refuses too.
         for p in sorted(dev_root.glob("nvidia*")):
             add_node(p)
+    elif len(gpu_dirs) == 1:
+        # Shared control/modeset nodes only when this is the sole NVIDIA GPU
+        # (on multi-GPU hosts, another GPU's client legitimately holds /dev/nvidiactl).
+        for shared in ("nvidiactl", "nvidia-modeset", "nvidia-uvm", "nvidia-uvm-tools"):
+            add_node(dev_root / shared)
 
     return nodes
 
@@ -1069,12 +1076,16 @@ def stage_busybox(fs: Path, src: Path | None = None) -> None:
             shutil.copy2(Path(os.path.realpath(real)), target)
 
 
-def stock_drm_preload_line(kver: str) -> str:
+def stock_drm_preload_line(kver: str, staged: bool = False) -> str:
     """The `insmod drm.ko` that must precede stock `nvidia.ko`.
 
     Best-effort on purpose: CONFIG_DRM is built in on PVE and several distro kernels, so
     `drm.ko` does not exist there, and a hard `insmod ... && \\` chain aborts the whole stock
-    arm before `nvidia.ko` is ever tried."""
+    arm before `nvidia.ko` is ever tried. When `drm.ko` (including compressed `.ko.xz`/`.ko.zst`/
+    `.ko.gz`) was staged into `/kmods/drm.ko`, load that decompressed copy instead of the raw
+    `/usr/lib/modules/.../drm.ko` path."""
+    if staged:
+        return "insmod /kmods/drm.ko 2>/dev/null || true"
     return f"insmod /usr/lib/modules/{kver}/kernel/drivers/gpu/drm/drm.ko 2>/dev/null || true"
 
 
@@ -1909,6 +1920,16 @@ def serial_lines(text: str) -> List[str]:
     return re.split(r"[\r\n]+", text)
 
 
+def guest_loaded_uvm(text: str) -> bool:
+    """True when the guest init marked UVM as loaded: the marker on its own line (printk timestamp allowed)
+    before the NV_RS_VFIO_RUN_START line, so nothing the workload prints can count."""
+    for line in serial_lines(text):
+        mark = re.fullmatch(r"(?:\[[^\]]*\]\s*)*(NV_RS_VFIO_UVM_LOADED|NV_RS_VFIO_RUN_START)", line.strip())
+        if mark:
+            return mark[1] == "NV_RS_VFIO_UVM_LOADED"
+    return False
+
+
 def parse_suite_summaries(text: str, *, rejected: Optional[List[int]] = None) -> List[Dict[str, Any]]:
     """Every `{...}` line of `text` that parses as a strict JSON object with a `passed` key, in order.
 
@@ -2700,6 +2721,7 @@ def build_initramfs(
         ko_name = f"{mod_name}.ko"
         stage_host_kmod(kind, src, fs / "kmods" / ko_name)
         staged_kmods.append(ko_name)
+    staged_drm = False
     if driver == "stock":
         for mod_name, rel in STOCK_KMODS:
             kind, src = resolve_host_kmod_kind(kbase, rel, builtin_lines)
@@ -2707,6 +2729,11 @@ def build_initramfs(
                 ko_name = f"{mod_name}.ko"
                 stage_host_kmod(kind, src, fs / "kmods" / ko_name)
                 staged_kmods.append(ko_name)
+        drm_name, drm_rel = STOCK_DRM_KMOD
+        kind, src = resolve_host_kmod_kind(kbase, drm_rel, builtin_lines)
+        if kind not in ("builtin", "missing") and src is not None:
+            stage_host_kmod(kind, src, fs / "kmods" / f"{drm_name}.ko")
+            staged_drm = True
     if stage_virtio:
         # --extra-blk: the guest needs virtio_blk (and its deps) before it can mount the disk.
         # Absent on kernels that build these in, which is why each is best-effort.
@@ -2726,10 +2753,14 @@ def build_initramfs(
 
     if driver == "stock":
         stock_dir_init = 'STOCK_DIR="/kmods/stock"'
-        uvm_load = '( [ ! -f "$STOCK_DIR/nvidia-uvm.ko" ] || insmod "$STOCK_DIR/nvidia-uvm.ko" )'
+        uvm_load = (
+            '( if [ -f "$STOCK_DIR/nvidia-uvm.ko" ]; then '
+            'insmod "$STOCK_DIR/nvidia-uvm.ko" && mark "NV_RS_VFIO_UVM_LOADED"; '
+            'else mark "NV_RS_VFIO_UVM_ABSENT"; fi )'
+        )
         load_block = f"""
 {stock_dir_init}
-{stock_drm_preload_line(kver)}
+{stock_drm_preload_line(kver, staged=staged_drm)}
 insmod "$STOCK_DIR/nvidia.ko" {extra_modparams} && \\
 {uvm_load} && \\
 mark "NV_RS_VFIO_INSMOD_OK $GPU_BDFS stock" || {{ mark "NV_RS_VFIO_INSMOD_FAIL $GPU_BDFS stock"; dmesg | tail -n 40; poweroff -f; }}
@@ -3881,9 +3912,9 @@ def _main(flag: SignalFlag, sys_root: Path = Path("/sys"), taint_file: Path = Pa
     if kernel_sha256 is None:
         ap.error(f"{vmlinuz_path}: cannot hash staged guest kernel (nothing was locked or unbound)")
     stock_version = stock["version"] if stock else None
-    if stock and not stock["uvm_loaded"]:
+    if stock and not stock["uvm_staged"]:
         print("NOTE: nvidia-uvm.ko is not in the chosen stock module directory; the guest runs WITHOUT UVM "
-              "(recorded as stock.uvm_loaded=false in the report)", flush=True)
+              "(recorded as stock.uvm_staged=false, stock.uvm_loaded=false in the report)", flush=True)
     if args.require_stock_version and not stock_version:
         ap.error("cannot determine stock nvidia.ko version (host phase: nothing was locked or unbound)")
     if args.expect_stock_version and stock_version != args.expect_stock_version:
@@ -4086,7 +4117,7 @@ def _main(flag: SignalFlag, sys_root: Path = Path("/sys"), taint_file: Path = Pa
         passed = booted and (not timed_out) and (rc == 0) and (run_rc == 0) and rmmod_ok and clean_unload and (
             suites_passed(summaries)
         ) and inputs_ok and not host_oops
-        return {
+        result: Dict[str, Any] = {
             "passed": passed,
             "booted": booted,
             "elapsed_ms": elapsed_ms,
@@ -4108,6 +4139,10 @@ def _main(flag: SignalFlag, sys_root: Path = Path("/sys"), taint_file: Path = Pa
             "host_oops_error": host_oops_error,
             "inputs_changed_or_unknown": why_not,  # which identity made the run not pass, when it did not
         }
+        if stock is not None:
+            uvm_loaded = bool(stock.get("uvm_staged")) and guest_loaded_uvm(out)
+            result["stock"] = {**stock, "uvm_loaded": uvm_loaded}
+        return result
 
     try:
         report = run_lifecycle(report_out, run_id, base, do_run, flag=flag, phase=phase, workspace=workspace)

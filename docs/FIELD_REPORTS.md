@@ -15,6 +15,12 @@ as an example of how to record an installation and its observed results.
   workload results and relevant log excerpts.
 - Document rough edges and untested paths. Identify which results were
   observed on physical hardware and which came from source analysis.
+- For hwmon, report registration and sensor readings separately. The `nvdriver`
+  hwmon node can exist before live samples are available, and reads can return
+  `No data available`. In the [RTX A2000 report (#1344)](https://github.com/nvdriver/nvdriver/issues/1344),
+  opening the device node alone did not produce readings; the sensors populated
+  after RM/NVML requests. Record when readings were taken relative to the first
+  successful RM/NVML query.
 - List the verification performed and the hygiene scan results. Review logs,
   commands, and attachments for hostnames, user names, local paths, GPU
   UUIDs, serials, and network addresses before posting.
@@ -58,10 +64,29 @@ name includes a short digest of the scrubbed result, so keep the printed name.
 Regenerate the index with `python3 tools/benchmark_results_table.py`.
 [Contribution and privacy details](../benchmarks/results/README.md)
 
+For an inference workload outside `driver_bench.py`, share the harness's raw results after
+reviewing them for private data. Record the harness and engine versions, model hash, prompt and
+generation lengths, KV-cache format, and whether the cache was cold or warm. Report prefill and
+decode rates separately; include time to first token and peak VRAM if measured.
+
+The [GA106 Basalt-Ampere report (#2170)](https://github.com/nvdriver/nvdriver/issues/2170)
+records a successful 250,000-input-token run on an RTX 3060 12 GB: 2,460.1
+prefill tokens/s, 90.4 decode tokens/s and 101.74 s to first token. The report
+does not validate energy use or prolonged stability. The historical stock
+run used a different model hash, so the timings do not establish a driver-only performance
+difference. For that comparison, repeat both runs with the same model hash and workload settings.
+
 ## Reports
 
 Independent installs on real hardware: environment, measurements, and the rough edges hit
 along the way. Host identifiers redacted.
+
+## GeForce RTX 4070 Ti SUPER (AD102, `10de:2689`, 16 GiB), Fedora 43 — [full report](FIELD-REPORT-rtx-4070-ti-super-ad102-fedora.md)
+
+Trial install next to RPM Fusion's 580.178.04 on kernel 7.2.11, with the two Fedora-specific steps it needed.
+NVIDIA Container Toolkit 1.20.1 on `nvidia_rs`: Docker with `--gpus`, the `nvidia` runtime and CDI devices, and
+rootless Podman, each with CUDA in the container. In a VFIO guest both drivers pass the CUDA smoke suite and
+`ga10x_core_parity.py`; the report lists the `nvidia-smi` differences and an idle, load and fan time series.
 
 ## GeForce RTX 5070 Ti (GB203, `10de:2c05`, 16 GiB), Nobara — [full report](FIELD-REPORT-gb203-5070ti.md)
 
@@ -80,6 +105,13 @@ equal to stock), 11.34 GiB of pinned host memory, CUDA graphs and 13.6–15.3 to
 one instance hang in bring-up: the CUDA index-0 card takes a PMGR `GET_STATUS` timeout (`0x65`) in both runs.
 In the two-card run, stopping the workload also produced `GP107 retirement failed` and required a reboot.
 
+## GeForce GTX 1050 Ti Max-Q (GP107M, `10de:1c8c`), Dell XPS 15 9570 — [#2145](https://github.com/nvdriver/nvdriver/issues/2145)
+
+The bare-metal report on `bbc2e7cb` records diagnostic first-open runs at
+`bringup=0` and `bringup=1` with `runtime_engines=0`, followed by clean module
+unload and recovery of the stock `580.196.07` desktop. These diagnostic runs
+do not establish CUDA workload parity.
+
 ## GeForce RTX 2080 Ti (TU102, `10de:1e07`, 22 GiB), VFIO guest, Ubuntu 26.04 kernel 7.0.0-48 (`580.196.07` GSP-RM) ([full report](FIELD-REPORT-rtx-2080ti-tu102-vfio-580-196.md))
 
 Stock `580.196.07` and nvdriver `master` `87f84091` ran in the same guest on the same card, with the same userspace,
@@ -88,6 +120,14 @@ BAR1 checks pass. `nvidia-smi -L`, `-q` and `--query-gpu` pass on both arms with
 `Invalid Argument`, 78 `N/A`), and a short CUDA smoke passes on both: 0 vector-add mismatches, H2D/D2H 12.17/13.13 GB/s
 against stock 11.96/13.13, D2D 482.7 against 485.1 GB/s. FP32 was not clock-locked and is a sanity check only. Six
 optional `RM_CONTROL` queries return non-fatal statuses (`OBJECT_NOT_FOUND`, `NOT_SUPPORTED`, `NOT_READY`) without affecting output. At steady idle both drivers reach P8 (300/405 MHz, 23 °C, idle reason active); nvdriver's higher P0 draw right after load is transient. Teardown is clean (`fwsec-sb` result 0, `booter-unload` WPR2 hi 0) and stock 580.196.07 reloads. No Xid or Oops. Display, repeats and the CUDA Parity Suite were not run.
+
+## GeForce RTX 2080 Ti dual DisplayPort (TU102, `10de:1e07`), bare-metal Nobara — [#2048](https://github.com/nvdriver/nvdriver/issues/2048)
+
+The report records a flip failure on DP-3 and a display-channel stall on
+DP-5 on the tested `master` and #1421 builds. In a separate
+[locally patched #1421 retest](https://github.com/nvdriver/nvdriver/issues/2048#issuecomment-7886351758),
+both connectors passed all 17 DRM checks. That pass applies to the patched build,
+not to the original builds or the VFIO comparison above.
 
 ## GeForce RTX 2060 Mobile (TU106M, 6 GiB, 256 MiB BAR1), bare-metal hybrid Optimus laptop, Omarchy kernel 7.3.10 (`580.178.04` GSP-RM) — [full report](FIELD-REPORT-rtx2060m-tu106m-optimus.md)
 
@@ -116,9 +156,25 @@ Vulkan CTS 1.4.7.2 `vk-default` on nvdriver and stock 620.85.02 on the same card
 
 The kernel taint value stayed unchanged and every unload was clean. CUDA IPC (30/30) and the external memory, semaphore and fence groups match stock.
 
+## 5× GeForce RTX 3080 Ti Laptop (GA103, `10de:2420`) — [#522 retest](https://github.com/nvdriver/nvdriver/issues/522#issuecomment-7450235329)
+
+On the reporter's patched fork with no other CUDA client active, cyclic peer reads
+passed across all five GPUs. On a cross-switch pair, enabling peer access before
+allocating also allowed a 128 MiB allocation. When allocations already existed
+at peer enable, subsequent allocations still failed (`UVM_MAP_EXTERNAL_ALLOCATION`,
+RM status `0x40`). These are fork results for this host; the retest does not
+establish upstream support.
+
 ## 2× GeForce RTX 3090 (GA102, NV4, 32 GiB BAR1 on `0b`), Linux 7.3.8-1-cachyos (`580.178.04` GSP-RM, bare `master` `2cef8910`) — [full report](FIELD-REPORT-rtx-3090-ga102-nv4-580.md)
 
 Both GA102s on bare metal, stock `nvidia` blacklisted at boot (`module_blacklist`), NV4 bridge attached, explicit `pci_target=0000:0b:00.0,0000:0c:00.0` override (module default `*`), all other module parameters default. Both GPUs bring up GSP-RM 580 (`GSP-RM up` 0b / 0c), `nvidia-smi` lists both (`580.178.04`, 24576 MiB, BDF `0B` / `0C`), and the in-tree CUDA smoke suite passes (`GA10X_CUDA_SMOKE_PASS`: vec-add, atomics, pinned host async, UVM managed, CUDA graph, CUDA VMM, two-process). Peer path: despite the attached NV4 bridge, `can_access_peer` is 0 both ways (all P2P attributes 0) and peer copies run at 6.27–6.34 GB/s — about half the same run's 13.47/13.56 GB/s H2D/D2H controls, i.e. host-staged — against the same pair's stock NV4 baseline of 52.8 / 44–48 GB/s; D2D control 396.7/418.8 GB/s, every row `VERIFY_OK`. No NVIDIA Xid/Oops; PyTorch/NCCL, display and suspend not tested. Capability-off cause split (translating IOMMU vs NVLink training) is open; `iommu=pt` is the next test.
+
+## RTX A5000 Laptop GPU (GA104GLM, `10de:24b6`), bare-metal Fedora Silverblue — [#2355](https://github.com/nvdriver/nvdriver/issues/2355)
+
+On `980e5454` with `580.178.04` firmware and userspace, the reporter saw
+repeated GSP-RM control timeouts during an Nsight Systems profiling session.
+New NVML and CUDA clients subsequently failed until reboot. The report
+does not establish which request caused the stall or compare against stock.
 
 ## GeForce RTX 3060 12 GB (GA104, `10de:2487`), VFIO guest, CachyOS kernel 7.3.8 with clang and IBT (`580.196.07` GSP-RM, bare `master` `a7f991b7`) — [full report](FIELD-REPORT-rtx-3060-ga104-vfio.md)
 
@@ -147,6 +203,14 @@ Stock 580.196.07 and nvdriver ran in separate guests on the same card. Both pass
 A 9B model in Ollama gives identical output bytes on both, with a median warm generation of 71.18 tokens/s on stock and
 70.83 on nvdriver (three short runs each). Graphics, display, video engines, long runs and cold POST were not tested.
 
+## 2× Tesla V100-PCIE-16GB, ESXi passthrough — [#650 field report](https://github.com/nvdriver/nvdriver/issues/650)
+
+On the reported two-card setup without NVLink, one GPU showed intermittent
+single-bit corruption at boosted GPC clocks. The reporter observed no
+corruption during several days of serving with that card at its 555 MHz
+boot floor. This was an observation on the tested board and setup, not a
+qualification of boosted clocks or a result for other V100 boards.
+
 ## Tesla V100-SXM2-32GB, stock driver baseline (575.57.08), kernel 6.12.113 — [full report](FIELD-REPORT-v100-sxm2-stock-baseline.md)
 
 Stock driver only, for comparison with nvdriver. At idle with GPC 1290 MHz, stock runs XBAR / SYS / NVD at 1237 / 1207 / 1170 MHz with
@@ -154,6 +218,13 @@ Stock driver only, for comparison with nvdriver. At idle with GPC 1290 MHz, stoc
 four clocks together. Stock also preempts a compute kernel in the middle: 59 of 59 small kernels of a second process ran
 while all 640 blocks of a 3 s kernel were paused, with a median latency of 0.62 ms. The rail is the commanded value, not a
 sensor reading. One card, one session.
+
+## GeForce GTX 1050 Mobile (GP107M, `10de:1c8d`) — [#1960](https://github.com/nvdriver/nvdriver/issues/1960)
+
+The retest on #332 at `6810aed9` used a local diagnostic change to include
+`10de:1c8d` in the four-copy-engine path. CUDA context creation still failed
+with an out-of-memory error, and the log recorded `RM_MAP_MEMORY_DMA` status
+`0x57`. This result is for the locally modified PR build.
 
 ## Tesla P100 PCIe 16 GB, stock driver baseline (580.178.04), kernel 6.8.0-149 — [full report](FIELD-REPORT-tesla-p100-stock-baseline.md)
 
@@ -208,6 +279,19 @@ GSP-RM booted in 1.75 s (`20470 MiB` FB, `nvidia-smi`, `hwmon`, and CUDA Driver 
 and unloaded cleanly (`fwsec-sb` + `booter-unload`, `WPR2 hi=0`). The report also documents two
 edge cases: R620 userspace controls returning `0x1f` against 580.178.04 GSP-RM (`cuInit=100`),
 and `ga10x_gsp=0` + `gsp_abi=620` timing out on `620.73.04/gsp_ga10x.bin`.
+
+<a id="rtx-4070-super-ad104"></a>
+
+## GeForce RTX 4070 SUPER (AD104, `10de:2783`, 12 GiB), bare metal, Ubuntu 26.04.1 kernel 7.0.0-48 (`580.178.04` GSP-RM, `master` `6b5e116c`) — [full report](https://github.com/nvdriver/nvdriver/issues/1616#issuecomment-8048652202)
+
+Community report from [#1364](https://github.com/nvdriver/nvdriver/issues/1364). The stock reference is `580.196.07` on the same machine's normal install, so
+the two sides use different R580 releases. First open, `nvidia-smi`, the CUDA parity suite (37/37, all digests identical
+to stock), two `llama.cpp` models (identical greedy output) and H.264/HEVC/AV1 NVENC/NVDEC (identical streams and frames)
+passed, with speed on par with stock and no Xid. `total_mem` is 11705 MiB against 11871 MiB on stock.
+
+Not tested: display on `nvidia_rs`, Vulkan, suspend/resume, module unload/reload and long load. In
+[another report](https://github.com/nvdriver/nvdriver/issues/1364#issuecomment-7820646186), the same model with `580.196.07` first failed at the BAR1 check
+and reached a desktop only with a stack of local patches on an earlier `master`.
 
 ## RTX 4070 Laptop (AD106M, 8 GiB), Ubuntu kernel 7.0.0-48 — [full report](FIELD-REPORT-rtx-4070-mobile-ad106.md)
 
@@ -300,12 +384,20 @@ allocation is `89.5 µs` vs `162 µs` stock).
 
 Follow-up bare-metal Run `098` on the stacked Wave 19 R13.2 integration branch (`feat/wave13-r13-perf` @ `bdc95f85` + minimal 4-file TU106 `C57D`/BAR1/Linux-6.12 overlay, not bare `master` alone; `check_kernel_module.py` PASS `largest_stack=1008 B`), paired `3×`-per-arm against host-installed Stock `550.163.01` on the same card (`580.178.04` GSP-RM + userspace on `nvidia_rs`). Matches or beats Paired Stock on **`60/90` (`66.7%`)** metrics (`71/90 >= 98%`, median **`102.90%`**, all-90 geomean **`105.09%`**; **`60/85`** and **`142.71%`** geomean excluding the 5 observed `256 MiB` managed-memory losses against Stock `550.163.01`), sweeping Vulkan+Media (`10/10`), SM 7.5 raw compute (`3/3`), CUDA PCIe BW (`7/7`), and PyTorch compute/training (`6/6`), with `1.237×` faster 3-profile `ioctl_time.so` (`973.812` vs `1,204.919 ms`; `api_bench` `+844.4 ms` driven by `nvidia-uvm mmap0` `+762.3 ms` and `nvidia-uvm 0x1c` `+129.1 ms`, partially offset by faster RM/UVM ioctls). Over prior `v4` (`fc485e85`): `vmm_e_hostreg_pin` `2.26×`, `vmm_c_scatter` `2.09×`, `ctx_create` `77.35 -> 65.43 ms` (`1.18×`, tying Stock), `+24 MiB` usable VRAM (`7,923 MiB`), warm `Ollama qwen3:8b` `60.97 tok/s` (`+16.2%` vs Stock), warm 4K HDR10 `150f` `0.65 s` (`7.51×` RT) / `600f` `324 fps` (`10.8×` RT), and pre-/post-Stock `C57D`/`C57E` display PASS with **`0` `-EBUSY`**, `nvidia_rs_drm refcnt=0`, `0` Xids, and `tainted=12289`. Caveats: Stock baseline is `550.163.01` (`1410 MHz` GPC) vs `580.178.04` (`1890–1905 MHz`), host background load `~6`, and all `30/90` sub-100% metrics (5 observed `256 MiB` managed losses vs. Stock `550`, `memalloc_64m` `7.44%`, 13 moderate, 11 near-parity) are itemized in the report.
 
+## GeForce GTX 1650 Mobile / Max-Q (TU117M, `10de:1f9d`), bare-metal Arch Linux — [#2167](https://github.com/nvdriver/nvdriver/issues/2167)
+
+On `2cef8910` with `580.178.04` GSP-RM firmware and `620.85.02` userspace,
+the CUDA smoke test passed all seven checks, and the Vulkan render-node smoke
+test matched stock. Separately, `vulkaninfo --summary` hit an error querying
+display properties and segfaulted on the hybrid laptop with the iGPU driving
+the display.
+
 ## GeForce GTX 1650 (TU117, 4 GiB, 256 MiB BAR1), VFIO guest, Ubuntu 24.04 kernel 6.8 (`580.178.04` & `580.196.07` GSP-RM) — [full report](FIELD-REPORT-gtx1650-tu117-vfio.md)
 
 Single card in a Proxmox VFIO guest on bare `master` `c27a1d48` (no PRs stacked), compared against the stock open
 kernel module on the same VM and card for both GSP-RM releases. Cold and warm bring-up, 10/10 warm reloads, hard-stop
 recovery via FLR, and clean `rmmod` every time. **`25/25`** CUDA Parity Suite digests match stock on both releases,
-H.264/HEVC NVENC/NVDEC bitstream parity passes, and compute and memory bandwidth are at parity with launch latency
+H.264/HEVC NVENC/NVDEC functional checks pass on both drivers, and compute and memory bandwidth are at parity with launch latency
 `7–10%` higher. Rough edges: CPU maps above the 256 MiB BAR1 window are refused (`RM_MAP_MEMORY` `0x1f`), which
 fails a 3rd `cuCtxCreate` in one process (on master `ac1dd0bb` the 2nd fails for about 3 s after a large `cuMemFree`, #1577),
 and a single NVENC session once another process holds 100 MiB; fresh `cuMemAlloc` ran about `14 s/GiB` under the global RM lock until
@@ -331,3 +423,10 @@ NVENC runs 12/12 concurrent sessions and H.264/HEVC/AV1 through ffmpeg, and GSP-
 Rough edges: no `/dev/nvidiactl` without the udev rule and `nvdriver-devnodes.service`, the first power sample after
 load reads `590.01 W` (stock does the same on AD107GLM, NVIDIA/open-gpu-kernel-modules#1237) and `power.limit` reads N/A. On `2294243b`, the NVIDIA Vulkan ICD needs `libEGL.so.1` (`libegl1`) in the guest, after which Vulkan matches stock ([#1425 report](https://github.com/nvdriver/nvdriver/issues/1425#issuecomment-7729084159)),
 CUDA MPS clients fail because `MPS_COMPUTE` (`0x900e`) is not supported (#1625). CUDA fault kernels (`trap`, `brkpt`, misaligned load) hung on `master` before #1542. The parity suite's sm_70 cubin has no Ada code, so it needs a replacement such as PTX.
+
+## Headless GeForce GTX 1080 FE (GP104, `10de:1b80`), Intel iGPU primary — [#172 report](https://github.com/nvdriver/nvdriver/issues/172#issuecomment-7772856730)
+
+With `580.196.11` userspace, `vulkaninfo --summary` enumerated the GTX 1080
+under stock but returned `ERROR_INITIALIZATION_FAILED` on nvdriver
+`db694c11` through the RMAPI namespace launcher. This was an enumeration
+test on a GTX 1080, not a render-offload result for a mining SKU.

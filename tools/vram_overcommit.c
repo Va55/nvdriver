@@ -20,6 +20,7 @@
 #include <GL/gl.h>
 #include <GL/glext.h>
 #include <cuda.h>
+#include <errno.h>
 #include <stdbool.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -114,7 +115,8 @@ static VkPhysicalDeviceMemoryProperties mem_props;
 
 static uint32_t vk_type(uint32_t allowed, VkMemoryPropertyFlags want, VkMemoryPropertyFlags avoid)
 {
-    for (uint32_t i = 0; i < mem_props.memoryTypeCount; i++) {
+    uint32_t count = mem_props.memoryTypeCount < 32 ? mem_props.memoryTypeCount : 32;
+    for (uint32_t i = 0; i < count; i++) {
         VkMemoryPropertyFlags f = mem_props.memoryTypes[i].propertyFlags;
         if ((allowed >> i & 1) && (f & want) == want && !(f & avoid))
             return i;
@@ -322,16 +324,36 @@ static double timed_copy(const struct backend *b, struct chunk *c, enum dir d)
     clock_gettime(CLOCK_MONOTONIC, &t0);
     b->copy(c, d);
     clock_gettime(CLOCK_MONOTONIC, &t1);
-    return (double)(t1.tv_sec - t0.tv_sec) + (double)(t1.tv_nsec - t0.tv_nsec) / 1e9;
+    double dt = (double)(t1.tv_sec - t0.tv_sec) + (double)(t1.tv_nsec - t0.tv_nsec) / 1e9;
+    return dt > 0.0 ? dt : 0.0;
+}
+
+static double rate_gbs(uint64_t bytes, double seconds)
+{
+    return seconds > 0.0 ? (double)bytes / seconds / 1e9 : 0.0;
+}
+
+static uint64_t parse_u64(const char *s, int base, const char *what)
+{
+    char *end;
+    errno = 0;
+    unsigned long long v = strtoull(s, &end, base);
+    if (*s < '0' || *s > '9' || *end || errno != 0)
+        DIE("bad %s: %s", what, s);
+    return v;
 }
 
 static uint64_t arg_mib(const char *s)
 {
-    char *end;
-    unsigned long long v = strtoull(s, &end, 10);
-    if (*s < '0' || *s > '9' || *end || v > 1ull << 30 || v * MIB < MIN_CHUNK)
+    uint64_t v = parse_u64(s, 10, "size");
+    if (v > 1ull << 30 || v * MIB < MIN_CHUNK)
         DIE("bad size: %s", s);
     return v * MIB;
+}
+
+static uint64_t arg_u64(const char *s)
+{
+    return parse_u64(s, 0, "seed");
 }
 
 int main(int argc, char **argv)
@@ -351,7 +373,7 @@ int main(int argc, char **argv)
         switch (o) {
         case 'c': chunk = arg_mib(optarg); break;
         case 'l': limit = arg_mib(optarg); break;
-        case 's': seed = strtoull(optarg, NULL, 0); break;
+        case 's': seed = arg_u64(optarg); break;
         case 'u': target_uuid = optarg; break;
         case 'w': wait = true; break;
         default: return 2;
@@ -391,7 +413,7 @@ int main(int argc, char **argv)
             continue;
         }
         memcpy(staging, (uint8_t *)ref + SHIFT * (unsigned)n, size);
-        double t = timed_copy(b, c, UPLOAD), gbs = (double)size / t / 1e9;
+        double t = timed_copy(b, c, UPLOAD), gbs = rate_gbs(size, t);
         up += t;
         up_max = gbs > up_max ? gbs : up_max;
         held += size;
@@ -401,17 +423,19 @@ int main(int argc, char **argv)
     for (int i = 0; i < n; i++) {
         if (chunks[i].bytes != chunk)
             continue; /* the submission would dominate a small copy */
-        double gbs = (double)chunk / timed_copy(b, &chunks[i], LOCAL) / 1e9;
-        local_min = gbs < local_min ? gbs : local_min;
-        local_max = gbs > local_max ? gbs : local_max;
-        slow += gbs < SLOW_FACTOR * up_max;
+        double gbs = rate_gbs(chunk, timed_copy(b, &chunks[i], LOCAL));
+        if (gbs > 0.0) {
+            local_min = gbs < local_min ? gbs : local_min;
+            local_max = gbs > local_max ? gbs : local_max;
+            slow += (up_max > 0.0 && gbs < SLOW_FACTOR * up_max);
+        }
     }
     printf("{\"event\": \"filled\", \"api\": \"%s\", \"uuid_hex\": \"%s\", "
            "\"reported_mib\": %llu, \"scratch_mib\": %llu, \"held_mib\": %llu, "
            "\"chunks\": %d, \"refused\": %d, \"upload_gbs\": %.1f, \"local_min_gbs\": %.1f, \"local_max_gbs\": %.1f, "
            "\"slow_chunks\": %d",
            api, gpu_uuid, (unsigned long long)(total / MIB), (unsigned long long)(chunk / MIB), (unsigned long long)(held / MIB),
-           n, refused, n ? (double)held / up / 1e9 : 0, local_max > 0 ? local_min : 0, local_max, slow);
+           n, refused, n ? rate_gbs(held, up) : 0.0, local_max > 0.0 ? local_min : 0.0, local_max, slow);
     if (b == &opengl) /* what the OpenGL library itself moved to system memory */
         printf(", \"evictions\": %d, \"evicted_mib\": %d", gl_info(GL_GPU_MEMORY_INFO_EVICTION_COUNT_NVX),
                gl_info(GL_GPU_MEMORY_INFO_EVICTED_MEMORY_NVX) / 1024);
@@ -431,9 +455,10 @@ int main(int argc, char **argv)
         }
     }
     printf("{\"event\": \"checked\", \"bad_chunks\": %d, \"download_gbs\": %.1f}\n", bad,
-           n ? (double)held / down / 1e9 : 0);
+           n ? rate_gbs(held, down) : 0.0);
     fflush(stdout);
     if (wait && getchar() == EOF)
         DIE("stdin closed after the check");
+    free(ref);
     return bad != 0; /* the driver frees everything with the process */
 }

@@ -11,7 +11,11 @@ def api_outcome(events, truncated):
         kind = event.get("kind")
         if kind not in ("cuda_enter", "cuda_leave"):
             continue
-        call = event.get("tid"), event.get("name")
+        tid, name = event.get("tid"), event.get("name")
+        if type(tid) is not int or not isinstance(name, str) or not name:
+            complete = False
+            continue
+        call = tid, name
         if kind == "cuda_enter":
             pending[call] += 1
             continue
@@ -20,7 +24,7 @@ def api_outcome(events, truncated):
             return False
         saw_return = True
         pending[call] -= 1
-        if type(result) is not int or pending[call] < 0 or None in call:
+        if type(result) is not int or pending[call] < 0:
             complete = False
     return True if complete and saw_return and not any(pending.values()) else None
 

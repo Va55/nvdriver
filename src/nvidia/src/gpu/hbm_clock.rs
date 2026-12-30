@@ -2194,7 +2194,7 @@ impl HbmDeferredStep {
     }
 }
 
-fn parse_dec_u32(s: &[u8]) -> Option<u32> {
+pub(super) fn parse_dec_u32(s: &[u8]) -> Option<u32> {
     if s.is_empty() {
         return None;
     }
@@ -2225,7 +2225,7 @@ fn parse_hex_u16(s: &[u8]) -> Option<u16> {
     Some(acc)
 }
 
-fn find_byte(s: &[u8], needle: u8) -> Option<usize> {
+pub(super) fn find_byte(s: &[u8], needle: u8) -> Option<usize> {
     let mut i = 0;
     while i < s.len() {
         if s[i] == needle {
@@ -2236,7 +2236,7 @@ fn find_byte(s: &[u8], needle: u8) -> Option<usize> {
     None
 }
 
-fn rfind_byte(s: &[u8], needle: u8) -> Option<usize> {
+pub(super) fn rfind_byte(s: &[u8], needle: u8) -> Option<usize> {
     let mut i = s.len();
     while i > 0 {
         i -= 1;

@@ -1764,6 +1764,35 @@ fn a_fault_in_an_own_managed_block_is_mapped_invalidated_and_replayed() {
 }
 
 #[test]
+fn a_full_deferred_batch_preserves_service_order() {
+    // Two channels of one VA space fault on each page, highest page first. A write must lead a read, and
+    // equal accesses must keep the instance order from the first sort even across a merge boundary.
+    let mut h = harness3(512, vec![entry(KNOWN, PDB), entry(INST_B, PDB)], vec![]);
+    let pages = rf::MAX_BATCH as u32 / 2;
+    for page in (0..pages).rev() {
+        let address = BLOCK + u64::from(page) * PAGE_SIZE;
+        h.gpu.deferred_pages.insert((PDB, address));
+        let access = if page % 2 == 0 { READ } else { WRITE };
+        h.gpu.fault(pending(2 * page, INST_B, address, access), 0);
+        h.gpu.fault(pending(2 * page + 1, KNOWN, address, READ), 0);
+    }
+
+    let pass = h.pass();
+    assert!(pass.result.is_ok() && pass.deferred);
+    assert_eq!(h.w.num_deferred, 2 * pages);
+    assert_eq!(h.gpu.service_calls, pages);
+    assert_eq!(h.gpu.pushes, [Push::Replay(Replay::Start)]);
+    for (page, &[a, b]) in h.w.order.as_chunks::<2>().0.iter().enumerate() {
+        let first = &h.w.batch.faults[a as usize];
+        let second = &h.w.batch.faults[b as usize];
+        assert_eq!(first.fault_address, BLOCK + page as u64 * PAGE_SIZE);
+        assert_eq!(second.fault_address, first.fault_address);
+        assert_eq!(first.inst_ptr, if page % 2 == 0 { KNOWN } else { INST_B });
+        assert_ne!(second.inst_ptr, first.inst_ptr);
+    }
+}
+
+#[test]
 fn a_deferred_fault_is_replayed_neither_cancelled_nor_mapped() {
     // HMM H3: the page outside every managed block is resolved outside the pass, and the managed fault in the same
     // batch is serviced as before

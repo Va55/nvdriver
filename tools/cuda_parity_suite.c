@@ -7,6 +7,7 @@
  */
 #include <dlfcn.h>
 #include <errno.h>
+#include <math.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -1369,12 +1370,18 @@ int main(int argc, char **argv) {
         CHECK(cufftExecC2C(plan, (void *)(uintptr_t)d_fft, (void *)(uintptr_t)d_fft, 1 /* CUFFT_INVERSE */));
         CHECK(cuMemcpyDtoH(h_inv, d_fft, fbytes));
         int rt_ok = 1;
+        /* Swapping both directions still round-trips. At +/- a quarter turn
+         * the forward factors are powers of -i and i. For this input the
+         * imaginary sums are 126 and -130. Only their signs matter here. */
+        const int q1 = FN / 4;
+        int fwd_ok = h_fwd[2 * q1 + 1] > 0 && h_fwd[2 * (FN - q1) + 1] < 0;
         for (int i = 0; i < FN * 2; i++) {
+            if (!isfinite(h_fwd[i])) fwd_ok = 0;
             float diff = (h_inv[i] / (float)FN) - h_in[i];
             if (diff < 0.0f) diff = -diff;
             if (!(diff < 1e-3f)) rt_ok = 0;
         }
-        cufft_ok = rt_ok;
+        cufft_ok = rt_ok && fwd_ok;
         CHECK(cufftDestroy(plan));
         CHECK(cuCtxSetCurrent(ctx));
         CHECK(cuMemFree(d_fft));
@@ -1405,12 +1412,17 @@ int main(int argc, char **argv) {
         CHECK(cufftExecC2C(plan2, (void *)(uintptr_t)d_fft2, (void *)(uintptr_t)d_fft2, 1));
         CHECK(cuMemcpyDtoH(h2_inv, d_fft2, f2bytes));
         int rt2_ok = 1;
+        /* With zero frequency on the first axis the same two sums on the
+         * last axis are -3.5 and -0.5. Reversing the transform swaps them. */
+        const int q2 = NY / 4;
+        int fwd2_ok = h2_fwd[2 * q2 + 1] < h2_fwd[2 * (NY - q2) + 1];
         for (int i = 0; i < N2 * 2; i++) {
+            if (!isfinite(h2_fwd[i])) fwd2_ok = 0;
             float diff = (h2_inv[i] / (float)N2) - h2_in[i];
             if (diff < 0.0f) diff = -diff;
             if (!(diff < 1e-2f)) rt2_ok = 0;
         }
-        cufft2d_ok = rt2_ok;
+        cufft2d_ok = rt2_ok && fwd2_ok;
         CHECK(cufftDestroy(plan2));
         CHECK(cuCtxSetCurrent(ctx));
         CHECK(cuMemFree(d_fft2));

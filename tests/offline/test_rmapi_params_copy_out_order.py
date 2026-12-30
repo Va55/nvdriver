@@ -90,9 +90,12 @@ static bool nv_rs_rmapi_nested_copy_out(const u8 *top, size_t top_length)
 {
     return top_length >= 32 && status(top) == OK;
 }
-static bool nv_rs_rmapi_params_copy_out(u32 escape, const u8 *top, size_t top_length)
+static bool nv_rs_rmapi_params_copy_out(u32 escape, const u8 *top, size_t top_length,
+                                        const u8 *params, size_t params_length, bool had_nonzero_tail)
 {
     u32 cmd;
+    assert(had_nonzero_tail);
+    assert(params && params_length == sizeof(user_params));
     memcpy(&cmd, top + 8, 4);
     return escape != RM_CONTROL || top_length < 32 || status(top) == OK || cmd == COPYOUT_ON_ERROR_CMD;
 }
@@ -107,12 +110,14 @@ static void run(u32 cmd, u32 st, bool fault, bool *copied, u32 *final_status, bo
     u64 address = PARAMS_USER, nested_out = NESTED_USER;
     size_t length = sizeof(params), nested_len = sizeof(nested_buf);
     u32 write_count = 0, index;
+    u64 original_tail = 0;
     bool reply_copied = true, params_out;
 
     (void)writes;
     memcpy(top + 8, &cmd, 4);
     memcpy(top + 28, &st, 4);
     memset(params, 0x5a, sizeof(params));
+    memcpy(&original_tail, params + 8, sizeof(original_tail));
     memset(user_params, 0xa5, sizeof(user_params));
     nested_copies = params_copies = 0;
     nested_faults = fault;
