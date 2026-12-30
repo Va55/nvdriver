@@ -135,27 +135,14 @@ fn restore_link_speed_control_hold_observed(
 }
 
 /// Clears a readable pending link-speed control hold, retrying a failed restore
-/// write once, and reports whether the hold bit was observed set (so a control
-/// write was needed). An unreadable control word does not establish a pending
-/// hold.
-fn clear_pending_link_speed_control_hold_observed(
-    io: &mut impl RegisterIo,
-) -> (Result<(), PcieOverrideError>, bool) {
-    match read_link_speed_control(io) {
-        Ok(current) => {
-            let held = current & 4 != 0;
-            (clear_link_speed_control_hold_word(io, current), held)
-        }
-        Err(_) => (Ok(()), false),
-    }
-}
-
-/// Clears a readable pending link-speed control hold, retrying a failed restore
 /// write once. An unreadable control word does not establish a pending hold.
 fn clear_pending_link_speed_control_hold(
     io: &mut impl RegisterIo,
 ) -> Result<(), PcieOverrideError> {
-    clear_pending_link_speed_control_hold_observed(io).0
+    match read_link_speed_control(io) {
+        Ok(current) => clear_link_speed_control_hold_word(io, current),
+        Err(_) => Ok(()),
+    }
 }
 
 /// Clears a known pending link-speed control hold, requiring the control word
@@ -1217,21 +1204,17 @@ pub fn apply_pcie_gen_override_with_upstream_checked_state<R: RegisterIo>(
                 // failed forward write) with the bridge untouched leaves no
                 // baseline obligation: nothing changed that a later open must
                 // recover. Retain baseline verification only when the helper
-                // mutated hardware, the bridge was raised, or a hold write
-                // happened.
-                let mut clean_mutated = mutated || raise_upstream;
+                // mutated hardware (endpoint target write or retrain strobe)
+                // or the bridge was raised; clearing an inherited hold bit is
+                // cleanup, not a baseline mutation.
+                let clean_mutated = mutated || raise_upstream;
                 if let Err(errno) = restore_upstream() {
                     let mut upstream_only = make_pending(None, false);
                     upstream_only.hold_only = true;
                     *pending = Some(upstream_only);
                     return Err(PcieOverrideError::UpstreamTarget(errno));
                 }
-                let (hold_result, hold_cleared_write) =
-                    clear_pending_link_speed_control_hold_observed(io);
-                if hold_cleared_write {
-                    clean_mutated = true;
-                }
-                if let Err(error) = hold_result {
+                if let Err(error) = clear_pending_link_speed_control_hold(io) {
                     let mut hold_only_pending = make_pending(None, true);
                     hold_only_pending.hold_only = true;
                     *pending = Some(hold_only_pending);
@@ -17205,5 +17188,135 @@ mod pex_tests {
             1,
             "link recovered to the Gen1 baseline"
         );
+    }
+
+    #[test]
+    fn hold_only_cleanup_success_retains_no_baseline_obligation() {
+        struct HoldCleanupRegs {
+            lcs: u32,
+            lcs2: u32,
+            link_control: u32,
+            pex: u32,
+            lcs_reads: u32,
+            lcs2_reads: u32,
+            pex_reads: u32,
+            control_writes: u32,
+            lcs2_writes: u32,
+            strobes: u32,
+            fail_lcs2_read: bool,
+            fail_verify_read: bool,
+        }
+        impl RegisterIo for HoldCleanupRegs {
+            fn read32(&mut self, offset: u32) -> Result<u32, NvStatus> {
+                match offset {
+                    NV_XVE_LINK_CONTROL_STATUS => {
+                        self.lcs_reads += 1;
+                        // Reads: entry baseline (#1), helper pre-read resample
+                        // (#2), helper entry status (#3), Clean-arm verification (#4).
+                        if self.fail_verify_read && self.lcs_reads == 4 {
+                            return Err(NvStatus(0x65));
+                        }
+                        Ok(self.lcs)
+                    }
+                    NV_XVE_LINK_CONTROL_STATUS_2 => {
+                        self.lcs2_reads += 1;
+                        if self.fail_lcs2_read && self.lcs2_reads == 1 {
+                            return Err(NvStatus(0x65));
+                        }
+                        Ok(self.lcs2)
+                    }
+                    NV_XVE_LINK_SPEED_CONTROL => Ok(self.link_control),
+                    NV_XVE_PEX_LINK_CONTROL => {
+                        self.pex_reads += 1;
+                        Ok(self.pex)
+                    }
+                    _ => Ok(0),
+                }
+            }
+            fn write32(&mut self, offset: u32, value: u32) -> Result<(), NvStatus> {
+                match offset {
+                    NV_XVE_LINK_CONTROL_STATUS if value & LINK_CTRL_RETRAIN_BIT != 0 => {
+                        self.strobes += 1;
+                        self.lcs = value;
+                    }
+                    NV_XVE_LINK_CONTROL_STATUS => self.lcs = value,
+                    NV_XVE_LINK_CONTROL_STATUS_2 => {
+                        self.lcs2_writes += 1;
+                        self.lcs2 = value;
+                    }
+                    NV_XVE_LINK_SPEED_CONTROL => {
+                        self.control_writes += 1;
+                        self.link_control = value;
+                    }
+                    NV_XVE_PEX_LINK_CONTROL => self.pex = value,
+                    _ => {}
+                }
+                Ok(())
+            }
+        }
+        let mut regs = HoldCleanupRegs {
+            lcs: (16 << 20) | (1 << 16),
+            lcs2: 1,
+            link_control: 0x0064_0007,
+            pex: 0,
+            lcs_reads: 0,
+            lcs2_reads: 0,
+            pex_reads: 0,
+            control_writes: 0,
+            lcs2_writes: 0,
+            strobes: 0,
+            fail_lcs2_read: true,
+            fail_verify_read: true,
+        };
+        let mut pending = None;
+        let res = apply_pcie_gen_override_with_upstream_checked_state(
+            3,
+            PcieSpeed::Gen3,
+            3,
+            || 3,
+            |_| panic!("the already-at-target bridge must not be written"),
+            true,
+            &mut pending,
+            &mut regs,
+            |_| {},
+        );
+        assert_eq!(
+            res,
+            Err(PcieOverrideError::LinkStatusUnreadable(NvStatus(0x65)))
+        );
+        assert_eq!(regs.control_writes, 1, "the inherited hold bit was cleared");
+        assert_eq!(regs.link_control, 0x0064_0003, "hold cleared cleanly");
+        assert_eq!(regs.lcs2_writes, 0, "no endpoint target write happened");
+        assert_eq!(regs.strobes, 0, "no retrain strobe happened");
+        assert!(
+            pending.is_none(),
+            "successful hold-only cleanup retains no baseline obligation"
+        );
+
+        // Simulate the later link change the finding describes: a disabled
+        // request must not issue PEX training or any other I/O.
+        regs.fail_lcs2_read = false;
+        regs.fail_verify_read = false;
+        regs.lcs = (16 << 20) | (2 << 16);
+        let pex_reads = regs.pex_reads;
+        let control_writes = regs.control_writes;
+        let lcs2_writes = regs.lcs2_writes;
+        let res = apply_pcie_gen_override_with_upstream_checked_state(
+            0,
+            PcieSpeed::Gen3,
+            3,
+            || 3,
+            |_| panic!("a disabled open must not write the bridge"),
+            true,
+            &mut pending,
+            &mut regs,
+            |_| {},
+        );
+        assert_eq!(res, Ok(None));
+        assert!(pending.is_none());
+        assert_eq!(regs.pex_reads, pex_reads, "no PEX traffic on disabled open");
+        assert_eq!(regs.control_writes, control_writes);
+        assert_eq!(regs.lcs2_writes, lcs2_writes);
+        assert_eq!(regs.strobes, 0, "no recovery retrain on disabled open");
     }
 }
