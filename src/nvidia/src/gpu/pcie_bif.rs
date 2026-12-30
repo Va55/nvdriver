@@ -135,14 +135,27 @@ fn restore_link_speed_control_hold_observed(
 }
 
 /// Clears a readable pending link-speed control hold, retrying a failed restore
+/// write once, and reports whether the hold bit was observed set (so a control
+/// write was needed). An unreadable control word does not establish a pending
+/// hold.
+fn clear_pending_link_speed_control_hold_observed(
+    io: &mut impl RegisterIo,
+) -> (Result<(), PcieOverrideError>, bool) {
+    match read_link_speed_control(io) {
+        Ok(current) => {
+            let held = current & 4 != 0;
+            (clear_link_speed_control_hold_word(io, current), held)
+        }
+        Err(_) => (Ok(()), false),
+    }
+}
+
+/// Clears a readable pending link-speed control hold, retrying a failed restore
 /// write once. An unreadable control word does not establish a pending hold.
 fn clear_pending_link_speed_control_hold(
     io: &mut impl RegisterIo,
 ) -> Result<(), PcieOverrideError> {
-    match read_link_speed_control(io) {
-        Ok(current) => clear_link_speed_control_hold_word(io, current),
-        Err(_) => Ok(()),
-    }
+    clear_pending_link_speed_control_hold_observed(io).0
 }
 
 /// Clears a known pending link-speed control hold, requiring the control word
@@ -547,7 +560,10 @@ struct RetrainOutcome {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum RetrainFailure {
     /// The endpoint target was restored and no rollback strobe failed.
-    Clean(NvStatus),
+    /// `mutated` is true when the helper wrote an endpoint target or issued a
+    /// retrain strobe before this result; a pre-write failure (entry status or
+    /// saved-target read, forward target write) carries `false`.
+    Clean { status: NvStatus, mutated: bool },
     /// Restoring the endpoint target or issuing the rollback retrain strobe
     /// failed after the retrain error.
     Rollback {
@@ -568,7 +584,7 @@ impl RetrainFailure {
     /// The original retrain error, preserved when rollback also failed.
     fn retrain(self) -> NvStatus {
         match self {
-            Self::Clean(status)
+            Self::Clean { status, .. }
             | Self::Rollback {
                 retrain: status, ..
             }
@@ -1196,14 +1212,26 @@ pub fn apply_pcie_gen_override_with_upstream_checked_state<R: RegisterIo>(
                 *pending = Some(make_pending(saved_lcs2, false));
                 Err(PcieOverrideError::EndpointTarget { retrain, rollback })
             }
-            RetrainFailure::Clean(_) => {
+            RetrainFailure::Clean { mutated, .. } => {
+                // A pre-write failure (entry status read, saved-target read,
+                // failed forward write) with the bridge untouched leaves no
+                // baseline obligation: nothing changed that a later open must
+                // recover. Retain baseline verification only when the helper
+                // mutated hardware, the bridge was raised, or a hold write
+                // happened.
+                let mut clean_mutated = mutated || raise_upstream;
                 if let Err(errno) = restore_upstream() {
                     let mut upstream_only = make_pending(None, false);
                     upstream_only.hold_only = true;
                     *pending = Some(upstream_only);
                     return Err(PcieOverrideError::UpstreamTarget(errno));
                 }
-                if let Err(error) = clear_pending_link_speed_control_hold(io) {
+                let (hold_result, hold_cleared_write) =
+                    clear_pending_link_speed_control_hold_observed(io);
+                if hold_cleared_write {
+                    clean_mutated = true;
+                }
+                if let Err(error) = hold_result {
                     let mut hold_only_pending = make_pending(None, true);
                     hold_only_pending.hold_only = true;
                     *pending = Some(hold_only_pending);
@@ -1211,7 +1239,9 @@ pub fn apply_pcie_gen_override_with_upstream_checked_state<R: RegisterIo>(
                 }
                 if pex_fallback {
                     if let Err(status) = confirm_pex_idle(io) {
-                        *pending = Some(make_pending(None, false));
+                        if clean_mutated {
+                            *pending = Some(make_pending(None, false));
+                        }
                         return Err(PcieOverrideError::PexTrainingUnconfirmed(status));
                     }
                     match bif.read_settled_link_status_pex(io, &mut delay_us) {
@@ -1220,14 +1250,18 @@ pub fn apply_pcie_gen_override_with_upstream_checked_state<R: RegisterIo>(
                             Ok(None)
                         }
                         Ok(status) => {
-                            *pending = Some(make_pending(None, false));
+                            if clean_mutated {
+                                *pending = Some(make_pending(None, false));
+                            }
                             Err(PcieOverrideError::LinkChanged {
                                 before,
                                 observed: status.speed,
                             })
                         }
                         Err(status) => {
-                            *pending = Some(make_pending(None, false));
+                            if clean_mutated {
+                                *pending = Some(make_pending(None, false));
+                            }
                             Err(PcieOverrideError::LinkStatusUnreadable(status))
                         }
                     }
@@ -1286,9 +1320,11 @@ fn retrain_endpoint_link<R: RegisterIo>(
 }
 
 /// Confirms PEX idle when applicable before any target or hold write, restores
-/// the upstream and endpoint targets, clears a pending hold, retrains the
-/// endpoint only after idle is confirmed, and verifies the link returned to
-/// `before`.
+/// the upstream bridge target, temporarily programs the negotiated baseline as
+/// the endpoint target for the recovery retrain, clears a pending hold,
+/// retrains the endpoint only after idle is confirmed, verifies the link
+/// returned to `before`, and restores the saved endpoint target word without
+/// another strobe.
 fn rollback_override_targets<R: RegisterIo>(
     io: &mut R,
     bif: &PcieBifState,
@@ -1312,8 +1348,13 @@ fn rollback_override_targets<R: RegisterIo>(
         }
     }
     let upstream = restore_upstream();
-    let endpoint = match saved_lcs2 {
-        Some(saved) => write_endpoint_target(io, saved),
+    // Program the negotiated baseline as the endpoint target for the recovery
+    // retrain; the saved target is written back afterward, without another
+    // strobe, so a saved target above the baseline cannot retrain the link
+    // away from the baseline.
+    let recovery = saved_lcs2.map(|saved| ((saved & !0xf) | ((before as u32) & 0xf), saved));
+    let endpoint = match recovery {
+        Some((baseline, _)) => write_endpoint_target(io, baseline),
         None => Ok(()),
     };
     let hold = if hold_known_pending {
@@ -1329,6 +1370,12 @@ fn rollback_override_targets<R: RegisterIo>(
     } else {
         Ok(())
     };
+    let restore_saved = match recovery {
+        Some((baseline, saved)) if endpoint.is_ok() && baseline != saved => {
+            write_endpoint_target(io, saved)
+        }
+        _ => Ok(()),
+    };
     if let Err(status) = upstream {
         return Err(PcieOverrideError::UpstreamTarget(status));
     }
@@ -1339,6 +1386,12 @@ fn rollback_override_targets<R: RegisterIo>(
         });
     }
     if let Err(status) = retrain {
+        return Err(PcieOverrideError::EndpointTarget {
+            retrain: late_status,
+            rollback: status,
+        });
+    }
+    if let Err(status) = restore_saved {
         return Err(PcieOverrideError::EndpointTarget {
             retrain: late_status,
             rollback: status,
@@ -3372,14 +3425,24 @@ impl PcieBifState {
         mut delay_us: impl FnMut(u32),
         mut restore_upstream: impl FnMut() -> Result<(), i32>,
     ) -> Result<RetrainOutcome, RetrainFailure> {
-        let saved_lcs2 = io
-            .read32(NV_XVE_LINK_CONTROL_STATUS_2)
-            .map_err(RetrainFailure::Clean)?;
+        let saved_lcs2 =
+            io.read32(NV_XVE_LINK_CONTROL_STATUS_2)
+                .map_err(|status| RetrainFailure::Clean {
+                    status,
+                    mutated: false,
+                })?;
         if super::bar0_poll::is_pri_fault_word(saved_lcs2) {
-            return Err(RetrainFailure::Clean(super::stage::GPU_IS_LOST));
+            return Err(RetrainFailure::Clean {
+                status: super::stage::GPU_IS_LOST,
+                mutated: false,
+            });
         }
-        write_xve_link_ctrl2(io, (saved_lcs2 & !0xf) | (effective as u32))
-            .map_err(RetrainFailure::Clean)?;
+        write_xve_link_ctrl2(io, (saved_lcs2 & !0xf) | (effective as u32)).map_err(|status| {
+            RetrainFailure::Clean {
+                status,
+                mutated: false,
+            }
+        })?;
         let mut retrain_triggered = false;
         let mut forward_wait_unsettled = false;
         let result: Result<PcieSpeed, NvStatus> = (|| {
@@ -3407,7 +3470,18 @@ impl PcieBifState {
             Err(status) => status,
         };
         let rollback: Result<(), RetrainFailure> = (|| {
-            let endpoint = write_xve_link_ctrl2(io, saved_lcs2);
+            // Retrain back toward the negotiated baseline: temporarily program
+            // `before` as the endpoint target, verify the link settles at the
+            // baseline, then restore the saved target word without another
+            // strobe (stock `rollback_endpoint_target` pattern). Without the
+            // temporary baseline a saved target above `before` would retrain
+            // the link away from the baseline.
+            let recovery_target = if retrain_triggered {
+                (saved_lcs2 & !0xf) | ((before as u32) & 0xf)
+            } else {
+                saved_lcs2
+            };
+            let endpoint = write_xve_link_ctrl2(io, recovery_target);
             if let Err(errno) = restore_upstream() {
                 return Err(RetrainFailure::UpstreamRestore {
                     retrain,
@@ -3427,48 +3501,45 @@ impl PcieBifState {
                     saved_lcs2: Some(saved_lcs2),
                 });
             }
-            if retrain_triggered {
-                let cur1 = Self::wait_for_training_clear_word_pex(io, &mut delay_us).map_err(
-                    |rollback| RetrainFailure::Rollback {
-                        retrain,
-                        rollback,
-                        saved_lcs2: Some(saved_lcs2),
-                    },
-                )?;
-                write_xve_link_ctrl(io, cur1 | LINK_CTRL_RETRAIN_BIT).map_err(|rollback| {
-                    RetrainFailure::Rollback {
-                        retrain,
-                        rollback,
-                        saved_lcs2: Some(saved_lcs2),
+            let verify: Result<(), NvStatus> = if retrain_triggered {
+                (|| {
+                    let cur1 = Self::wait_for_training_clear_word_pex(io, &mut delay_us)?;
+                    write_xve_link_ctrl(io, cur1 | LINK_CTRL_RETRAIN_BIT)?;
+                    delay_us(500);
+                    let settled = Self::wait_for_training_clear_word_pex(io, &mut delay_us)?;
+                    let after = Self::decode_settled_speed_pex(settled)?;
+                    if after != before {
+                        return Err(NvStatus(0x65));
                     }
-                })?;
-                delay_us(500);
-                let settled = Self::wait_for_training_clear_word_pex(io, &mut delay_us).map_err(
-                    |rollback| RetrainFailure::Rollback {
-                        retrain,
-                        rollback,
-                        saved_lcs2: Some(saved_lcs2),
-                    },
-                )?;
-                let after = Self::decode_settled_speed_pex(settled).map_err(|rollback| {
-                    RetrainFailure::Rollback {
-                        retrain,
-                        rollback,
-                        saved_lcs2: Some(saved_lcs2),
-                    }
-                })?;
-                if after != before {
-                    return Err(RetrainFailure::Rollback {
-                        retrain,
-                        rollback: NvStatus(0x65),
-                        saved_lcs2: Some(saved_lcs2),
-                    });
-                }
-            }
+                    Ok(())
+                })()
+            } else {
+                Ok(())
+            };
+            // Restore the saved endpoint target after the recovery strobe; a
+            // target write does not trigger another retrain.
+            let restore_saved = if recovery_target != saved_lcs2 {
+                write_endpoint_target(io, saved_lcs2)
+            } else {
+                Ok(())
+            };
+            verify.map_err(|rollback| RetrainFailure::Rollback {
+                retrain,
+                rollback,
+                saved_lcs2: Some(saved_lcs2),
+            })?;
+            restore_saved.map_err(|rollback| RetrainFailure::Rollback {
+                retrain,
+                rollback,
+                saved_lcs2: Some(saved_lcs2),
+            })?;
             Ok(())
         })();
         match rollback {
-            Ok(()) => Err(RetrainFailure::Clean(retrain)),
+            Ok(()) => Err(RetrainFailure::Clean {
+                status: retrain,
+                mutated: true,
+            }),
             Err(failure) => Err(failure),
         }
     }
@@ -3514,7 +3585,10 @@ impl PcieBifState {
     ) -> Result<RetrainOutcome, RetrainFailure> {
         let before = self
             .read_settled_link_status_pex(io, &mut delay_us)
-            .map_err(RetrainFailure::Clean)?
+            .map_err(|status| RetrainFailure::Clean {
+                status,
+                mutated: false,
+            })?
             .speed;
         let effective = requested.min(self.max_speed).min(upstream_max);
         if before >= effective {
@@ -10461,6 +10535,7 @@ mod pex_tests {
         link_control: u32,
         pex: u32,
         pex_reads: u32,
+        strobes: u32,
     }
 
     impl DegradedEntryRegs {
@@ -10471,6 +10546,7 @@ mod pex_tests {
                 link_control: 0x0064_0003,
                 pex: 0,
                 pex_reads: 0,
+                strobes: 0,
             }
         }
     }
@@ -10496,6 +10572,7 @@ mod pex_tests {
             match offset {
                 NV_XVE_LINK_CONTROL_STATUS => {
                     if value & LINK_CTRL_RETRAIN_BIT != 0 {
+                        self.strobes += 1;
                         self.lcs = (self.lcs & !(0xf << 16)) | ((self.lcs2 & 0xf) << 16);
                     } else {
                         self.lcs = value;
@@ -10771,10 +10848,12 @@ mod pex_tests {
     }
 
     #[test]
-    fn degraded_entry_with_stale_lcs2_target_reports_link_changed_after_rollback() {
-        // Entry link is Gen1 while LCS2 already targets Gen3. Rollback restores
-        // the saved target and retrains up, so the final baseline check reports
-        // LinkChanged instead of silently accepting the different speed.
+    fn degraded_entry_with_stale_lcs2_target_rolls_back_to_baseline() {
+        // Entry link is Gen1 while LCS2 already targets Gen3. Rollback
+        // temporarily programs the negotiated Gen1 baseline for the recovery
+        // retrain, verifies the link settles at Gen1, then restores the saved
+        // Gen3 target word without another strobe, so the attempt rolls back
+        // cleanly instead of retraining the link away from the baseline.
         let mut regs = DegradedEntryRegs::new();
         let mut bridge_tls = 1u32;
         let res = apply_pcie_gen_override_with_upstream_checked(
@@ -10790,15 +10869,18 @@ mod pex_tests {
             &mut regs,
             |_| {},
         );
-        assert_eq!(
-            res,
-            Err(PcieOverrideError::LinkChanged {
-                before: PcieSpeed::Gen1,
-                observed: PcieSpeed::Gen3,
-            })
-        );
+        assert_eq!(res, Ok(None));
         assert_eq!(bridge_tls, 1, "bridge target restored");
         assert_eq!(regs.lcs2 & 0xf, 3, "saved LCS2 target restored");
+        assert_eq!(
+            (regs.lcs >> 16) & 0xf,
+            1,
+            "rollback retrained to the Gen1 baseline"
+        );
+        assert_eq!(
+            regs.strobes, 2,
+            "forward strobe plus one baseline recovery strobe"
+        );
         assert_eq!(
             regs.pex_reads, 3,
             "initial, late idle, and rollback PEX checks ran"
@@ -16733,5 +16815,219 @@ mod pex_tests {
             "PEX idle confirmed before the hold restore write"
         );
         assert_eq!(idle.link_control, 0x0064_0003);
+    }
+
+    #[test]
+    fn clean_arm_pre_write_failure_retains_no_baseline_obligation() {
+        struct PreWriteCleanRegs {
+            lcs: u32,
+            lcs2: u32,
+            link_control: u32,
+            pex: u32,
+            lcs_reads: u32,
+            pex_reads: u32,
+            writes: u32,
+            fail_entry_read: bool,
+            fail_verify_read: bool,
+        }
+        impl RegisterIo for PreWriteCleanRegs {
+            fn read32(&mut self, offset: u32) -> Result<u32, NvStatus> {
+                match offset {
+                    NV_XVE_LINK_CONTROL_STATUS => {
+                        self.lcs_reads += 1;
+                        // Reads: entry baseline (#1), below-target resample (#2),
+                        // helper entry status (#3), Clean-arm verification (#4).
+                        if self.fail_entry_read && self.lcs_reads == 3 {
+                            return Err(NvStatus(0x65));
+                        }
+                        if self.fail_verify_read && self.lcs_reads == 4 {
+                            return Err(NvStatus(0x65));
+                        }
+                        Ok(self.lcs)
+                    }
+                    NV_XVE_LINK_CONTROL_STATUS_2 => Ok(self.lcs2),
+                    NV_XVE_LINK_SPEED_CONTROL => Ok(self.link_control),
+                    NV_XVE_PEX_LINK_CONTROL => {
+                        self.pex_reads += 1;
+                        Ok(self.pex)
+                    }
+                    _ => Ok(0),
+                }
+            }
+            fn write32(&mut self, offset: u32, value: u32) -> Result<(), NvStatus> {
+                self.writes += 1;
+                match offset {
+                    NV_XVE_LINK_CONTROL_STATUS_2 => self.lcs2 = value,
+                    NV_XVE_LINK_CONTROL_STATUS => self.lcs = value,
+                    NV_XVE_LINK_SPEED_CONTROL => self.link_control = value,
+                    NV_XVE_PEX_LINK_CONTROL => self.pex = value,
+                    _ => {}
+                }
+                Ok(())
+            }
+        }
+        let mut regs = PreWriteCleanRegs {
+            lcs: (16 << 20) | (1 << 16),
+            lcs2: 1,
+            link_control: 0x0064_0003,
+            pex: 0,
+            lcs_reads: 0,
+            pex_reads: 0,
+            writes: 0,
+            fail_entry_read: true,
+            fail_verify_read: true,
+        };
+        let mut pending = None;
+        let res = apply_pcie_gen_override_with_upstream_checked_state(
+            3,
+            PcieSpeed::Gen3,
+            3,
+            || 3,
+            |_| panic!("the already-at-target bridge must not be written"),
+            true,
+            &mut pending,
+            &mut regs,
+            |_| {},
+        );
+        assert_eq!(
+            res,
+            Err(PcieOverrideError::LinkStatusUnreadable(NvStatus(0x65)))
+        );
+        assert!(
+            pending.is_none(),
+            "a pre-write failure with an untouched bridge retains no baseline obligation"
+        );
+        assert_eq!(regs.writes, 0, "no register write happened on this open");
+
+        let pex_reads = regs.pex_reads;
+        let lcs_reads = regs.lcs_reads;
+        regs.fail_entry_read = false;
+        regs.fail_verify_read = false;
+        let res = apply_pcie_gen_override_with_upstream_checked_state(
+            0,
+            PcieSpeed::Gen3,
+            3,
+            || 3,
+            |_| panic!("a disabled open must not write the bridge"),
+            true,
+            &mut pending,
+            &mut regs,
+            |_| {},
+        );
+        assert_eq!(res, Ok(None));
+        assert!(pending.is_none());
+        assert_eq!(
+            regs.pex_reads, pex_reads,
+            "disabled retry performs no PEX traffic"
+        );
+        assert_eq!(
+            regs.lcs_reads, lcs_reads,
+            "disabled retry performs no BAR0 reads"
+        );
+        assert_eq!(regs.writes, 0);
+    }
+
+    #[test]
+    fn stale_saved_target_rollback_retrains_to_baseline_before_restoring_saved_target() {
+        struct StaleTargetRollbackRegs {
+            lcs: u32,
+            lcs2: u32,
+            link_control: u32,
+            pex: u32,
+            strobes: u32,
+            lcs2_writes: [u32; 4],
+            lcs2_write_count: u32,
+            fail_lcs_read_after_first_strobe: bool,
+            fault_seen: bool,
+        }
+        impl RegisterIo for StaleTargetRollbackRegs {
+            fn read32(&mut self, offset: u32) -> Result<u32, NvStatus> {
+                match offset {
+                    NV_XVE_LINK_CONTROL_STATUS => {
+                        if self.fail_lcs_read_after_first_strobe
+                            && self.strobes == 1
+                            && !self.fault_seen
+                        {
+                            self.fault_seen = true;
+                            return Err(NvStatus(0x65));
+                        }
+                        Ok(self.lcs)
+                    }
+                    NV_XVE_LINK_CONTROL_STATUS_2 => Ok(self.lcs2),
+                    NV_XVE_LINK_SPEED_CONTROL => Ok(self.link_control),
+                    NV_XVE_PEX_LINK_CONTROL => Ok(self.pex),
+                    _ => Ok(0),
+                }
+            }
+            fn write32(&mut self, offset: u32, value: u32) -> Result<(), NvStatus> {
+                match offset {
+                    NV_XVE_LINK_CONTROL_STATUS_2 => {
+                        if (self.lcs2_write_count as usize) < self.lcs2_writes.len() {
+                            self.lcs2_writes[self.lcs2_write_count as usize] = value & 0xf;
+                        }
+                        self.lcs2_write_count += 1;
+                        self.lcs2 = value;
+                    }
+                    NV_XVE_LINK_CONTROL_STATUS if value & LINK_CTRL_RETRAIN_BIT != 0 => {
+                        self.strobes += 1;
+                        self.lcs = (self.lcs & !(0xf << 16)) | ((self.lcs2 & 0xf) << 16);
+                    }
+                    NV_XVE_LINK_CONTROL_STATUS => self.lcs = value,
+                    NV_XVE_LINK_SPEED_CONTROL => self.link_control = value,
+                    NV_XVE_PEX_LINK_CONTROL => self.pex = value,
+                    _ => {}
+                }
+                Ok(())
+            }
+        }
+        let mut regs = StaleTargetRollbackRegs {
+            lcs: (16 << 20) | (1 << 16),
+            lcs2: 3,
+            link_control: 0x0064_0003,
+            pex: 0,
+            strobes: 0,
+            lcs2_writes: [0; 4],
+            lcs2_write_count: 0,
+            fail_lcs_read_after_first_strobe: true,
+            fault_seen: false,
+        };
+        let bridge_tls = core::cell::Cell::new(1u32);
+        let mut pending = None;
+        let res = apply_pcie_gen_override_with_upstream_checked_state(
+            3,
+            PcieSpeed::Gen3,
+            3,
+            || bridge_tls.get() as i32,
+            |v| {
+                bridge_tls.set(v);
+                0
+            },
+            true,
+            &mut pending,
+            &mut regs,
+            |_| {},
+        );
+        assert_eq!(res, Ok(None), "the failed attempt rolls back cleanly");
+        assert!(pending.is_none());
+        assert_eq!(bridge_tls.get(), 1, "bridge target restored");
+        assert_eq!(
+            regs.lcs2_write_count, 3,
+            "forward target, temporary baseline, saved target restores"
+        );
+        assert_eq!(
+            regs.lcs2_writes[..3],
+            [3, 1, 3],
+            "forward Gen3 target, temporary Gen1 baseline for rollback, saved Gen3 target restored"
+        );
+        assert_eq!(
+            regs.strobes, 2,
+            "forward strobe plus one baseline recovery strobe"
+        );
+        assert_eq!(
+            (regs.lcs >> 16) & 0xf,
+            1,
+            "link recovered to the Gen1 baseline"
+        );
+        assert_eq!(regs.lcs2 & 0xf, 3, "saved Gen3 target restored");
     }
 }
