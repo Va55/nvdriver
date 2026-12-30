@@ -1019,6 +1019,7 @@ pub fn apply_pcie_gen_override_with_upstream_checked_state<R: RegisterIo>(
         io,
         requested,
         upstream_max,
+        Some(before),
         &mut delay_us,
         &mut restore_upstream,
     ) {
@@ -3404,6 +3405,7 @@ impl PcieBifState {
         &self,
         io: &mut impl RegisterIo,
         before: PcieSpeed,
+        recovery_baseline: PcieSpeed,
         effective: PcieSpeed,
         mut delay_us: impl FnMut(u32),
         mut restore_upstream: impl FnMut() -> Result<(), i32>,
@@ -3453,14 +3455,17 @@ impl PcieBifState {
             Err(status) => status,
         };
         let rollback: Result<(), RetrainFailure> = (|| {
-            // Retrain back toward the negotiated baseline: temporarily program
-            // `before` as the endpoint target, verify the link settles at the
-            // baseline, then restore the saved target word without another
-            // strobe (stock `rollback_endpoint_target` pattern). Without the
-            // temporary baseline a saved target above `before` would retrain
-            // the link away from the baseline.
+            // Retrain back toward the caller's pre-attempt recovery baseline:
+            // temporarily program `recovery_baseline` as the endpoint target,
+            // verify the link settles at that baseline, then restore the saved
+            // target word without another strobe (stock
+            // `rollback_endpoint_target` pattern). Without the temporary
+            // baseline a saved target above the baseline would retrain the
+            // link away from it; using the caller's baseline (not a fresh
+            // helper sample) keeps recovery on the speed captured before this
+            // open began mutating hardware.
             let recovery_target = if retrain_triggered {
-                (saved_lcs2 & !0xf) | ((before as u32) & 0xf)
+                (saved_lcs2 & !0xf) | ((recovery_baseline as u32) & 0xf)
             } else {
                 saved_lcs2
             };
@@ -3498,7 +3503,7 @@ impl PcieBifState {
                     delay_us(500);
                     let settled = Self::wait_for_training_clear_word_pex(io, &mut delay_us)?;
                     let after = Self::decode_settled_speed_pex(settled)?;
-                    if after != before {
+                    if after != recovery_baseline {
                         return Err(NvStatus(0x65));
                     }
                     Ok(())
@@ -3560,6 +3565,7 @@ impl PcieBifState {
             io,
             requested,
             upstream_max,
+            None,
             delay_us,
             || Ok(()),
         )
@@ -3570,6 +3576,7 @@ impl PcieBifState {
         io: &mut impl RegisterIo,
         requested: PcieSpeed,
         upstream_max: PcieSpeed,
+        recovery_baseline: Option<PcieSpeed>,
         mut delay_us: impl FnMut(u32),
         mut restore_upstream: impl FnMut() -> Result<(), i32>,
     ) -> Result<RetrainOutcome, RetrainFailure> {
@@ -3591,6 +3598,7 @@ impl PcieBifState {
         self.retrain_to_effective_speed_pex(
             io,
             before,
+            recovery_baseline.unwrap_or(before),
             effective,
             &mut delay_us,
             &mut restore_upstream,
@@ -3658,7 +3666,7 @@ impl PcieBifState {
             return Ok((before, before));
         }
         let outcome = self
-            .retrain_to_effective_speed_pex(io, before, effective, &mut delay_us, || Ok(()))
+            .retrain_to_effective_speed_pex(io, before, before, effective, &mut delay_us, || Ok(()))
             .map_err(|failure| (failure.retrain(), Some(before)))?;
         if !pex_fallback {
             return Ok((before, outcome.after));
@@ -17318,5 +17326,101 @@ mod pex_tests {
         assert_eq!(regs.control_writes, control_writes);
         assert_eq!(regs.lcs2_writes, lcs2_writes);
         assert_eq!(regs.strobes, 0, "no recovery retrain on disabled open");
+    }
+
+    #[test]
+    fn mirror_only_rollback_uses_the_callers_baseline_when_the_link_drifts() {
+        struct DriftingLinkRegs {
+            lcs: u32,
+            lcs2: u32,
+            link_control: u32,
+            lcs_reads: u32,
+            lcs2_writes: [u32; 4],
+            lcs2_write_count: u32,
+            strobes: u32,
+            fault_seen: bool,
+        }
+        impl RegisterIo for DriftingLinkRegs {
+            fn read32(&mut self, offset: u32) -> Result<u32, NvStatus> {
+                match offset {
+                    NV_XVE_LINK_CONTROL_STATUS => {
+                        self.lcs_reads += 1;
+                        // The link drifts to Gen2 after the caller's outer
+                        // baseline sample (#1) and before the helper's sample (#2).
+                        if self.lcs_reads == 2 {
+                            self.lcs = (self.lcs & !(0xf << 16)) | (2 << 16);
+                        }
+                        // The first status read after the forward strobe fails.
+                        if self.strobes == 1 && !self.fault_seen {
+                            self.fault_seen = true;
+                            return Err(NvStatus(0x65));
+                        }
+                        Ok(self.lcs)
+                    }
+                    NV_XVE_LINK_CONTROL_STATUS_2 => Ok(self.lcs2),
+                    NV_XVE_LINK_SPEED_CONTROL => Ok(self.link_control),
+                    _ => Ok(0),
+                }
+            }
+            fn write32(&mut self, offset: u32, value: u32) -> Result<(), NvStatus> {
+                match offset {
+                    NV_XVE_LINK_CONTROL_STATUS_2 => {
+                        if (self.lcs2_write_count as usize) < self.lcs2_writes.len() {
+                            self.lcs2_writes[self.lcs2_write_count as usize] = value & 0xf;
+                        }
+                        self.lcs2_write_count += 1;
+                        self.lcs2 = value;
+                    }
+                    NV_XVE_LINK_CONTROL_STATUS if value & LINK_CTRL_RETRAIN_BIT != 0 => {
+                        self.strobes += 1;
+                        self.lcs = (self.lcs & !(0xf << 16)) | ((self.lcs2 & 0xf) << 16);
+                    }
+                    NV_XVE_LINK_CONTROL_STATUS => self.lcs = value,
+                    NV_XVE_LINK_SPEED_CONTROL => self.link_control = value,
+                    _ => {}
+                }
+                Ok(())
+            }
+        }
+        let mut regs = DriftingLinkRegs {
+            lcs: (16 << 20) | (1 << 16),
+            lcs2: 3,
+            link_control: 0x0064_0003,
+            lcs_reads: 0,
+            lcs2_writes: [0; 4],
+            lcs2_write_count: 0,
+            strobes: 0,
+            fault_seen: false,
+        };
+        let mut pending = None;
+        let res = apply_pcie_gen_override_with_upstream_checked_state(
+            3,
+            PcieSpeed::Gen3,
+            3,
+            || 3,
+            |_| panic!("the already-at-target bridge must not be written"),
+            false,
+            &mut pending,
+            &mut regs,
+            |_| {},
+        );
+        assert_eq!(res, Ok(None));
+        assert!(pending.is_none());
+        assert_eq!(
+            regs.lcs2_write_count, 3,
+            "forward target, temporary recovery baseline, saved target restore"
+        );
+        assert_eq!(
+            regs.lcs2_writes[..3],
+            [3, 1, 3],
+            "recovery targeted the caller's Gen1 baseline, not the drifted Gen2 sample"
+        );
+        assert_eq!(regs.strobes, 2, "forward strobe plus one recovery strobe");
+        assert_eq!(
+            (regs.lcs >> 16) & 0xf,
+            1,
+            "the caller's Gen1 baseline was restored, not the helper's Gen2 sample"
+        );
+        assert_eq!(regs.lcs2 & 0xf, 3, "saved Gen3 target restored");
     }
 }
