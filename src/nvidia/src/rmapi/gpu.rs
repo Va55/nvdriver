@@ -238,7 +238,7 @@ pub const CMD_RC_SOFT_DISABLE_WATCHDOG: u32 = 0x2080_2210;
 pub const CMD_RC_SET_CLEAN_ERROR_HISTORY: u32 = 0x2080_2211;
 pub const CMD_ENGINES: u32 = 0x2080_0170;
 pub const CMD_FB_CAPS_V2: u32 = 0x80_1307;
-pub const CMD_FB_SET_ZBC_REFERENCED: u32 = 0x80_1308;
+pub const CMD_FB_SET_DEFAULT_VIDMEM_PHYSICALITY: u32 = 0x80_1308;
 pub const CMD_PERF_SET_CUDA_LIMIT: u32 = 0x80_1909;
 pub const CMD_GPU_INFO_V2: u32 = 0x2080_0102;
 pub const CMD_GPU_NAME_STRING: u32 = 0x2080_0110;
@@ -349,7 +349,7 @@ pub const IMPLEMENTED: [u32; 2075] = [
     CMD_GPU_GET_BYTE_541D,
     CMD_GPU_SYNC_DISPLAY_OWNER,
     CMD_GPU_GET_BYTE_96A,
-    CMD_FB_SET_ZBC_REFERENCED,
+    CMD_FB_SET_DEFAULT_VIDMEM_PHYSICALITY,
     CMD_FB_SET_MEMSYS_8C49,
     CMD_MC_QUERY_POWERGATING_PARAMETER,
     CMD_MC_SET_POWERGATING_PARAMETER,
@@ -7953,6 +7953,8 @@ pub struct Entry {
     pub default_pdb: Option<PageDir>,
     /// Unique VA-space identity for this Device's default VA space.
     pub default_space_id: u64,
+    /// Device default for new non-EGM vidmem requests with DEFAULT physicality (0x801308).
+    pub vidmem_physicality: u32,
     /// Byte offset, limit and flags for `0x0002` (`NV01_CONTEXT_DMA`,
     /// `NV_CONTEXT_DMA_ALLOCATION_PARAMS` +0x04/+0x10/+0x18); 0 for all other object kinds.
     pub ctxdma_flags: u32,
@@ -13162,22 +13164,26 @@ impl<const N: usize, A: RmAlloc> GpuClasses<N, A> {
         let slot = self.entry_slot(client, handle)?;
         self.entries[slot]
     }
-    fn find_device(&self, client: u32, handle: u32) -> Option<Entry> {
+    fn device_slot(&self, client: u32, handle: u32) -> Option<usize> {
         if handle == 0 {
             return None;
         }
+        let is_device = |e: &Entry| e.kind == Kind::Device;
         if self.entry_index.is_active() {
-            let slot =
-                lowest_indexed_slot_where(&self.entries, &self.entry_index, client, handle, |e| {
-                    e.kind == Kind::Device
-                })?;
-            return self.entries[slot];
+            return lowest_indexed_slot_where(
+                &self.entries,
+                &self.entry_index,
+                client,
+                handle,
+                is_device,
+            );
         }
-        self.entries
-            .iter()
-            .flatten()
-            .find(|e| e.client == client && e.handle == handle && e.kind == Kind::Device)
-            .copied()
+        self.entries.iter().position(|e| {
+            e.is_some_and(|e| e.client == client && e.handle == handle && is_device(&e))
+        })
+    }
+    fn find_device(&self, client: u32, handle: u32) -> Option<Entry> {
+        self.entries[self.device_slot(client, handle)?]
     }
     pub fn entries(&self) -> impl Iterator<Item = &Entry> {
         self.entries.iter().flatten()
@@ -13575,6 +13581,7 @@ impl<const N: usize, A: RmAlloc> GpuClasses<N, A> {
             dma_limit: 0,
             default_pdb: None,
             default_space_id: 0,
+            vidmem_physicality: 0,
             ctxdma_flags: 0,
             ctxdma_offset: 0,
             ctxdma_limit: 0,
@@ -14083,6 +14090,42 @@ impl<const N: usize, A: RmAlloc> GpuClasses<N, A> {
             .unwrap_or(0);
         self.refresh_virtual_roots_for_space(gpu, space_id);
         status::OK
+    }
+    /// The four control values have the same encoding as NVOS32_ATTR_PHYSICALITY.
+    fn set_device_vidmem_physicality(&mut self, client: u32, handle: u32, value: u32) -> NvStatus {
+        if value > 3 {
+            return status::INVALID_ARGUMENT;
+        }
+        let Some(entry) = self
+            .device_slot(client, handle)
+            .and_then(|slot| self.entries[slot].as_mut())
+        else {
+            return status::OBJECT_NOT_FOUND;
+        };
+        entry.vidmem_physicality = value;
+        status::OK
+    }
+    /// Applies the Device default to a full vidmem block and returns the GPU of its parent.
+    pub fn prepare_video_request(
+        &self,
+        client: u32,
+        parent: u32,
+        params: &mut [u8],
+    ) -> Option<u32> {
+        let params = params.first_chunk_mut::<{ memory::PARAMS }>()?;
+        // A Device handle may be shadowed by a newer Memory entry, so look up Device entries only.
+        let device = self.find_device(client, parent).or_else(|| {
+            let sub = self
+                .find(client, parent)
+                .filter(|e| e.kind == Kind::Subdevice)?;
+            self.find_device(sub.client, sub.parent)
+        })?;
+        // USE_EGM keeps its original physicality even on the local vidmem route (stock divergence SD-5204).
+        if get(params, 28) & (1 << 24) == 0 {
+            let attr = memory::default_physicality(get(params, 24), device.vidmem_physicality);
+            put(params, 24, attr);
+        }
+        Some(device.gpu_id)
     }
     /// Records the page directory for a Device (`0x80`) default VA space (`hVASpace == 0`)
     /// and propagates it to all Devices sharing the same nonzero `default_space_id` on that GPU.
@@ -15834,6 +15877,7 @@ impl<const N: usize, A: RmAlloc> Bound<'_, N, A> {
             dma_limit: 0,
             default_pdb,
             default_space_id,
+            vidmem_physicality: 0,
             ctxdma_flags: 0,
             ctxdma_offset: 0,
             ctxdma_limit: 0,
@@ -15877,6 +15921,7 @@ impl<const N: usize, A: RmAlloc> Bound<'_, N, A> {
             dma_limit: 0,
             default_pdb: None,
             default_space_id: 0,
+            vidmem_physicality: 0,
             ctxdma_flags: 0,
             ctxdma_offset: 0,
             ctxdma_limit: 0,
@@ -16182,10 +16227,13 @@ impl<const N: usize, A: RmAlloc> Bound<'_, N, A> {
 
     /// 0x40 (`memory::video`): frames of the GPU's physical memory allocator.
     fn video_memory(&mut self, object: &ObjectRef, params: &mut [u8]) -> NvStatus {
-        let Some(device) = self.device_above(object) else {
+        let Some(gpu_id) = self
+            .classes
+            .prepare_video_request(object.client, object.parent, params)
+        else {
             return status::INVALID_OBJECT_PARENT;
         };
-        let (region, turing_plus, geom) = match self.gpus.facts_mut(device.gpu_id) {
+        let (region, turing_plus, geom) = match self.gpus.facts_mut(gpu_id) {
             Some(facts) if facts.boot0 != 0 => (
                 facts.video,
                 !facts.is_gv100() && facts.arch()[0] >= 0x160,
@@ -16203,7 +16251,6 @@ impl<const N: usize, A: RmAlloc> Bound<'_, N, A> {
         let mut reply = [0u8; memory::PARAMS];
         copy_block(&mut reply, &params[..memory::PARAMS]);
         let compr_req = (get(params, 24) >> 12) & 3;
-        let gpu_id = device.gpu_id;
         let eviction = self.engine.eviction_engine(gpu_id).is_some();
         if eviction {
             self.classes.memory.enable_eviction_tracking();
@@ -16317,10 +16364,7 @@ impl<const N: usize, A: RmAlloc> Bound<'_, N, A> {
         // depth/stencil (`kind` 1 | 16) uses the Z-kind table; all non-depth VRAM uses `0x06`
         // (`NV_MMU_PTE_KIND_GENERIC_MEMORY`, even when `attr` does not set block-linear).
         if (pte_kind == 0 || pte_kind == 0xfe)
-            && self
-                .gpus
-                .facts_mut(device.gpu_id)
-                .is_some_and(|f| f.uses_gsp_rm())
+            && self.gpus.facts_mut(gpu_id).is_some_and(|f| f.uses_gsp_rm())
         {
             let alloc_kind = get(&reply, 4);
             let out_attr = get(&reply, 24);
@@ -16332,7 +16376,7 @@ impl<const N: usize, A: RmAlloc> Bound<'_, N, A> {
             memory::Object {
                 client: object.client,
                 handle: object.handle,
-                gpu: device.gpu_id,
+                gpu: gpu_id,
                 size: granted.size,
                 backing: Backing::Video {
                     offset: granted.offset,
@@ -17985,6 +18029,7 @@ impl<const N: usize, A: RmAlloc> Bound<'_, N, A> {
             dma_limit: 0,
             default_pdb: None,
             default_space_id: 0,
+            vidmem_physicality: 0,
             ctxdma_flags: 0,
             ctxdma_offset: 0,
             ctxdma_limit: 0,
@@ -18246,6 +18291,7 @@ impl<const N: usize, A: RmAlloc> Bound<'_, N, A> {
             dma_limit: 0,
             default_pdb: None,
             default_space_id: 0,
+            vidmem_physicality: 0,
             ctxdma_flags: 0,
             ctxdma_offset: 0,
             ctxdma_limit: 0,
@@ -21559,14 +21605,12 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
                 None => status::INVALID_ARGUMENT,
             },
             ctrl_ext5::CMD_DEV_FIFO17_1713 => ctrl_ext5::fifo_caps_v2(gpu.arch()[0], params),
-            // 0x801308 `_nv022261rm` [A]: stores ZBC reference mode (< 4) at Device+0x1dc.
-            CMD_FB_SET_ZBC_REFERENCED => {
-                if get(params, 0) < 4 {
-                    status::OK
-                } else {
-                    status::INVALID_ARGUMENT
-                }
-            }
+            // 0x801308 [S] mem_mgr_ctrl.c `deviceCtrlCmdSetDefaultVidmemPhysicality`.
+            CMD_FB_SET_DEFAULT_VIDMEM_PHYSICALITY => self.classes.set_device_vidmem_physicality(
+                object.client,
+                object.handle,
+                get(params, 0),
+            ),
             // 0x20801341 `_nv057683rm` [A]: sets MemorySystem+0x8c49 byte and returns NV_OK.
             CMD_FB_SET_MEMSYS_8C49 => status::OK,
             CMD_MC_QUERY_POWERGATING_PARAMETER | CMD_MC_SET_POWERGATING_PARAMETER => {
@@ -22978,6 +23022,7 @@ mod waiter_tests {
             dma_limit: 0,
             default_pdb: pdb,
             default_space_id: sid,
+            vidmem_physicality: 0,
             ctxdma_flags: 0,
             ctxdma_offset: 0,
             ctxdma_limit: 0,
@@ -23001,6 +23046,7 @@ mod waiter_tests {
             dma_limit: 0,
             default_pdb: None,
             default_space_id: 0,
+            vidmem_physicality: 0,
             ctxdma_flags: 0,
             ctxdma_offset: 0,
             ctxdma_limit: 0,
@@ -23291,6 +23337,7 @@ mod waiter_tests {
             dma_limit: 0,
             default_pdb: pdb,
             default_space_id: sid,
+            vidmem_physicality: 0,
             ctxdma_flags: 0,
             ctxdma_offset: 0,
             ctxdma_limit: 0,
@@ -23493,6 +23540,7 @@ mod lowest_indexed_slot_tests {
             dma_limit: 0,
             default_pdb: None,
             default_space_id: 0,
+            vidmem_physicality: 0,
             ctxdma_flags: 0,
             ctxdma_offset: 0,
             ctxdma_limit: 0,
@@ -23812,6 +23860,7 @@ mod lowest_indexed_slot_tests {
             dma_limit: 0,
             default_pdb: Some(pdb_a),
             default_space_id: 77,
+            vidmem_physicality: 0,
             ctxdma_flags: 0,
             ctxdma_offset: 0,
             ctxdma_limit: 0,
@@ -23821,7 +23870,7 @@ mod lowest_indexed_slot_tests {
         assert!(classes.insert_entry(dev_entry).is_ok());
         // Insert a newer Memory entry sharing `(client, dev_h)` (as a native FD import over a
         // forwarded Device mirror can produce). `entry_index` chains newest first, so plain
-        // `find()` sees the Memory entry, while all 5 Device lookup paths must still find Device.
+        // `find()` sees the Memory entry, while all Device lookup paths must still find Device.
         assert!(classes
             .insert_entry(Entry {
                 kind: Kind::Memory,
@@ -23923,5 +23972,87 @@ mod lowest_indexed_slot_tests {
             },
         ));
         assert_eq!(extents_root_a.len(), 1);
+        for value in [1, 3] {
+            assert_eq!(
+                classes.set_device_vidmem_physicality(client, dev_h, value),
+                status::OK
+            );
+            assert_eq!(
+                classes
+                    .find_device(client, dev_h)
+                    .unwrap()
+                    .vidmem_physicality,
+                value
+            );
+            classes.entry_index = HandleIndex::new();
+        }
+        assert_eq!(
+            classes.set_device_vidmem_physicality(client, 0, 1),
+            status::OBJECT_NOT_FOUND
+        );
+    }
+
+    #[test]
+    fn video_request_finds_the_device_behind_a_shadowing_memory_entry() {
+        use crate::le::idx::{put_u32, u32 as word};
+        let mut classes: GpuClasses<64> = GpuClasses::new();
+        let client = 0xc1d0_0003;
+        let dev_h = 0x8003;
+        let sub_h = 0x2080_0003;
+        let gpu_id = 0x0c00;
+        let dev_entry = Entry {
+            client,
+            handle: dev_h,
+            parent: client,
+            kind: Kind::Device,
+            gpu_id,
+            instance: 0,
+            cache_instance: None,
+            watchdog: crate::rmapi::providers::kernel_rc::Requests::default(),
+            resource_locks: [0; 3],
+            va_mode: 0,
+            va_plain: false,
+            default_va_geometry: false,
+            dma_offset: 0,
+            dma_limit: 0,
+            default_pdb: None,
+            default_space_id: 0,
+            vidmem_physicality: 1,
+            ctxdma_flags: 0,
+            ctxdma_offset: 0,
+            ctxdma_limit: 0,
+            ctxdma_memory_id: 0,
+            is_notifier: false,
+        };
+        assert!(classes.insert_entry(dev_entry).is_ok());
+        assert!(classes
+            .insert_entry(Entry {
+                kind: Kind::Memory,
+                vidmem_physicality: 0,
+                ..dev_entry
+            })
+            .is_ok());
+        assert!(classes
+            .insert_entry(Entry {
+                handle: sub_h,
+                kind: Kind::Subdevice,
+                parent: dev_h,
+                vidmem_physicality: 0,
+                ..dev_entry
+            })
+            .is_ok());
+        assert_eq!(
+            classes.find(client, dev_h).map(|e| e.kind),
+            Some(Kind::Memory)
+        );
+        for parent in [dev_h, sub_h] {
+            let mut params = [0u8; memory::PARAMS];
+            put_u32(&mut params, 24, 0);
+            assert_eq!(
+                classes.prepare_video_request(client, parent, &mut params),
+                Some(gpu_id)
+            );
+            assert_eq!(word(&params, 24), 1 << 27, "parent {parent:#x}");
+        }
     }
 }

@@ -685,11 +685,11 @@ void nv_rs_pmu_power_log(u32 gpu_id, u32 stage, u32 a, u32 b, u32 c)
 }
 static unsigned int force_pcie_gen = 0;
 module_param(force_pcie_gen, uint, 0644);
-MODULE_PARM_DESC(force_pcie_gen, "Opt-in PCIe link-speed override (0=untouched default, 2=Gen2 5GT/s, 3=Gen3 8GT/s, 4=Gen4 16GT/s for CMP/P10x/legacy hosts, #168)");
+MODULE_PARM_DESC(force_pcie_gen, "PCIe link-speed policy (0=default: automatic Maxwell/Pascal BIF training, untouched elsewhere; 1=opt-out/untouched; 2=Gen2, 3=Gen3, 4=Gen4, #168)");
 u32 nv_rs_force_pcie_gen(void) { return READ_ONCE(force_pcie_gen); }
 static char force_pcie_gen_map[256] = "";
 module_param_string(force_pcie_gen_map, force_pcie_gen_map, sizeof(force_pcie_gen_map), 0644);
-MODULE_PARM_DESC(force_pcie_gen_map, "Optional per-PCI-BDF PCIe link-speed overrides, e.g. '0000:01:00.0=2,02:00.0=3' (0 disables on that BDF, #168)");
+MODULE_PARM_DESC(force_pcie_gen_map, "Optional per-PCI-BDF PCIe link-speed overrides, e.g. '0000:01:00.0=2,02:00.0=3' (0 or 1 disables on that BDF, #168)");
 size_t nv_rs_force_pcie_gen_map_copy(u8 *out, size_t cap)
 {
     size_t n, i;

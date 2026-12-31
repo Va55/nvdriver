@@ -131,6 +131,14 @@ unsafe extern "C" {
     #[cfg(test)]
     fn fixture_mmio_writes() -> u32;
     #[cfg(test)]
+    fn fixture_force_pcie_gen_set(value: u32);
+    #[cfg(test)]
+    fn fixture_force_pcie_gen_map_set(ptr: *const u8, len: usize);
+    #[cfg(test)]
+    fn fixture_pci_bdf_set(bus: u8, dev: u8, func: u8);
+    #[cfg(test)]
+    fn fixture_pci_bdf_fail_set(fail: bool);
+    #[cfg(test)]
     fn fixture_live_dma() -> u32;
     #[cfg(test)]
     fn fixture_gpu_owner_destroy(owner: *mut core::ffi::c_void);
@@ -2062,6 +2070,28 @@ fn resolve_bdf_pcie_gen_with<T>(
 }
 
 #[inline(never)]
+pub(crate) fn effective_pcie_gen_action(
+    pci: *mut core::ffi::c_void,
+) -> nv_rs_core::gpu::pcie_bif::LegacyPcieGenAction {
+    resolve_bdf_pcie_gen_with(
+        pci,
+        nv_rs_core::gpu::pcie_bif::LegacyPcieGenAction::Untouched,
+        nv_rs_core::gpu::pcie_bif::resolve_pcie_gen_action_for_bdf,
+    )
+}
+
+/// Returns `true` only when the unmatched global `force_pcie_gen=0` default is active for `pci`.
+/// Explicit global/per-BDF `Untouched` opt-outs (`1` / `=0` / `=1`), explicit generation overrides,
+/// and non-empty-map BDF lookup failures all block `idle_pcie_gen` retraining.
+#[inline]
+pub(crate) fn allows_idle_pcie_gen_downshift(pci: *mut core::ffi::c_void) -> bool {
+    matches!(
+        effective_pcie_gen_action(pci),
+        nv_rs_core::gpu::pcie_bif::LegacyPcieGenAction::AutoLegacyBif
+    )
+}
+
+#[inline(never)]
 pub(crate) fn effective_force_pcie_gen(pci: *mut core::ffi::c_void) -> u32 {
     resolve_bdf_pcie_gen_with(
         pci,
@@ -2077,14 +2107,14 @@ enum PcieOverrideKind {
     },
     LegacyBif {
         bif_chip: nv_rs_core::gpu::pcie_bif::LegacyBifChip,
-        req_gen: u32,
+        req_gen: Option<u32>,
     },
 }
 
-/// Applies an opt-in generic or legacy XP BIF PCIe link-speed override (#168) through a single
-/// upstream-port query, callback, and pending-port publication path.
+/// Applies an automatic or opt-in generic / legacy XP BIF PCIe link-speed transition (#168)
+/// through a single upstream-port query, callback, and pending-port publication path.
 #[inline(never)]
-fn apply_opt_in_pcie_gen_with_upstream<R: nv_rs_core::gpu::registers::RegisterIo>(
+fn apply_pcie_gen_with_upstream<R: nv_rs_core::gpu::registers::RegisterIo>(
     pci: *mut core::ffi::c_void,
     kind: PcieOverrideKind,
     pending_restore: &mut nv_rs_core::gpu::pcie_bif::PendingLegacyPcieRestore,
@@ -2127,20 +2157,35 @@ fn apply_opt_in_pcie_gen_with_upstream<R: nv_rs_core::gpu::registers::RegisterIo
             io,
             delay_us,
         ),
-        PcieOverrideKind::LegacyBif { bif_chip, req_gen } => {
-            nv_rs_core::gpu::pcie_bif::apply_legacy_bif_pcie_gen_override_with_upstream_and_pending_pex(
-                bif_chip,
-                req_gen,
-                upstream_raw,
-                upstream_port,
-                get_target,
-                set_target,
-                Some(pending_restore),
-                bif_chip.is_pascal(),
-                io,
-                delay_us,
-            )
-        }
+        PcieOverrideKind::LegacyBif {
+            bif_chip,
+            req_gen: Some(req_gen),
+        } => nv_rs_core::gpu::pcie_bif::apply_legacy_bif_pcie_gen_override_with_upstream_and_pending_pex(
+            bif_chip,
+            req_gen,
+            upstream_raw,
+            upstream_port,
+            get_target,
+            set_target,
+            Some(pending_restore),
+            bif_chip.is_pascal(),
+            io,
+            delay_us,
+        ),
+        PcieOverrideKind::LegacyBif {
+            bif_chip,
+            req_gen: None,
+        } => nv_rs_core::gpu::pcie_bif::apply_legacy_bif_link_speed_with_upstream_and_pending_pex(
+            bif_chip,
+            upstream_raw,
+            upstream_port,
+            get_target,
+            set_target,
+            Some(pending_restore),
+            bif_chip.is_pascal(),
+            io,
+            delay_us,
+        ),
     };
     if pending_restore.upstream_tls.is_some() && pending_restore.upstream_port.is_none() {
         pending_restore.upstream_port = upstream_port;
@@ -2180,40 +2225,12 @@ fn apply_opt_in_pcie_gen_override_with_req_gen<R: nv_rs_core::gpu::registers::Re
     )>,
     nv_rs_core::gpu::pcie_bif::LegacyBifError,
 > {
-    apply_opt_in_pcie_gen_with_upstream(
+    apply_pcie_gen_with_upstream(
         pci,
         PcieOverrideKind::Generic {
             req_gen,
             device_max,
         },
-        pending_restore,
-        io,
-        delay_us,
-    )
-}
-
-#[inline(never)]
-fn apply_opt_in_legacy_bif_pcie_gen_override<R: nv_rs_core::gpu::registers::RegisterIo>(
-    pci: *mut core::ffi::c_void,
-    bif_chip: nv_rs_core::gpu::pcie_bif::LegacyBifChip,
-    pending_restore: &mut nv_rs_core::gpu::pcie_bif::PendingLegacyPcieRestore,
-    io: &mut R,
-    delay_us: impl FnMut(u32),
-) -> Result<
-    Option<(
-        nv_rs_core::gpu::pcie_bif::PcieSpeed,
-        nv_rs_core::gpu::pcie_bif::PcieSpeed,
-        nv_rs_core::gpu::pcie_bif::PcieSpeed,
-    )>,
-    nv_rs_core::gpu::pcie_bif::LegacyBifError,
-> {
-    let req_gen = effective_force_pcie_gen(pci);
-    if req_gen < 2 {
-        return Ok(None);
-    }
-    apply_opt_in_pcie_gen_with_upstream(
-        pci,
-        PcieOverrideKind::LegacyBif { bif_chip, req_gen },
         pending_restore,
         io,
         delay_us,
@@ -2411,8 +2428,8 @@ fn run_legacy_pcie_gen_stage(
     guard: &mut LockedGpuRegisters,
 ) -> Result<(), LegacyPcieStageError> {
     // Recover any unrecovered temporary PCIe control baselines from an earlier failed open
-    // before running a new override or continuing into later init stages (even if the link
-    // already reached target or `force_pcie_gen=0`).
+    // before running automatic training, an override, or continuing into later init stages
+    // (even if the link already reached target or opt-out `force_pcie_gen=1` / per-BDF `=0`/`=1`).
     let mut pending_pcie_restore = nv_rs_core::gpu::pcie_bif::PendingLegacyPcieRestore::default();
     let mut memory_restore_gate = MemoryRestoreGate::AllowSameBindingOrVerified;
     if let Err(errno) = try_restore_pending_legacy_pcie_into(
@@ -2429,41 +2446,53 @@ fn run_legacy_pcie_gen_stage(
             memory_restore_gate,
         });
     }
-    // Opt-in PCIe link-speed override (#168); default `force_pcie_gen=0` remains untouched
-    // in this PR. Maxwell/Pascal route opt-in overrides through the audited XP BIF state
-    // machine. Reserve a module-lifetime recovery slot BEFORE mutating hardware so removal
-    // can never drop an unrecovered baseline.
-    let req_gen = effective_force_pcie_gen(pci);
-    if req_gen < 2 {
-        return Ok(());
-    }
+    // Stock 580.178.04 automatic Maxwell/Pascal XP BIF link training (`force_pcie_gen=0` with no
+    // per-BDF opt-out) or explicit `force_pcie_gen` / `force_pcie_gen_map` override (#168).
+    // Explicit global `force_pcie_gen=1` or per-BDF `=0`/`=1` leaves the link untouched.
+    // Reserve a module-lifetime recovery slot BEFORE mutating hardware so removal can never drop
+    // an unrecovered baseline.
+    let kind = match effective_pcie_gen_action(pci) {
+        nv_rs_core::gpu::pcie_bif::LegacyPcieGenAction::Untouched => return Ok(()),
+        nv_rs_core::gpu::pcie_bif::LegacyPcieGenAction::AutoLegacyBif => {
+            let Some(bif_chip) = nv_rs_core::gpu::pcie_bif::LegacyBifChip::from_chip_id(chip_id)
+            else {
+                return Ok(());
+            };
+            PcieOverrideKind::LegacyBif {
+                bif_chip,
+                req_gen: None,
+            }
+        }
+        nv_rs_core::gpu::pcie_bif::LegacyPcieGenAction::OptInOverride(req_gen) => {
+            if let Some(bif_chip) =
+                nv_rs_core::gpu::pcie_bif::LegacyBifChip::from_chip_id(chip_id)
+            {
+                PcieOverrideKind::LegacyBif {
+                    bif_chip,
+                    req_gen: Some(req_gen),
+                }
+            } else {
+                PcieOverrideKind::Generic {
+                    req_gen,
+                    device_max: nv_rs_core::gpu::pcie_bif::PcieSpeed::Gen3,
+                }
+            }
+        }
+    };
     if !lease.reserve_legacy_pcie_slot().map_err(|errno| LegacyPcieStageError {
         errno,
         memory_restore_gate: MemoryRestoreGate::SkipUnverifiedEndpoint,
     })? {
         return Ok(());
     }
-    let outcome =
-        if let Some(bif_chip) = nv_rs_core::gpu::pcie_bif::LegacyBifChip::from_chip_id(chip_id) {
-            apply_opt_in_legacy_bif_pcie_gen_override(
-                pci,
-                bif_chip,
-                &mut pending_pcie_restore,
-                guard,
-                // SAFETY: `nv_rs_os_busy_us` delays deterministically for PCIe link poll backoff.
-                |us| unsafe { nv_rs_os_busy_us(us) },
-            )
-        } else {
-            apply_opt_in_pcie_gen_override_with_req_gen(
-                pci,
-                req_gen,
-                &mut pending_pcie_restore,
-                guard,
-                nv_rs_core::gpu::pcie_bif::PcieSpeed::Gen3,
-                // SAFETY: `nv_rs_os_busy_us` delays deterministically for PCIe link poll backoff.
-                |us| unsafe { nv_rs_os_busy_us(us) },
-            )
-        };
+    let outcome = apply_pcie_gen_with_upstream(
+        pci,
+        kind,
+        &mut pending_pcie_restore,
+        guard,
+        // SAFETY: `nv_rs_os_busy_us` delays deterministically for PCIe link poll backoff.
+        |us| unsafe { nv_rs_os_busy_us(us) },
+    );
     publish_or_release_legacy_pcie_slot(lease, &pending_pcie_restore);
     record_legacy_pcie_gen_outcome(pci, outcome).map_err(|errno| LegacyPcieStageError {
         errno,
@@ -8111,6 +8140,181 @@ mod pm_verify_tests {
             Ok(())
         );
         assert!(lease.pending_legacy_pcie_restore().unwrap().is_empty());
+    }
+
+    #[test]
+    fn legacy_pcie_gen_stage_runs_auto_bif_at_default_and_honors_opt_outs() {
+        use nv_rs_core::gpu::legacy_hal::chip::ChipId;
+        use nv_rs_core::gpu::pcie_bif::{
+            NV_XVE_LINK_CONTROL_STATUS, NV_XVE_LINK_CONTROL_STATUS_2, NV_XVE_PRIV_MISC_2,
+            NV_XVE_PRIV_XV_0, NV_XVE_PRIV_XV_BLKCG2_PCIE,
+        };
+
+        struct ResetForcePcieGen;
+        impl Drop for ResetForcePcieGen {
+            fn drop(&mut self) {
+                // SAFETY: test-only FFI globals reset to default on exit.
+                unsafe {
+                    super::fixture_force_pcie_gen_set(0);
+                    super::fixture_force_pcie_gen_map_set(core::ptr::null(), 0);
+                    super::fixture_pci_bdf_set(0, 0, 0);
+                    super::fixture_pci_bdf_fail_set(false);
+                }
+            }
+        }
+        let _reset = ResetForcePcieGen;
+        // SAFETY: normalize BDF fixture state in case an earlier test mutated it.
+        unsafe { super::fixture_pci_bdf_set(0, 0, 0) };
+
+        // Seed a Gen3-capable GP104 with verifiable PCI identity (so `reserve_legacy_pcie_slot`
+        // succeeds) already settled at Gen3 so automatic BIF setup applies stock `_nv017632rm`
+        // prerequisites without needing hardware retrain emulation.
+        let seed_gen3_gp104 = |fixture: &GpuFixture| {
+            // SAFETY: fixture exclusively owns this isolated test MMIO map and GPU storage.
+            unsafe {
+                fixture_pci_set_dsn(fixture.pci, 0x1122_3344_5566_7788);
+                assert_eq!(
+                    gpu::nv_rs_gpu_set_probe_identity(fixture.raw, 0, 0, 0, 0, 0),
+                    0
+                );
+                fixture_mmio_set(u64::from(NV_XVE_PRIV_XV_BLKCG2_PCIE), 0x1001);
+                fixture_mmio_set(u64::from(NV_XVE_LINK_CONTROL_STATUS), (16 << 20) | (3 << 16));
+                fixture_mmio_set(u64::from(NV_XVE_LINK_CONTROL_STATUS_2), 1);
+                fixture_mmio_set(u64::from(NV_XVE_PRIV_MISC_2), 0);
+                fixture_mmio_set(u64::from(NV_XVE_PRIV_XV_0), 0);
+            }
+        };
+
+        // 1) Global `force_pcie_gen=1` opts out cleanly with zero BAR0 accesses.
+        {
+            let fixture = GpuFixture::new_with_boot(DevinitProgress::Fresh, 2, 0x1340_00a1);
+            seed_gen3_gp104(&fixture);
+            // SAFETY: test-only FFI global setter.
+            unsafe { super::fixture_force_pcie_gen_set(1) };
+            let lease = fixture.lease();
+            // SAFETY: fixture holds a live GPU lease.
+            let mut guard = unsafe { lease.lock_register_io().unwrap() };
+            // SAFETY: read isolated fixture access counter.
+            let accesses_before = unsafe { fixture_register_accesses() };
+            assert_eq!(
+                super::run_legacy_pcie_gen_stage(&lease, lease.pci_token(), ChipId::Gp104, &mut guard),
+                Ok(())
+            );
+            // SAFETY: read isolated fixture access counter.
+            assert_eq!(unsafe { fixture_register_accesses() }, accesses_before);
+        }
+
+        // 2) Per-BDF `=0`/`=1` opt-outs and BDF lookup failure with non-empty map all fail
+        //    closed to `Untouched` with zero BAR0 accesses.
+        for (map, fail_bdf) in [
+            (b"0000:00:00.0=0".as_slice(), false),
+            (b"0000:00:00.0=1".as_slice(), false),
+            (b"0000:00:00.0=0".as_slice(), true),
+        ] {
+            let fixture = GpuFixture::new_with_boot(DevinitProgress::Fresh, 2, 0x1340_00a1);
+            seed_gen3_gp104(&fixture);
+            // SAFETY: test-only FFI global setters; `map` is valid for the copy call.
+            unsafe {
+                super::fixture_force_pcie_gen_set(0);
+                super::fixture_force_pcie_gen_map_set(map.as_ptr(), map.len());
+                super::fixture_pci_bdf_fail_set(fail_bdf);
+            }
+            let lease = fixture.lease();
+            // SAFETY: fixture holds a live GPU lease.
+            let mut guard = unsafe { lease.lock_register_io().unwrap() };
+            // SAFETY: read isolated fixture access counter.
+            let accesses_before = unsafe { fixture_register_accesses() };
+            assert_eq!(
+                super::run_legacy_pcie_gen_stage(&lease, lease.pci_token(), ChipId::Gp104, &mut guard),
+                Ok(())
+            );
+            // SAFETY: read isolated fixture access counter.
+            assert_eq!(unsafe { fixture_register_accesses() }, accesses_before);
+        }
+
+        // 3) Kepler (`ChipId::Gk104`) stays untouched at default `force_pcie_gen=0` with zero BAR0 accesses.
+        {
+            let fixture = GpuFixture::new_with_boot(DevinitProgress::Fresh, 2, 0x0e40_00a2);
+            seed_gen3_gp104(&fixture);
+            // SAFETY: test-only FFI global setters.
+            unsafe {
+                super::fixture_force_pcie_gen_set(0);
+                super::fixture_force_pcie_gen_map_set(core::ptr::null(), 0);
+                super::fixture_pci_bdf_fail_set(false);
+            }
+            let lease = fixture.lease();
+            // SAFETY: fixture holds a live GPU lease.
+            let mut guard = unsafe { lease.lock_register_io().unwrap() };
+            // SAFETY: read isolated fixture access counter.
+            let accesses_before = unsafe { fixture_register_accesses() };
+            assert_eq!(
+                super::run_legacy_pcie_gen_stage(&lease, lease.pci_token(), ChipId::Gk104, &mut guard),
+                Ok(())
+            );
+            // SAFETY: read isolated fixture access counter.
+            assert_eq!(unsafe { fixture_register_accesses() }, accesses_before);
+        }
+
+        // 4) Default `force_pcie_gen=0` with empty map runs automatic Maxwell/Pascal BIF setup
+        //    and releases its temporary retention slot cleanly.
+        {
+            let fixture = GpuFixture::new_with_boot(DevinitProgress::Fresh, 2, 0x1340_00a1);
+            seed_gen3_gp104(&fixture);
+            // SAFETY: test-only FFI global setters.
+            unsafe {
+                super::fixture_force_pcie_gen_set(0);
+                super::fixture_force_pcie_gen_map_set(core::ptr::null(), 0);
+                super::fixture_pci_bdf_fail_set(false);
+            }
+            let lease = fixture.lease();
+            // SAFETY: fixture holds a live GPU lease.
+            let mut guard = unsafe { lease.lock_register_io().unwrap() };
+            // SAFETY: read isolated fixture pin counter.
+            let pins_before = unsafe { fixture_module_pins() };
+            assert_eq!(
+                super::run_legacy_pcie_gen_stage(&lease, lease.pci_token(), ChipId::Gp104, &mut guard),
+                Ok(())
+            );
+            // SAFETY: read isolated fixture MMIO and pin counter.
+            unsafe {
+                assert_eq!(fixture_mmio_get(u64::from(NV_XVE_PRIV_MISC_2)), 0x11b);
+                assert_eq!(fixture_mmio_get(u64::from(NV_XVE_PRIV_XV_0)), 0x180);
+                assert_eq!(fixture_mmio_get(u64::from(NV_XVE_LINK_CONTROL_STATUS_2)) & 0xf, 3);
+                assert_eq!(fixture_module_pins(), pins_before);
+            }
+            assert!(lease.pending_legacy_pcie_restore().unwrap().is_empty());
+        }
+
+        // 5) `allows_idle_pcie_gen_downshift` permits idle Gen1 downshift only for the unmatched
+        //    global `0` default and excludes explicit `1` / per-BDF `=0`/`=1` opt-outs, overrides,
+        //    and non-empty-map BDF lookup failures.
+        {
+            let fixture = GpuFixture::new_with_boot(DevinitProgress::Fresh, 2, 0x1340_00a1);
+            let lease = fixture.lease();
+            let cases: &[(u32, &[u8], bool, bool)] = &[
+                (0, b"", false, true),
+                (0, b"0000:01:00.0=1", false, true),
+                (1, b"", false, false),
+                (2, b"", false, false),
+                (0, b"0000:00:00.0=0", false, false),
+                (0, b"0000:00:00.0=1", false, false),
+                (0, b"0000:00:00.0=3", false, false),
+                (0, b"0000:01:00.0=1", true, false),
+            ];
+            for &(global, map, fail_bdf, expected) in cases {
+                // SAFETY: test-only FFI global setters; `map` is valid for the copy call.
+                unsafe {
+                    super::fixture_force_pcie_gen_set(global);
+                    super::fixture_force_pcie_gen_map_set(map.as_ptr(), map.len());
+                    super::fixture_pci_bdf_fail_set(fail_bdf);
+                }
+                assert_eq!(
+                    super::allows_idle_pcie_gen_downshift(lease.pci_token()),
+                    expected,
+                    "global={global} fail_bdf={fail_bdf}"
+                );
+            }
+        }
     }
 
     #[test]

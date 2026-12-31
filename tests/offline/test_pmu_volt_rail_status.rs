@@ -750,8 +750,8 @@ mod rmapi_node {
 }
 
 mod adapter_start {
-    pub fn effective_force_pcie_gen(_: u32) -> u32 {
-        0
+    pub fn allows_idle_pcie_gen_downshift(_: u32) -> bool {
+        true
     }
 }
 

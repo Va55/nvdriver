@@ -1014,6 +1014,7 @@ fn a_close_frees_the_surfaces_that_a_gpu_teardown_left() {
             dma_limit: 0,
             default_pdb: None,
             default_space_id: 0,
+            vidmem_physicality: 0,
             ctxdma_flags: 0,
             ctxdma_offset: 0,
             ctxdma_limit: 0,

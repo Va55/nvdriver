@@ -17734,6 +17734,9 @@ fn require_copyback(r: Result<(u32, bool), i32>) -> Result<u32, i32> {
 }
 
 #[cfg(test)]
+pub(crate) use tests::CurrentTaskGuard;
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use crate::ga10x_gsp::{ENODEV, ETIMEDOUT};
@@ -18067,9 +18070,9 @@ mod tests {
         }
     }
 
-    struct CurrentTaskGuard;
+    pub(crate) struct CurrentTaskGuard;
     impl CurrentTaskGuard {
-        fn enter(tgid: u32, nice: i32) -> Self {
+        pub(crate) fn enter(tgid: u32, nice: i32) -> Self {
             // SAFETY: sets thread-local host test stub state for the current test thread only.
             unsafe { nv_rs_test_set_current_task(true, tgid, u64::from(tgid), 1000, nice, false) };
             Self
@@ -18141,6 +18144,7 @@ mod tests {
             dma_limit: 0,
             default_pdb: None,
             default_space_id: 0,
+            vidmem_physicality: 0,
             ctxdma_flags: 0,
             ctxdma_offset: 0,
             ctxdma_limit: 0,
@@ -22029,6 +22033,7 @@ mod tests {
                 dma_limit: 0,
                 default_pdb: None,
                 default_space_id: 0,
+                vidmem_physicality: 0,
                 ctxdma_flags: 0,
                 ctxdma_offset: 0,
                 ctxdma_limit: 0,
@@ -26396,6 +26401,7 @@ mod tests {
                 dma_limit: 0,
                 default_pdb: None,
                 default_space_id: 0,
+                vidmem_physicality: 0,
                 ctxdma_flags: 0,
                 ctxdma_offset: 0,
                 ctxdma_limit: 0,
@@ -30110,6 +30116,7 @@ mod tests {
                     dma_limit: 0,
                     default_pdb: None,
                     default_space_id: 0,
+                    vidmem_physicality: 0,
                     ctxdma_flags: 0,
                     ctxdma_offset: 0,
                     ctxdma_limit: 0,
@@ -35297,6 +35304,7 @@ mod tests {
             dma_limit: 0,
             default_pdb: None,
             default_space_id: 0,
+            vidmem_physicality: 0,
             ctxdma_flags: 0,
             ctxdma_offset: 0,
             ctxdma_limit: 0,

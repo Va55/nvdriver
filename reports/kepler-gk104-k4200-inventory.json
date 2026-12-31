@@ -1,0 +1,93 @@
+{
+  "date": "2026-12-30",
+  "commit": "665d159f",
+  "kernel": "7.0.0-48-generic",
+  "os": "Ubuntu 26.04.1 LTS",
+  "pci": "0000:02:00.0",
+  "device": "10de:11b4",
+  "subsystem": "103c:1096",
+  "board": "NVIDIA Quadro K4200 (GK104GL, rev a1)",
+  "scope": "read-only bare-metal hardware inventory on Quadro K4200 with nouveau blacklisted for the test boot; pci_target=0000:02:00.0 hardware_inventory=1 bringup=0 runtime_engines=0; no BAR0 writes",
+  "boot": {
+    "pmc_boot_0": "0x0e4340a2",
+    "pmc_boot_1": "0x00000000",
+    "pmc_boot_42_0xa00": "0x0e4a2034",
+    "legacy_0xa8": "0xbad0011f",
+    "pmc_intr_en_0": "0x00000000",
+    "pmc_intr_en_1": "0x00000000",
+    "pmc_enable": "0xe011212d"
+  },
+  "topology": {
+    "0x22430": "0x00000004",
+    "0x22434": "0x00000002",
+    "0x22438_num_fbps": "0x00000004",
+    "0x2243c_num_fbpas": "0x00000004",
+    "0x22540_to_0x2255c": [
+      "0x00000000",
+      "0x00000000",
+      "0x00000000",
+      "0x00000000",
+      "0x00000000",
+      "0x00000000",
+      "0x00000000",
+      "0x00000000"
+    ],
+    "0x22554_fbpa_override": "0x00000000"
+  },
+  "vram": {
+    "0x100ce0": "0xbadf1000",
+    "0x1183a4": "0xbadf1100",
+    "0x10f20c_broadcast": "0x00000400",
+    "0x11020c_fbpa0": "0x00000400",
+    "0x11120c_fbpa1": "0x00000400",
+    "0x11220c_fbpa2": "0x00000400",
+    "0x11320c_fbpa3": "0x00000400",
+    "0x11420c_beyond_count": "0xbadf1100",
+    "0x11d20c_mirror": "0x00000400",
+    "0x11e20c_mirror": "0x00000400",
+    "0x11f20c_mirror": "0x00000400",
+    "computed_bytes": 4294967296,
+    "bringup_note_4c470009_lo": "0x00000000",
+    "bringup_note_4c47000a_hi": "0x00000001"
+  },
+  "pfb_mmu": {
+    "0x100c80": "0x00208001",
+    "0x100cac": "0x05f07114",
+    "0x100cb0": "0x0000000f"
+  },
+  "falcons": {
+    "0x10a100_pmu_cpuctl": "0x00000020",
+    "0x409100_fecs_cpuctl": "0xbadf1200",
+    "0x41a100_gpccs_cpuctl": "0xbadf1200",
+    "0x087100_sec2_cpuctl": "0xbadf1100"
+  },
+  "ptop_device_info_0x22700_to_0x2273c": [
+    "0x8006183e",
+    "0x00000003",
+    "0x90828c3e",
+    "0x00000007",
+    "0x94a30e3e",
+    "0x0000000b",
+    "0x9c03aa3e",
+    "0x0000000f",
+    "0x8428a23e",
+    "0x00000023",
+    "0x8840023e",
+    "0x00000027",
+    "0x8c679e3e",
+    "0x0000002b",
+    "0x98c8243e",
+    "0x0000002f"
+  ],
+  "first_open": {
+    "errno": 95,
+    "errno_name": "EOPNOTSUPP"
+  },
+  "post_test": {
+    "tainted_before": 12288,
+    "tainted_after": 12288,
+    "rmmod_clean": true,
+    "restored_nouveau_after_reboot": true,
+    "nouveau_vram_mib": 4096
+  }
+}

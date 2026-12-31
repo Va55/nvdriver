@@ -213,7 +213,8 @@ for name in {PACKS!r} if family == "all" else (f"{{family}}.fw",):
             PACKS, CONFIGURE_MODPROBE="1", BIND_DEV_NODES="1", AUTOLOAD="1")
         self.assertIn("blacklist nvidia\n", config)
         self.assertIn("install nvidia /bin/false\n", config)
-        self.assertEqual(autoload.splitlines()[0], "nvidia_rs")
+        # nvidia_rs imports from nvidia_rs_dma_retention, which is listed before it.
+        self.assertEqual(autoload.splitlines()[:2], ["nvidia_rs_dma_retention", "nvidia_rs"])
         self.assertIn("enable nvdriver-devnodes.service", " ".join(self.last_systemctl))
 
         # A rerun with BIND_DEV_NODES=0 installs nothing, but must still disable the unit

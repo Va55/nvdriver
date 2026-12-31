@@ -2432,12 +2432,15 @@ fn rm_control_watchdog_perf_util_and_gpu_cache_info() {
     );
 
     // 15. Controls 0x801308, 0x20801341, 0x20801706, 0x20801707, 0x2080170c, 0x2080182c (100th control).
-    let mut zbc = std::vec![0u8; 4];
-    zbc.copy_from_slice(&3u32.to_le_bytes());
-    assert_eq!(dev_ctrl(&mut node, CMD_FB_SET_ZBC_REFERENCED, &mut zbc), 0);
-    zbc.copy_from_slice(&4u32.to_le_bytes());
+    let mut phys = std::vec![0u8; 4];
+    phys.copy_from_slice(&3u32.to_le_bytes());
     assert_eq!(
-        dev_ctrl(&mut node, CMD_FB_SET_ZBC_REFERENCED, &mut zbc),
+        dev_ctrl(&mut node, CMD_FB_SET_DEFAULT_VIDMEM_PHYSICALITY, &mut phys),
+        0
+    );
+    phys.copy_from_slice(&4u32.to_le_bytes());
+    assert_eq!(
+        dev_ctrl(&mut node, CMD_FB_SET_DEFAULT_VIDMEM_PHYSICALITY, &mut phys),
         status::INVALID_ARGUMENT.0
     );
     let mut b1 = std::vec![1u8; 1];
@@ -10420,6 +10423,7 @@ fn wave9_r620_resized_controls_and_multigen_gsp_ucode_names() {
             dma_limit: 0,
             default_pdb: None,
             default_space_id: 0,
+            vidmem_physicality: 0,
             ctxdma_flags: 0,
             ctxdma_offset: 0,
             ctxdma_limit: 0,
@@ -10445,6 +10449,7 @@ fn wave9_r620_resized_controls_and_multigen_gsp_ucode_names() {
             dma_limit: 0,
             default_pdb: None,
             default_space_id: 0,
+            vidmem_physicality: 0,
             ctxdma_flags: 0,
             ctxdma_offset: 0,
             ctxdma_limit: 0,
@@ -10485,6 +10490,7 @@ fn wave9_r620_resized_controls_and_multigen_gsp_ucode_names() {
             dma_limit: 0,
             default_pdb: None,
             default_space_id: 0,
+            vidmem_physicality: 0,
             ctxdma_flags: 0,
             ctxdma_offset: 0,
             ctxdma_limit: 0,
@@ -12137,6 +12143,7 @@ fn gsp_forwarded_subdevice_answers_host_side_fabric_probe() {
             dma_limit: 0,
             default_pdb: None,
             default_space_id: 0,
+            vidmem_physicality: 0,
             ctxdma_flags: 0,
             ctxdma_offset: 0,
             ctxdma_limit: 0,
@@ -12162,6 +12169,7 @@ fn gsp_forwarded_subdevice_answers_host_side_fabric_probe() {
             dma_limit: 0,
             default_pdb: None,
             default_space_id: 0,
+            vidmem_physicality: 0,
             ctxdma_flags: 0,
             ctxdma_offset: 0,
             ctxdma_limit: 0,
@@ -12225,6 +12233,7 @@ fn gsp_forwarded_subdevice_answers_host_side_fabric_probe() {
             dma_limit: 0,
             default_pdb: None,
             default_space_id: 0,
+            vidmem_physicality: 0,
             ctxdma_flags: 0,
             ctxdma_offset: 0,
             ctxdma_limit: 0,
@@ -16247,6 +16256,7 @@ fn first_subdevice_for_gpu_matches_gpu_id_zero_exactly() {
             dma_limit: 0,
             default_pdb: None,
             default_space_id: 0,
+            vidmem_physicality: 0,
             ctxdma_flags: 0,
             ctxdma_offset: 0,
             ctxdma_limit: 0,
@@ -16283,6 +16293,7 @@ fn first_subdevice_for_gpu_matches_gpu_id_zero_exactly() {
             dma_limit: 0,
             default_pdb: None,
             default_space_id: 0,
+            vidmem_physicality: 0,
             ctxdma_flags: 0,
             ctxdma_offset: 0,
             ctxdma_limit: 0,
@@ -29830,11 +29841,15 @@ mod pr10_tests {
 
     impl RefusalRig {
         fn new(gtt_limit: Option<u64>) -> Self {
+            Self::with_heap(gtt_limit, 0x20000)
+        }
+
+        fn with_heap(gtt_limit: Option<u64>, bytes: u64) -> Self {
             let mut node = Box::new(Node::new());
             let mut g = ga106(0, REFUSAL_GPU);
             g.facts.as_mut().unwrap().video = Some(VideoRegion {
                 base: 0x1000_0000,
-                last: 0x1001_ffff,
+                last: 0x1000_0000 + bytes - 1,
             });
             node.gpus.add(g).unwrap();
             node.gpu_open(0).unwrap();
@@ -30047,6 +30062,333 @@ mod pr10_tests {
         params[..4].copy_from_slice(&1u32.to_le_bytes());
         params[64..72].copy_from_slice(&size.to_le_bytes());
         params
+    }
+
+    fn set_physicality(node: &mut Node, who: Caller, client: u32, dev: u32, value: u32) -> u32 {
+        let call = Call {
+            caller: who,
+            escape: escape::RM_CONTROL,
+            control_node: true,
+        };
+        capability_control(
+            node,
+            &mut NoEngine,
+            &call,
+            [client, dev],
+            CMD_FB_SET_DEFAULT_VIDMEM_PHYSICALITY,
+            &mut value.to_le_bytes(),
+            &mut [],
+        )
+    }
+
+    #[test]
+    fn physicality_changes_heap_attr_only_after_handle_admission() {
+        use crate::le::idx::put_u32;
+        let mut rig = RefusalRig::new(None);
+        let b = rig.clients[1];
+        assert_eq!(set_physicality(&mut rig.node, b.who, b.root, b.dev, 1), 0);
+        for (func, at, at2) in [(2, 0x38, 0x90), (14, 0x38, 0x88), (6, 0x40, 0x90)] {
+            for (handle, sent, attr2, expected, back) in [
+                (B_VIDEO, 0, 0, status::INSERT_DUPLICATE_NAME, 0),
+                (B_VIDEO, 2, 0, status::INSERT_DUPLICATE_NAME, 2),
+                (B_NEW, 0, 0, status::INVALID_ARGUMENT, 1),
+                (B_NEW, 2, 0, status::INVALID_ARGUMENT, 2),
+                (B_NEW, 0, 1 << 24, status::INVALID_ARGUMENT, 0),
+            ] {
+                let mut top = [0u8; 0xb8];
+                for (off, v) in [
+                    (0, b.root),
+                    (4, b.dev),
+                    (8, func),
+                    (0x28, 1),
+                    (0x2c, handle),
+                    (0x34, 0x4000),
+                    (at, sent << 27),
+                    (at2, attr2),
+                ] {
+                    put_u32(&mut top, off, v);
+                }
+                let st = run_escape(
+                    &mut rig.node,
+                    &mut rig.os,
+                    &mut rig.eng,
+                    b.who,
+                    escape::RM_VID_HEAP_CONTROL,
+                    &mut top,
+                    &mut [],
+                );
+                assert_eq!(st, expected.0, "function {func}");
+                assert_eq!(
+                    word(&top, at),
+                    back << 27,
+                    "function {func}, handle {handle:#x}, attr2 {attr2:#x}"
+                );
+                assert!(rig.node.classes.memory.find(b.root, B_NEW).is_none());
+            }
+        }
+    }
+
+    #[test]
+    fn egm_physicality_keeps_an_aligned_allocation_working() {
+        use crate::le::idx::put_u32;
+        let mut rig = RefusalRig::with_heap(None, 0x40000);
+        let a = rig.clients[0];
+        assert_eq!(set_physicality(&mut rig.node, a.who, a.root, a.dev, 1), 0);
+        // A 128 KiB alignment fits the contiguous path but exceeds a 64 KiB scatter frame.
+        for (attr2, expected) in [(0, status::INVALID_ARGUMENT), (1 << 24, status::OK)] {
+            let mut top = [0; 0xb8];
+            for (off, v) in [
+                (0, a.root),
+                (4, a.dev),
+                (8, 2),
+                (0x28, 1),
+                (0x2c, A_FIRST),
+                (0x34, 0x4000 | memory::FLAG_ALIGNMENT_FORCE),
+                (0x58, 0x10000),
+                (0x60, 0x20000),
+                (0x90, attr2),
+            ] {
+                put_u32(&mut top, off, v);
+            }
+            let st = run_escape(
+                &mut rig.node,
+                &mut rig.os,
+                &mut rig.eng,
+                a.who,
+                escape::RM_VID_HEAP_CONTROL,
+                &mut top,
+                &mut [],
+            );
+            assert_eq!(st, expected.0, "attr2 {attr2:#x}");
+        }
+        let obj = rig.node.classes.memory.find(a.root, A_FIRST).unwrap();
+        assert_eq!(
+            rig.node.classes.memory.video_phys_at(&obj, 0),
+            Some((0x1002_0000, 0x10000))
+        );
+        assert_eq!(rig.free(0, A_FIRST), 0);
+    }
+
+    #[test]
+    fn physicality_belongs_to_one_live_device() {
+        let mut rig = RefusalRig::new(None);
+        let [a, b] = rig.clients;
+        assert_eq!(a.dev, b.dev);
+        let (st, other) = alloc_for_client(
+            &mut rig.node,
+            &a.who,
+            a.root,
+            a.root,
+            CLASS_DEVICE,
+            &device_block(a.root),
+        );
+        assert_eq!(st, 0);
+        assert_ne!(a.dev, other);
+        let read =
+            |node: &Node, root, dev| node.classes.find(root, dev).unwrap().vidmem_physicality;
+        assert_eq!(set_physicality(&mut rig.node, b.who, b.root, b.dev, 1), 0);
+        for (value, st, stored) in [
+            (3, 0, 3),
+            (4, status::INVALID_ARGUMENT.0, 3),
+            (2, 0, 2),
+            (0, 0, 0),
+            (1, 0, 1),
+        ] {
+            assert_eq!(
+                set_physicality(&mut rig.node, a.who, a.root, a.dev, value),
+                st
+            );
+            assert_eq!(read(&rig.node, a.root, a.dev), stored);
+            assert_eq!(read(&rig.node, b.root, b.dev), 1);
+            assert_eq!(read(&rig.node, a.root, other), 0);
+        }
+        let mut refused = local_request(0);
+        let sent = refused;
+        assert_eq!(
+            rig.allocate(0, A_FIRST, memory::CLASS_VIDEO, &mut refused),
+            status::INVALID_ARGUMENT.0
+        );
+        assert_eq!(refused, sent);
+        let (st, sub) = alloc_for_client(
+            &mut rig.node,
+            &a.who,
+            a.root,
+            a.dev,
+            CLASS_SUBDEVICE,
+            &[0; 4],
+        );
+        assert_eq!(st, 0);
+        for (sent, back) in [(0u32, 1), (2, 2)] {
+            let mut p = local_request(0x10000);
+            crate::le::idx::put_u32(&mut p, 24, sent << 27);
+            assert_eq!(
+                alloc_with(
+                    &mut rig.node,
+                    &mut rig.os,
+                    &mut rig.eng,
+                    a.who,
+                    a.root,
+                    sub,
+                    A_FIRST,
+                    memory::CLASS_VIDEO,
+                    &mut p
+                ),
+                0
+            );
+            assert_eq!(word(&p, 24) >> 27 & 3, back);
+            assert_eq!(rig.free(0, A_FIRST), 0);
+        }
+        assert_eq!(rig.free(0, a.dev), 0);
+        assert!(rig.node.classes.find(a.root, a.dev).is_none());
+        assert_eq!(
+            alloc_with(
+                &mut rig.node,
+                &mut rig.os,
+                &mut rig.eng,
+                a.who,
+                a.root,
+                a.root,
+                a.dev,
+                CLASS_DEVICE,
+                &mut device_block(a.root)
+            ),
+            0
+        );
+        assert_eq!(read(&rig.node, a.root, a.dev), 0);
+        assert_eq!(rig.free(0, a.root), 0);
+        assert!(rig.node.classes.find(a.root, other).is_none());
+        assert_eq!(read(&rig.node, b.root, b.dev), 1);
+    }
+
+    #[test]
+    fn duplicated_device_inherits_physicality_once() {
+        let mut rig = RefusalRig::new(None);
+        let a = rig.clients[0];
+        assert_eq!(set_physicality(&mut rig.node, a.who, a.root, a.dev, 1), 0);
+        let mut top = [0; 28];
+        let copy = 0x8002;
+        for (off, value) in [
+            (0, a.root),
+            (4, a.root),
+            (8, copy),
+            (12, a.root),
+            (16, a.dev),
+        ] {
+            crate::le::idx::put_u32(&mut top, off, value);
+        }
+        assert_eq!(
+            run_escape(
+                &mut rig.node,
+                &mut rig.os,
+                &mut rig.eng,
+                a.who,
+                escape::RM_DUP_OBJECT,
+                &mut top,
+                &mut []
+            ),
+            0
+        );
+        assert_eq!(word(&top, 8), copy);
+        let defaults = |node: &Node| {
+            [a.dev, copy].map(|h| node.classes.find(a.root, h).unwrap().vidmem_physicality)
+        };
+        assert_eq!(defaults(&rig.node), [1, 1]);
+        assert_eq!(set_physicality(&mut rig.node, a.who, a.root, a.dev, 2), 0);
+        assert_eq!(defaults(&rig.node), [2, 1]);
+
+        rig.clients[0].dev = copy;
+        let mut params = local_request(0x10000);
+        assert_eq!(
+            rig.allocate(0, A_FIRST, memory::CLASS_VIDEO, &mut params),
+            0
+        );
+        assert_eq!(word(&params, 24) >> 27 & 3, 1);
+        assert_eq!(set_physicality(&mut rig.node, a.who, a.root, copy, 3), 0);
+        assert_eq!(defaults(&rig.node), [2, 3]);
+        assert_eq!(rig.free(0, A_FIRST), 0);
+    }
+
+    #[test]
+    fn contiguous_physicality_survives_eviction_retry_without_spilling() {
+        let (mut node, mut os, mut eng, source, dev) = eviction_fixture(v100(0));
+        let who = caller(74, false, 1);
+        assert_eq!(set_physicality(&mut node, who, source.client, dev, 2), 0);
+        os.gtt_limit = Some(32);
+        let mut p = local_request(0x100000);
+        let sent = p;
+        assert_eq!(
+            alloc_with(
+                &mut node,
+                &mut os,
+                &mut eng,
+                who,
+                source.client,
+                dev,
+                0x4103,
+                memory::CLASS_VIDEO,
+                &mut p
+            ),
+            status::NO_MEMORY.0
+        );
+        assert_eq!(p, sent);
+        assert!(matches!(
+            node.classes
+                .memory
+                .find(source.client, source.handle)
+                .unwrap()
+                .backing,
+            Backing::System { .. }
+        ));
+        assert_eq!(os.gtt_attempts, 1);
+        assert!(node.classes.memory.find(source.client, 0x4103).is_none());
+        assert_eq!(
+            alloc_with(
+                &mut node,
+                &mut os,
+                &mut eng,
+                who,
+                source.client,
+                dev,
+                0x4103,
+                memory::CLASS_VIDEO,
+                &mut local_request(0xe0000)
+            ),
+            0
+        );
+        assert_eq!(
+            node.classes.eviction_candidate(&eng, source.gpu, |_| false),
+            Ok(None)
+        );
+    }
+
+    #[test]
+    fn allowed_physicality_uses_and_releases_both_holes() {
+        let mut rig = RefusalRig::with_heap(None, 0x40000);
+        let a = rig.clients[0];
+        // B holds the first 64 KiB. Leave only the second and fourth runs free.
+        for h in [A_FIRST, A_FAILED] {
+            assert_eq!(
+                rig.allocate(0, h, memory::CLASS_VIDEO, &mut local_request(0x10000)),
+                0
+            );
+        }
+        assert_eq!(rig.free(0, A_FIRST), 0);
+        assert_eq!(set_physicality(&mut rig.node, a.who, a.root, a.dev, 3), 0);
+        for _ in 0..2 {
+            let mut p = local_request(0x20000);
+            assert_eq!(rig.allocate(0, A_FIRST, memory::CLASS_VIDEO, &mut p), 0);
+            let mem = &rig.node.classes.memory;
+            let obj = mem.find(a.root, A_FIRST).unwrap();
+            assert!(matches!(obj.backing, Backing::Video { scatter_id, .. } if scatter_id != 0));
+            assert_eq!(mem.scatter_segment_count(), 2);
+            assert_eq!(mem.video_phys_at(&obj, 0), Some((0x1001_0000, 0x10000)));
+            assert_eq!(
+                mem.video_phys_at(&obj, 0x10000),
+                Some((0x1003_0000, 0x10000))
+            );
+            assert_eq!(rig.free(0, A_FIRST), 0);
+            assert_eq!(rig.node.classes.memory.scatter_segment_count(), 0);
+        }
     }
 
     fn virtual_request(size: u64, offset: u64) -> [u8; memory::PARAMS] {
@@ -42414,6 +42756,7 @@ fn host_side_control_resolves_a_classes_only_device_and_subdevice() {
                 dma_limit: 0,
                 default_pdb: None,
                 default_space_id: 0,
+                vidmem_physicality: 0,
                 ctxdma_flags: 0,
                 ctxdma_offset: 0,
                 ctxdma_limit: 0,
@@ -46378,6 +46721,7 @@ fn refused_control_above_the_copy_bound_resolves_a_forwarded_subdevice() {
                 dma_limit: 0,
                 default_pdb: None,
                 default_space_id: 0,
+                vidmem_physicality: 0,
                 ctxdma_flags: 0,
                 ctxdma_offset: 0,
                 ctxdma_limit: 0,

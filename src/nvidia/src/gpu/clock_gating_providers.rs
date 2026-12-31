@@ -1,6 +1,6 @@
-//! Providers of the GV100 clock-gating table loads in `clock_gating`: where
-//! each input and service of the Graphics PreInitLocked routine comes from in
-//! the original driver, implemented where it is self-contained.
+//! Providers of the GV100 and GP104 clock-gating table loads in `clock_gating`:
+//! where each input and service of the Graphics PreInitLocked routine comes
+//! from in the original driver, implemented where it is self-contained.
 //!
 //! - Feature state: _nv031034rm reads registry words the GPU-object function
 //!   at +2d0 (_nv030843rm, called by the GPU post-construct routine
@@ -29,7 +29,7 @@
 //! Graphics and Lpwr in the public class list; the +11d8 object's class 8ae552
 //! is not in it. The registry keys the words come from are RMBlcg and RMSlcg,
 //! which is where the two table families' names in `clock_gating` come from.
-use super::clock_gating::{self, Child11d8, GraphicsInputs, Inputs, Object22c8};
+use super::clock_gating::{self, Child11d8, ChipTable, GraphicsInputs, Inputs, Object22c8};
 use super::clock_gating_feature_tables::{ENGINE_FEATURES, FEATURES};
 use crate::gpu::registers::RegisterIo;
 use nv_rs_abi::NvStatus;
@@ -342,6 +342,10 @@ pub const GV100_MIG: MigInputs = MigInputs {
     gpu_92d: false,
 };
 
+/// GP104 (`chip HAL 0x1f`, `_nv005825rm`): `GPU+92d` is cleared (`false`) and
+/// `GPU+1fc8` (KernelMIGManager) is absent, so `mig_in_use` is always false.
+pub const GP104_MIG: MigInputs = GV100_MIG;
+
 /// _nv041838rm(gpu, GPU+1fc8 object), called only with the object present.
 pub fn mig_in_use(mig: MigInputs) -> bool {
     mig.gpu_1fc8
@@ -471,6 +475,12 @@ pub const GV100_GRAPHICS_REGISTERS: GraphicsRegisters = GraphicsRegisters {
     base: 0x40_0000,
     length: 0x20_0000,
 };
+/// What the Graphics function at +a50 stores for GP104 (`chip HAL 0x1f`,
+/// `_nv005886rm` -> `_nv033224rm`): `Graphics+1858 = 0x40_0000`, `Graphics+185c = 0x20_0000`.
+pub const GP104_GRAPHICS_REGISTERS: GraphicsRegisters = GraphicsRegisters {
+    base: 0x40_0000,
+    length: 0x20_0000,
+};
 /// _nv033987rm: the base the table registers are relative to.
 const GRAPHICS_ORIGIN: u32 = 0x40_0000;
 
@@ -576,9 +586,10 @@ pub struct PreInitState {
 }
 
 /// The `clock_gating` services of Graphics instance 0 without MIG. The
-/// functions no GV100 first-open input reaches are unavailable.
+/// functions no GV100 or GP104 first-open input reaches are unavailable.
 struct Loader<'a, S> {
     services: &'a mut S,
+    chip: ChipTable,
     state: &'a mut PreInitState,
 }
 
@@ -616,10 +627,14 @@ impl<S: PreInitServices> clock_gating::Services for Loader<'_, S> {
         )
     }
     fn graphics_select(&mut self) -> Result<(), NvStatus> {
+        let mig = match self.chip {
+            ChipTable::Gv100 => GV100_MIG,
+            ChipTable::Gp104 => GP104_MIG,
+        };
         let inputs = LookupInputs {
             gpu_1fb8: true,
             key_2a8: true,
-            mig: GV100_MIG,
+            mig,
             gpu_52f3: false,
             gpu_52f2: false,
         };
@@ -659,14 +674,16 @@ impl<S: PreInitServices> clock_gating::Services for Loader<'_, S> {
     }
 }
 
-/// The Graphics PreInitLocked body _nv033667rm(gpu, graphics) for Graphics
-/// instance 0 of a GPU on which `mig_in_use` is false (`GV100_MIG`), with the
-/// GPU+1fb8 object present. Returns the executed original status.
+/// The Graphics PreInitLocked body `_nv033667rm(gpu, graphics)` for Graphics
+/// instance 0 of a GPU on which `mig_in_use` is false (`GV100_MIG`/`GP104_MIG`),
+/// with the `GPU+1fb8` object present, selecting the chip's clock-gating tables
+/// (`ChipTable::Gv100` or `ChipTable::Gp104`). Returns the executed original status.
 ///
 /// On a path where the original would call through a missing object the
 /// outer error is returned instead.
-pub fn graphics_pre_init_locked<S: PreInitServices>(
+pub fn graphics_pre_init_locked_for<S: PreInitServices>(
     services: &mut S,
+    chip: ChipTable,
     state: &mut PreInitState,
 ) -> Result<NvStatus, NvStatus> {
     if state.info.is_some_and(|info| info.word_25c & 1 != 0) {
@@ -689,7 +706,7 @@ pub fn graphics_pre_init_locked<S: PreInitServices>(
     if let Some(object) = graphics_register_object(services, state.registers, state.parent)? {
         state.register_object = Some(object);
     }
-    // Graphics+d10, then Graphics+1348 (GV100 _nv033433rm).
+    // Graphics+d10, then Graphics+1348 (GV100 & GP104 `_nv033433rm`).
     if services.read32(clock_gating::PMC_ENABLE)? & clock_gating::PMC_ENABLE_GRAPHICS != 0 {
         state.gr_1608 = 0x0101_0101;
         state.gr_160c = 0x0101_0101;
@@ -701,8 +718,25 @@ pub fn graphics_pre_init_locked<S: PreInitServices>(
             gr_1596: state.gr_1596,
         },
     );
-    clock_gating::graphics_clock_gating(&mut Loader { services, state }, inputs, graphics)?;
+    clock_gating::graphics_clock_gating_for(
+        &mut Loader {
+            services,
+            chip,
+            state,
+        },
+        chip,
+        inputs,
+        graphics,
+    )?;
     Ok(NvStatus::OK)
+}
+
+/// GV100 wrapper around [`graphics_pre_init_locked_for`].
+pub fn graphics_pre_init_locked<S: PreInitServices>(
+    services: &mut S,
+    state: &mut PreInitState,
+) -> Result<NvStatus, NvStatus> {
+    graphics_pre_init_locked_for(services, ChipTable::Gv100, state)
 }
 
 /// The GPU+22c8 object as its constructor _nv042751rm leaves it on GV100, for
@@ -722,6 +756,45 @@ pub const GV100_OBJECT_22C8: Object22c8 = Object22c8 {
         byte_18b: false,
     }),
 };
+
+/// The `GPU+22c8` (OBJLPWR) object as `_nv042751rm` leaves it on GP104 (`chip HAL 0x1f`):
+/// `_nv005803rm` stores `+244 = 1`, `+269 = 0`, `+280 = 0`, and `_nv005773rm` leaves
+/// `+183/+184` zero and stores `+189 = 0`, `+18b = 0`.
+pub const GP104_OBJECT_22C8: Object22c8 = GV100_OBJECT_22C8;
+
+/// Shared first-open `PreInitState` builder for GV100 and GP104 (`chip HAL 0x1f`).
+pub fn first_open_for(
+    chip: ChipTable,
+    registry: RegistryOverrides,
+    info: GrManagerInfo,
+    bitmap_640: [u64; 2],
+    bitmap_650: [u64; 2],
+    parent: RegisterObject,
+    gpu_921: bool,
+) -> PreInitState {
+    let (object_22c8, registers) = match chip {
+        ChipTable::Gv100 => (GV100_OBJECT_22C8, GV100_GRAPHICS_REGISTERS),
+        ChipTable::Gp104 => (GP104_OBJECT_22C8, GP104_GRAPHICS_REGISTERS),
+    };
+    PreInitState {
+        words: registry.words,
+        record: FeatureRecord::default(),
+        inputs: Inputs {
+            gpu_22c8: Some(object_22c8),
+            gpu_6d41: registry.gpu_6d41,
+        },
+        info: Some(info),
+        bitmap_640,
+        bitmap_650,
+        registers,
+        parent,
+        register_object: None,
+        gpu_921,
+        gr_1608: 0,
+        gr_160c: 0,
+        gr_1596: false,
+    }
+}
 
 /// State of Graphics instance 0 of a GV100 when its PreInitLocked first runs.
 ///
@@ -748,24 +821,43 @@ pub fn gv100_first_open(
     parent: RegisterObject,
     gpu_921: bool,
 ) -> PreInitState {
-    PreInitState {
-        words: registry.words,
-        record: FeatureRecord::default(),
-        inputs: Inputs {
-            gpu_22c8: Some(GV100_OBJECT_22C8),
-            gpu_6d41: registry.gpu_6d41,
-        },
-        info: Some(info),
+    first_open_for(
+        ChipTable::Gv100,
+        registry,
+        info,
         bitmap_640,
         bitmap_650,
-        registers: GV100_GRAPHICS_REGISTERS,
         parent,
-        register_object: None,
         gpu_921,
-        gr_1608: 0,
-        gr_160c: 0,
-        gr_1596: false,
-    }
+    )
+}
+
+/// State of Graphics instance 0 of a GP104 (`chip HAL 0x1f`, Tesla P4) when
+/// its `StatePreInitLocked` (`_nv033667rm`) first runs.
+///
+/// Verified against stock `580.178.04` `nv-kernel.o_binary` (`chip HAL 0x1f`):
+/// `GPU+6e8 = _nv031029rm` (`0`), `GPU+92d = false` (`_nv005825rm`),
+/// `Graphics+a50 = _nv033224rm` (`GP104_GRAPHICS_REGISTERS`),
+/// `Graphics+c78 = _nv032989rm` (`_nv005887rm`),
+/// `Graphics+1348 = _nv033433rm` (`_nv005889rm`),
+/// `Graphics+1596 = false` (`_nv005782rm`), and `GP104_OBJECT_22C8`.
+pub fn gp104_first_open(
+    registry: RegistryOverrides,
+    info: GrManagerInfo,
+    bitmap_640: [u64; 2],
+    bitmap_650: [u64; 2],
+    parent: RegisterObject,
+    gpu_921: bool,
+) -> PreInitState {
+    first_open_for(
+        ChipTable::Gp104,
+        registry,
+        info,
+        bitmap_640,
+        bitmap_650,
+        parent,
+        gpu_921,
+    )
 }
 
 #[cfg(test)]
@@ -1340,5 +1432,277 @@ mod tests {
         assert_eq!(tables, [FEATURES.len(), ENGINE_FEATURES.len(), 9]);
         assert_eq!(tables, [0x20, 0x29, 9]);
         assert_eq!(counts, [10212, 13986, 6216, 192, 4, 198, 378, 432, 50]);
+    }
+
+    fn first_byte(entry: &str) -> u8 {
+        entry.as_bytes().first().copied().unwrap_or(0)
+    }
+
+    fn p4_info() -> GrManagerInfo {
+        // Tesla P4 (GP104): 2 GPCs, 10 TPCs/GPC max, 20 TPCs total (`0x120078`/`0x22430`/`0x22434`).
+        let mut info = GrManagerInfo::default();
+        set_gr_manager_info(&mut info, 2, 2, 10, 20);
+        info
+    }
+
+    #[test]
+    fn gp104_first_open_pre_init_loads_all_gp104_gr_blcg_slcg_tables() {
+        use super::super::clock_gating::{blcg_table_for, slcg_table_for};
+
+        let mut model = Model {
+            reads: [clock_gating::PMC_ENABLE_GRAPHICS; 2].into(),
+            ..Model::default()
+        };
+        let overrides = read_registry_overrides(&mut model, false, false).unwrap();
+        assert_eq!(overrides, NO_OVERRIDES);
+        model.trace.clear();
+
+        let mut state = gp104_first_open(overrides, p4_info(), [u64::MAX; 2], [0; 2], BAR0, false);
+        assert_eq!(state.registers, GP104_GRAPHICS_REGISTERS);
+        assert_eq!(state.inputs.gpu_22c8, Some(GP104_OBJECT_22C8));
+        assert!(!mig_in_use(GP104_MIG));
+
+        let status =
+            graphics_pre_init_locked_for(&mut model, ChipTable::Gp104, &mut state).unwrap();
+        assert_eq!(status, NvStatus::OK);
+        assert!(model.reads.is_empty());
+        assert_eq!(
+            model.trace[..5],
+            ["d:1658", "d:1758", "c1723:0", "r:200:1000", "r:200:1000"]
+        );
+        assert_eq!(state.bitmap_640[0], !2u64);
+        assert_eq!(state.bitmap_650[0], 2);
+        assert_eq!(state.gr_1608, 0x0101_0101);
+        assert_eq!(state.gr_160c, 0x0101_0101);
+        assert_eq!(
+            state.register_object,
+            Some(RegisterObject {
+                mapping_start: 0,
+                base: 0,
+                length: GP104_GRAPHICS_REGISTERS.length,
+            })
+        );
+        assert_eq!(state.record.words[0], 2 << 18);
+        assert_eq!(state.record.words[5], 3 | 3 << 8);
+        assert_eq!((state.record.words[1], state.record.words[7]), (2 << 6, 1));
+        assert_eq!(state.record.engine_field_read, [false; 8]);
+
+        let mut expected: Vec<String> = Vec::new();
+        for ident in clock_gating::GRAPHICS_TABLES {
+            expected.extend(
+                blcg_table_for(ChipTable::Gp104, ident)
+                    .iter()
+                    .map(|e| format!("o:{:x}:{:x}", e.0, e.1)),
+            );
+        }
+        expected.extend(
+            blcg_table_for(ChipTable::Gp104, clock_gating::TABLE_13B000)
+                .iter()
+                .map(|e| format!("w:{:x}:{:x}", e.0, e.1)),
+        );
+        for ident in clock_gating::GRAPHICS_TABLES {
+            expected.extend(
+                slcg_table_for(ChipTable::Gp104, ident)
+                    .iter()
+                    .map(|e| format!("o:{:x}:{:x}", e.0, e.1)),
+            );
+        }
+        let writes: Vec<&String> = model
+            .trace
+            .iter()
+            .filter(|entry| matches!(first_byte(entry), b'o' | b'w'))
+            .collect();
+        assert_eq!(writes.len(), expected.len());
+        assert!(writes.iter().copied().eq(expected.iter()));
+
+        // Side-by-side chip dispatch check: GP104 writes differ from GV100.
+        let mut gv_model = Model {
+            reads: [clock_gating::PMC_ENABLE_GRAPHICS; 2].into(),
+            ..Model::default()
+        };
+        let mut gv_state =
+            gv100_first_open(NO_OVERRIDES, p4_info(), [u64::MAX; 2], [0; 2], BAR0, false);
+        assert_eq!(
+            graphics_pre_init_locked_for(&mut gv_model, ChipTable::Gv100, &mut gv_state),
+            Ok(NvStatus::OK)
+        );
+        let gv_writes: Vec<&String> = gv_model
+            .trace
+            .iter()
+            .filter(|entry| matches!(first_byte(entry), b'o' | b'w'))
+            .collect();
+        assert_ne!(writes, gv_writes);
+    }
+
+    #[test]
+    fn gp104_pre_init_handles_overrides_early_returns_and_edge_cases() {
+        use super::super::clock_gating::{blcg_table_for, slcg_table_for};
+
+        let info = p4_info();
+
+        // 1. word_25c bit 0 set: returns OK without touching registers or bitmaps.
+        let mut done_info = info;
+        done_info.word_25c = 1;
+        let mut model = Model::default();
+        let mut state =
+            gp104_first_open(NO_OVERRIDES, done_info, [u64::MAX; 2], [0; 2], BAR0, false);
+        assert_eq!(
+            graphics_pre_init_locked_for(&mut model, ChipTable::Gp104, &mut state),
+            Ok(NvStatus::OK)
+        );
+        assert!(model.trace.is_empty());
+        assert_eq!(state.bitmap_640[0], u64::MAX);
+
+        // 2. PMC_ENABLE_GRAPHICS clear: gr_1608/gr_160c stay 0, exact trace without table writes.
+        let mut pmc_off = Model {
+            reads: [0; 2].into(),
+            ..Model::default()
+        };
+        let mut state_off =
+            gp104_first_open(NO_OVERRIDES, info, [u64::MAX; 2], [0; 2], BAR0, false);
+        assert_eq!(
+            graphics_pre_init_locked_for(&mut pmc_off, ChipTable::Gp104, &mut state_off),
+            Ok(NvStatus::OK)
+        );
+        assert!(pmc_off.reads.is_empty());
+        assert_eq!((state_off.gr_1608, state_off.gr_160c), (0, 0));
+        assert_eq!(
+            pmc_off.trace,
+            ["d:1658", "d:1758", "c1723:0", "r:200:0", "r:200:0"]
+        );
+
+        // 3. nv031723 failure propagates status and logs without creating register object or writes.
+        let mut fail_1723 = Model {
+            status_1723: 0x40,
+            ..Model::default()
+        };
+        let mut state_fail =
+            gp104_first_open(NO_OVERRIDES, info, [u64::MAX; 2], [0; 2], BAR0, false);
+        assert_eq!(
+            graphics_pre_init_locked_for(&mut fail_1723, ChipTable::Gp104, &mut state_fail),
+            Ok(NvStatus(0x40))
+        );
+        assert!(state_fail.register_object.is_none());
+        assert_eq!(
+            fail_1723.trace,
+            [
+                "d:1658",
+                "d:1758",
+                "c1723:40",
+                "l:e3b5d95:3081000",
+                "as:40:308"
+            ]
+        );
+
+        // 4. Global BLCG/SLCG disable (RMPowerFeature=1<<18, RMPowerFeature2=1<<6) writes
+        //    zero for every GP104 BLCG register and entry.2 for every GP104 SLCG register.
+        let mut disabled = Model {
+            reads: [clock_gating::PMC_ENABLE_GRAPHICS; 2].into(),
+            registry: [("RMPowerFeature", 1 << 18), ("RMPowerFeature2", 1 << 6)].into(),
+            ..Model::default()
+        };
+        let overrides = read_registry_overrides(&mut disabled, false, false).unwrap();
+        disabled.trace.clear();
+        let mut state_disabled =
+            gp104_first_open(overrides, info, [u64::MAX; 2], [0; 2], BAR0, false);
+        assert_eq!(
+            graphics_pre_init_locked_for(&mut disabled, ChipTable::Gp104, &mut state_disabled),
+            Ok(NvStatus::OK)
+        );
+        let mut expected_disabled: Vec<String> = Vec::new();
+        for ident in clock_gating::GRAPHICS_TABLES {
+            expected_disabled.extend(
+                blcg_table_for(ChipTable::Gp104, ident)
+                    .iter()
+                    .map(|e| format!("o:{:x}:0", e.0)),
+            );
+        }
+        expected_disabled.extend(
+            blcg_table_for(ChipTable::Gp104, clock_gating::TABLE_13B000)
+                .iter()
+                .map(|e| format!("w:{:x}:0", e.0)),
+        );
+        for ident in clock_gating::GRAPHICS_TABLES {
+            expected_disabled.extend(
+                slcg_table_for(ChipTable::Gp104, ident)
+                    .iter()
+                    .map(|e| format!("o:{:x}:{:x}", e.0, e.2)),
+            );
+        }
+        let disabled_writes: Vec<&String> = disabled
+            .trace
+            .iter()
+            .filter(|entry| matches!(first_byte(entry), b'o' | b'w'))
+            .collect();
+        assert!(disabled_writes.iter().copied().eq(expected_disabled.iter()));
+        assert_eq!(state_disabled.record.words[0], 2 << 18);
+        assert_eq!(state_disabled.record.words[5], 1 | (1 << 8));
+        assert_eq!(
+            (
+                state_disabled.record.words[1],
+                state_disabled.record.words[7]
+            ),
+            (0, 0)
+        );
+
+        // 5. gpu_921 = true skips sanity/filter checks while still writing all GP104 tables.
+        let mut fast = Model {
+            reads: [clock_gating::PMC_ENABLE_GRAPHICS; 2].into(),
+            ..Model::default()
+        };
+        let mut state_fast =
+            gp104_first_open(NO_OVERRIDES, info, [u64::MAX; 2], [0; 2], BAR0, true);
+        assert_eq!(
+            graphics_pre_init_locked_for(&mut fast, ChipTable::Gp104, &mut state_fast),
+            Ok(NvStatus::OK)
+        );
+        assert!(!fast
+            .trace
+            .iter()
+            .any(|e| matches!(first_byte(e), b's' | b'f')));
+        assert!(fast.trace.iter().any(|e| first_byte(e) == b'o'));
+
+        // 6. Missing register object (registers.base == 0) refuses with INVALID_STATE before writes.
+        let mut no_reg = Model {
+            reads: [clock_gating::PMC_ENABLE_GRAPHICS; 2].into(),
+            ..Model::default()
+        };
+        let mut state_no_reg =
+            gp104_first_open(NO_OVERRIDES, info, [u64::MAX; 2], [0; 2], BAR0, false);
+        state_no_reg.registers.base = 0;
+        assert_eq!(
+            graphics_pre_init_locked_for(&mut no_reg, ChipTable::Gp104, &mut state_no_reg),
+            Err(INVALID_STATE)
+        );
+        assert!(!no_reg
+            .trace
+            .iter()
+            .any(|e| matches!(first_byte(e), b'o' | b'w')));
+
+        // 7. info.words[0] == 0 skips 0x40_0002 / 0x40_0003; gr_1596 = true stops before SLCG.
+        let mut zero_gpc = info;
+        zero_gpc.words[0] = 0;
+        let mut gpc0 = Model {
+            reads: [clock_gating::PMC_ENABLE_GRAPHICS; 2].into(),
+            ..Model::default()
+        };
+        let mut state_gpc0 =
+            gp104_first_open(NO_OVERRIDES, zero_gpc, [u64::MAX; 2], [0; 2], BAR0, false);
+        state_gpc0.gr_1596 = true;
+        assert_eq!(
+            graphics_pre_init_locked_for(&mut gpc0, ChipTable::Gp104, &mut state_gpc0),
+            Err(NvStatus::NOT_SUPPORTED)
+        );
+        let expected_blcg_01 = blcg_table_for(ChipTable::Gp104, 0x40_0000).len()
+            + blcg_table_for(ChipTable::Gp104, 0x40_0001).len();
+        let expected_w = blcg_table_for(ChipTable::Gp104, clock_gating::TABLE_13B000).len();
+        assert_eq!(
+            gpc0.trace.iter().filter(|e| first_byte(e) == b'o').count(),
+            expected_blcg_01
+        );
+        assert_eq!(
+            gpc0.trace.iter().filter(|e| first_byte(e) == b'w').count(),
+            expected_w
+        );
     }
 }

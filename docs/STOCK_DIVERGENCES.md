@@ -764,6 +764,24 @@ Existing entries keep their original numbers.
 
 ## Memory and BAR1
 
+### SD-5204 — Device physicality on EGM requests and duplicated Devices
+
+- **Stock:** [S] 580.178.04 `rmapi_deprecated_vidheapctrl.c:137–148` selects class 0x42 for nonvirtual
+  USE_EGM requests. `egm_mem.c:62–75,268–269` checks the platform and uses the requested physicality.
+  The Device override belongs to class 0x40 (`video_mem.c:594–602`, no USE_EGM exception there).
+  Device inherits a false `resCanCopy` (`g_device_nvoc.c:1139–1142`, `rs_resource.c:335–340`).
+- **nvdriver:** [A] The heap adapter can serve USE_EGM through ordinary video memory. A USE_EGM block
+  keeps its input physicality on both the host and legacy 0x40 routes. A host Device duplicate gets
+  the source default at copy time. Later changes affect only the handle used for SET.
+- **Why:** [A] A forced 128 KiB alignment fits an aligned run but exceeds a 64 KiB scatter frame.
+  Applying a NONCONTIGUOUS default there can turn a working allocation into INVALID_ARGUMENT.
+  Keeping the existing Device copy preserves callers that use the duplicate.
+- **Stock's likely reason:** Guess: separate classes let RM check extended memory support independently.
+- **Suspect it when:** A USE_EGM heap request succeeds on ordinary VRAM or two Device handles give
+  different placement after SET on just one of them.
+- **Code:** `src/nvidia/src/rmapi/gpu.rs` (`prepare_video_request`) and `node.rs` (`dup_object`).
+- **Status:** open. The host tests cover placement in a simulated heap. No hardware EGM result.
+
 ### SD-5029 — Saved static BAR1 length in PCI sysfs
 
 - **Stock:** The 580.178.04 Linux PCI driver does not publish a per-binding sysfs field for the verified

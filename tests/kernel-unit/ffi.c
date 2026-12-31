@@ -28,8 +28,25 @@ int nv_rs_pci_upstream_set_target_gen(void *pci, u32 gen)
     return 0;
 }
 static uint8_t fixture_pci_bus, fixture_pci_dev, fixture_pci_func;
+static bool fixture_pci_bdf_fail;
+static u32 fixture_force_pcie_gen;
+static uint8_t fixture_force_pcie_gen_map[256];
+static size_t fixture_force_pcie_gen_map_len;
 void fixture_pci_bdf_set(uint8_t bus, uint8_t dev, uint8_t func)
 { fixture_pci_bus = bus; fixture_pci_dev = dev; fixture_pci_func = func; }
+void fixture_pci_bdf_fail_set(bool fail) { fixture_pci_bdf_fail = fail; }
+void fixture_force_pcie_gen_set(u32 gen) { fixture_force_pcie_gen = gen; }
+void fixture_force_pcie_gen_map_set(const uint8_t *ptr, size_t len)
+{
+    if (!ptr || len == 0) {
+        fixture_force_pcie_gen_map_len = 0;
+        return;
+    }
+    if (len > sizeof(fixture_force_pcie_gen_map))
+        len = sizeof(fixture_force_pcie_gen_map);
+    memcpy(fixture_force_pcie_gen_map, ptr, len);
+    fixture_force_pcie_gen_map_len = len;
+}
 int nv_rs_pci_upstream_restore_target_gen(void *pci, u32 gen, u64 expected_bdf_key,
                                           u32 expected_vid_did, u64 expected_dsn)
 {
@@ -41,21 +58,21 @@ int nv_rs_pci_upstream_restore_target_gen(void *pci, u32 gen, u64 expected_bdf_k
 }
 bool nv_rs_pci_bdf(void *pci, uint16_t *domain, uint8_t *bus, uint8_t *dev, uint8_t *func)
 {
-    if (!pci)
+    (void)pci;
+    if (fixture_pci_bdf_fail)
         return false;
     *domain = 0; *bus = fixture_pci_bus; *dev = fixture_pci_dev; *func = fixture_pci_func; return true;
 }
-u32 nv_rs_force_pcie_gen(void) { return 3; }
+u32 nv_rs_force_pcie_gen(void) { return fixture_force_pcie_gen; }
 size_t nv_rs_force_pcie_gen_map_copy(uint8_t *out, size_t cap)
 {
-    static const char map_override[] = "0000:00:00.0=0";
-    size_t n = sizeof(map_override) - 1;
-    if (out && cap > 0) {
-        size_t copy = n < cap ? n : cap;
-        memcpy(out, map_override, copy);
-        return copy;
-    }
-    return 0;
+    size_t n = fixture_force_pcie_gen_map_len;
+    if (!out || cap == 0 || n == 0)
+        return 0;
+    if (n > cap)
+        n = cap;
+    memcpy(out, fixture_force_pcie_gen_map, n);
+    return n;
 }
 bool nv_rs_bringup_bar1(void) { return false; }
 bool nv_rs_runtime_engines(void) { return false; }

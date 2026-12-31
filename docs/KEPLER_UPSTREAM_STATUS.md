@@ -78,6 +78,35 @@ This is the first silicon check of the GK104M (`10de:11a7`) path.  The earlier
 silicon check is the NVS 510 (GK107) report linked from the
 [support matrix](GPU_SUPPORT_MATRIX.md).
 
+### Post-merge read-only check on a real desktop GK104 (Quadro K4200, 4 GiB)
+
+A desktop 4 GiB GK104 board was checked bare-metal on `master` at `665d159f`
+with `pci_target=0000:02:00.0 hardware_inventory=1 bringup=0 runtime_engines=0`:
+NVIDIA Quadro K4200 (GK104GL, `10de:11b4`, subsystem `103c:1096`, rev `a1`) at
+`0000:02:00.0` (bare-metal Ubuntu 26.04.1 LTS, kernel `7.0.0-48-generic`,
+`nouveau` blacklisted for the test boot rather than hot-unbound).  Raw
+inventory `[O]` is recorded in
+[kepler-gk104-k4200-inventory.json](../reports/kepler-gk104-k4200-inventory.json):
+
+- `PMC_BOOT_0` `0x000000` = `0x0e4340a2` and `PMC_BOOT_42` `0x000a00` =
+  `0x0e4a2034` -> arch `0x0e`, impl `4` (GK104)
+- `0x0000a8` = `0xbad0011f` (unimplemented, matching NVS 510 and GTX 675MX)
+- PTOP FBP / FBPA / override `0x22438` / `0x2243c` / `0x22554` = `4` / `4` / `0`
+- `NV_PFBPA_CSTATUS` `0x11020c`, `0x11120c`, `0x11220c`, `0x11320c` = `0x400`
+  each (1024 MiB), 4096 MiB total, matching Nouveau's `fb: 4096 MiB GDDR5` /
+  `VRAM: 4096 MiB`
+- broadcast `0x10f20c` = `0x400`; beyond-count mirrors `0x11d20c` / `0x11e20c`
+  / `0x11f20c` = `0x400` (not counted)
+- first open of `/dev/nvidia-rs-0000:02:00.0` returned `EOPNOTSUPP` (`errno`
+  95); bring-up notes `4c470009` / `4c47000a` = `0x00000000` / `0x00000001` ->
+  4096 MiB (`0x1_0000_0000` bytes)
+- `rmmod nvidia_rs` and `rmmod nvidia_rs_dma_retention` completed cleanly with
+  no warnings or oops (`tainted` unchanged at `12288` before and after); the
+  host rebooted cleanly back onto `nouveau` afterwards
+
+This is the first desktop 4 GiB GK104 (`10de:11b4`) silicon check on `master`
+(exercising the 32-bit-overflow / high-word `4c47000a = 1` VRAM path).
+
 ### Maxwell is the closest architectural precedent — and its landing path is still moving
 
 | PR / issue | Status | What it does |
@@ -279,7 +308,7 @@ The canonical `nvdriver/nvdriver` issue and PR lists were checked on
 | #5 | open, `needs volunteer` | Canonical coordination issue; no newer maintainer runtime approval |
 | #1716 | closed 2026-12-18 | Tesla K80/GK210 hardware lead; no implementation |
 | #1238 / #1608 | merged | Metadata-only 470 analysis and complete RM-control catalogue; media/per-chip and GK210 gaps remain |
-| #2092 | merged 2026-12-23 | GK10x admission, per-FBPA VRAM sizing, read-only inventory, fail-closed first open; GK107 NVS 510 and GK104M GTX 675MX silicon checks |
+| #2092 | merged 2026-12-23 | GK10x admission, per-FBPA VRAM sizing, read-only inventory, fail-closed first open; GK107 NVS 510, GK104M GTX 675MX, and GK104 Quadro K4200 silicon checks |
 | #2404 | merged 2026-12-23 | Offline GK10x engine-table decoder; nothing calls it |
 | #2411 | merged 2026-12-23 | Offline GK10x runlist-to-PBDMA map; nothing calls it |
 | #2437 | merged 2026-12-23 | Offline GK10x RAMFC builder; nothing calls it |

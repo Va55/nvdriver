@@ -3904,6 +3904,13 @@ pub(crate) unsafe fn on_gsp_interleave_request(
 }
 
 #[cfg(not(nv_rs_edu_guest))]
+pub(crate) unsafe fn prepare_legacy_video(gpu: u32, client: u32, parent: u32, request: &mut [u8]) -> bool {
+    // SAFETY: the caller holds the RM API lock and no mutable node reference spans the lookup.
+    unsafe { RMAPI_NODE_PTR.as_ref() }
+        .and_then(|node| node.classes.prepare_video_request(client, parent, request)) == Some(gpu)
+}
+
+#[cfg(not(nv_rs_edu_guest))]
 #[inline(never)]
 pub(crate) unsafe fn on_gsp_legacy_object_alloc(
     gpu_id: u32,
@@ -3964,6 +3971,7 @@ pub(crate) unsafe fn on_gsp_legacy_object_alloc(
             dma_limit: 0,
             default_pdb,
             default_space_id,
+            vidmem_physicality: 0,
             ctxdma_flags: 0,
             ctxdma_offset: 0,
             ctxdma_limit: 0,

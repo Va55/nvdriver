@@ -10479,6 +10479,15 @@ pub fn resolve_mapping_pte_attrs(
     Ok((pte_kind, read_only, volatile))
 }
 
+/// Only DEFAULT in bits 28:27 takes the validated Device override ([S] video_mem.c).
+pub(super) fn default_physicality(attr: u32, device_override: u32) -> u32 {
+    if attr >> 27 & 3 == 0 {
+        attr | device_override << 27
+    } else {
+        attr
+    }
+}
+
 /// The mapping kind field (16:15) of a system memory mapping: REFLECTED alone is refused;
 /// the result is DIRECT.
 pub fn map_direct(flags: u32) -> Result<u32, NvStatus> {
@@ -10544,6 +10553,21 @@ pub(super) mod tests {
     use super::*;
     use crate::rmapi::channel::NoEngine;
     extern crate std;
+
+    #[test]
+    fn only_a_default_physicality_takes_the_device_override() {
+        let other = 0x0600_0101;
+        for device_override in 0..4u32 {
+            assert_eq!(
+                default_physicality(other, device_override),
+                other | device_override << 27
+            );
+            for explicit in 1..4u32 {
+                let attr = other | explicit << 27;
+                assert_eq!(default_physicality(attr, device_override), attr);
+            }
+        }
+    }
 
     /// `video_epoch` moves with every change of occupied video memory, on any GPU, and with retired pages; reads,
     /// system and virtual memory leave it alone (RUSD's `pmaMemoryInfo` is written again only when it moves).

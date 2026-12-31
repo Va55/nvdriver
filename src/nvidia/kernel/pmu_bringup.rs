@@ -4413,9 +4413,9 @@ fn run_runtime_engines(
                                                             #[cfg(not(nv_rs_edu_guest))]
                                                             if unsafe { nv_rs_idle_pcie_gen() }
                                                                 && tick_aux.saved_idle_pcie_gen.is_none()
-                                                                && crate::adapter_start::effective_force_pcie_gen(
+                                                                && crate::adapter_start::allows_idle_pcie_gen_downshift(
                                                                     regs.pci_token(),
-                                                                ) == 0
+                                                                )
                                                                 && regs.reserve_gv100_recovery_slot()
                                                             {
                                                                 match step_idle_pcie_speed(
