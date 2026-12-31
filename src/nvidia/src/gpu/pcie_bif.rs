@@ -2402,12 +2402,15 @@ fn apply_legacy_bif_link_speed_inner<R: RegisterIo>(
                 upstream_tls.record_pending(pending_restore.as_deref_mut());
                 record_prereqs_pending!(pending_restore);
                 // No endpoint target was saved (`saved_lcs2` None), so there is no
-                // endpoint baseline for a deferred recovery retrain to restore. Keeping
-                // it would make every later mirror-only retry fail with LinkChanged
-                // while the PEX hold obligation is still recorded.
+                // trusted endpoint baseline for a deferred recovery retrain. Drop the
+                // recovery speed and its CFG0 width together: keeping only the speed
+                // would leave the width obligation with no recovery path to clear it,
+                // so every later open would fail while the PEX hold obligation is
+                // still recorded.
                 if s_lcs2.is_none() {
                     if let Some(p) = pending_restore.as_deref_mut() {
                         p.recovery_retrain_to = None;
+                        p.recovery_cfg0_width = None;
                     }
                 }
             } else if !promoted {
