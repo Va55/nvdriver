@@ -975,7 +975,15 @@ impl PendingLegacyPcieRestore {
         }
         if let Some(orig_8b8c0) = self.xp_dl_mgr_0 {
             match io.write32(NV_XP_DL_MGR_0, orig_8b8c0) {
-                Ok(()) => self.xp_dl_mgr_0 = None,
+                Ok(()) => {
+                    self.xp_dl_mgr_0 = None;
+                    // A restored original word with the bit-2 hold clear also
+                    // resolves a pending PEX hold obligation. A word that still
+                    // has bit 2 set keeps the hold obligation pending.
+                    if (orig_8b8c0 & 4) == 0 {
+                        self.pex_hold_written = false;
+                    }
+                }
                 Err(err) => update_cleanup_err(&mut last_err, err),
             }
         }
@@ -2196,7 +2204,12 @@ fn apply_legacy_bif_link_speed_inner<R: RegisterIo>(
                     p.record_prereq_reg(NV_XP_CYA_8B940, v);
                 }
                 if let Some(v) = s_cfg0 {
-                    p.prereq_cfg0_rate = p.prereq_cfg0_rate.or(Some(v & 0x000c_0000));
+                    // When recovery_retrain_to owns rate restoration, the
+                    // deferred retrain normalizes the CFG0 rate bits; replaying
+                    // this pre-normalization snapshot afterwards would undo it.
+                    if p.recovery_retrain_to.is_none() {
+                        p.prereq_cfg0_rate = p.prereq_cfg0_rate.or(Some(v & 0x000c_0000));
+                    }
                 }
                 if let Some(v) = s_cya1 {
                     p.record_prereq_reg(NV_XP_PL_CYA_1, v);
@@ -11069,7 +11082,74 @@ mod legacy_pex_tests {
         assert_eq!(pending.recovery_retrain_to, Some(PcieSpeed::Gen1));
         assert!(pending.upstream_tls.is_some(), "upstream target retained");
         assert!(pending.xve_lcs2.is_some(), "endpoint target retained");
+        assert_eq!(
+            pending.prereq_cfg0_rate, None,
+            "recovery_retrain_to owns CFG0 rate restoration; no stale rate recorded"
+        );
         assert!(!pending.is_empty());
+
+        // First open recovers the baseline and normalizes CFG0 to the recovered
+        // Gen1 rate; deferred prerequisite recording must not replay the stale
+        // Gen3 rate bits afterwards.
+        io.keep_pex_busy = false;
+        io.regs[9] = 0x0040_0000; // CFG0 idle, width x16, rate bits Gen3
+        let restored = pending.try_restore_with_upstream(&mut io, test_port(), |_| 0, |_| {});
+        assert_eq!(restored, Ok(()));
+        assert_eq!(io.speed(), PcieSpeed::Gen1);
+        assert_eq!(
+            io.regs[9] & 0x000c_0000,
+            pascal_link_rate_bits(PcieSpeed::Gen1),
+            "CFG0 rate follows the recovered Gen1 baseline"
+        );
+        assert!(pending.is_empty());
+    }
+
+    /// Saved-word restoration mock: the first two control-word writes (the
+    /// tolerant hold-clear retries) fail with `0x20`; the third write, the
+    /// saved `xp_dl_mgr_0` word with bit 2 clear, succeeds.
+    struct SavedWordRestoreMock {
+        control_writes: u32,
+        last_control: u32,
+    }
+
+    impl RegisterIo for SavedWordRestoreMock {
+        fn read32(&mut self, offset: u32) -> Result<u32, NvStatus> {
+            Ok(match offset {
+                NV_XVE_LINK_SPEED_CONTROL => 0x7,
+                NV_XVE_PEX_LINK_CONTROL => 0,
+                _ => 0,
+            })
+        }
+        fn write32(&mut self, offset: u32, value: u32) -> Result<(), NvStatus> {
+            if offset == NV_XVE_LINK_SPEED_CONTROL || offset == NV_XP_DL_MGR_0 {
+                self.control_writes += 1;
+                if self.control_writes <= 2 {
+                    return Err(NvStatus(0x20));
+                }
+                self.last_control = value;
+            }
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn saved_word_restore_clears_pex_hold_obligation_when_bit_two_is_clear() {
+        let mut io = SavedWordRestoreMock {
+            control_writes: 0,
+            last_control: 0,
+        };
+        let mut pending = PendingLegacyPcieRestore {
+            xp_dl_mgr_0: Some(3),
+            pex_fallback: true,
+            pex_hold_written: false,
+            ..Default::default()
+        };
+        let res = pending.try_restore_with_upstream(&mut io, None, |_| 0, |_| {});
+        assert_eq!(res, Ok(()));
+        assert_eq!(io.control_writes, 3);
+        assert_eq!(io.last_control, 3);
+        assert!(!pending.pex_hold_written);
+        assert!(pending.is_empty());
     }
 
     #[test]
