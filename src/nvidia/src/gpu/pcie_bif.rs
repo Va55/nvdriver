@@ -2664,27 +2664,6 @@ impl PcieBifState {
         self.retrain_to_effective_speed(io, before, effective, delay_us)
     }
 
-    /// Transitions the PCIe link in EITHER direction (`Gen3 -> Gen1` on P8 idle or
-    /// `Gen1 -> Gen3` on wake, `#397`), clamping to `min(self.max_speed, upstream_max)`.
-    /// Also returns the single baseline speed read on entry (`Some(before)`) when a
-    /// subsequent step fails so callers never lose the restoration baseline.
-    pub fn transition_link_speed_with_retrain_tracked_settled(
-        &self,
-        io: &mut impl RegisterIo,
-        requested: PcieSpeed,
-        upstream_max: PcieSpeed,
-        mut delay_us: impl FnMut(u32),
-    ) -> Result<(PcieSpeed, PcieSpeed), (NvStatus, Option<PcieSpeed>)> {
-        let before = Self::read_settled_entry_speed(io, &mut delay_us)?;
-        let effective = requested.min(self.max_speed).min(upstream_max);
-        if before == effective {
-            return Ok((before, before));
-        }
-        self.retrain_to_effective_speed(io, before, effective, delay_us)
-            .map(|(_, after)| (before, after))
-            .map_err(|st| (st, Some(before)))
-    }
-
     /// Configures PCIe ASPM mode while respecting `RMDisableGpuASPMFlags` and `RMAspmL1War3729821`.
     pub fn configure_aspm(
         &self,
@@ -3725,10 +3704,11 @@ mod tests {
             lcs: LINK_STATUS_TRAINING_BIT | (3 << 16),
             lcs2: 3,
         };
-        let res = bif.transition_link_speed_with_retrain_tracked_settled(
+        let res = bif.transition_link_speed_with_retrain_tracked(
             &mut training_stuck,
             PcieSpeed::Gen3,
             PcieSpeed::Gen3,
+            false,
             |_| {},
         );
         assert_eq!(res, Err((NvStatus(0x65), Some(PcieSpeed::Gen3))));
@@ -3784,10 +3764,11 @@ mod tests {
             retrain_strobes: 0,
             post_strobe_lcs_reads: 0,
         };
-        let err = bif.transition_link_speed_with_retrain_tracked_settled(
+        let err = bif.transition_link_speed_with_retrain_tracked(
             &mut rf,
             PcieSpeed::Gen1,
             PcieSpeed::Gen3,
+            false,
             |_| {},
         );
         assert_eq!(err, Err((NvStatus(0x20), Some(PcieSpeed::Gen3))));
@@ -3795,7 +3776,7 @@ mod tests {
         assert_eq!(rf.retrain_strobes, 1);
 
         // 3. If post-strobe and rollback LCS reads return a `0xbad3_0000` sentinel while LCS2
-        //    restore succeeds, preserve LCS2 restoration and the primary sentinel error (`0x56`)
+        //    restore succeeds, preserve LCS2 restoration and the primary PRI-fault error (GPU_IS_LOST)
         //    but skip the rollback strobe so `0xbad3_0020` is never written.
         struct RollbackSentinelRegs {
             lcs: u32,
@@ -3844,13 +3825,17 @@ mod tests {
             retrain_strobes: 0,
             saw_sentinel_write: false,
         };
-        let err_sentinel = bif.transition_link_speed_with_retrain_tracked_settled(
+        let err_sentinel = bif.transition_link_speed_with_retrain_tracked(
             &mut rsr,
             PcieSpeed::Gen3,
             PcieSpeed::Gen3,
+            false,
             |_| {},
         );
-        assert_eq!(err_sentinel, Err((NvStatus(0x56), Some(PcieSpeed::Gen1))));
+        assert_eq!(
+            err_sentinel,
+            Err((crate::gpu::stage::GPU_IS_LOST, Some(PcieSpeed::Gen1)))
+        );
         assert_eq!(rsr.lcs2_writes, 2);
         assert_eq!(rsr.lcs2 & 0xf, 1);
         assert_eq!(rsr.retrain_strobes, 1);
