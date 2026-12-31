@@ -2401,6 +2401,15 @@ fn apply_legacy_bif_link_speed_inner<R: RegisterIo>(
                 // record the obligations.
                 upstream_tls.record_pending(pending_restore.as_deref_mut());
                 record_prereqs_pending!(pending_restore);
+                // No endpoint target was saved (`saved_lcs2` None), so there is no
+                // endpoint baseline for a deferred recovery retrain to restore. Keeping
+                // it would make every later mirror-only retry fail with LinkChanged
+                // while the PEX hold obligation is still recorded.
+                if s_lcs2.is_none() {
+                    if let Some(p) = pending_restore.as_deref_mut() {
+                        p.recovery_retrain_to = None;
+                    }
+                }
             } else if !promoted {
                 let mut outer_only = None;
                 upstream_tls.restore(&mut set_upstream_tls, &mut outer_only);
@@ -3163,20 +3172,21 @@ impl PcieBifState {
         if super::bar0_poll::is_pri_fault_word(lcs0) {
             return Err((super::stage::GPU_IS_LOST, None));
         }
-        let entry_speed =
-            PcieSpeed::from_raw(((lcs0 >> 16) & 0xf) as u8).unwrap_or(PcieSpeed::Gen1);
+        // Invalid speed encoding 0 is not a generation: decode fallibly, as the
+        // settled and rollback paths do, instead of reporting it as Gen1.
+        let entry_speed = PcieSpeed::from_raw(((lcs0 >> 16) & 0xf) as u8);
         let effective = requested.min(self.max_speed).min(upstream_max);
         let mut before = if (lcs0 & LINK_STATUS_TRAINING_BIT) != 0 {
             // Never report a no-op match or mid-training baseline while an earlier
             // (e.g. rollback) retrain is still in flight: wait for training to settle
             // and use the settled pre-change speed as `before`.
             Self::wait_for_training_clear_pex(io, &mut delay_us)
-                .map_err(|st| (st, Some(entry_speed)))?;
+                .map_err(|st| (st, entry_speed))?;
             self.read_settled_link_status_pex(io, &mut delay_us)
-                .map_err(|st| (st, Some(entry_speed)))?
+                .map_err(|st| (st, entry_speed))?
                 .speed
         } else {
-            entry_speed
+            entry_speed.ok_or((NvStatus(0x56), None))?
         };
         if pex_fallback {
             // A previous PEX command left busy by a timeout blocks hold cleanup:
@@ -9028,6 +9038,27 @@ mod pex_tests {
                 "{fault:#x}"
             );
         }
+    }
+
+    #[test]
+    fn tracked_transition_rejects_invalid_entry_speed_without_pex_fallback() {
+        let bif = PcieBifState::new(PcieSpeed::Gen3);
+        // Speed encoding 0 in the entry word is not Gen1: it has no baseline.
+        let mut regs = MockBifRegs {
+            lcs: 16 << 20,
+            lcs2: 1,
+        };
+        assert_eq!(
+            bif.transition_link_speed_with_retrain_tracked(
+                &mut regs,
+                PcieSpeed::Gen3,
+                PcieSpeed::Gen3,
+                false,
+                |_| {},
+            ),
+            Err((NvStatus(0x56), None))
+        );
+        assert_eq!(regs.lcs2, 1, "no endpoint target written without a baseline");
     }
 
     #[test]
