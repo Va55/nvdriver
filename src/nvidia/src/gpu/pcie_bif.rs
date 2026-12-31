@@ -2401,18 +2401,10 @@ fn apply_legacy_bif_link_speed_inner<R: RegisterIo>(
                 // record the obligations.
                 upstream_tls.record_pending(pending_restore.as_deref_mut());
                 record_prereqs_pending!(pending_restore);
-                // No endpoint target was saved (`saved_lcs2` None), so there is no
-                // trusted endpoint baseline for a deferred recovery retrain. Drop the
-                // recovery speed and its CFG0 width together: keeping only the speed
-                // would leave the width obligation with no recovery path to clear it,
-                // so every later open would fail while the PEX hold obligation is
-                // still recorded.
-                if s_lcs2.is_none() {
-                    if let Some(p) = pending_restore.as_deref_mut() {
-                        p.recovery_retrain_to = None;
-                        p.recovery_cfg0_width = None;
-                    }
-                }
+                // Keep `recovery_retrain_to` and `recovery_cfg0_width` even when no
+                // endpoint target was saved (`s_lcs2` None): the deferred baseline
+                // recovery (`retry_recovery_retrain_to_before`) needs only those two
+                // fields and does not read the saved endpoint target.
             } else if !promoted {
                 let mut outer_only = None;
                 upstream_tls.restore(&mut set_upstream_tls, &mut outer_only);
@@ -2758,12 +2750,19 @@ impl PcieBifState {
     /// set; adding a training-clear wait here would be a new stock divergence
     /// and risks a false `PEX_LINK_TRAIN_TIMEOUT` on cards with a slow-clearing
     /// training bit.
-    fn read_completed_speed_pex(&self, io: &mut impl RegisterIo) -> Result<PcieSpeed, NvStatus> {
+    ///
+    /// The outer `Err` is a read or PRI/bus-loss failure. The inner `Err` is an
+    /// invalid speed encoding, which the caller reports only after its poll
+    /// budget has been checked.
+    fn read_completed_speed_pex(
+        &self,
+        io: &mut impl RegisterIo,
+    ) -> Result<Result<PcieSpeed, NvStatus>, NvStatus> {
         let reg = io.read32(NV_XVE_LINK_CONTROL_STATUS)?;
         if super::bar0_poll::is_pri_fault_word(reg) {
             return Err(super::stage::GPU_IS_LOST);
         }
-        Self::decode_settled_speed_pex(reg)
+        Ok(Self::decode_settled_speed_pex(reg))
     }
 
     fn read_settled_link_status_pex(
@@ -2904,16 +2903,18 @@ impl PcieBifState {
                     break;
                 }
                 observed = self.read_completed_speed_pex(io)?;
-                if observed == target {
+                if observed.is_err() || observed == Ok(target) {
                     break;
                 }
             }
             if expired {
                 // The shared poll budget ran out with the command still busy:
                 // the sampled speed is not a completed observation, and the
-                // command word must not be rewritten while it is busy.
+                // command word must not be rewritten while it is busy. This
+                // check runs before an invalid speed encoding is reported.
                 return Err(PEX_LINK_TRAIN_TIMEOUT);
             }
+            let observed = observed?;
             if observed != target {
                 let value = read_pex_link_control(io)?;
                 let speed = match observed {
