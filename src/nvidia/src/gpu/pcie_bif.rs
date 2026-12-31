@@ -1302,7 +1302,7 @@ impl TempXpControls {
                     pending.xp_dl_mgr_0 = pending.xp_dl_mgr_0.or(Some(self.orig_8b8c0));
                 }
             } else {
-                restored_8b8c0 = true;
+                restored_8b8c0 = (self.orig_8b8c0 & 4) == 0;
             }
         }
         if self.wrote_88150 {
@@ -1665,6 +1665,12 @@ fn trigger_pascal_xp_link_change<R: RegisterIo>(
         Err(NvStatus(0xffff))
     })();
 
+    if pex_attempted {
+        // The PEX helper writes the control word and may clear NV_XP_DL_MGR_0
+        // bit 2 (including when the pre-attempt word had it set), so make the
+        // temporary-control restore obligation unconditional for this attempt.
+        temp_xp.wrote_8b8c0 = true;
+    }
     let mut cleanup_err: Option<NvStatus> = None;
     let mut skipped_recovery_target: Option<PcieSpeed> = None;
     let mut pex_busy_status: Option<NvStatus> = None;
@@ -1686,7 +1692,21 @@ fn trigger_pascal_xp_link_change<R: RegisterIo>(
         // `upstream_tls.restore`; a recovered retry must not leave a stale `cleanup_status`.
         let mut inner_tls_err: Option<NvStatus> = None;
         upstream_tls.restore(set_upstream_tls, &mut inner_tls_err);
-        if let Some(orig_width_bits) = programmed_cfg0_width {
+        let mut recovery_hold_ready = true;
+        if pex_attempted {
+            // The PEX helper restored the control word with the bit-2 hold clear;
+            // the inline partial-promotion recovery retrain needs the XP hold
+            // active, so re-assert it (and keep it in temp_xp's restore path).
+            match io.write32(NV_XP_DL_MGR_0, temp_xp.orig_8b8c0 | 4) {
+                Ok(()) => temp_xp.wrote_8b8c0 = true,
+                Err(err) => {
+                    update_cleanup_err(&mut cleanup_err, err);
+                    skipped_recovery_target = Some(before);
+                    recovery_hold_ready = false;
+                }
+            }
+        }
+        if recovery_hold_ready && let Some(orig_width_bits) = programmed_cfg0_width {
             match poll_xp_link_config_idle(io, delay_us)
                 .and_then(|_| poll_settled_link_speed(io, delay_us))
             {
@@ -10889,6 +10909,9 @@ mod legacy_pex_tests {
         fail_hold_restore_after_trigger: bool,
         fail_hold_restore_once_after_trigger: bool,
         keep_pex_busy: bool,
+        mangle_pex_command_readback: bool,
+        triggers_with_hold: u32,
+        triggers_without_hold: u32,
         lcs2_writes: u32,
     }
 
@@ -10934,6 +10957,9 @@ mod legacy_pex_tests {
                 fail_hold_restore_after_trigger: false,
                 fail_hold_restore_once_after_trigger: false,
                 keep_pex_busy: false,
+                mangle_pex_command_readback: false,
+                triggers_with_hold: 0,
+                triggers_without_hold: 0,
                 lcs2_writes: 0,
             }
         }
@@ -10994,6 +11020,11 @@ mod legacy_pex_tests {
                 return Ok(());
             };
             if offset == NV_XP_PL_LINK_CONFIG_0 && (value & 0x1) != 0 {
+                if (self.regs[7] & 4) != 0 {
+                    self.triggers_with_hold += 1;
+                } else {
+                    self.triggers_without_hold += 1;
+                }
                 let requested = 3 - ((value >> 18) & 0x3);
                 if self.armed {
                     self.pex_trigger_seen = true;
@@ -11021,6 +11052,15 @@ mod legacy_pex_tests {
                     self.set_speed(reached);
                     self.regs[i] = value & !0x1f;
                 }
+            } else if offset == NV_XP_PL_LINK_CONFIG_0
+                && self.armed
+                && !self.pex_trigger_seen
+                && self.mangle_pex_command_readback
+                && value == 0
+            {
+                // Programmed PEX command never reads back equal, while the
+                // command field stays idle (timeout before any trigger).
+                self.regs[i] = 0x0004_0000;
             } else {
                 self.regs[i] = value;
             }
@@ -11394,5 +11434,46 @@ mod legacy_pex_tests {
         assert_eq!(io.pex_triggers, 1, "automatic path used the PEX fallback");
         assert_eq!(io.speed(), PcieSpeed::Gen3);
         assert!(pending.is_empty());
+    }
+
+    #[test]
+    fn inline_recovery_retrain_keeps_xp_hold_active_after_pex_error() {
+        let mut io = LegacyPexMock::new(3, 2);
+        io.mangle_pex_command_readback = true;
+        let mut pending = PendingLegacyPcieRestore::default();
+        let upstream_tls = core::cell::Cell::new(1u32);
+        let res = apply_legacy_bif_pcie_gen_override_with_upstream_and_pending_pex(
+            LegacyBifChip::Gp102ToGp104,
+            3,
+            3,
+            test_port(),
+            || upstream_tls.get() as i32,
+            |v| {
+                upstream_tls.set(v);
+                0
+            },
+            Some(&mut pending),
+            true,
+            &mut io,
+            |_| {},
+        );
+        assert!(
+            matches!(
+                res,
+                Err(LegacyBifError {
+                    status: NvStatus(0x65),
+                    ..
+                })
+            ),
+            "PEX command-readback timeout returned: {res:?}"
+        );
+        assert_eq!(
+            io.triggers_without_hold, 0,
+            "inline recovery retrain ran with the XP hold bit clear"
+        );
+        assert!(
+            io.triggers_with_hold >= 1,
+            "inline recovery retrain ran with the XP hold bit active"
+        );
     }
 }
