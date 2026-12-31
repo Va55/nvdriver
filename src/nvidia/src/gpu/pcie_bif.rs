@@ -3163,8 +3163,7 @@ impl PcieBifState {
             // Never report a no-op match or mid-training baseline while an earlier
             // (e.g. rollback) retrain is still in flight: wait for training to settle
             // and use the settled pre-change speed as `before`.
-            Self::wait_for_training_clear_pex(io, &mut delay_us)
-                .map_err(|st| (st, entry_speed))?;
+            Self::wait_for_training_clear_pex(io, &mut delay_us).map_err(|st| (st, entry_speed))?;
             self.read_settled_link_status_pex(io, &mut delay_us)
                 .map_err(|st| (st, entry_speed))?
                 .speed
@@ -9047,7 +9046,10 @@ mod pex_tests {
             ),
             Err((NvStatus(0x56), None))
         );
-        assert_eq!(regs.lcs2, 1, "no endpoint target written without a baseline");
+        assert_eq!(
+            regs.lcs2, 1,
+            "no endpoint target written without a baseline"
+        );
     }
 
     #[test]
