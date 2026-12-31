@@ -11457,23 +11457,35 @@ mod legacy_pex_tests {
             &mut io,
             |_| {},
         );
-        assert!(
-            matches!(
-                res,
-                Err(LegacyBifError {
-                    status: NvStatus(0x65),
-                    ..
-                })
-            ),
-            "PEX command-readback timeout returned: {res:?}"
+        assert_eq!(
+            res,
+            Err(LegacyBifError {
+                status: NvStatus(0x65),
+                cleanup_status: None,
+            }),
+            "PEX command-readback timeout rolled back cleanly: {res:?}"
+        );
+        assert_eq!(
+            io.triggers_with_hold, 12,
+            "11 forward mirror triggers plus the recovery retrain ran with the XP hold active"
         );
         assert_eq!(
             io.triggers_without_hold, 0,
             "inline recovery retrain ran with the XP hold bit clear"
         );
-        assert!(
-            io.triggers_with_hold >= 1,
-            "inline recovery retrain ran with the XP hold bit active"
+        assert_eq!(
+            io.xp_triggers, 11,
+            "the forward mirror retrain owns the first 11 triggers"
         );
+        assert_eq!(
+            io.pex_triggers, 1,
+            "the recovery retrain is the only post-PEX trigger"
+        );
+        assert_eq!(
+            io.speed(),
+            PcieSpeed::Gen1,
+            "inline recovery retrained the link back to the Gen1 baseline"
+        );
+        assert!(pending.is_empty(), "clean rollback leaves nothing pending");
     }
 }
