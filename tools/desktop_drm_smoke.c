@@ -24,9 +24,15 @@
 
 #define SMOKE_EXIT_DRM_ONLY 3
 
+/* Debian 12 has no <drm/drm.h>: its libdrm-dev installs the same headers under <libdrm/>. */
+#if __has_include(<drm/drm.h>)
 #include <drm/drm.h>
-#include <dirent.h>
 #include <drm/drm_mode.h>
+#else
+#include <libdrm/drm.h>
+#include <libdrm/drm_mode.h>
+#endif
+#include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <linux/ioctl.h>

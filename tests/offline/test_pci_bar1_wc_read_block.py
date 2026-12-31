@@ -38,7 +38,7 @@ struct nv_rs_pci {
     bool removed;
 };
 
-static bool nv_rs_pci_is_removed(const struct nv_rs_pci *p)
+static bool nv_rs_pci_mmio_unavailable(const struct nv_rs_pci *p)
 {
     return p->removed;
 }

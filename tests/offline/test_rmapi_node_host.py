@@ -817,11 +817,16 @@ MOCK_HEADERS: dict[str, str] = {
         static inline resource_size_t resource_size(const struct resource *res) {
             return res->end >= res->start ? (res->end - res->start + 1) : 0;
         }
-        struct pci_bus { unsigned char number; int domain_nr; };
+        struct pci_bus {
+            unsigned char number;
+            int domain_nr;
+            struct pci_dev *self;
+        };
         struct pci_dev {
             struct device dev;
             struct pci_bus *bus;
             unsigned int devfn;
+            u8 pcie_type;
             u16 vendor;
             u16 device;
             u16 subsystem_vendor;
@@ -840,7 +845,9 @@ MOCK_HEADERS: dict[str, str] = {
         #define PCI_DEVFN(slot, func) ((((slot) & 0x1f) << 3) | ((func) & 0x07))
         #define PCI_SLOT(devfn) (((devfn) >> 3) & 0x1f)
         #define PCI_FUNC(devfn) ((devfn) & 0x07)
+        #define PCI_EXP_TYPE_ROOT_PORT 0x4
         static inline bool pci_is_pcie(struct pci_dev *dev) { (void)dev; return true; }
+        static inline u16 pci_dev_id(struct pci_dev *dev) { return (dev->bus->number << 8) | dev->devfn; }
         static inline u64 pci_get_dsn(struct pci_dev *dev) { (void)dev; return 0ULL; }
         static inline int pci_domain_nr(struct pci_bus *bus) { return bus ? bus->domain_nr : 0; }
         static inline resource_size_t pci_resource_start(struct pci_dev *p, int bar) { return p->resource[bar].start; }
@@ -1279,7 +1286,16 @@ MOCK_HEADERS: dict[str, str] = {
         struct device *get_device(struct device *dev);
         void put_device(struct device *dev);
         struct pci_dev *pci_dev_get(struct pci_dev *pdev);
-        static inline struct pci_dev *pci_upstream_bridge(struct pci_dev *pdev) { (void)pdev; return NULL; }
+        static inline struct pci_dev *pci_upstream_bridge(struct pci_dev *pdev) {
+            return pdev->bus ? pdev->bus->self : NULL;
+        }
+        static inline struct pci_dev *pcie_find_root_port(struct pci_dev *pdev) {
+            for (; pdev; pdev = pci_upstream_bridge(pdev)) {
+                if (pdev->pcie_type == PCI_EXP_TYPE_ROOT_PORT)
+                    return pdev;
+            }
+            return NULL;
+        }
         void pci_dev_put(struct pci_dev *pdev);
         struct pci_dev *pci_get_class(unsigned int class, struct pci_dev *from);
         struct pci_dev *pci_get_domain_bus_and_slot(int domain, unsigned int bus, unsigned int devfn);
@@ -1435,6 +1451,7 @@ MOCK_HEADERS: dict[str, str] = {
     "linux/proc_fs.h": '#include "mock_rmapi_state.h"\n',
     "linux/ratelimit.h": '#include "mock_rmapi_state.h"\n',
     "linux/rcupdate.h": '#include "mock_rmapi_state.h"\n',
+    "linux/refcount.h": '#include "mock_rmapi_state.h"\n',
     "linux/scatterlist.h": '#include "mock_rmapi_state.h"\n',
     "linux/sched.h": '#include "mock_rmapi_state.h"\n',
     "linux/sched/signal.h": '#include "mock_rmapi_state.h"\n',
@@ -1482,6 +1499,7 @@ MOCK_SUPPORT_C = textwrap.dedent(
     #include "uvm_node.h"
 
     struct mock_rmapi_state M;
+    struct nv_rs_pcie_port last_added_root_port;
     struct bus_type pci_bus_type = { .name = "pci" };
     struct cpuinfo_x86 boot_cpu_data = {
         .x86 = 6, .x86_vendor = X86_VENDOR_INTEL, .x86_model = 85, .x86_stepping = 4,
@@ -2288,6 +2306,13 @@ MOCK_SUPPORT_C = textwrap.dedent(
     void nv_rs_gpu_owner_put(struct nv_rs_gpu_owner *o) { if (o && o->refs > 0) o->refs--; }
     int nv_rs_gpu_owner_runtime_start(struct nv_rs_gpu_owner *o) { if (o) o->starts++; return 0; }
     int nv_rs_gpu_owner_runtime_stop(struct nv_rs_gpu_owner *o) { if (o) o->stops++; return 0; }
+    int nv_rs_gpu_owner_runtime_stop_detail(struct nv_rs_gpu_owner *o, bool *s) { if (s) *s = false; return nv_rs_gpu_owner_runtime_stop(o); }
+    int nv_rs_gpu_owner_read_client_vram(const struct nv_rs_gpu_owner *owner,
+                                        struct nv_rs_client_vram_snapshot *out) {
+        (void)owner;
+        (void)out;
+        return -ENODATA;
+    }
     struct nv_rs_pci *nv_rs_gpu_owner_pci_get(struct nv_rs_gpu_owner *o) {
         if (!o)
             return NULL;
@@ -2715,7 +2740,10 @@ MOCK_SUPPORT_C = textwrap.dedent(
     u32 nv_rs_gpu_events(void *n, u32 g, u32 m) { (void)n; (void)g; (void)m; return 0; }
     u32 nv_rs_gpu_events_retry(void *n, void *out, u32 cap) { (void)n; (void)out; (void)cap; return 0; }
     void nv_rs_gpu_events_dispatch_modeset(const void *items, u32 count) { (void)items; (void)count; }
-    void nv_rs_gpu_dispatch_pending_kcbs(void) {}
+    u32 nv_rs_gpu_acquire_pending_kcb_refs(u32 start_slot) { (void)start_slot; return 0; }
+    void nv_rs_gpu_dispatch_pending_kcbs(u32 slot_mask) { (void)slot_mask; }
+    void nv_rs_ga10x_take_pending_kcb_joins(void *out) { if (out) memset(out, 0, 36); }
+    void nv_rs_ga10x_finish_pending_kcb_joins(const void *batch) { (void)batch; }
 
     /* ---- Rust RMAPI FFI mocks ---- */
     void nv_rs_rmapi_rollback_os_desc(void *n, u32 c, u32 h, u64 id) { (void)n; (void)c; (void)h; (void)id; }
@@ -2723,7 +2751,10 @@ MOCK_SUPPORT_C = textwrap.dedent(
     size_t nv_rs_rmapi_state_align(void) { return 8; }
     int nv_rs_rmapi_init(void *node) { (void)node; M.rmapi_init_calls++; return 0; }
     int nv_rs_rmapi_gpu_add(void *node, const struct nv_rs_rmapi_gpu *gpu) {
-        (void)node; (void)gpu; M.gpu_add_calls++; return (int)(M.next_minor++);
+        (void)node;
+        last_added_root_port = gpu->root_port;
+        M.gpu_add_calls++;
+        return (int)(M.next_minor++);
     }
     int nv_rs_rmapi_gpu_remove(void *node, u32 d, u8 b, u8 s) { (void)node; (void)d; (void)b; (void)s; M.gpu_remove_calls++; return 0; }
     void nv_rs_rmapi_gpu_release_power_slot(u32 g) { (void)g; }
@@ -2918,6 +2949,7 @@ MOCK_SUPPORT_C = textwrap.dedent(
     void *nv_rs_sysmem_pool_pop_for_trim(u64 retain) { (void)retain; return NULL; }
     u64 nv_rs_sysmem_pool_len(void) { return 0; }
     void nv_rs_sysmem_pool_release_storage(void) {}
+    void nv_rs_rmapi_commit_client_vram(void) {}
     bool nv_rs_rmapi_memory_report(u32 g, u32 p, void *o) { (void)g; (void)p; memset(o, 0, 48); return true; }
     u32 nv_rs_rmapi_reg_ext_user_pages(u32 c, u32 d, u32 h, u32 g, u64 t, u64 b) {
         (void)c; (void)d; (void)h; (void)g; (void)t; (void)b; M.reg_ext_user_pages_calls++; return 0;
@@ -2929,6 +2961,8 @@ TEST_HARNESS_C = textwrap.dedent(
     r"""
     #include "mock_rmapi_state.h"
     #include "rmapi_node.h"
+
+    extern struct nv_rs_pcie_port last_added_root_port;
 
     extern void nv_rs_gpu_nice_set_drm_master(u32 gpu_id, u32 pid, u64 start_time);
     extern void nv_rs_rmapi_dyn_bar1_ready(u32 gpu_id, u64 static_end);
@@ -3011,6 +3045,8 @@ TEST_HARNESS_C = textwrap.dedent(
         int minor = nv_rs_rmapi_node_gpu_add_desc(&desc);
         assert(minor == 0);
         assert(M.gpu_add_calls == 1);
+        assert(last_added_root_port.vendor == 0 && last_added_root_port.device == 0
+               && last_added_root_port.bdf == 0);
         assert(M.slot_activate_calls == 1);
         assert(M.modeset_reg_calls == 1);
 
@@ -3055,6 +3091,37 @@ TEST_HARNESS_C = textwrap.dedent(
         assert(M.modeset_unreg_calls == 2);
         assert(M.modeset_retire_calls == 2);
 
+        nv_rs_rmapi_node_exit();
+        mock_rmapi_assert_clean();
+    }
+
+    static void test_probe_forwards_root_port(void)
+    {
+        mock_rmapi_reset();
+        assert(nv_rs_rmapi_node_init() == 0);
+
+        struct pci_bus host = { .domain_nr = 7, .number = 0x20 };
+        struct pci_dev root = {
+            .bus = &host, .devfn = PCI_DEVFN(3, 1),
+            .vendor = 0x8086, .device = 0x6f08, .pcie_type = PCI_EXP_TYPE_ROOT_PORT,
+        };
+        struct pci_bus switch_bus = { .domain_nr = 7, .number = 0x21, .self = &root };
+        struct pci_dev upstream = { .bus = &switch_bus, .vendor = 0x10b5, .device = 0x8747 };
+        struct pci_bus downstream_bus = { .domain_nr = 7, .number = 0x22, .self = &upstream };
+        struct pci_dev downstream = { .bus = &downstream_bus, .vendor = 0x10b5, .device = 0x8747 };
+        struct pci_bus gpu_bus = { .domain_nr = 7, .number = 0x23, .self = &downstream };
+        struct pci_dev gpu = {
+            .dev = { .bus = &pci_bus_type, .refs = 1, .dma_mask_val = DMA_BIT_MASK(47) },
+            .bus = &gpu_bus, .vendor = 0x10de, .device = 0x1db5, .class = 0x030200,
+        };
+
+        assert(nv_rs_rmapi_node_gpu_add(&gpu, 0x140000a1u) == 0);
+        assert(M.gpu_add_calls == 1);
+        assert(last_added_root_port.vendor == 0x8086);
+        assert(last_added_root_port.device == 0x6f08);
+        assert(last_added_root_port.bdf == 0x00072019u);
+
+        nv_rs_rmapi_node_gpu_remove_by_bdf(7, 0x23, 0);
         nv_rs_rmapi_node_exit();
         mock_rmapi_assert_clean();
     }
@@ -3427,6 +3494,8 @@ TEST_HARNESS_C = textwrap.dedent(
 
         if (strcmp(name, "init_gpu_telemetry") == 0) {
             test_init_gpu_add_remove_and_telemetry();
+        } else if (strcmp(name, "probe_root_port") == 0) {
+            test_probe_forwards_root_port();
         } else if (strcmp(name, "ctl_open_events") == 0) {
             test_ctl_gpu_open_events_and_kernel_open();
         } else if (strcmp(name, "pgraph_rc") == 0) {
@@ -3515,6 +3584,9 @@ class RmapiNodeHostTests(unittest.TestCase):
 
     def test_init_gpu_add_remove_and_telemetry(self) -> None:
         self._run_case("init_gpu_telemetry")
+
+    def test_probe_forwards_root_port(self) -> None:
+        self._run_case("probe_root_port")
 
     def test_ctl_gpu_open_events_and_kernel_open(self) -> None:
         self._run_case("ctl_open_events")

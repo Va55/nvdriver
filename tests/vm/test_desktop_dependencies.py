@@ -121,7 +121,7 @@ class DesktopDependencyTests(unittest.TestCase):
                 self.assertEqual(guest.main(), 2)
                 self.assertEqual(run.call_args.args[0][0], "modinfo")
                 self.assertIn(guest.os.uname().release, errors.getvalue())
-                self.assertIn("modinfo" if isinstance(failure, Exception) else "nvidia_rs.ko", errors.getvalue())
+                self.assertIn("modinfo" if isinstance(failure, Exception) else guest.PROJECT_MODULES[0], errors.getvalue())
                 stage.assert_not_called()
                 launch.assert_not_called()
 

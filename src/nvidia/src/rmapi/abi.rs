@@ -129,7 +129,10 @@ pub fn resource(class: u32) -> Option<&'static ResourceDescriptor> {
 }
 
 pub fn resource_in(abi: Abi, class: u32) -> Option<&'static ResourceDescriptor> {
-    tables(abi).resources.iter().find(|r| r.class == class)
+    match abi {
+        Abi::R580 => crate::rmapi::resource_lookup::first_by_class(class),
+        Abi::Gmc => tables(abi).resources.iter().find(|r| r.class == class),
+    }
 }
 
 /// `NV2080_CTRL_GR_INFO_MAX_SIZE` (= `NV0080_CTRL_GR_INFO_MAX_SIZE`): the longest GR_GET_INFO list the

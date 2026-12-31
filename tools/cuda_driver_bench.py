@@ -31,6 +31,8 @@ NOT_SUPPORTED = 801
 CTX_BLOCKING_SYNC = 4
 CTX_MAP_HOST = 8
 COMPUTE_CAPABILITY_MAJOR, COMPUTE_CAPABILITY_MINOR = 75, 76
+PAGEABLE_MEMORY_ACCESS = 88
+PAGEABLE_MEMORY_ACCESS_USES_HOST_PAGE_TABLES = 100
 HOST_ALLOC_DEVICEMAP = 2
 MEM_ATTACH_GLOBAL = 1
 EVENT_BLOCKING_SYNC = 1
@@ -81,8 +83,12 @@ SIGNATURES = {
                        HOST_PTR, PTR(HOST_PTR), PTR(HOST_PTR)),
 }
 
-# Use one thread per item. Copy uses contiguous words, while touch stores
-# one byte per host page. Every launch uses an exact multiple of its block size.
+# One thread per item. Every launch uses an exact multiple of its block size.
+PTX_INDEX = b"""    mov.u32 block, %ctaid.x;
+    mov.u32 width, %ntid.x;
+    mov.u32 lane, %tid.x;
+    mad.lo.u32 index, block, width, lane;"""
+
 PTX = b"""
 .version 4.2
 .target sm_50
@@ -94,10 +100,7 @@ PTX = b"""
 {
     .reg .u32 block, width, lane, index, value;
     .reg .u64 d, s, offset;
-    mov.u32 block, %ctaid.x;
-    mov.u32 width, %ntid.x;
-    mov.u32 lane, %tid.x;
-    mad.lo.u32 index, block, width, lane;
+""" + PTX_INDEX + b"""
     mul.wide.u32 offset, index, 4;
     ld.param.u64 d, [dst];
     ld.param.u64 s, [src];
@@ -112,16 +115,29 @@ PTX = b"""
 {
     .reg .u32 block, width, lane, index, step, value;
     .reg .u64 d, offset;
-    mov.u32 block, %ctaid.x;
-    mov.u32 width, %ntid.x;
-    mov.u32 lane, %tid.x;
-    mad.lo.u32 index, block, width, lane;
+""" + PTX_INDEX + b"""
     ld.param.u32 step, [stride];
     mul.wide.u32 offset, index, step;
     ld.param.u64 d, [ptr];
     add.u64 d, d, offset;
     mov.u32 value, 0x39;
     st.global.u8 [d], value;
+    ret;
+}
+
+// Each pass depends on the previous contents. The host checks both GPU
+// passes together so it never faults a page back between them.
+.visible .entry increment(.param .u64 ptr)
+{
+    .reg .u32 block, width, lane, index, value;
+    .reg .u64 d, offset;
+""" + PTX_INDEX + b"""
+    mul.wide.u32 offset, index, 4;
+    ld.param.u64 d, [ptr];
+    add.u64 d, d, offset;
+    ld.global.u32 value, [d];
+    add.u32 value, value, 0x01010101;
+    st.global.u32 [d], value;
     ret;
 }
 """
@@ -571,9 +587,21 @@ def transfer(cu, reps, trial, mode):
 ABANDONED_MAPPINGS = []
 
 
+def anonymous_mapping(size):
+    return mmap.mmap(-1, size, flags=mmap.MAP_PRIVATE | mmap.MAP_ANONYMOUS)
+
+
+def release_mapping(buffer, in_use):
+    if in_use:
+        # An unconfirmed unregister or drain leaves the GPU free to use the mapping until worker exit.
+        ABANDONED_MAPPINGS.append(buffer)
+    else:
+        buffer.close()
+
+
 def host_register(cu, reps, trial, arg):
     size = TRANSFER_BYTES
-    buffer = mmap.mmap(-1, size, flags=mmap.MAP_PRIVATE | mmap.MAP_ANONYMOUS)
+    buffer = anonymous_mapping(size)
     registered = False
     try:
         host = C.addressof(C.c_char.from_buffer(buffer))
@@ -593,11 +621,7 @@ def host_register(cu, reps, trial, arg):
                     # Registering the same address again would be undefined, so stop here.
                     break
     finally:
-        if registered:
-            # An unconfirmed unregister leaves the mapping in use. Keep it alive until the worker exits.
-            ABANDONED_MAPPINGS.append(buffer)
-        else:
-            buffer.close()
+        release_mapping(buffer, registered)
 
 
 def mapped_host(cu, reps, trial, arg):
@@ -692,6 +716,67 @@ def bar1(cu, reps, trial, arg):
                     rate = bandwidth(size, C.memset, host, pattern ^ 0xFF, size)
                 verify_device_bytes(cu.raw, ptr, size, pattern ^ 0xFF, "BAR1 CPU write")
                 sample("bar1_cpu_write_gbps", rate, size)
+
+
+def hmm(cu, reps, trial, size):
+    # An ATS device can access pageable memory without software fault service.
+    if cu.get(INT, "cuDeviceGetAttribute", PAGEABLE_MEMORY_ACCESS, cu.device) != 1:
+        raise ProbeError("unsupported", "HMM requires pageable memory access")
+    if cu.get(INT, "cuDeviceGetAttribute", PAGEABLE_MEMORY_ACCESS_USES_HOST_PAGE_TABLES, cu.device) != 0:
+        raise ProbeError("unsupported", "GPU uses host page tables")
+
+    with cu.context() as stack:
+        kernel = cu.kernel(stack, "increment")
+
+        def increment(ptr, mapping):
+            with cu.synchronized(stack, mapping):
+                start = time.perf_counter_ns()
+                cu.launch(kernel, size // 4, ptr)
+            return elapsed_us(start)
+
+        def verify(host, expected):
+            try:
+                verify_host_bytes(host, size, expected)
+            except RuntimeError as exc:
+                raise ProbeError("incorrect_data", "HMM CPU readback") from exc
+
+        def measure(warmup):
+            with trial(warmup=warmup) as sample:
+                # Obtain the address without populating the anonymous pages.
+                buffer = anonymous_mapping(size)
+                in_use = True
+
+                def mapping_releasable():
+                    nonlocal in_use
+                    in_use = False
+
+                try:
+                    with ExitStack() as mapping:
+                        # An unconfirmed drain discards the release callback.
+                        mapping.callback(mapping_releasable)
+                        ptr = DEVICE_PTR(C.addressof(C.c_char.from_buffer(buffer)))
+                        first = increment(ptr, mapping)
+                        repeat = increment(ptr, mapping)
+                        host = HOST_PTR(ptr.value)
+                        verify(host, 2)
+                        C.memset(host, 0xA5, size)
+                        after_write = increment(ptr, mapping)
+                        verify(host, 0xA6)
+                finally:
+                    release_mapping(buffer, in_use)
+                sample("first_touch_us", first, size, page_bytes=PAGE)
+                sample("retouch_us", repeat, size, page_bytes=PAGE)
+                sample("after_cpu_write_us", after_write, size, page_bytes=PAGE)
+
+        # A single short launch can leave the GPU at idle clocks for several
+        # measured trials. Warm up on disposable mappings under the same deadline.
+        until = time.monotonic() + 0.5
+        while True:
+            measure(warmup=True)
+            if time.monotonic() >= until:
+                break
+        for _ in range(reps):
+            measure(warmup=False)
 
 
 def managed_untouched(cu, reps, trial, size):

@@ -494,6 +494,15 @@ static int irq_quiesce(struct nv_rs_irq *owner, bool hardware_live, bool for_clo
     if (!owner) return -EINVAL;
     mutex_lock(&owner->transition);
     if (owner->closing) { error = -ENODEV; goto done; }
+    /* LiveEngine can retain its IRQ binding across a frozen-link reset.
+     * Report host quiescence separately from verified device masking. */
+    if (hardware_live && !nv_rs_pci_is_removed(owner->pci) &&
+        nv_rs_pci_is_aer_mmio_blocked(owner->pci)) {
+        irq_inhibit_intx_and_disarm(owner);
+        owner->mask_required = true;
+        error = -EAGAIN;
+        goto done;
+    }
     was_armed = owner->armed;
     need_mask = was_armed || owner->mask_required;
     was_lines_enabled = owner->lines_enabled;

@@ -37,10 +37,98 @@
   {
    "section": "hardware",
    "id": "hardware:class-db-coverage",
-   "text": "Class database coverage: 620.85.02: AD102, AD103, AD104, AD106, AD107; 621.73.03: AD102, AD103, AD104, AD106, AD107. Only extracted chip definitions are compared; unlisted chips are unknown.",
+   "text": "Class database coverage: 620.85.02: AD102, AD103, AD104, AD106, AD107, GB202, GB203, GB205, GB206, GB207; 621.73.03: AD102, AD103, AD104, AD106, AD107. Only extracted chip definitions are compared; unlisted chips are unknown.",
    "blocking": false,
    "detail": "",
-   "evidence": "47da20704fd82597"
+   "evidence": "146c96585a391411"
+  },
+  {
+   "section": "hardware",
+   "id": "hardware:class-db:GB202",
+   "text": "Per-chip class database `GB202` removed; review integration and engine presence.",
+   "blocking": true,
+   "detail": "analysis/driver-profiles/620.85.02/class-db.json -> analysis/driver-profiles/621.73.03/class-db.json",
+   "evidence": "a4189f9abe23ba35"
+  },
+  {
+   "section": "hardware",
+   "id": "hardware:class-db:GB203",
+   "text": "Per-chip class database `GB203` removed; review integration and engine presence.",
+   "blocking": true,
+   "detail": "analysis/driver-profiles/620.85.02/class-db.json -> analysis/driver-profiles/621.73.03/class-db.json",
+   "evidence": "af9a62761718fde1"
+  },
+  {
+   "section": "hardware",
+   "id": "hardware:class-db:GB205",
+   "text": "Per-chip class database `GB205` removed; review integration and engine presence.",
+   "blocking": true,
+   "detail": "analysis/driver-profiles/620.85.02/class-db.json -> analysis/driver-profiles/621.73.03/class-db.json",
+   "evidence": "b1a8b95a1a7cad3d"
+  },
+  {
+   "section": "hardware",
+   "id": "hardware:class-db:GB206",
+   "text": "Per-chip class database `GB206` removed; review integration and engine presence.",
+   "blocking": true,
+   "detail": "analysis/driver-profiles/620.85.02/class-db.json -> analysis/driver-profiles/621.73.03/class-db.json",
+   "evidence": "b1a8b95a1a7cad3d"
+  },
+  {
+   "section": "hardware",
+   "id": "hardware:class-db:GB207",
+   "text": "Per-chip class database `GB207` removed; review integration and engine presence.",
+   "blocking": true,
+   "detail": "analysis/driver-profiles/620.85.02/class-db.json -> analysis/driver-profiles/621.73.03/class-db.json",
+   "evidence": "d29ea26bb5c08e1a"
+  },
+  {
+   "section": "hardware",
+   "id": "hardware:chip-id:GB202",
+   "text": "Chip identity `GB202`: 434 -> None; review admission and routing.",
+   "blocking": true,
+   "detail": "",
+   "evidence": "a8b4b6b9d7bd0f10"
+  },
+  {
+   "section": "hardware",
+   "id": "hardware:chip-id:GB203",
+   "text": "Chip identity `GB203`: 435 -> None; review admission and routing.",
+   "blocking": true,
+   "detail": "",
+   "evidence": "cc6eae80e046af78"
+  },
+  {
+   "section": "hardware",
+   "id": "hardware:chip-id:GB205",
+   "text": "Chip identity `GB205`: 437 -> None; review admission and routing.",
+   "blocking": true,
+   "detail": "",
+   "evidence": "cdc0a57c7d0e0d45"
+  },
+  {
+   "section": "hardware",
+   "id": "hardware:chip-id:GB206",
+   "text": "Chip identity `GB206`: 438 -> None; review admission and routing.",
+   "blocking": true,
+   "detail": "",
+   "evidence": "8e73be654feb92c2"
+  },
+  {
+   "section": "hardware",
+   "id": "hardware:chip-id:GB207",
+   "text": "Chip identity `GB207`: 439 -> None; review admission and routing.",
+   "blocking": true,
+   "detail": "",
+   "evidence": "07e282d5fa4b5d6f"
+  },
+  {
+   "section": "hardware",
+   "id": "hardware:engine-type:NV2080_ENGINE_TYPE_SEC2",
+   "text": "Engine type `NV2080_ENGINE_TYPE_SEC2`: 38 -> None; review instance routing.",
+   "blocking": true,
+   "detail": "",
+   "evidence": "41154120a0237141"
   }
  ]
 }

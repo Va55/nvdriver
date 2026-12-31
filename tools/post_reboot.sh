@@ -25,16 +25,18 @@ fi
 
 say() { printf '%s\n' "$*" | tee -a "$LOG"; }
 fail() { say "FAIL: $*"; say "Stopped. Log: $LOG"; exit 1; }
+# No kernel oops in this boot and no stuck driver task, or it cannot be told. As root, who sees every task.
+healthy() {
+    PROBLEM=$(sudo -n python3 "$ROOT/tools/gpu_binding.py" health 2>&1 >/dev/null) \
+        || fail "this machine is not healthy $1: ${PROBLEM:-no reason given}"
+}
 
 say "post-reboot check $STAMP kernel $(uname -r)"
 
 # 1. The machine is clean (no kernel oops taint bit, no stuck driver tasks).
 UP=$(cut -d. -f1 /proc/uptime)
-TAINT=$(cat /proc/sys/kernel/tainted)
-say "uptime ${UP}s, taint $TAINT"
-[ $((TAINT & 128)) -eq 0 ] || fail "kernel taint $TAINT has oops bit (128) set"
-STUCK=$(ps -eLo stat,comm | grep -E '^D.*(nv_open_q|nvidia)' || true)
-[ -z "$STUCK" ] || fail "stuck driver tasks in D state: $STUCK"
+say "uptime ${UP}s, taint $(cat /proc/sys/kernel/tainted)"
+healthy "at the start"
 pgrep -x native-hello >/dev/null && fail "a native-hello process exists"
 [ -e /sys/module/nvidia_rs ] && fail "nvidia_rs is loaded"
 [ "$(cat /sys/devices/system/cpu/online)" = "0-63" ] || fail "not all CPUs are online"
@@ -55,10 +57,12 @@ grep -q "580.178.04" /proc/driver/nvidia/version || fail "original driver is not
 SMI=$(timeout 120 nvidia-smi --query-gpu=pci.bus_id,memory.used --format=csv,noheader,nounits 2>&1) \
     || fail "nvidia-smi failed or timed out: $SMI"
 say "$SMI"
+healthy "after nvidia-smi"
 [ "$(printf '%s\n' "$SMI" | wc -l)" -eq 8 ] || fail "nvidia-smi does not list eight GPUs"
 APPS=$(timeout 120 nvidia-smi --query-compute-apps=pid --format=csv,noheader 2>&1) \
     || fail "nvidia-smi compute-apps query failed or timed out: $APPS"
 [ -z "$APPS" ] || fail "GPU compute processes are running: $APPS"
+healthy "after the look at the compute processes"
 
 # 4. Original-driver baseline: the native CUDA kernel on the test GPU.
 HELLO="$ROOT/target/hardware-hello"
@@ -67,6 +71,7 @@ OUT=$(timeout 600 "$HELLO/native-hello" "$HELLO/native_hello.sm70.cubin" "$PCI" 
     || fail "native-hello failed on the original driver: $OUT"
 say "baseline: $OUT"
 printf '%s' "$OUT" | grep -q '"verified_words": *64' || fail "baseline did not verify 64 words"
+healthy "after the baseline"
 say "PASS: machine is healthy and the original driver runs CUDA on $PCI"
 
 if [ "$FIRST_OPEN" -eq 0 ]; then
@@ -92,8 +97,10 @@ say "driver after: $AFTER_DRV"
 [ "$AFTER_DRV" = "nvidia" ] || fail "$PCI was not restored to nvidia (driver=$AFTER_DRV)"
 
 # 6. The original driver must still work on the GPU afterwards.
+healthy "after the restore"
 OUT=$(timeout 600 "$HELLO/native-hello" "$HELLO/native_hello.sm70.cubin" "$PCI" 317866785 2>&1) \
     || fail "native-hello failed after restoring the GPU: $OUT"
 say "after restore: $OUT"
 printf '%s' "$OUT" | grep -q '"verified_words": *64' || fail "post-restore run did not verify 64 words"
+healthy "after the second baseline"
 say "PASS: first open ran and the GPU is back on the original driver. Log: $LOG"

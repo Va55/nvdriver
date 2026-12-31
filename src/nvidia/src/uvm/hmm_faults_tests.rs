@@ -26,14 +26,22 @@ fn a_fault_is_deferred_until_the_driver_answers() {
 }
 
 #[test]
-fn a_failed_page_is_cancelled_once() {
+fn a_failed_page_stays_not_managed_until_pass_end() {
     let mut d = DeferredPages::EMPTY;
     assert_eq!(d.on_fault(K, true), Serviced::Deferred);
     assert_eq!(d.next_queued(), Some((K, true)));
     d.resolved(K, true, false);
+    // Initial answer transitions Failed -> Cancelling and stays NotManaged for duplicates and
+    // cancel_precise re-fetches within the same pass instead of re-queueing as Deferred.
     assert_eq!(d.on_fault(K, true), Serviced::NotManaged);
-    // a later fault there is a new attempt
+    assert_eq!(d.state(&K), Some(State::Cancelling));
+    assert_eq!(d.on_fault(K, true), Serviced::NotManaged);
+    assert!(!d.has_queued());
+    // After the pass completes, a later fault there is a new attempt.
+    d.clear_cancelling();
+    assert_eq!(d.state(&K), None);
     assert_eq!(d.on_fault(K, true), Serviced::Deferred);
+    assert!(d.has_queued());
 }
 
 #[test]

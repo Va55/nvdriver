@@ -176,12 +176,17 @@ HARNESS_C = r"""
 #include <linux/device.h>
 #include <linux/dma-mapping.h>
 #include <linux/module.h>
+#include <linux/mutex.h>
 #include <linux/slab.h>
 #ifdef CONFIG_X86
 #include <asm/cacheflush.h>
 #include <asm/processor.h>
 #endif
 #include "pci_adapter.h"
+#include "dma_adapter.h"
+#include "dma_context_storage.h"
+
+struct nv_rs_dma_context;
 
 struct nv_rs_pci {
     struct device dev;
@@ -193,7 +198,31 @@ struct nv_rs_pci {
     int dma_releases;
     int quiesce_rc;
     int quiesce_calls;
+    struct nv_rs_dma_context *abandoned_dma;
 };
+
+static unsigned int mock_dma_slots = 0;
+bool nvdriver_pci_has_retained_claim(struct device *dev) { (void)dev; return false; }
+unsigned int nvdriver_pci_release_retained_after_flr(struct device *dev) { (void)dev; return 0; }
+
+bool nvdriver_pci_dma_reserve_slot(void)
+{
+    if (mock_dma_slots >= 160)
+        return false;
+    mock_dma_slots++;
+    return true;
+}
+
+void nvdriver_pci_dma_return_slot(void)
+{
+    assert(mock_dma_slots > 0);
+    mock_dma_slots--;
+}
+
+unsigned int nvdriver_pci_dma_reserved_count(void)
+{
+    return mock_dma_slots;
+}
 
 struct module mock_this_module = { .refcount = 1 };
 #ifdef CONFIG_X86
@@ -319,6 +348,14 @@ void nv_rs_pci_dma_release(struct nv_rs_pci *pci)
 {
     assert(pci->dma_acquires > pci->dma_releases);
     pci->dma_releases++;
+}
+
+void nv_rs_pci_abandon_dma_context(struct nv_rs_pci *pci, struct nv_rs_dma_context *ctx,
+                                   struct nv_rs_dma_context **next)
+{
+    *next = pci->abandoned_dma;
+    pci->abandoned_dma = ctx;
+    nv_rs_pci_dma_release(pci);
 }
 
 int nv_rs_pci_quiesce_retained_dma(struct nv_rs_pci *pci)
@@ -679,16 +716,12 @@ static void test_force_close_and_abandon_retained_lifecycle(void)
     assert(pci.refcount == 1 && pci.dma_acquires == pci.dma_releases + 1);
     assert(!nv_rs_has_retained(&pci.dev));
 
-    /* Quiesce succeeds -> PCI lease released, retained list owns ctx, module pinned */
+    /* Quiesce succeeds -> PCI lease released, PCI claim owns ctx */
     pci.quiesce_rc = 0;
-    int mod_refs_before = mock_this_module.refcount;
     assert(nv_rs_dma_context_abandon_pci(ctx) == 0);
     assert(pci.refcount == 0 && pci.dma_acquires == pci.dma_releases);
-    assert(pci.dev.refcount == 1);
-    assert(mock_this_module.refcount == mod_refs_before + 1);
+    assert(pci.abandoned_dma == ctx);
     assert(nv_rs_dma_retained_count() == 1);
-    assert(nv_rs_has_retained(&pci.dev));
-    assert(!nv_rs_has_retained(&other_pci.dev));
 
     /* Abandoned context refuses close/force_close/unmap/release/allocate/map */
     assert(nv_rs_dma_context_close(ctx) == -ENODEV);
@@ -697,23 +730,22 @@ static void test_force_close_and_abandon_retained_lifecycle(void)
     assert(nv_rs_dma_release(ctx, &b) == -ENODEV);
     assert(nv_rs_dma_allocate(ctx, 4096, 4096, &b) == -ENODEV);
 
-    /* Freeing retained for an unrelated device does nothing */
-    assert(nv_rs_free_retained(&other_pci.dev) == 0);
-    assert(nv_rs_has_retained(&pci.dev) && mock_dma_live == 1);
+    /* Reaping abandoned contexts for an unrelated device does nothing */
+    assert(nv_rs_dma_context_reap_abandoned(other_pci.abandoned_dma) == 0);
+    assert(mock_dma_live == 1);
 
-    /* Freeing retained for pci.dev frees slots, returns token, drops dev + module pin */
-    assert(nv_rs_free_retained(&pci.dev) == 1);
-    assert(!nv_rs_has_retained(&pci.dev));
+    /* Reaping abandoned contexts for pci frees slots and returns token */
+    assert(nv_rs_dma_context_reap_abandoned(pci.abandoned_dma) == 1);
+    pci.abandoned_dma = NULL;
     assert(mock_dma_live == 0 && nv_rs_dma_retained_count() == 0);
-    assert(pci.dev.refcount == 0 && mock_this_module.refcount == mod_refs_before);
     assert(mock_live_kzalloc == 0);
 
     /* Quarantine token cap (NV_RS_DMA_MAX_ABANDONED = 160) returns -EBUSY */
-    nv_rs_dma_abandoned.counter = NV_RS_DMA_MAX_ABANDONED;
+    mock_dma_slots = NV_RS_DMA_MAX_ABANDONED;
     assert(!nv_rs_dma_retention_available());
     assert(nv_rs_dma_context_create(&pci, 40, &ctx) == -EBUSY);
     assert(pci.refcount == 0 && pci.dma_acquires == pci.dma_releases);
-    nv_rs_dma_abandoned.counter = 0;
+    mock_dma_slots = 0;
     assert(nv_rs_dma_retention_available());
 }
 

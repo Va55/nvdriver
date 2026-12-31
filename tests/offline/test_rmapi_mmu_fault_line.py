@@ -79,7 +79,7 @@ typedef uint64_t u64;
 #define pr_err(...) printf(__VA_ARGS__)
 #define pr_err_ratelimited pr_err
 #define pr_info_ratelimited pr_err
-#define mutex_unlock(lock) (locked = false)
+#define nv_rs_rmapi_node_unlock() (locked = false)
 #define task_pid_nr(task) ((task)->pid)
 static struct { int pid; const char *comm; } task = {1, "worker"}, *current = &task;
 static int state, *nv_rs_rmapi_state = &state;

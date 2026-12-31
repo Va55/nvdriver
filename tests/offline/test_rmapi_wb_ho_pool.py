@@ -3479,7 +3479,7 @@ class RmapiWbHoPoolTests(unittest.TestCase):
         self.assertIn("nv_rs_wb_ho_note_gpu_change(dropped_gsp_gpu, -1);", gpu_add)
         gpu_remove = self._extract(
             text,
-            r"^static void nv_rs_rmapi_node_gpu_remove_dev\(.*?^\}",
+            r"^static int nv_rs_rmapi_node_gpu_remove_dev\(.*?^\}",
             "nv_rs_rmapi_node_gpu_remove_dev",
         )
         self.assertIn("nv_rs_wb_ho_take_gpu_node_locked(&nv_rs_rmapi_gpu_nodes[minor],", gpu_remove)

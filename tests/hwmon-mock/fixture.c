@@ -133,11 +133,21 @@ static long read_temp(void)
     return read_temp_value(&mock_dev, 0);
 }
 
-static long read_power(void)
+static long read_power_channel(struct device *dev, u32 attr, int channel)
 {
     long val = 0;
-    int rc = nv_rs_hwmon_read(&mock_dev, hwmon_power, hwmon_power_average, 0, &val);
+    int rc = nv_rs_hwmon_read(dev, hwmon_power, attr, channel, &val);
     return rc ? rc : val;
+}
+
+static long read_board_power(struct device *dev, u32 attr)
+{
+    return read_power_channel(dev, attr, 0);
+}
+
+static long read_power(void)
+{
+    return read_board_power(&mock_dev, hwmon_power_average);
 }
 
 static long read_temp_limit(struct device *dev, u32 attr)
@@ -159,9 +169,7 @@ static long read_temp_crit(void)
 
 static long read_power_cap(void)
 {
-    long val = 0;
-    int rc = nv_rs_hwmon_read(&mock_dev, hwmon_power, hwmon_power_cap, 0, &val);
-    return rc ? rc : val;
+    return read_board_power(&mock_dev, hwmon_power_cap);
 }
 
 static int read_volt(struct device *dev, long *mv)
@@ -1491,21 +1499,31 @@ static void test_gv100_worker_startup(void)
     publish_worker_sample(gpu_id, NV_RS_HWMON_WORKER_DIE, acquired, true, 45031);
     publish_worker_sample(gpu_id, NV_RS_HWMON_WORKER_HOTSPOT, acquired, true, 57031);
     publish_worker_sample(gpu_id, NV_RS_HWMON_WORKER_HBM, acquired, true, 64);
+    publish_worker_sample(gpu_id, NV_RS_HWMON_WORKER_POWER, acquired, true, 42000);
+    for (u32 rail = 0; rail < ARRAY_SIZE(nv_rs_hwmon_pcie_rails); rail++)
+        publish_worker_sample(gpu_id, nv_rs_hwmon_pcie_rails[rail].worker, acquired, true, 12000 + rail);
     CHECK(!nv_rs_hwmon_worker_begin(gpu_id, NV_RS_HWMON_WORKER_MAX_ALARM) &&
           read_temp_value(dev, 0) == -ENODATA && read_temp_value(dev, 1) == -ENODATA &&
-          read_hbm(&quadro) == -ENODATA,
+          read_hbm(&quadro) == -ENODATA &&
+          read_board_power(dev, hwmon_power_input) == -ENODATA &&
+          read_power_channel(dev, hwmon_power_input, 1) == -ENODATA &&
+          read_power_channel(dev, hwmon_power_input, 2) == -ENODATA,
           "startup samples stay hidden until readiness");
 
     mock_jiffies += 50;
     nv_rs_hwmon_worker_ready(dev);
     CHECK(read_temp_value(dev, 0) == 45031 && read_temp_value(dev, 1) == 57031 &&
-          read_hbm(&quadro) == 64000,
-          "readiness exposes all three startup samples without a worker tick");
+          read_hbm(&quadro) == 64000 && read_board_power(dev, hwmon_power_input) == 42000000 &&
+          read_power_channel(dev, hwmon_power_input, 1) == 12000000 &&
+          read_power_channel(dev, hwmon_power_input, 2) == 12001000,
+          "readiness exposes all six startup samples without a worker tick");
     mock_jiffies += 1949;
-    CHECK(read_hbm(&quadro) == 64000 && read_temp_value(dev, 0) == 45031,
+    CHECK(read_hbm(&quadro) == 64000 && read_temp_value(dev, 0) == 45031 &&
+          read_board_power(dev, hwmon_power_input) == 42000000,
           "worker samples are fresh at 1999 ms with hwmon_poll_ms=100");
     mock_jiffies++;
-    CHECK(read_hbm(&quadro) == -ENODATA && read_temp_value(dev, 0) == -ENODATA,
+    CHECK(read_hbm(&quadro) == -ENODATA && read_temp_value(dev, 0) == -ENODATA &&
+          read_board_power(dev, hwmon_power_input) == -ENODATA,
           "worker samples expire 2000 ms after acquisition, independent of readiness or polling");
 
     nv_rs_hwmon_update_fan(gpu_id, NV_RS_HWMON_FAN_VALID_PWM | NV_RS_HWMON_FAN_VALID_RPM, 85, 1600);
@@ -1997,6 +2015,238 @@ static void test_gv100_worker_thermal_limits(void)
         nv_rs_hwmon_unregister(&replacement);
         nv_rs_hwmon_unregister(&tesla);
     }
+}
+
+static void test_gv100_worker_power(void)
+{
+    const struct nv_rs_hwmon_sample legacy = {
+        .valid_mask = NV_RS_HWMON_VALID_POWER | NV_RS_HWMON_VALID_TEMP,
+        .power_uw = 88535000,
+        .temp_mc = 49000,
+    };
+    struct pci_bus bus = { .number = 1 };
+    struct pci_dev quadro = init_pci_dev(&bus, 0, 0x1dba);
+    struct pci_dev tesla = init_pci_dev(&bus, 8, 0x1db4);
+    struct pci_dev sxm = init_pci_dev(&bus, 16, 0x1db5);
+    struct pci_dev custom = init_pci_dev(&bus, 24, 0x1db4);
+    struct pci_dev *const devices[] = { &quadro, &tesla, &sxm, &custom };
+    struct mock_custom_ctx ctx = { .expected_magic = 0x564f4c54U };
+    u32 a = nv_rs_pci_dev_id32(&quadro), b = nv_rs_pci_dev_id32(&tesla);
+    u32 c = nv_rs_pci_dev_id32(&sxm), d = nv_rs_pci_dev_id32(&custom);
+    u64 aq, peer, acquired, delayed;
+    u32 config = 0;
+    bool energy_registered = false;
+
+    reset_slot();
+    mock_set_hwmon_poll_ms(500);
+    mock_jiffies = 0;
+    for (size_t i = 0; i < ARRAY_SIZE(devices); i++) {
+        devices[i]->dev.pci = devices[i];
+    }
+    CHECK(nv_rs_hwmon_register(&quadro) == 0 && nv_rs_hwmon_register(&tesla) == 0 &&
+          nv_rs_hwmon_register(&sxm) == 0 &&
+          nv_rs_hwmon_register_dev_poll(&custom.dev, d, mock_custom_poll_fn, &ctx) == 0,
+          "register qualified PCIe GV100s and legacy providers");
+    for (size_t i = 0; mock_registered_chip->info[i]; i++) {
+        if (mock_registered_chip->info[i]->type == hwmon_power)
+            config = mock_registered_chip->info[i]->config[0];
+        else if (mock_registered_chip->info[i]->type == hwmon_energy)
+            energy_registered = true;
+    }
+    CHECK(!energy_registered, "PCIe GV100 energy is unavailable through hwmon");
+    CHECK(config == (HWMON_P_INPUT | HWMON_P_AVERAGE | HWMON_P_CAP),
+          "power channel table includes input, average and cap");
+    CHECK(nv_rs_hwmon_is_visible(slot_of(&quadro.dev), hwmon_power, hwmon_power_input, 0) == 0444 &&
+          nv_rs_hwmon_is_visible(slot_of(&tesla.dev), hwmon_power, hwmon_power_input, 0) == 0444 &&
+          nv_rs_hwmon_is_visible(slot_of(&quadro.dev), hwmon_power, hwmon_power_average, 0) == 0444 &&
+          nv_rs_hwmon_is_visible(slot_of(&quadro.dev), hwmon_power, hwmon_power_cap, 0) == 0444,
+          "migrated power attributes are read-only from registration");
+    CHECK(nv_rs_hwmon_is_visible(slot_of(&sxm.dev), hwmon_power, hwmon_power_input, 0) == 0 &&
+          nv_rs_hwmon_is_visible(slot_of(&custom.dev), hwmon_power, hwmon_power_input, 0) == 0 &&
+          nv_rs_hwmon_is_visible(slot_of(&custom.dev), hwmon_power, hwmon_power_average, 0) == 0444,
+          "unqualified providers expose the legacy attribute only");
+    CHECK(nv_rs_hwmon_worker_begin(a, NV_RS_HWMON_WORKER_POWER) == 0 &&
+          read_board_power(&quadro.dev, hwmon_power_input) == -ENODATA &&
+          read_board_power(&quadro.dev, hwmon_power_average) == -ENODATA,
+          "cold registration has no input or average");
+    start_hwmon_worker(&quadro.dev);
+    start_hwmon_worker(&tesla.dev);
+    start_hwmon_worker(&sxm.dev);
+    start_hwmon_worker(&custom.dev);
+    CHECK(nv_rs_hwmon_worker_begin(c, NV_RS_HWMON_WORKER_POWER) == 0 && nv_rs_hwmon_worker_begin(d, NV_RS_HWMON_WORKER_POWER) == 0,
+          "an unqualified provider cannot reserve an input acquisition");
+    aq = nv_rs_hwmon_worker_begin(a, NV_RS_HWMON_WORKER_POWER);
+    acquired = ktime_get_ns();
+    mock_jiffies += 500;
+    peer = nv_rs_hwmon_worker_begin(b, NV_RS_HWMON_WORKER_POWER);
+    nv_rs_hwmon_worker_update(b, NV_RS_HWMON_WORKER_POWER, aq, acquired, true, 88535);
+    CHECK(read_board_power(&tesla.dev, hwmon_power_input) == -ENODATA,
+          "a peer token cannot complete a power acquisition");
+    nv_rs_hwmon_worker_update(a, NV_RS_HWMON_WORKER_POWER, aq, acquired, true, 88535);
+    nv_rs_hwmon_worker_update(b, NV_RS_HWMON_WORKER_POWER, peer, ktime_get_ns(), true, 41629);
+    nv_rs_hwmon_update_sample(a, &legacy);
+    CHECK(read_board_power(&quadro.dev, hwmon_power_input) == 88535000 &&
+          read_board_power(&tesla.dev, hwmon_power_input) == 41629000 &&
+          read_board_power(&quadro.dev, hwmon_power_average) == -ENODATA,
+          "distinct input values convert mW to uW while the unqualified average stays missing");
+    mock_jiffies += 1499;
+    CHECK(read_board_power(&quadro.dev, hwmon_power_input) == 88535000,
+          "input still fresh just before the acquisition-age boundary");
+    mock_jiffies++;
+    nv_rs_hwmon_worker_update(a, NV_RS_HWMON_WORKER_POWER, aq, ktime_get_ns(), true, 88535);
+    CHECK(read_board_power(&quadro.dev, hwmon_power_input) == -ENODATA &&
+          read_board_power(&tesla.dev, hwmon_power_input) == 41629000,
+          "input expires from acquisition and replay cannot extend it or affect the peer");
+    aq = nv_rs_hwmon_worker_begin(a, NV_RS_HWMON_WORKER_POWER);
+    nv_rs_hwmon_worker_update(a, NV_RS_HWMON_WORKER_POWER, aq, ktime_get_ns(), true, 0);
+    CHECK(read_board_power(&quadro.dev, hwmon_power_input) == 0,
+          "a valid zero is distinct from an absent reading");
+    aq = nv_rs_hwmon_worker_begin(a, NV_RS_HWMON_WORKER_POWER);
+    nv_rs_hwmon_worker_update(a, NV_RS_HWMON_WORKER_POWER, aq, ktime_get_ns(), false, 99999);
+    CHECK(read_board_power(&quadro.dev, hwmon_power_input) == -ENODATA &&
+          read_board_power(&quadro.dev, hwmon_power_average) == -ENODATA,
+          "an unsuccessful acquisition invalidates only the input");
+    aq = nv_rs_hwmon_worker_begin(a, NV_RS_HWMON_WORKER_POWER);
+    nv_rs_hwmon_worker_stop(&quadro.dev);
+    start_hwmon_worker(&quadro.dev);
+    nv_rs_hwmon_worker_update(a, NV_RS_HWMON_WORKER_POWER, aq, ktime_get_ns(), true, 88535);
+    CHECK(read_board_power(&quadro.dev, hwmon_power_input) == -ENODATA &&
+          read_board_power(&tesla.dev, hwmon_power_input) == 41629000 &&
+          mock_poll_calls == 0 && mock_rmapi_lock_calls == 0 && ctx.calls == 0,
+          "input and average reads are cache-only across expiry and retirement");
+
+    mock_set_hwmon_poll_ms(0);
+    nv_rs_hwmon_update_sample(c, &legacy);
+    nv_rs_hwmon_update_sample(d, &legacy);
+    nv_rs_hwmon_set_limits(a, 240000, 0, 0);
+    CHECK(read_board_power(&sxm.dev, hwmon_power_average) == 88535000 &&
+          read_board_power(&custom.dev, hwmon_power_average) == 88535000,
+          "SXM2 and custom providers still read legacy board power");
+    CHECK(!nv_rs_hwmon_worker_begin(d, NV_RS_HWMON_WORKER_DIE) &&
+          read_temp_value(&custom.dev, 0) == 49000, "a custom provider keeps its die temperature on the qualified PCI ID");
+    CHECK(read_board_power(&quadro.dev, hwmon_power_input) == -ENODATA &&
+          read_board_power(&quadro.dev, hwmon_power_cap) == 240000000,
+          "configured cap has its own validity and unit");
+    nv_rs_hwmon_unregister(&quadro);
+    CHECK(nv_rs_hwmon_register(&quadro) == 0, "rebind Quadro at the original address");
+    start_hwmon_worker(&quadro.dev);
+    nv_rs_hwmon_worker_update(a, NV_RS_HWMON_WORKER_POWER, aq, ktime_get_ns(), true, 88535);
+    CHECK(read_board_power(&quadro.dev, hwmon_power_input) == -ENODATA &&
+          read_board_power(&quadro.dev, hwmon_power_cap) == -ENODATA,
+          "a reused registration starts cold and rejects earlier acquisitions");
+    aq = nv_rs_hwmon_worker_begin(a, NV_RS_HWMON_WORKER_POWER);
+    publish_worker_sample(a, NV_RS_HWMON_WORKER_HBM, ktime_get_ns(), true, 48);
+    nv_rs_hwmon_worker_update(a, NV_RS_HWMON_WORKER_POWER, aq, ktime_get_ns(), true, 41629);
+    CHECK(read_board_power(&quadro.dev, hwmon_power_input) == 41629000 &&
+          read_board_power(&quadro.dev, hwmon_power_cap) == -ENODATA &&
+          read_hbm(&quadro) == 48000,
+          "one-shot input and HBM acquisitions are independent of each other and a missing cap");
+    nv_rs_hwmon_set_limits(a, 240000, 0, 0);
+    delayed = nv_rs_hwmon_worker_begin(a, NV_RS_HWMON_WORKER_POWER);
+    aq = nv_rs_hwmon_worker_begin(a, NV_RS_HWMON_WORKER_POWER);
+    nv_rs_hwmon_worker_update(a, NV_RS_HWMON_WORKER_POWER, aq, ktime_get_ns(), false, 0);
+    nv_rs_hwmon_worker_update(a, NV_RS_HWMON_WORKER_POWER, delayed, ktime_get_ns(), true, 88535);
+    CHECK(read_board_power(&quadro.dev, hwmon_power_input) == -ENODATA &&
+          read_board_power(&quadro.dev, hwmon_power_cap) == 240000000 &&
+          read_hbm(&quadro) == 48000 &&
+          read_board_power(&tesla.dev, hwmon_power_input) == 41629000,
+          "a same-session power halt fences pending power and preserves other channels and the peer");
+    for (size_t i = 0; i < ARRAY_SIZE(devices); i++)
+        nv_rs_hwmon_unregister(devices[i]);
+    mock_set_hwmon_poll_ms(500);
+}
+
+static void test_gv100_worker_pcie_inputs(void)
+{
+    struct pci_bus bus = { .number = 1 };
+    struct pci_dev quadro = init_pci_dev(&bus, 0, 0x1dba);
+    struct pci_dev tesla = init_pci_dev(&bus, 8, 0x1db4);
+    struct pci_dev sxm = init_pci_dev(&bus, 16, 0x1db5);
+    struct pci_dev *const devices[] = { &quadro, &tesla, &sxm };
+    u32 a = nv_rs_pci_dev_id32(&quadro), b = nv_rs_pci_dev_id32(&tesla);
+    enum nv_rs_hwmon_worker_channel slot = NV_RS_HWMON_WORKER_PCIE_SLOT;
+    enum nv_rs_hwmon_worker_channel ext = NV_RS_HWMON_WORKER_PCIE_EXT;
+    const struct hwmon_channel_info *power = NULL;
+    const char *label;
+    u64 slot_token, ext_token, peer_token;
+
+    reset_slot();
+    mock_set_hwmon_poll_ms(500);
+    mock_jiffies = 0;
+    for (size_t i = 0; i < ARRAY_SIZE(devices); i++) {
+        devices[i]->dev.pci = devices[i];
+        CHECK(nv_rs_hwmon_register(devices[i]) == 0, "register PCIe input fixture GPU");
+        start_hwmon_worker(&devices[i]->dev);
+    }
+    for (size_t i = 0; mock_registered_chip->info[i]; i++)
+        if (mock_registered_chip->info[i]->type == hwmon_power)
+            power = mock_registered_chip->info[i];
+    CHECK(power && power->config[1] == (HWMON_P_INPUT | HWMON_P_LABEL) &&
+          power->config[2] == power->config[1] && power->config[3] == 0,
+          "only two labelled input attributes follow board power");
+    CHECK(nv_rs_hwmon_is_visible(slot_of(&quadro.dev), hwmon_power, hwmon_power_input, 1) == 0444 &&
+          nv_rs_hwmon_is_visible(slot_of(&tesla.dev), hwmon_power, hwmon_power_label, 2) == 0444 &&
+          nv_rs_hwmon_is_visible(slot_of(&quadro.dev), hwmon_power, hwmon_power_average, 1) == 0 &&
+          nv_rs_hwmon_is_visible(slot_of(&sxm.dev), hwmon_power, hwmon_power_input, 1) == 0 &&
+          nv_rs_hwmon_worker_begin(nv_rs_pci_dev_id32(&sxm), slot) == 0 &&
+          nv_rs_hwmon_worker_begin(a, NV_RS_HWMON_WORKER_COUNT) == 0,
+          "rail admission is PCIe-worker-only and excludes invalid indices");
+    CHECK(nv_rs_hwmon_read_string(&quadro.dev, hwmon_power, hwmon_power_label, 1, &label) == 0 &&
+          strcmp(label, "pcie_slot_12v") == 0 &&
+          nv_rs_hwmon_read_string(&tesla.dev, hwmon_power, hwmon_power_label, 2, &label) == 0 &&
+          strcmp(label, "external_12v") == 0, "fixed slot and external labels");
+    CHECK(read_power_channel(&quadro.dev, hwmon_power_input, 1) == -ENODATA &&
+          read_power_channel(&quadro.dev, hwmon_power_input, 2) == -ENODATA,
+          "cold rail inputs have no sample");
+
+    slot_token = nv_rs_hwmon_worker_begin(a, slot);
+    nv_rs_hwmon_worker_update(a, NV_RS_HWMON_WORKER_COUNT, slot_token, ktime_get_ns(), true, 1);
+    ext_token = nv_rs_hwmon_worker_begin(a, ext);
+    peer_token = nv_rs_hwmon_worker_begin(b, ext);
+    nv_rs_hwmon_worker_update(a, ext, slot_token, ktime_get_ns(), true, 11111);
+    nv_rs_hwmon_worker_update(a, ext, peer_token, ktime_get_ns(), true, 22222);
+    CHECK(read_power_channel(&quadro.dev, hwmon_power_input, 2) == -ENODATA,
+          "wrong-rail and peer tokens cannot complete an input");
+    nv_rs_hwmon_worker_update(a, slot, slot_token, ktime_get_ns(), true, 12411);
+    nv_rs_hwmon_worker_update(a, ext, ext_token, ktime_get_ns(), true, 29218);
+    nv_rs_hwmon_worker_update(b, ext, peer_token, ktime_get_ns(), true, 69491);
+    publish_worker_sample(a, NV_RS_HWMON_WORKER_POWER, ktime_get_ns(), true, 41629);
+    CHECK(read_power_channel(&quadro.dev, hwmon_power_input, 1) == 12411000 &&
+          read_power_channel(&quadro.dev, hwmon_power_input, 2) == 29218000 &&
+          read_power_channel(&tesla.dev, hwmon_power_input, 2) == 69491000 &&
+          read_board_power(&quadro.dev, hwmon_power_input) == 41629000,
+          "rails convert mW to uW independently of the board total and peer");
+
+    ext_token = nv_rs_hwmon_worker_begin(a, ext);
+    nv_rs_hwmon_worker_update(a, ext, ext_token, ktime_get_ns(), false, 29218);
+    slot_token = nv_rs_hwmon_worker_begin(a, slot);
+    nv_rs_hwmon_worker_update(a, slot, slot_token, ktime_get_ns(), true, 0);
+    CHECK(read_power_channel(&quadro.dev, hwmon_power_input, 1) == 0 &&
+          read_power_channel(&quadro.dev, hwmon_power_input, 2) == -ENODATA &&
+          read_power_channel(&tesla.dev, hwmon_power_input, 2) == 69491000,
+          "a partial sample distinguishes valid zero from an unavailable rail");
+    mock_jiffies += 2000;
+    CHECK(read_power_channel(&quadro.dev, hwmon_power_input, 1) == -ENODATA,
+          "rail expires at the acquisition age boundary");
+
+    slot_token = nv_rs_hwmon_worker_begin(a, slot);
+    nv_rs_hwmon_unregister(&quadro);
+    CHECK(nv_rs_hwmon_register(&quadro) == 0, "rediscover the same Quadro");
+    start_hwmon_worker(&quadro.dev);
+    nv_rs_hwmon_worker_update(a, slot, slot_token, ktime_get_ns(), true, 12411);
+    mock_set_hwmon_poll_ms(0);
+    mock_set_hwmon_12vhpwr_pins(1);
+    CHECK(nv_rs_hwmon_read_string(&quadro.dev, hwmon_power, hwmon_power_label, 1, &label) == 0 &&
+          strcmp(label, "pcie_slot_12v") == 0 &&
+          read_power_channel(&quadro.dev, hwmon_power_input, 1) == -ENODATA &&
+          nv_rs_hwmon_is_visible(slot_of(&quadro.dev), hwmon_curr, hwmon_curr_input, 0) == 0444 &&
+          nv_rs_hwmon_is_visible(slot_of(&quadro.dev), hwmon_in, hwmon_in_input, 1) == 0444 &&
+          mock_poll_calls == 0 && mock_rmapi_lock_calls == 0,
+          "rediscovery fences old acquisitions and cache-only reads preserve opt-in pin channels");
+    for (size_t i = 0; i < ARRAY_SIZE(devices); i++)
+        nv_rs_hwmon_unregister(devices[i]);
+    mock_set_hwmon_12vhpwr_pins(0);
+    mock_set_hwmon_poll_ms(500);
 }
 
 static void test_12vhpwr_pin_and_pmgr_rail_channels(void)
@@ -2766,6 +3016,24 @@ static void replay_gp104(void)
     nv_rs_hwmon_unregister_dev(&mock_dev);
 }
 
+static void test_invalidated_temp_limits_clear_only_temp_thresholds(void)
+{
+    reset_slot();
+    CHECK(nv_rs_hwmon_register_dev(&mock_dev, 68) == 0, "register temp limit invalidation slot");
+    nv_rs_hwmon_set_limits(68, 95000, 93, 96);
+    CHECK(read_power_cap() == 95000000, "power_cap set before temp limit invalidation");
+    CHECK(read_temp_max() == 93000 && read_temp_crit() == 96000,
+          "temp limits set before invalidation");
+    nv_rs_hwmon_invalidate_temp_limits(68);
+    CHECK(read_power_cap() == 95000000, "power_cap preserved across temp limit invalidation");
+    CHECK(read_temp_max() == -ENODATA && read_temp_crit() == -ENODATA,
+          "temp_max and temp_crit cleared by invalidation");
+    nv_rs_hwmon_set_limits(68, 0, 91, 0);
+    CHECK(read_temp_max() == 91000 && read_temp_crit() == -ENODATA,
+          "partial temp limit republish keeps cleared sibling invalid");
+    nv_rs_hwmon_unregister_dev(&mock_dev);
+}
+
 #else /* !IS_ENABLED(CONFIG_HWMON) */
 
 static int failures;
@@ -2793,14 +3061,10 @@ static void test_disabled_hwmon_stubs(void)
     nv_rs_hwmon_update(77, 50, 10000, 900000, 1200, 1600, 50, 20);
     nv_rs_hwmon_worker_session_open(&mock_dev);
     nv_rs_hwmon_worker_ready(&mock_dev);
-    CHECK(nv_rs_hwmon_worker_begin(77, NV_RS_HWMON_WORKER_HBM) == 0, "disabled hwmon returns no HBM acquisition ID");
-    nv_rs_hwmon_worker_update(77, NV_RS_HWMON_WORKER_HBM, 1, 1, true, 64);
-    CHECK(nv_rs_hwmon_worker_begin(77, NV_RS_HWMON_WORKER_DIE) == 0, "disabled hwmon returns no die acquisition ID");
-    nv_rs_hwmon_worker_update(77, NV_RS_HWMON_WORKER_DIE, 1, 1, true, -32);
-    CHECK(!nv_rs_hwmon_worker_begin(77, NV_RS_HWMON_WORKER_HOTSPOT) && !nv_rs_hwmon_worker_begin(77, NV_RS_HWMON_WORKER_MAX_ALARM),
-          "disabled hwmon returns no hotspot or alarm acquisition ID");
-    nv_rs_hwmon_worker_update(77, NV_RS_HWMON_WORKER_HOTSPOT, 1, 1, true, -32);
-    nv_rs_hwmon_worker_update(77, NV_RS_HWMON_WORKER_MAX_ALARM, 1, 1, true, true);
+    for (u32 channel = 0; channel < NV_RS_HWMON_WORKER_COUNT; channel++) {
+        CHECK(nv_rs_hwmon_worker_begin(77, channel) == 0, "disabled hwmon returns no acquisition ID");
+        nv_rs_hwmon_worker_update(77, channel, 1, 1, true, 64);
+    }
     nv_rs_hwmon_publish_gv100_thermal_limits(NULL, 88000, 90000, true);
     nv_rs_hwmon_worker_stop(&mock_dev);
     nv_rs_hwmon_update_fan(77, NV_RS_HWMON_FAN_VALID_PWM | NV_RS_HWMON_FAN_VALID_RPM, 64, 1200);
@@ -2808,6 +3072,7 @@ static void test_disabled_hwmon_stubs(void)
     nv_rs_hwmon_mark_polled(77);
     nv_rs_hwmon_invalidate_volt(77);
     nv_rs_hwmon_set_limits(77, 15000, 85, 95);
+    nv_rs_hwmon_invalidate_temp_limits(77);
     nv_rs_hwmon_unregister_dev(&mock_dev);
     CHECK(nv_rs_hwmon_register(NULL) == 0, "disabled pci register succeeds as no-op");
     nv_rs_hwmon_unregister(NULL);
@@ -2870,11 +3135,14 @@ int main(void)
     test_gv100_worker_voltage_lifecycle();
     test_gv100_worker_thermal_limits();
     test_gv100_worker_die();
+    test_gv100_worker_power();
+    test_gv100_worker_pcie_inputs();
     test_12vhpwr_pin_and_pmgr_rail_channels();
     test_reregister_does_not_reinit_sample_lock();
     test_preempted_direct_publishers_recheck_slot_under_lock();
     test_fan_pwm_and_rpm_channels();
     test_incremental_mirror_poll_preserves_other_channels_and_fails_closed_on_eio();
+    test_invalidated_temp_limits_clear_only_temp_thresholds();
 #else
     test_disabled_hwmon_stubs();
 #endif

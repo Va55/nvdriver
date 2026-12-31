@@ -37,15 +37,18 @@ verify_rust_input() {
 
 load_rust() {
     module=/tmp/nvidia_rs.ko
+    helper=/tmp/nvidia_rs_dma_retention.ko
     firmware_dir=/lib/firmware/nvidia-rs/580.178.04
     mkdir -p "$firmware_dir"
     cp /lab/firmware/gp10x.fw "$firmware_dir/"
     cp /accept/guest/modules/nvidia_rs.ko "$module"
+    cp /accept/guest/modules/nvidia_rs_dma_retention.ko "$helper"
     verify_rust_input p4_devinit_sha256 "$firmware_dir/gp10x.fw"
     if [ -f /etc/p4-gp104-linux-firmware.sha256 ]; then
         (cd /lib/firmware/nvidia/gp104 && sha256sum -c /etc/p4-gp104-linux-firmware.sha256)
     fi
     verify_rust_input p4_rust_sha256 "$module"
+    verify_rust_input p4_rust_helper_sha256 "$helper"
     trace_option=$(tr ' ' '\n' < /proc/cmdline | sed -n 's/^p4_open_trace=//p')
     trace=unavailable
     case "$trace_option" in
@@ -53,6 +56,8 @@ load_rust() {
         0) ;;
         *) return 1 ;;
     esac
+    # nvidia_rs imports from it, and insmod resolves no dependencies.
+    step rust-helper-insmod 10 insmod "$helper"
     step rust-insmod 25 insmod "$module" "$@" \
         runtime_engines=1 bringup=0 driver_version=580.178.04
     params=/sys/module/nvidia_rs/parameters
@@ -94,10 +99,12 @@ cleanup() {
         fi
         step rust-rmmod 12 rmmod nvidia_rs || status=1
     fi
+    # It stays when it holds a PCI claim: DMA of the GPU was not confirmed stopped.
+    if grep -q '^nvidia_rs_dma_retention ' "$proc_modules" 2>/dev/null; then step rust-helper-rmmod 10 rmmod nvidia_rs_dma_retention || status=1; fi
     if grep -q '^nvidia_uvm ' "$proc_modules" 2>/dev/null; then step stock-uvm-rmmod 10 rmmod nvidia_uvm || status=1; fi
     if grep -q '^nvidia ' "$proc_modules" 2>/dev/null; then step stock-rmmod 12 rmmod nvidia || status=1; fi
     if grep -q '^drm ' "$proc_modules" 2>/dev/null; then step drm-rmmod 10 rmmod drm || status=1; fi
-    mod_rc=0; grep -Eq '^(nvidia_uvm|nvidia|nvidia_rs) ' "$proc_modules" 2>/dev/null || mod_rc=$?
+    mod_rc=0; grep -Eq '^(nvidia_uvm|nvidia|nvidia_rs|nvidia_rs_dma_retention) ' "$proc_modules" 2>/dev/null || mod_rc=$?
     if [ "$mod_rc" -ne 1 ] || { [ -n "$bdf" ] && [ -e "$sys_pci/devices/$bdf/driver" ]; }; then status=1; fi
     # PCI unbind can succeed even when the driver's void remove callback reports an error.
     if dmesg_log=$(dmesg); then

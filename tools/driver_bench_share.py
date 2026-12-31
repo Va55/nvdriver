@@ -154,6 +154,8 @@ def identity(driver, secrets):
                    nvidia_persistenced=driver.get("nvidia_persistenced")
                    if type(driver.get("nvidia_persistenced")) is bool else None)
     cleaned["architecture"] = architecture({**cleaned, "architecture": driver.get("architecture")})
+    if "hmm_migration" in driver:
+        cleaned["hmm_migration"] = match(driver["hmm_migration"], r"enabled|disabled|unknown") or "unknown"
     return cleaned
 
 

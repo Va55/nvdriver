@@ -9,11 +9,9 @@
 //! - `0x0000_d010 + port * 0x20`: `NV_PMGR_I2C_POLL`
 //! - `0x0000_d014 + port * 0x20`: `NV_PMGR_I2C_OVERRIDE`
 use crate::gpu::ada_tensor_unlock::PLM_WRITE_LEVEL0_ENABLE;
-use crate::gpu::bar0_poll::{is_pri_fault_word as is_bad_read, poll_until_checked};
+use crate::gpu::bar0_poll::{checked, is_pri_fault_word as is_bad_read, Wait, WaitError};
 use crate::gpu::registers::RegisterIo;
-use crate::gpu::stage::GPU_IS_LOST;
 use crate::le;
-use crate::rmapi::status::TIMEOUT;
 
 /// Standard DDC2B 7-bit I2C address for monitor EDID EEPROM.
 pub const DDC_EDID_ADDR: u8 = 0x50;
@@ -141,27 +139,21 @@ fn poll_reg_until<R: RegisterIo, P: FnMut(u32) -> bool, D: FnMut(u32)>(
     ready: P,
     delay_us: &mut D,
 ) -> Result<u32, I2cError> {
-    poll_until_checked(
-        max_iters,
-        delay_step_us,
-        || {
-            let v = regs.read32(reg).map_err(|_| GPU_IS_LOST)?;
-            if is_bad_read(v) {
-                Err(GPU_IS_LOST)
-            } else {
-                Ok(v)
-            }
-        },
-        ready,
-        delay_us,
-    )
-    .map_err(|st| {
-        if st == TIMEOUT {
-            I2cError::Timeout
-        } else {
-            I2cError::BusError
-        }
-    })
+    let limit = Wait {
+        tries: max_iters,
+        step_us: delay_step_us,
+    };
+    limit
+        .until(
+            regs,
+            |regs| checked(regs.read32(reg)?),
+            |_, us| delay_us(us),
+            ready,
+        )
+        .map_err(|error| match error {
+            WaitError::TimeOver(_) => I2cError::Timeout,
+            _ => I2cError::BusError,
+        })
 }
 
 pub fn snapshot_port<R: RegisterIo>(regs: &mut R, port: u32) -> Result<I2cPortSnapshot, I2cError> {
@@ -697,6 +689,7 @@ pub const fn ina3221_channel_mw_fxp8_8(shunt_raw: u16, bus_raw: u16, shunt_fxp8_
 mod tests {
     extern crate std;
     use super::*;
+    use crate::gpu::stage::GPU_IS_LOST;
     use crate::gpu::test_mmio::MockBar0;
     use nv_rs_abi::NvStatus;
 

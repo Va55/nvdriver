@@ -8,8 +8,18 @@ if p['original_elf_sha256'] != '5269a23ffba19a17fe16f076463e7ad4151254659441d171
 for name, digest in p['fixtures'].items():
     if hashlib.sha256((D/name).read_bytes()).hexdigest() != digest:
         sys.exit(f"fixture digest mismatch: {name}")
+def validate_rows(filename, rows, required_fields):
+    for number, row in enumerate(rows, start=1):
+        if not isinstance(row, dict):
+            raise SystemExit(f'{filename}: row {number}: expected an object, got {type(row).__name__}')
+        for field in required_fields:
+            if field not in row:
+                raise SystemExit(f'{filename}: row {number}: missing required field {field!r}')
+
+
 matrix=json.loads((D/'product-matrix.json').read_text())
 rows=matrix['rows']
+validate_rows('product-matrix.json', rows, ('devid', 'name', 'kernel_route'))
 if len(rows) != 1129 or len({row["devid"] for row in rows}) != 450:
     sys.exit("unexpected product or device ID count in product-matrix.json")
 q=lambda x:json.dumps(x,ensure_ascii=True)
@@ -20,9 +30,12 @@ for r in rows:
  lines.append(f'Product {{ device: {r["devid"].lower()}, subvendor: {sub("subvendorid")}, subdevice: {sub("subdevid")}, name: {q(r["name"])}, route: Route::{route} }},')
 lines+= ['];','pub static LEGACY: [Legacy; 1388] = [']
 legacy=json.loads((D/'pci-blacklist.json').read_text())
+validate_rows('pci-blacklist.json', legacy, ('device', 'subvendor', 'subdevice', 'branch'))
 for r in legacy:lines.append(f'Legacy {{ device: {r["device"]}, subvendor: {r["subvendor"]}, subdevice: {r["subdevice"]}, branch: {r["branch"]} }},')
 lines+= ['];','pub static CHIPS: [ChipTuple; 113] = [']
-for r in json.loads((D/'chip-tuples.json').read_text())['tuples']:lines.append(f'ChipTuple {{ architecture: {r["architecture"]}, implementation: {r["implementation"]}, soc: {r["soc_combined"]} }},')
+chips=json.loads((D/'chip-tuples.json').read_text())['tuples']
+validate_rows('chip-tuples.json', chips, ('architecture', 'implementation', 'soc_combined'))
+for r in chips:lines.append(f'ChipTuple {{ architecture: {r["architecture"]}, implementation: {r["implementation"]}, soc: {r["soc_combined"]} }},')
 lines+= ['];']
 # Stable index only: preserve the original source-table order for equal IDs.
 # Neither the recovered rows nor their precedence is modified.

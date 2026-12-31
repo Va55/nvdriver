@@ -31,11 +31,24 @@ struct drm_connector {
     size_t edid_size;
     int blob_updates;
 };
+struct nv_rs_kms_connector_info { u32 dpy_id; };
 struct nv_rs_drm_connector {
     struct drm_connector base;
-    struct { u32 dpy_id; } info;
+    struct nv_rs_kms_connector_info info;
     bool edid_has_audio;
 };
+static void nv_rs_conn_get_route_info(struct nv_rs_drm_connector *nv_conn,
+                                      bool prefer_pending,
+                                      struct nv_rs_kms_connector_info *out)
+{
+    (void)prefer_pending;
+    *out = nv_conn->info;
+}
+static void nv_rs_conn_record_probed_eld(struct nv_rs_drm_connector *nv_conn, u32 dpy_id)
+{
+    (void)nv_conn;
+    (void)dpy_id;
+}
 #define to_nv_conn(c) ((struct nv_rs_drm_connector *)(c))
 #define to_nv_drm_dev(d) (d)
 

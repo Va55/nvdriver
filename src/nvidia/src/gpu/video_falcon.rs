@@ -77,10 +77,10 @@ impl VideoEngine {
             (_, _, Self::Sec2) => 0xb6b9,
             (0x110..=0x12f, _, Self::Nvdec0) => 0xb0b0,
             (0x110..=0x12f, _, _) => 0xb0b7,
-            (0x130, _, Self::Nvdec0) => 0xc1b0,
-            (0x130, _, _) => 0xc1b7,
-            (0x131..=0x13f, _, Self::Nvdec0) => 0xc2b0,
-            (0x131..=0x13f, _, _) => 0xc2b7,
+            (0x130, 0, Self::Nvdec0) => 0xc1b0,
+            (0x130, 0, _) => 0xc1b7,
+            (0x130..=0x13f, _, Self::Nvdec0) => 0xc2b0,
+            (0x130..=0x13f, _, _) => 0xc2b7,
             (0x140..=0x14f, _, Self::Nvdec0) => 0xc3b0,
             (0x140..=0x14f, _, _) => 0xc3b7,
             (0x160..=0x16f, 7, Self::Nvdec0) => 0xc4b0,
@@ -280,6 +280,31 @@ mod tests {
             }
             Ok(())
         }
+    }
+
+    #[test]
+    fn pascal_video_class_ids_distinguish_gp100_from_gp10x() {
+        assert_eq!(VideoEngine::Nvdec0.class_id_for_chip(0x130, 0), 0xc1b0);
+        assert_eq!(VideoEngine::Nvenc0.class_id_for_chip(0x130, 0), 0xc1b7);
+        assert_eq!(VideoEngine::Nvdec0.class_id_for_arch(0x130), 0xc1b0);
+        assert_eq!(VideoEngine::Nvenc0.class_id_for_arch(0x130), 0xc1b7);
+        for impl_id in [2u32, 4, 6, 7, 8] {
+            assert_eq!(
+                VideoEngine::Nvdec0.class_id_for_chip(0x130, impl_id),
+                0xc2b0
+            );
+            assert_eq!(
+                VideoEngine::Nvenc0.class_id_for_chip(0x130, impl_id),
+                0xc2b7
+            );
+            assert_eq!(
+                VideoEngine::Nvenc1.class_id_for_chip(0x130, impl_id),
+                0xc2b7
+            );
+            assert_eq!(VideoEngine::Sec2.class_id_for_chip(0x130, impl_id), 0xb6b9);
+        }
+        assert_eq!(VideoEngine::Nvdec0.class_id_for_arch(0x132), 0xc2b0);
+        assert_eq!(VideoEngine::Nvenc0.class_id_for_arch(0x132), 0xc2b7);
     }
 
     #[test]

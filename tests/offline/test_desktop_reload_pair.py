@@ -235,7 +235,11 @@ class PublishPairTests(unittest.TestCase):
         self.assertIn("0644 core_goes_with_installed", call[:call.index("PUBLISHED=$?")])
         check = source[source.index("core_goes_with_installed() {"):]
         check = check[:check.index("\n}\n")]
+        self.assertIn('core_goes_with_modules "$1" "$2" || return $?', check)
+        modules = source[source.index("core_goes_with_modules() {"):]
+        check += modules[:modules.index("\n}\n")]
         self.assertIn('nv_rs_core_goes_with "$1" "$2"', check)
+        self.assertIn('nv_rs_core_goes_with "$2" "${HELPER_KO}"', check)
         self.assertIn('nv_rs_core_goes_with "${STAGE2_MODESET_KO}" "$2"', check)
         # nvidia_rs_drm.ko imports from the core and from nvidia_rs_modeset.ko
         self.assertIn('nv_rs_core_goes_with "${STAGE2_DRM_KO}" "$2" "${STAGE2_MODESET_KO}"', check)
@@ -244,10 +248,10 @@ class PublishPairTests(unittest.TestCase):
     def test_a_reload_without_a_repository_core_takes_the_kept_one_that_goes_with_the_bridge(self):
         source = (ROOT / "tools/reload_stage1.sh").read_text()
         choice = source[source.index("RS_FROM_KEPT=0"):source.index("# A teardown that fails while the old")]
-        self.assertIn('[ ! -f "${REPO_ROOT}/kernel-open/nvidia_rs.ko" ]', choice)
+        self.assertIn('[ "${RS_SRC}" = "${MOD_DIR}/nvidia_rs.ko" ]', choice)
         # both cores are checked against the bridge this reload installs, not the installed one
         self.assertIn('nv_rs_core_goes_with "${BRIDGE_SRC}" "${KEPT_RS_KO}"', choice)
-        self.assertIn('stage_module "${KEPT_RS_KO}" nvidia_rs.ko', choice)
+        self.assertLess(choice.index('RS_SRC="${KEPT_RS_KO}"'), choice.index('stage_module "${RS_SRC}" nvidia_rs.ko'))
         # only a mismatch (exit 1) of the installed core selects it, not a check that could not be made (exit 2)
         self.assertIn('nv_rs_core_goes_with "${BRIDGE_SRC}" "${MOD_DIR}/nvidia_rs.ko"; [ "$?" -eq 1 ]; }', choice)
         self.assertLess(source.index("BRIDGE_SRC="), source.index("RS_FROM_KEPT=0"))

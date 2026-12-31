@@ -19,8 +19,8 @@ class DesktopUninstallTests(unittest.TestCase):
                 modules = work / "modules/test-kernel/updates/nvidia-rs"
                 modules.mkdir(parents=True)
                 owned = [modules / (name + ".ko") for name in (
-                    "nvidia_rs", "nvidia_rs_modeset", "nvidia_rs_drm", "nvidia_rs_peermem",
-                    "nvidia_rs_modeset_bridge",
+                    "nvidia_rs", "nvidia_rs_dma_retention", "nvidia_rs_modeset", "nvidia_rs_drm",
+                    "nvidia_rs_peermem", "nvidia_rs_modeset_bridge",
                 )]
                 for module in owned:
                     module.touch()

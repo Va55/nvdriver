@@ -388,6 +388,7 @@ step check_silent_errors python3 tests/silent-errors/test_check_silent_errors.py
 secs=8 warn_step silent_errors "; 0 fatal" python3 tools/check_silent_errors.py --warn-only
 step test_nvkms_idle_base_channel python3 tests/vm/test_nvkms_idle_base_channel.py
 step test_drm_bar1_wc python3 tests/modeset/test_drm_bar1_wc.py
+step test_bar1_saved_state python3 tests/offline/test_bar1_saved_state.py
 needs=kernel_rlibs cpus=2 gib=2 secs=70 step modules make modules
 needs=kernel_rlibs gib=2 secs=40 step audit make -C src/nvidia audit-codegen
 needs=audit step native_codegen python3 tools/check_native_codegen.py

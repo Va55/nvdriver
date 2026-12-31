@@ -28,6 +28,9 @@ MODESET_FUNCS = (
     "static int kms_export_dmabuf_sgt_fd(",
 )
 DRM_FUNCS = (
+    "static inline bool nv_rs_drm_modeset_ready(",
+    "static inline int nv_rs_drm_enter_modeset_err(",
+    "static inline int nv_rs_drm_enter_modeset(",
     "static void nv_rs_drm_nvkms_sgt_release(",
     "static int nv_rs_export_nvkms_sysmem_pages(",
     "static int nv_rs_ioctl_gem_export_nvkms_memory(",
@@ -121,7 +124,8 @@ static struct module this_module;
 
 /* Faults to inject. */
 static int fail_register_pages, fail_register_sgt, needs_sync;
-static u32 fail_export, fail_free;
+static u32 fail_export, fail_free, quarantined_gpu;
+static bool nv_rs_modeset_gpu_quarantined(u32 gpu_id) { return gpu_id == quarantined_gpu; }
 /* Mock RM: one page-list memory object, and what the last export asked for. */
 static struct { u32 handle; int refs; void (*release)(void *); void *priv; struct module *owner;
                 struct page *const *pages; } ext;
@@ -274,6 +278,7 @@ static bool nv_rs_rmapi_sgt_needs_sync(struct pci_dev *p, const struct sg_table 
 static bool try_module_get(struct module *m) { m->refs++; return true; }
 static void module_put(struct module *m) { m->refs--; }
 
+static bool modeset = true;
 static struct nv_rs_gem_object gem;
 static struct nv_rs_drm_device *to_nv_drm_dev(struct drm_device *d) { return d->nv; }
 static struct nv_rs_gem_object *to_nv_gem(struct drm_gem_object *o) { return (void *)o; }
@@ -328,9 +333,9 @@ static int export_to(u32 fd)
     return nv_rs_ioctl_gem_export_nvkms_memory(&drm, &p, NULL);
 }
 
-static void check_request(u32 fd)
+static void check_request(u32 fd, int calls)
 {
-    CHECK(export.calls == 1 && export.client == kms.h_client && export.type == 1);
+    CHECK(export.calls == calls && export.client == kms.h_client && export.type == 1);
     CHECK(export.dev == NV_KMS_H_DEVICE && export.parent == NV_KMS_H_DEVICE && export.fd == fd);
 }
 
@@ -352,14 +357,19 @@ int main(void)
     CHECK(registered.handle && gem.kms_mem->rm_mem_handle == registered.handle);
     CHECK(registered.pages == gem.kms_mem->pages && registered.count == gem.kms_mem->page_count);
     CHECK(export_to(41) == 0);
-    check_request(41);
+    check_request(41, 1);
     CHECK(export.handle == registered.handle);
     check_released(1);
 
     /* RM refuses the export: the caller must see it. */
     new_offscreen_buffer();
+    u32 existing_handle = gem.kms_mem->rm_mem_handle;
+    CHECK(existing_handle && existing_handle == registered.handle);
     fail_export = 0x57;
     CHECK(export_to(42) == -EINVAL && export.calls == 1);
+    CHECK(export.handle == existing_handle && gem.kms_mem->rm_mem_handle == existing_handle);
+    CHECK(kms.fb_slot_ida.last_free == 0U);
+    check_released(1);
     fail_export = 0;
 
     /* No handle at allocation: the buffer still exists, and its pages are exported through a
@@ -367,22 +377,24 @@ int main(void)
     fail_register_pages = 1;
     new_offscreen_buffer();
     CHECK(gem.kms_mem->rm_mem_handle == 0 && kms.fb_slot_ida.live == 0);
+    fail_export = 0x57;
+    CHECK(export_to(43) == -EINVAL);
+    check_request(43, 1);
+    check_released(0);
+    CHECK(ext.refs == 0 && ext.handle == 0);
+    fail_export = 0;
+
+    /* Retry on the same GEM and close the descriptor to release its reference. */
     u32 temporary_slot = 1U + kms.fb_slot_ida.next;
-    CHECK(export_to(43) == 0);
-    check_request(43);
+    CHECK(export_to(44) == 0);
+    check_request(44, 2);
     CHECK(ext.handle && export.handle == ext.handle && ext.pages == gem.kms_mem->pages);
     CHECK(ext.refs == 1 && gem.base.refs == 2 && this_module.refs == 1 && dma_maps == 1);
     CHECK(kms.fb_slot_ida.live == 0 && kms.fb_slot_ida.last_free == temporary_slot);
     CHECK(live_sgt && sg_entries_live && live_rel && live_rel == ext.priv);
     ext_put(); /* close the descriptor */
     check_released(0);
-
-    /* Every failure on that path reports an error and releases everything once. */
-    new_offscreen_buffer();
-    fail_export = 0x57;
-    CHECK(export_to(44) == -EINVAL);
-    check_released(0);
-    fail_export = 0;
+    CHECK(ext.refs == 0 && ext.handle == 0);
 
     new_offscreen_buffer();
     fail_register_sgt = 1;
@@ -395,6 +407,15 @@ int main(void)
     CHECK(export_to(46) == -EOPNOTSUPP && export.calls == 0);
     check_released(0);
     needs_sync = 0;
+
+    /* The GPU ended without a confirmed stop: a program could never free what it imports. No new buffer, and one
+     * from before is not exported and keeps no reference. */
+    new_offscreen_buffer();
+    quarantined_gpu = kms.gpu_id;
+    CHECK(!kms_alloc_memory(&kms, 4096, 0, 0, 1U));
+    CHECK(export_to(48) == -ENODEV && export.calls == 0);
+    check_released(0);
+    quarantined_gpu = 0;
 
     /* RM did not confirm the free: the handle may still be live, so its slot is not reused. */
     new_offscreen_buffer();

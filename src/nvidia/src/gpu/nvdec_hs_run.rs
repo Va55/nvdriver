@@ -43,12 +43,13 @@
 //! than one GPU in the broadcast loop (GPU+cac other than 0x20), and the
 //! Falcon reset branch for an engine without a configuration record
 //! (Falcon+544 clear) or without OBJMC.
+#[cfg(test)]
+use super::registers::RegisterIo;
 use super::{
     clock_gating, falcon_dmem, falcon_imem,
     firmware_pack::{Pack, Record},
     firmware_signature,
     firmware_unpack::{self, Limits, Role, Workspace},
-    registers::RegisterIo,
 };
 use nv_rs_abi::NvStatus;
 
@@ -617,20 +618,6 @@ pub fn falcon_slot_220<S: Io>(
     Ok(NvStatus::OK)
 }
 
-struct Relative<'a, S> {
-    io: &'a mut S,
-    base: u32,
-}
-
-impl<S: Io> RegisterIo for Relative<'_, S> {
-    fn read32(&mut self, offset: u32) -> Result<u32, NvStatus> {
-        self.io.read32(self.base.wrapping_add(offset))
-    }
-    fn write32(&mut self, offset: u32, value: u32) -> Result<(), NvStatus> {
-        self.io.write32(self.base.wrapping_add(offset), value)
-    }
-}
-
 /// _nv028523rm. An empty or unaligned transfer only logs in the original.
 pub(super) fn imem<S: Io>(
     io: &mut S,
@@ -639,7 +626,7 @@ pub(super) fn imem<S: Io>(
     transfer: falcon_imem::Transfer,
     max_words: u32,
 ) -> Result<(), Error> {
-    let mut relative = Relative {
+    let mut relative = falcon_imem::Relative {
         io,
         base: falcon.base,
     };
@@ -733,11 +720,7 @@ pub fn direct_load<S: Io>(
     let status = dmem(io, falcon, 0, data_source, data_bytes)?;
     wr(io, falcon, BOOTVEC, 0)?;
     // Falcon+1c8, _nv028764rm.
-    if rd(io, falcon, CPUCTL)? & CPUCTL_ALIAS_EN != 0 {
-        wr(io, falcon, CPUCTL_ALIAS, CPUCTL_STARTCPU)?;
-    } else {
-        wr(io, falcon, CPUCTL, CPUCTL_STARTCPU)?;
-    }
+    super::falcon_cpu::start(io, falcon.base)?;
     falcon_slot_220(io, falcon, inputs, true)?;
     Ok(status)
 }

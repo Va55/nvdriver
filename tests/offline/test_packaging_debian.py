@@ -2,15 +2,19 @@
 """Offline validation tests for packaging/debian/ DKMS packaging."""
 from __future__ import annotations
 
+import gzip
 import os
+from io import BytesIO
 from pathlib import Path
 import re
 import shutil
 import subprocess
 import sys
+import tarfile
 import tempfile
 import unittest
 from unittest.mock import patch
+import zlib
 
 if __package__:
     from ._process_group import run_process_group
@@ -58,6 +62,8 @@ def _parse_deb822_paragraphs(text: str) -> list[dict[str, str]]:
     current: dict[str, str] = {}
     last_key: str | None = None
     for raw in text.splitlines():
+        if raw.startswith("#"):
+            continue
         if not raw.strip():
             if current:
                 paragraphs.append(current)
@@ -92,6 +98,45 @@ def _render_installer_udev_rules() -> str:
 
 
 class DebianPackagingTests(unittest.TestCase):
+    def assert_control_postinst(self, control_archive: bytes, package_name: str) -> None:
+        with tarfile.open(fileobj=BytesIO(control_archive), mode="r:") as control_files:
+            postinst = next(
+                (
+                    member
+                    for member in control_files
+                    if (
+                        member.name in ("postinst", "./postinst")
+                        and member.isfile()
+                        and member.size > 0
+                        and member.mode & 0o111
+                    )
+                ),
+                None,
+            )
+            self.assertTrue(
+                postinst is not None and postinst.offset_data + postinst.size <= len(control_archive),
+                f"missing, empty, non-executable, or truncated postinst in control archive of {package_name}",
+            )
+
+    def test_control_postinst_payload_across_tar_block_boundaries(self) -> None:
+        for size in (511, 512, 513):
+            with self.subTest(size=size):
+                archive_bytes = BytesIO()
+                with tarfile.open(fileobj=archive_bytes, mode="w") as archive:
+                    archive.addfile(tarfile.TarInfo("./control"))
+                    postinst = tarfile.TarInfo("./postinst")
+                    postinst.mode = 0o755
+                    postinst.size = size
+                    archive.addfile(postinst, BytesIO(b"x" * size))
+                    archive.addfile(tarfile.TarInfo("./prerm"))
+
+                control_archive = archive_bytes.getvalue()
+                self.assert_control_postinst(control_archive, "fixture.deb")
+                with tarfile.open(fileobj=BytesIO(control_archive), mode="r:") as archive:
+                    payload_end = archive.getmember("./postinst").offset_data + size
+                with self.assertRaisesRegex(AssertionError, r"truncated postinst.*fixture\.deb"):
+                    self.assert_control_postinst(control_archive[:payload_end - 1], "fixture.deb")
+
     def test_required_files_exist(self) -> None:
         for rel in (
             "control",
@@ -140,14 +185,19 @@ class DebianPackagingTests(unittest.TestCase):
         )
         self.assertEqual(len(paragraphs), 2)
         src, pkg = paragraphs
+        self.assertTrue(src.get("Maintainer", "").strip(), "missing source Maintainer")
+        self.assertTrue(pkg.get("Description", "").partition("\n")[0].strip(), "missing binary Description")
         self.assertEqual(src["Source"], "nvdriver")
-        self.assertIn("dh-sequence-dkms", src["Build-Depends"])
-        self.assertIn("debhelper-compat (= 13)", src["Build-Depends"])
+        build_dependencies = {" ".join(clause.split()) for clause in src["Build-Depends"].split(",")}
+        self.assertIn("dh-sequence-dkms", build_dependencies)
+        self.assertIn("debhelper-compat (= 13)", build_dependencies)
         self.assertEqual(pkg["Package"], "nvdriver-dkms")
         archs = pkg["Architecture"].split()
         self.assertIn("amd64", archs)
         self.assertIn("arm64", archs)
-        self.assertIn("dkms", pkg["Depends"])
+        runtime_dependencies = {clause.strip() for clause in pkg["Depends"].split(",")}
+        for dependency in ("dkms", "build-essential", "binutils", "kmod", "python3"):
+            self.assertIn(dependency, runtime_dependencies, f"missing binary Depends: {dependency}")
 
     def test_rules_executable_tabs_and_required_sources(self) -> None:
         rules_path = DEB_DIR / "rules"
@@ -373,6 +423,14 @@ class DebianPackagingTests(unittest.TestCase):
                 else:
                     shutil.copy2(src, dst)
             shutil.copytree(DEB_DIR, src_dir / "debian", symlinks=True)
+            # Add a prerequisite to the copied rules; the existing dh recipe still runs.
+            with (src_dir / "debian/rules").open("a", encoding="utf-8") as rules:
+                rules.write(
+                    "\n.PHONY: record-test-host-arch\n"
+                    "binary: record-test-host-arch\n"
+                    "record-test-host-arch:\n"
+                    '\tprintf "%s\\n" "$$DEB_HOST_ARCH" > ../build-host-arch\n'
+                )
             _run(
                 ["dpkg-buildpackage", "-b", "-us", "-uc"],
                 cwd=src_dir,
@@ -382,6 +440,29 @@ class DebianPackagingTests(unittest.TestCase):
             )
             debs = list(build_root.glob("nvdriver-dkms_*.deb"))
             self.assertEqual(len(debs), 1, f"expected one built .deb, got {debs}")
+            host_arch = (build_root / "build-host-arch").read_text(encoding="utf-8").strip()
+            self.assertTrue(host_arch, "dpkg-buildpackage did not export DEB_HOST_ARCH")
+            package_arch = _run(
+                ["dpkg-deb", "-f", str(debs[0]), "Architecture"],
+                check=True,
+                capture_output=True,
+                text=True,
+            ).stdout.strip()
+            self.assertEqual(package_arch, host_arch, f"Architecture of {debs[0].name}")
+            changelog_version = _run(
+                ["dpkg-parsechangelog", "-S", "Version"],
+                cwd=src_dir,
+                check=True,
+                capture_output=True,
+                text=True,
+            ).stdout.strip()
+            package_version = _run(
+                ["dpkg-deb", "-f", str(debs[0]), "Version"],
+                check=True,
+                capture_output=True,
+                text=True,
+            ).stdout.strip()
+            self.assertEqual(package_version, changelog_version, f"Version of {debs[0].name}")
             contents = _run(
                 ["dpkg-deb", "-c", str(debs[0])],
                 check=True,
@@ -407,18 +488,48 @@ class DebianPackagingTests(unittest.TestCase):
                 "etc/modprobe.d/nvdriver.conf",
             ):
                 self.assertIn(expected_path, contents)
+            control_archive = _run(
+                ["dpkg-deb", "--ctrl-tarfile", str(debs[0])],
+                check=True,
+                capture_output=True,
+            ).stdout
+            self.assert_control_postinst(control_archive, debs[0].name)
             extract_dir = build_root / "extract"
             _run(["dpkg-deb", "-x", str(debs[0]), str(extract_dir)], check=True)
+            source_dir = extract_dir / f"usr/src/nvdriver-{version}"
+            for name in ("kernel-open/compat_probes.mk", "utils.mk", "version.mk"):
+                include = source_dir / name
+                self.assertTrue(
+                    include.is_file() and include.stat().st_size > 0,
+                    f"missing or empty required DKMS include: {include}",
+                )
             packaged_dkms = _parse_kv_file(
-                (extract_dir / f"usr/src/nvdriver-{version}/dkms.conf").read_text(encoding="utf-8")
+                (source_dir / "dkms.conf").read_text(encoding="utf-8")
             )
             self.assertEqual(packaged_dkms["PACKAGE_VERSION"], f'"{version}"')
+            self.assertEqual(packaged_dkms["MAKE[0]"], root_dkms["MAKE[0]"])
             packaged_udev = (
                 extract_dir / "usr/lib/udev/rules.d/70-nvdriver.rules"
             ).read_text(encoding="utf-8")
+            changelog = extract_dir / "usr/share/doc/nvdriver-dkms/changelog.Debian.gz"
+            version_header = re.compile(r"^nvdriver \(([^)]+)\) ")
+            expected_version = version_header.match((src_dir / "debian/changelog").read_text(encoding="utf-8"))
+            self.assertIsNotNone(expected_version, "missing version in staged Debian changelog")
+            try:
+                with gzip.open(changelog, "rt", encoding="utf-8") as handle:
+                    packaged_version = version_header.match(handle.read())
+            except (OSError, EOFError, UnicodeError, zlib.error) as exc:
+                self.fail(f"cannot read {changelog}: {exc}")
+            self.assertIsNotNone(packaged_version, f"missing version in {changelog.name}")
+            self.assertEqual(packaged_version[1], expected_version[1], f"version in {changelog.name}")
             self.assertEqual(
                 _non_comment_lines(packaged_udev),
                 _non_comment_lines(_render_installer_udev_rules()),
+            )
+            copyright_file = extract_dir / "usr/share/doc/nvdriver-dkms/copyright"
+            self.assertTrue(
+                copyright_file.is_file() and copyright_file.read_text(encoding="utf-8").strip(),
+                "missing or empty usr/share/doc/nvdriver-dkms/copyright in binary package",
             )
 
     def test_udev_rules_match_shared_installer_policy(self) -> None:

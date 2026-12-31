@@ -59,6 +59,16 @@ grep -qx 'step:rust-rmmod:12' "$tmp/log"
 rmmod_rc=0 expect_teardown 1 'nvidia_rs: module unloaded'
 : > "$tmp/modules"; : > "$tmp/mounts"
 
+# The helper goes after nvidia_rs. When it stays, as with a retained PCI claim, the teardown failed.
+: > "$tmp/log"
+printf 'nvidia_rs_dma_retention 16384 1 nvidia_rs, Live 0x0\nnvidia_rs 16384 0 - Live 0x0\n' > "$tmp/modules"
+(rmmod() { printf 'rmmod:%s\n' "$*" >> "$tmp/log"; sed -i "/^$1 /d" "$tmp/modules"; }; expect_teardown 0 'nvidia_rs: module unloaded')
+[ "$(grep '^rmmod:' "$tmp/log" | tr '\n' ' ')" = 'rmmod:nvidia_rs rmmod:nvidia_rs_dma_retention ' ]
+printf 'nvidia_rs_dma_retention 16384 1 - Live 0x0\n' > "$tmp/modules"
+expect_teardown 1 'nvidia_rs: module unloaded'
+rmmod_rc=0 expect_teardown 1 'nvidia_rs: module unloaded'
+: > "$tmp/modules"
+
 # Missing/unreadable module list, failing dmesg, or dmesg grep filter error must fail closed.
 P4_PROC_MODULES="$tmp/missing" expect_teardown 1 'nvidia_rs: module unloaded'
 dmesg_rc=1 expect_teardown 1 'nvidia_rs: module unloaded'

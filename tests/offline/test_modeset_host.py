@@ -1336,6 +1336,9 @@ MOCK_SUPPORT_C = textwrap.dedent(
         (void)kind; (void)obj; (void)index; (void)a; (void)b; (void)status;
     }
     bool nv_rs_modeset_dma_gpu_stop_confirmed(u32 gpu_id) { (void)gpu_id; return true; }
+    bool nv_rs_modeset_gpu_quarantined(u32 gpu_id) { (void)gpu_id; return false; }
+    bool nv_rs_modeset_dma_gpu_session_stop_confirmed(u32 gpu_id, u64 sid) { (void)gpu_id; (void)sid; return true; }
+    u64 nv_rs_modeset_dma_gpu_current_session(u32 gpu_id) { (void)gpu_id; return 1; }
     bool nv_rs_modeset_save_disp_instmem(u32 gpu_id, u32 cfg, u32 addr) {
         (void)gpu_id; (void)cfg; (void)addr; return true;
     }
@@ -1581,7 +1584,7 @@ MOCK_SUPPORT_C = textwrap.dedent(
         memset(buf, 0, sizeof(*buf));
     }
     u32 nv_rs_modeset_dma_reclaim(u32 gpu_id) { (void)gpu_id; return 0; }
-    void nv_rs_modeset_dma_release_client(u32 gpu_id, u32 h_client) { (void)gpu_id; (void)h_client; }
+    void nv_rs_modeset_dma_release_client(u32 gpu_id, u64 session_id, u32 h_client) { (void)gpu_id; (void)session_id; (void)h_client; }
     void nv_rs_modeset_sysmem_park(struct nv_rs_modeset_sysmem_park *p, u32 gpu_id, u32 h_client) {
         (void)p; (void)gpu_id; (void)h_client;
         M.sysmem_park_calls++;

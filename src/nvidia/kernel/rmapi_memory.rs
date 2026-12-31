@@ -192,6 +192,7 @@ unsafe extern "C" {
         prev_out: *mut u32,
     ) -> u32;
     fn nv_rs_rmapi_os_page_dma(gpu_id: u32, token: u64, page_index: u64, dma_out: *mut u64) -> u32;
+    fn nv_rs_rmapi_os_page_dma_batch(gpu_id: u32, token: u64, start_page: u64, count: u64, dmas_out: *mut u64) -> u32;
     fn nv_rs_rmapi_os_page_structs(token: u64, out: *mut *mut c_void, count: *mut u32) -> u32;
     fn nv_rs_rmapi_os_ctl_fd_owner(descriptor: i32) -> u64;
     fn nv_rs_rmapi_os_ns_pid(pid: u32) -> u32;
@@ -1156,6 +1157,13 @@ impl OsMemory for KernelOs {
         // SAFETY: the out pointer is a live local; the caller holds the node mutex.
         match unsafe { nv_rs_rmapi_os_page_dma(gpu, pages, page_index, &mut dma) } {
             0 => Ok(dma),
+            error => Err(NvStatus(error)),
+        }
+    }
+    fn page_dma_batch(&mut self, gpu: u32, pages: OsToken, first: u64, out: &mut [u64]) -> Result<(), NvStatus> {
+        // SAFETY: `out` is writable for its length; the C side takes its own lock.
+        match unsafe { nv_rs_rmapi_os_page_dma_batch(gpu, pages, first, out.len() as u64, out.as_mut_ptr()) } {
+            0 => Ok(()),
             error => Err(NvStatus(error)),
         }
     }

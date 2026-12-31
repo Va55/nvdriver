@@ -16,7 +16,8 @@ pub struct Gp104FramebufferGeometry {
     pub lts_count: u32,
 }
 
-struct CheckedRegisterIo<'a, R>(&'a mut R);
+/// Refuses each read that gives an error word.
+pub(crate) struct CheckedRegisterIo<'a, R>(pub(crate) &'a mut R);
 
 impl<R: RegisterIo> RegisterIo for CheckedRegisterIo<'_, R> {
     fn read32(&mut self, offset: u32) -> Result<u32, NvStatus> {

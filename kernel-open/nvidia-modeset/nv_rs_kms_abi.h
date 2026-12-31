@@ -95,6 +95,14 @@ enum nv_rs_kms_connector_type {
 	NV_RS_KMS_CONN_VIRTUAL = 6,
 };
 
+/* OR type/protocol constants shared between nvidia_rs_modeset and nvidia_rs_drm. */
+#define NV_RS_KMS_OR_TYPE_SOR          2U
+#define NV_RS_KMS_SOR_PROTO_SINGLE_TMDS_A 1U
+#define NV_RS_KMS_SOR_PROTO_SINGLE_TMDS_B 2U
+#define NV_RS_KMS_SOR_PROTO_DUAL_TMDS  5U
+#define NV_RS_KMS_SOR_PROTO_DP_A       8U
+#define NV_RS_KMS_SOR_PROTO_DP_B       9U
+
 struct nv_rs_kms_connector_info {
 	u32 dpy_id;           /* NV0073 display ID bitmask */
 	u32 physical_index;   /* RM connector index or U32_MAX if unavailable */
@@ -109,6 +117,7 @@ struct nv_rs_kms_connector_info {
 	u32 or_type;          /* OR_GET_INFO type (NV0073_CTRL_SPECIFIC_OR_TYPE_*), 0 if unknown */
 	u32 or_protocol;      /* OR_GET_INFO protocol, U32_MAX if unknown */
 	u32 or_location;      /* OR_GET_INFO location (0 = chip) */
+	u32 ddc_partners;     /* GET_CONNECTOR_DATA ddc_partners bitmask (DP++ siblings) */
 };
 
 struct nv_rs_kms_mode_timings {
@@ -160,6 +169,7 @@ struct device;
 struct nv_rs_modeset_sysmem_park {
 	struct list_head link;
 	u32 gpu_id;
+	u64 session_id;
 	u32 h_client;
 	struct page **pages;
 	u32 page_count;
@@ -369,7 +379,7 @@ struct nv_rs_kms_ops {
 void nv_rs_kms_boot_route(struct nv_rs_kms_device *dev, u32 *head,
 			  u32 *dpy, u32 *side_mask);
 
-#define NV_RS_KMS_ABI_VERSION      9U
+#define NV_RS_KMS_ABI_VERSION      10U
 
 int nv_rs_kms_get_ops_v2(struct nv_rs_kms_ops *out_ops, u32 abi_version,
 			 size_t ops_size, size_t head_commit_size);
@@ -377,5 +387,9 @@ u16 nv_rs_device_file_initial_mode(void);
 /* True while the core module still records that the last teardown of this GPU confirmed the
  * firmware stopped and has not yet settled its parked buffers with that verdict. */
 bool nv_rs_modeset_dma_gpu_stop_confirmed(u32 gpu_id);
+/* True while a GPU counts as ended without a confirmed stop of its firmware. */
+bool nv_rs_modeset_gpu_quarantined(u32 gpu_id);
+bool nv_rs_modeset_dma_gpu_session_stop_confirmed(u32 gpu_id, u64 session_id);
+u64 nv_rs_modeset_dma_gpu_current_session(u32 gpu_id);
 
 #endif /* _NV_RS_KMS_ABI_H_ */

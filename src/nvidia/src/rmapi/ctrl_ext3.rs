@@ -345,6 +345,26 @@ fn gpu_0147(params: &mut [u8]) -> NvStatus {
     }
 }
 
+/// Whether `0x20800147` asks for the partners of GR0 with one of the three classes that stock takes
+/// for them on a GV100: its channel (`0xc36f`), channel group (`0xa06c`) and context share (`0x9067`).
+pub fn asks_gv100_gr_partners(params: &[u8]) -> bool {
+    params.len() >= 144
+        && get_u32(params, 0) == 1
+        && matches!(get_u32(params, 4), 0xc36f | 0xa06c | 0x9067)
+}
+
+/// `0x20800147` for a query of [`asks_gv100_gr_partners`]: the one partner of the runqueue at +8, written
+/// to the count at +12 and the first list word at +16. Stock refuses any other runqueue.
+pub fn gv100_gr_partnerlist(partners: [u32; 2], params: &mut [u8]) -> NvStatus {
+    let runqueue = get_u32(params, 8);
+    let Some(&partner) = partners.get(runqueue as usize) else {
+        return status::INVALID_ARGUMENT;
+    };
+    put_u32(params, 12, 1);
+    put_u32(params, 16, partner);
+    status::OK
+}
+
 /// `0x2080014d` (`_nv057820rm`): `u32@0 in 1..=5` -> `NOT_SUPPORTED`, else `INVALID_ARGUMENT`.
 #[inline(never)]
 fn gpu_014d(params: &mut [u8]) -> NvStatus {
@@ -626,7 +646,7 @@ fn dev_gr_1110(params: &mut [u8]) -> NvStatus {
 }
 
 /// `0x20800124` without a class database for this engine (`gpu.rs` answers pre-Turing
-/// and R580 AD10x GR0): `u32@0 == 0 || u32@0 == 0xffffffff` -> `INVALID_ARGUMENT`,
+/// and supported R580 AD10x engines): `u32@0 == 0 || u32@0 == 0xffffffff` -> `INVALID_ARGUMENT`,
 /// else `INVALID_POINTER`.
 #[inline(never)]
 fn gpu_0124_ms(params: &mut [u8]) -> NvStatus {

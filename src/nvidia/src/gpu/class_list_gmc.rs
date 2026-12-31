@@ -54,6 +54,20 @@ pub enum Eng {
     Reported(ReportedEngine),
 }
 
+impl Eng {
+    /// Indexed engines with a live topology check for R580 GET_ENGINE_CLASSLIST.
+    /// GR0 and SW have unconditional rows. Other engine queries keep their fallback.
+    pub fn r580_class_query_instance(self) -> Option<u32> {
+        match self {
+            Self::Ce(t) | Self::Nvdec(t) | Self::Nvenc(t) | Self::Nvjpeg(t) | Self::Ofa(t) => {
+                Some(t)
+            }
+            Self::Sec2 => Some(SEC2),
+            _ => None,
+        }
+    }
+}
+
 /// Known GSP report sources for class-list filtering, not activation evidence.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ReportedEngine {
@@ -262,7 +276,11 @@ pub fn chip_db(
 /// Exact chips whose existing local class-list route is retained. This
 /// records dispatch policy, not a physical qualification certificate. New
 /// entries require review of class/report semantics and normal validation.
-pub const LOCAL_CLASS_CHIPS: &[u32] = &[0x192, 0x193, 0x194, 0x196, 0x197];
+/// - `0x192..=0x197`: Ada Lovelace (`AD102`, `AD103`, `AD104`, `AD106`, `AD107`)
+/// - `0x1b2..=0x1b7`: Blackwell GeForce/RTX PRO (`GB202`, `GB203`, `GB205`, `GB206`, `GB207`)
+pub const LOCAL_CLASS_CHIPS: &[u32] = &[
+    0x192, 0x193, 0x194, 0x196, 0x197, 0x1b2, 0x1b3, 0x1b5, 0x1b6, 0x1b7,
+];
 
 /// Metadata and dispatch permission are intentionally separate. The caller
 /// supplies the reviewed allowlist; no chip is admitted by metadata alone.

@@ -47,16 +47,16 @@ static int pci_dev_trylock(struct pci_dev *p) {
     assert(p->dev.pm && !p->dev.locked); p->dev.locked = !lock_busy; return !lock_busy;
 }
 static void pci_dev_unlock(struct pci_dev *p) { assert(p->dev.locked); p->dev.locked = false; }
-static bool gone_before_lock;
+static bool gone_before_lock, claim_pinned;
 static bool nv_rs_has_retained(struct device *d) { return kept && !(d->locked && gone_before_lock); }
 static int nv_rs_pci_flr_unbound(struct pci_dev *p) { assert(p->dev.locked); ++resets; return reset_error; }
 static unsigned int nv_rs_free_retained(struct device *d) {
-    assert(d->locked && resets && !reset_error && quiesced); freed = true; return 3;
+    assert(d->locked && resets && !reset_error && quiesced); freed = true; kept = claim_pinned; return 3;
 }
 static u32 nv_rs_pdev_gpu_id(struct pci_dev *p) { (void)p; return 0x100; }
 static bool table_full;
-static bool nv_rs_modeset_dma_note_gpu_quiescence(u32 id, bool q) {
-    assert(id == 0x100 && !freed); quiesced = q && !table_full; return !table_full;
+static bool nv_rs_modeset_dma_note_gpu_quiescence(u32 id, uint64_t sid, bool q) {
+    assert(id == 0x100 && sid == 0 && !freed); quiesced = q && !table_full; return !table_full;
 }
 static void nv_rs_modeset_clear_disp_instmem(u32 id) { assert(id == 0x100); }
 """
@@ -81,6 +81,7 @@ int main(void) {
     vfs = 1; assert(run(name, true, 0) == -EBUSY && !resets && !freed); vfs = 0;
     sriov_pending = true; assert(run(name, true, 0) == -EBUSY && !resets && !freed); sriov_pending = false;
     table_full = true; assert(run(name, true, 0) == -ENOSPC && resets == 1 && !freed); table_full = false;
+    claim_pinned = true; assert(run(name, true, 0) == -EBUSY && resets == 1 && freed); claim_pinned = false;
     assert(run(name, true, 0) == (ssize_t)strlen(name) && resets == 1 && freed);
     return 0;
 }

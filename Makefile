@@ -328,6 +328,7 @@ check-maintainer:
 	cd $(ROOT) && $(REA_PYTHON) tools/generate_pf_rom_supplied_oracle.py --check
 	cd $(ROOT) && $(REA_PYTHON) tools/generate_pf_rom_cached_source_oracle.py --check
 	cd $(ROOT) && $(REA_PYTHON) tools/generate_pf_rom_prom_oracle.py --check
+	cd $(ROOT) && $(REA_PYTHON) tools/generate_gsp_vbios_extract_oracle.py --check
 	cd $(ROOT) && $(REA_PYTHON) tools/generate_vbios_voltage_map_oracle.py --check
 	cd $(ROOT) && $(REA_PYTHON) tools/generate_inforom_locate_oracle.py --check
 	cd $(ROOT) && $(REA_PYTHON) tools/check_pf_rom_linux_leaves_binary.py

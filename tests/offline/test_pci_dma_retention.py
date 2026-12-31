@@ -48,7 +48,7 @@ struct device {
     const struct bus_dma_region *dma_range_map;
     bool iommu_mapped;
 };
-struct pci_dev { struct device dev; bool disconnected; int puts, disables, regions, iounmaps; };
+struct pci_dev { struct device dev; bool disconnected; int enable_cnt, puts, disables, regions, iounmaps; };
 static int fixture_pci_claim_refs, dma_free_calls, kfree_calls, dev_warn_calls;
 static bool mock_is_pcie = true;
 static int mock_wait_pending = 1;
@@ -64,7 +64,8 @@ static inline int pci_wait_for_pending_transaction(struct pci_dev *p) { (void)p;
 static inline int pcie_capability_read_word(struct pci_dev *p, int w, u16 *v) { (void)p; (void)w; *v = mock_devsta; return 0; }
 static inline void pci_iounmap(struct pci_dev *p, void __iomem *a) { (void)a; p->iounmaps++; }
 static inline void iounmap(void __iomem *a) { (void)a; }
-static inline void pci_disable_device(struct pci_dev *p) { p->disables++; }
+static inline bool pci_is_enabled(struct pci_dev *p) { return p->enable_cnt > 0; }
+static inline void pci_disable_device(struct pci_dev *p) { assert(p->enable_cnt > 0); p->enable_cnt--; p->disables++; }
 static inline void pci_release_region(struct pci_dev *p, int b) { assert(b == 0); p->regions++; }
 static inline void pci_dev_put(struct pci_dev *p) { p->puts++; }
 static inline void dma_free_coherent(struct device *d, size_t s, void *c, dma_addr_t a)
@@ -79,6 +80,7 @@ static struct nv_rs_pci_claim *make_claim(struct pci_dev *pdev, bool with_dma)
     struct nv_rs_pci_claim *c = calloc(1, sizeof(*c));
     assert(c);
     c->pdev = pdev;
+    pdev->enable_cnt = 1;
     c->bar0 = (void *)(uintptr_t)0x1000;
     nv_rs_pci_capture_claim_dma(c);
     if (with_dma) {
@@ -159,6 +161,50 @@ int main(void)
     mock_devsta = PCI_EXP_DEVSTA_TRPND;
     assert(nvdriver_pci_drain_dma(&pdev) == -EIO);
     mock_devsta = 0;
+
+    /* 9. Post-FLR claim query & release: device isolation, DMA-config mismatch refusal, and release. */
+    struct pci_dev pdev2 = { .dev = { &ops_a, &dom_a, &rng_a, true }, .disconnected = false };
+    pdev.disconnected = false;
+    nvdriver_pci_release_claim(make_claim(&pdev, true));
+    nvdriver_pci_release_claim(make_claim(&pdev2, true));
+    assert(fixture_pci_claim_refs == 2 && nvdriver_pci_dma_reserved_count() == 2);
+    assert(nvdriver_pci_has_retained_claim(&pdev.dev) && nvdriver_pci_has_retained_claim(&pdev2.dev));
+    /* Mismatched DMA config refuses release, logs warning, and leaves claim + pin intact. */
+    warns_before = dev_warn_calls;
+    pdev.dev.dma_ops = &ops_b;
+    assert(nvdriver_pci_release_retained_after_flr(&pdev.dev) == 0);
+    assert(dev_warn_calls == warns_before + 1 && nvdriver_pci_has_retained_claim(&pdev.dev));
+    assert(fixture_pci_claim_refs == 2 && nvdriver_pci_dma_reserved_count() == 2);
+    /* Restored DMA config releases only pdev's claim and leaves pdev2 isolated & pinned. */
+    pdev.dev.dma_ops = &ops_a;
+    assert(nvdriver_pci_release_retained_after_flr(&pdev.dev) == 1);
+    assert(!nvdriver_pci_has_retained_claim(&pdev.dev) && nvdriver_pci_has_retained_claim(&pdev2.dev));
+    assert(fixture_pci_claim_refs == 1 && nvdriver_pci_dma_reserved_count() == 1);
+    assert(nvdriver_pci_release_retained_after_flr(&pdev2.dev) == 1);
+    assert(!nvdriver_pci_has_retained_claim(&pdev2.dev) && fixture_pci_claim_refs == 0 &&
+           nvdriver_pci_dma_reserved_count() == 0 && !retained_claims);
+
+    /* 10. Claim release skips pci_disable_device() when device is already disabled (enable_cnt == 0),
+     * preventing underflow to -1 after RTD3/system-resume rollback or AER disconnect. */
+    {
+        struct pci_dev pdev_dis = { .dev = { &ops_a, &dom_a, &rng_a, true }, .disconnected = false, .enable_cnt = 0 };
+        int dma_before = dma_free_calls;
+        struct nv_rs_pci_claim *c = make_claim(&pdev_dis, false);
+        pdev_dis.enable_cnt = 0; /* already disabled by PM rollback / AER disconnect */
+        nvdriver_pci_release_claim(c);
+        assert(pdev_dis.enable_cnt == 0 && pdev_dis.disables == 0 &&
+               pdev_dis.regions == 1 && pdev_dis.puts == 1);
+
+        struct nv_rs_pci_claim *c_ret = make_claim(&pdev_dis, true);
+        pdev_dis.enable_cnt = 0;
+        nvdriver_pci_release_claim(c_ret);
+        assert(fixture_pci_claim_refs == 1 && retained_claims);
+        pdev_dis.disconnected = true;
+        assert(nvdriver_pci_recover_claim(&pdev_dis) == 0);
+        assert(pdev_dis.enable_cnt == 0 && pdev_dis.disables == 0 &&
+               fixture_pci_claim_refs == 0 && dma_free_calls == dma_before + 1 &&
+               pdev_dis.regions == 2 && pdev_dis.puts == 2);
+    }
     return 0;
 }
 """

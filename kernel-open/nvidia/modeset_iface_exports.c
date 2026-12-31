@@ -41,6 +41,7 @@ struct nv_rs_modeset_dma_handle {
 	/* GPU the buffer was allocated for, kept so that the release of its retention slot can give
 	 * the slot back to the right per-GPU budget; the free path has no gpu_id of its own. */
 	u32 gpu_id;
+	u64 session_id;
 	/* Parked-descriptor reserved along with this handle, so that parking a buffer after a refused
 	 * client free cannot fail for want of an allocation.  Consumed by nv_rs_modeset_dma_park() or
 	 * released by nv_rs_modeset_dma_free(). */
@@ -327,6 +328,7 @@ extern int nv_rs_drm_validate_gem_prime_fence_attach(u8 modeset_enabled, u32 pad
 extern int nv_rs_drm_validate_semsurf_export_to_syncobj_point(u8 modeset_enabled, u32 ctx_type,
                                                               u8 syncobj_found);
 extern int nv_rs_drm_validate_syncobj_get_syncfd(u8 modeset_enabled, u8 syncobj_found);
+bool nv_rs_modeset_gpu_quarantined(u32 gpu_id); /* C, in pci_driver.c */
 
 int nv_rs_modeset_dma_alloc(u32 gpu_id, u64 size,
                             struct nv_rs_modeset_dma_buf *out);
@@ -362,6 +364,7 @@ static unsigned int nv_rs_retained_dma_count;
  * failed to confirm quiescence leaves a device free to keep writing, and the parked buffers then
  * must not go back to the allocator.  Recorded per GPU id, next to the list it judges. */
 #define NV_RS_MODESET_QUIESCED_GPUS NV_RS_KMS_MAX_GPUS
+#define NV_RS_MODESET_QUIESCED_VERDICTS (NV_RS_MODESET_QUIESCED_GPUS * 4U)
 
 /* The verdict is asked for, never assumed.  A parked buffer goes back to the allocator only when the
  * teardown of its GPU recorded that the firmware was confirmed stopped; a GPU nobody recorded, a GPU
@@ -377,10 +380,23 @@ enum nv_rs_dma_gpu_state {
 
 struct nv_rs_dma_gpu_verdict {
 	u32 gpu_id;
+	u64 session_id;
 	enum nv_rs_dma_gpu_state state;
 };
 
-static struct nv_rs_dma_gpu_verdict nv_rs_dma_gpu[NV_RS_MODESET_QUIESCED_GPUS];
+struct nv_rs_dma_gpu_active_session {
+	u32 gpu_id;
+	u64 session_id;
+	struct pci_dev *pdev;
+};
+
+struct nv_rs_dma_flr_verdict {
+	u32 gpu_id;
+	u64 before_session_id; /* 0 = before any subsequent probe; >0 = certifies sessions < before_session_id */
+};
+static struct nv_rs_dma_gpu_verdict nv_rs_dma_gpu[NV_RS_MODESET_QUIESCED_VERDICTS];
+static struct nv_rs_dma_flr_verdict nv_rs_dma_flr_quiesced[NV_RS_MODESET_QUIESCED_GPUS];
+static struct nv_rs_dma_gpu_active_session nv_rs_dma_active[NV_RS_MODESET_QUIESCED_GPUS];
 static DEFINE_MUTEX(nv_rs_dma_gpu_lock);
 
 /* Per-GPU display FE instance-memory pointer (0x610010/0x610014, SD-98).
@@ -462,86 +478,303 @@ void nv_rs_modeset_clear_disp_instmem(u32 gpu_id)
 	spin_unlock_irqrestore(&nv_rs_disp_instmem_lock, flags);
 }
 
+static struct nv_rs_dma_gpu_active_session *
+nv_rs_dma_find_active_locked(u32 gpu_id, struct nv_rs_dma_gpu_active_session **out_free)
+{
+	unsigned int i;
+
+	for (i = 0; i < NV_RS_MODESET_QUIESCED_GPUS; i++) {
+		if (nv_rs_dma_active[i].session_id != 0 && nv_rs_dma_active[i].gpu_id == gpu_id)
+			return &nv_rs_dma_active[i];
+		if (out_free && !*out_free && nv_rs_dma_active[i].session_id == 0)
+			*out_free = &nv_rs_dma_active[i];
+	}
+	return NULL;
+}
+
+static struct pci_dev *nv_rs_dma_clear_active_locked(u32 gpu_id, u64 session_id)
+{
+	struct nv_rs_dma_gpu_active_session *s = nv_rs_dma_find_active_locked(gpu_id, NULL);
+	struct pci_dev *old_pdev;
+
+	if (!s || session_id == 0 || s->session_id != session_id)
+		return NULL;
+	old_pdev = s->pdev;
+	memset(s, 0, sizeof(*s));
+	return old_pdev;
+}
+
+static struct pci_dev *nv_rs_dma_gpu_get_active_pdev(u32 gpu_id, u64 *out_session_id, bool take_ref)
+{
+	struct nv_rs_dma_gpu_active_session *s;
+	struct pci_dev *pdev = NULL;
+	u64 session_id = 0;
+
+	mutex_lock(&nv_rs_dma_gpu_lock);
+	s = nv_rs_dma_find_active_locked(gpu_id, NULL);
+	if (s) {
+		session_id = s->session_id;
+		if (take_ref && s->pdev)
+			pdev = pci_dev_get(s->pdev);
+	}
+	mutex_unlock(&nv_rs_dma_gpu_lock);
+	if (out_session_id)
+		*out_session_id = session_id;
+	return pdev;
+}
+
+u64 nv_rs_modeset_dma_gpu_current_session(u32 gpu_id)
+{
+	u64 session_id = 0;
+	(void)nv_rs_dma_gpu_get_active_pdev(gpu_id, &session_id, false);
+	return session_id;
+}
+EXPORT_SYMBOL(nv_rs_modeset_dma_gpu_current_session);
+
+void nv_rs_modeset_dma_note_gpu_probe(struct pci_dev *pdev, u32 gpu_id, u64 session_id)
+{
+	struct nv_rs_dma_gpu_active_session *s, *free_slot = NULL;
+	struct pci_dev *old_pdev = NULL;
+	unsigned int i;
+
+	if (!pdev || session_id == 0) return;
+	mutex_lock(&nv_rs_dma_gpu_lock);
+	for (i = 0; i < NV_RS_MODESET_QUIESCED_GPUS; i++)
+		if (nv_rs_dma_flr_quiesced[i].gpu_id == gpu_id &&
+		    nv_rs_dma_flr_quiesced[i].before_session_id == 0)
+			nv_rs_dma_flr_quiesced[i].before_session_id = session_id;
+	s = nv_rs_dma_find_active_locked(gpu_id, &free_slot);
+	if (!s) s = free_slot;
+	if (s) {
+		old_pdev = s->pdev;
+		*s = (struct nv_rs_dma_gpu_active_session){ gpu_id, session_id, pci_dev_get(pdev) };
+	}
+	mutex_unlock(&nv_rs_dma_gpu_lock);
+	if (old_pdev) pci_dev_put(old_pdev);
+}
+
+void nv_rs_modeset_dma_note_gpu_remove(u32 gpu_id, u64 session_id)
+{
+	struct pci_dev *old_pdev;
+	mutex_lock(&nv_rs_dma_gpu_lock);
+	old_pdev = nv_rs_dma_clear_active_locked(gpu_id, session_id);
+	mutex_unlock(&nv_rs_dma_gpu_lock);
+	if (old_pdev) pci_dev_put(old_pdev);
+}
+
+static bool nv_rs_dma_may_write_is_redundant_locked(u32 gpu_id)
+{
+	unsigned int i;
+
+	for (i = 0; i < NV_RS_MODESET_QUIESCED_GPUS; i++)
+		if (nv_rs_dma_flr_quiesced[i].gpu_id == gpu_id)
+			return false;
+	for (i = 0; i < NV_RS_MODESET_QUIESCED_VERDICTS; i++)
+		if (nv_rs_dma_gpu[i].state == NV_RS_DMA_GPU_QUIESCED &&
+		    nv_rs_dma_gpu[i].gpu_id == gpu_id)
+			return false;
+	return true;
+}
+
 /* False if the table is full: the verdict is then not recorded, which reads as "may still write". */
-bool nv_rs_modeset_dma_note_gpu_quiescence(u32 gpu_id, bool quiesced)
+bool nv_rs_modeset_dma_note_gpu_quiescence(u32 gpu_id, u64 session_id, bool quiesced)
 {
-	enum nv_rs_dma_gpu_state state = quiesced ? NV_RS_DMA_GPU_QUIESCED :
-						    NV_RS_DMA_GPU_MAY_WRITE;
+	enum nv_rs_dma_gpu_state state = quiesced ? NV_RS_DMA_GPU_QUIESCED : NV_RS_DMA_GPU_MAY_WRITE;
 	struct nv_rs_dma_gpu_verdict *free_slot = NULL;
+	struct pci_dev *old_pdev;
+	bool recorded = false;
 	unsigned int i;
 
 	mutex_lock(&nv_rs_dma_gpu_lock);
-	for (i = 0; i < NV_RS_MODESET_QUIESCED_GPUS; i++) {
-		struct nv_rs_dma_gpu_verdict *v = &nv_rs_dma_gpu[i];
-
-		if (v->state != NV_RS_DMA_GPU_SLOT_FREE && v->gpu_id == gpu_id) {
-			v->state = state;
-			mutex_unlock(&nv_rs_dma_gpu_lock);
-			return true;
+	old_pdev = nv_rs_dma_clear_active_locked(gpu_id, session_id);
+	if (session_id == 0 && quiesced) {
+		struct nv_rs_dma_flr_verdict *flr_slot = NULL;
+		for (i = 0; i < NV_RS_MODESET_QUIESCED_GPUS; i++) {
+			if (nv_rs_dma_flr_quiesced[i].gpu_id == gpu_id) {
+				flr_slot = &nv_rs_dma_flr_quiesced[i];
+				break;
+			}
+			if (nv_rs_dma_flr_quiesced[i].gpu_id == 0 && !flr_slot)
+				flr_slot = &nv_rs_dma_flr_quiesced[i];
 		}
-		if (v->state == NV_RS_DMA_GPU_SLOT_FREE && !free_slot)
-			free_slot = v;
-	}
-	if (free_slot) {
-		free_slot->gpu_id = gpu_id;
-		free_slot->state = state;
+		/* Dedicated per-GPU FLR slot guarantees FLR recovery succeeds even when the
+		 * session verdict table is full, while preserving session-bounded FLR coverage
+		 * and session-specific verdicts across a later probe. */
+		if (flr_slot) {
+			*flr_slot = (struct nv_rs_dma_flr_verdict){ gpu_id, 0 };
+			for (i = 0; i < NV_RS_MODESET_QUIESCED_VERDICTS; i++) {
+				struct nv_rs_dma_gpu_verdict *v = &nv_rs_dma_gpu[i];
+				if (v->state != NV_RS_DMA_GPU_SLOT_FREE && v->gpu_id == gpu_id)
+					v->state = NV_RS_DMA_GPU_QUIESCED;
+			}
+			recorded = true;
+		}
+	} else {
+		for (i = 0; i < NV_RS_MODESET_QUIESCED_VERDICTS; i++) {
+			struct nv_rs_dma_gpu_verdict *v = &nv_rs_dma_gpu[i];
+			if (v->state != NV_RS_DMA_GPU_SLOT_FREE && v->gpu_id == gpu_id &&
+			    v->session_id == session_id) {
+				if (v->state != NV_RS_DMA_GPU_MAY_WRITE || state == NV_RS_DMA_GPU_MAY_WRITE)
+					v->state = state;
+				recorded = true;
+				break;
+			}
+			if (v->state == NV_RS_DMA_GPU_SLOT_FREE && !free_slot) free_slot = v;
+		}
+		if (!recorded && !free_slot && state == NV_RS_DMA_GPU_QUIESCED) {
+			/* Reclaim a redundant MAY_WRITE slot (whose GPU has no QUIESCED/FLR
+			 * verdict, so unrecorded == MAY_WRITE) rather than stranding QUIESCED
+			 * verdicts on unrelated GPUs. */
+			for (i = 0; i < NV_RS_MODESET_QUIESCED_VERDICTS; i++)
+				if (nv_rs_dma_gpu[i].state == NV_RS_DMA_GPU_MAY_WRITE &&
+				    nv_rs_dma_may_write_is_redundant_locked(nv_rs_dma_gpu[i].gpu_id)) {
+					free_slot = &nv_rs_dma_gpu[i];
+					break;
+				}
+		}
+		if (!recorded && free_slot) {
+			*free_slot = (struct nv_rs_dma_gpu_verdict){ gpu_id, session_id, state };
+			recorded = true;
+		}
 	}
 	mutex_unlock(&nv_rs_dma_gpu_lock);
-	return free_slot;
+	if (old_pdev) pci_dev_put(old_pdev);
+	return recorded;
 }
 
-static bool nv_rs_dma_gpu_quiesced(u32 gpu_id)
+static bool nv_rs_dma_session_is_current(u64 entry_session, u64 current_session)
+{
+	return current_session != 0 && entry_session == current_session;
+}
+
+static bool nv_rs_dma_flr_covers_session(const struct nv_rs_dma_flr_verdict *flr,
+					 u64 session_id, u64 active_sid)
+{
+	if (flr->before_session_id == 0)
+		return session_id == 0 || active_sid == 0 || session_id != active_sid;
+	return session_id != 0 && session_id < flr->before_session_id;
+}
+
+static bool nv_rs_dma_gpu_session_quiesced_locked(u32 gpu_id, u64 session_id, u64 active_sid)
 {
 	unsigned int i;
+	bool flr_quiesced = false;
 
-	mutex_lock(&nv_rs_dma_gpu_lock);
-	for (i = 0; i < NV_RS_MODESET_QUIESCED_GPUS; i++) {
-		const struct nv_rs_dma_gpu_verdict *v = &nv_rs_dma_gpu[i];
+	for (i = 0; i < NV_RS_MODESET_QUIESCED_GPUS; i++)
+		if (nv_rs_dma_flr_quiesced[i].gpu_id == gpu_id) {
+			flr_quiesced = nv_rs_dma_flr_covers_session(&nv_rs_dma_flr_quiesced[i],
+								    session_id, active_sid);
+			break;
+		}
+	if (session_id != 0) {
+		for (i = 0; i < NV_RS_MODESET_QUIESCED_VERDICTS; i++) {
+			const struct nv_rs_dma_gpu_verdict *v = &nv_rs_dma_gpu[i];
 
-		if (v->state != NV_RS_DMA_GPU_SLOT_FREE && v->gpu_id == gpu_id) {
-			bool quiesced = v->state == NV_RS_DMA_GPU_QUIESCED;
-
-			mutex_unlock(&nv_rs_dma_gpu_lock);
-			return quiesced;
+			if (v->state == NV_RS_DMA_GPU_SLOT_FREE || v->gpu_id != gpu_id)
+				continue;
+			if (v->session_id == session_id) {
+				flr_quiesced = v->state == NV_RS_DMA_GPU_QUIESCED;
+				break;
+			}
 		}
 	}
-	mutex_unlock(&nv_rs_dma_gpu_lock);
-	return false;
+	return flr_quiesced;
 }
 
-/* Consumes a stop verdict instead of reading it.  The verdict describes one teardown of this GPU, and once
- * it has settled the buffers that were parked before it, a teardown that comes later is a different
- * session: the GPU was rebound, its firmware was started again, and a client free this driver could not
- * confirm since then says nothing about the older one.  Leaving the verdict in place would let the next
- * reclaim release buffers the current session never proved dead. */
-static bool nv_rs_dma_gpu_take_quiesced(u32 gpu_id)
+static bool nv_rs_dma_gpu_session_quiesced(u32 gpu_id, u64 session_id)
 {
-	unsigned int i;
-	bool quiesced = false;
+	struct nv_rs_dma_gpu_active_session *active;
+	u64 active_sid;
+	bool flr_quiesced;
 
 	mutex_lock(&nv_rs_dma_gpu_lock);
-	for (i = 0; i < NV_RS_MODESET_QUIESCED_GPUS; i++) {
-		struct nv_rs_dma_gpu_verdict *v = &nv_rs_dma_gpu[i];
-
-		if (v->state == NV_RS_DMA_GPU_SLOT_FREE || v->gpu_id != gpu_id)
-			continue;
-		quiesced = v->state == NV_RS_DMA_GPU_QUIESCED;
-		v->state = NV_RS_DMA_GPU_SLOT_FREE;
-		v->gpu_id = 0;
-		break;
-	}
+	active = nv_rs_dma_find_active_locked(gpu_id, NULL);
+	active_sid = active ? active->session_id : 0;
+	flr_quiesced = nv_rs_dma_gpu_session_quiesced_locked(gpu_id, session_id, active_sid);
 	mutex_unlock(&nv_rs_dma_gpu_lock);
-	return quiesced;
+	return flr_quiesced;
 }
 
-/* A teardown that recorded the firmware stopped is the closest thing to a confirmed client free
- * that exists once its server is gone: the handle died with the firmware, so a free of it can
- * never be confirmed again.  Modeset asks this before it treats a record it kept from that session
- * as still blocking a new open.  The verdict is not consumed here -- the reclaimer settles the
- * parked buffers of the same client with it. */
+static bool nv_rs_dma_gpu_session_current_or_quiesced(u32 gpu_id, u64 session_id)
+{
+	struct nv_rs_dma_gpu_active_session *active;
+	u64 active_sid;
+	bool releasable;
+
+	mutex_lock(&nv_rs_dma_gpu_lock);
+	active = nv_rs_dma_find_active_locked(gpu_id, NULL);
+	active_sid = active ? active->session_id : 0;
+	releasable = nv_rs_dma_session_is_current(session_id, active_sid) ||
+		     nv_rs_dma_gpu_session_quiesced_locked(gpu_id, session_id, active_sid);
+	mutex_unlock(&nv_rs_dma_gpu_lock);
+	return releasable;
+}
+
+static unsigned int nv_rs_dma_gpu_take_quiesced(u32 gpu_id, u64 *out_sessions,
+						unsigned int max_sessions,
+						struct nv_rs_dma_flr_verdict *out_flr,
+						u64 *out_active_session)
+{
+	struct nv_rs_dma_gpu_active_session *active;
+	unsigned int i, count = 0;
+
+	if (out_flr)
+		*out_flr = (struct nv_rs_dma_flr_verdict){0};
+	if (out_active_session)
+		*out_active_session = 0;
+	mutex_lock(&nv_rs_dma_gpu_lock);
+	if (out_active_session) {
+		active = nv_rs_dma_find_active_locked(gpu_id, NULL);
+		*out_active_session = active ? active->session_id : 0;
+	}
+	if (out_flr) {
+		for (i = 0; i < NV_RS_MODESET_QUIESCED_GPUS; i++)
+			if (nv_rs_dma_flr_quiesced[i].gpu_id == gpu_id) {
+				*out_flr = nv_rs_dma_flr_quiesced[i];
+				nv_rs_dma_flr_quiesced[i] = (struct nv_rs_dma_flr_verdict){0};
+				break;
+			}
+	}
+	for (i = 0; i < NV_RS_MODESET_QUIESCED_VERDICTS && count < max_sessions; i++)
+		if (nv_rs_dma_gpu[i].state == NV_RS_DMA_GPU_QUIESCED &&
+		    nv_rs_dma_gpu[i].gpu_id == gpu_id) {
+			out_sessions[count++] = nv_rs_dma_gpu[i].session_id;
+			nv_rs_dma_gpu[i] = (struct nv_rs_dma_gpu_verdict){0};
+		}
+	mutex_unlock(&nv_rs_dma_gpu_lock);
+	return count;
+}
+
+bool nv_rs_modeset_dma_gpu_session_stop_confirmed(u32 gpu_id, u64 session_id)
+{
+	return nv_rs_dma_gpu_session_quiesced(gpu_id, session_id);
+}
+EXPORT_SYMBOL(nv_rs_modeset_dma_gpu_session_stop_confirmed);
+
 bool nv_rs_modeset_dma_gpu_stop_confirmed(u32 gpu_id)
 {
-	return nv_rs_dma_gpu_quiesced(gpu_id);
+	unsigned int i;
+	bool saw_quiesced = false;
+
+	mutex_lock(&nv_rs_dma_gpu_lock);
+	for (i = 0; i < NV_RS_MODESET_QUIESCED_GPUS; i++)
+		if (nv_rs_dma_flr_quiesced[i].gpu_id == gpu_id &&
+		    nv_rs_dma_flr_quiesced[i].before_session_id == 0) {
+			saw_quiesced = true;
+			break;
+		}
+	for (i = 0; i < NV_RS_MODESET_QUIESCED_VERDICTS; i++) {
+		if (nv_rs_dma_gpu[i].state == NV_RS_DMA_GPU_SLOT_FREE ||
+		    nv_rs_dma_gpu[i].gpu_id != gpu_id)
+			continue;
+		if (nv_rs_dma_gpu[i].state == NV_RS_DMA_GPU_MAY_WRITE) {
+			saw_quiesced = false;
+			break;
+		}
+		saw_quiesced = true;
+	}
+	mutex_unlock(&nv_rs_dma_gpu_lock);
+	return saw_quiesced;
 }
 EXPORT_SYMBOL(nv_rs_modeset_dma_gpu_stop_confirmed);
 
@@ -624,6 +857,7 @@ static void nv_rs_retained_slot_drop(u32 gpu_id)
 struct nv_rs_retained_dma {
 	struct nv_rs_modeset_dma_buf buf;
 	u32 gpu_id;
+	u64 session_id;
 	u32 h_client;
 	struct list_head link;
 };
@@ -636,6 +870,7 @@ int nv_rs_modeset_dma_alloc(u32 gpu_id, u64 size,
 	dma_addr_t dma_addr = 0;
 	void *cpu_va;
 	size_t aligned_size;
+	u64 session_id = 0;
 
 	if (!out || size == 0 || size > (64ULL << 20))
 		return -EINVAL;
@@ -651,9 +886,8 @@ int nv_rs_modeset_dma_alloc(u32 gpu_id, u64 size,
 		return -EINVAL;
 	}
 
-	pdev = pci_get_domain_bus_and_slot((int)((gpu_id >> 16) & 0xffffU),
-					   (gpu_id >> 8) & 0xffU,
-					   PCI_DEVFN(gpu_id & 0xffU, 0));
+	/* Acquire pdev and session_id atomically so remove+reprobe cannot mispair them. */
+	pdev = nv_rs_dma_gpu_get_active_pdev(gpu_id, &session_id, true);
 	if (!pdev) {
 		nv_rs_retained_slot_drop(gpu_id);
 		return -ENODEV;
@@ -690,6 +924,7 @@ int nv_rs_modeset_dma_alloc(u32 gpu_id, u64 size,
 	h->dma_addr = dma_addr;
 	h->size = aligned_size;
 	h->gpu_id = gpu_id;
+	h->session_id = session_id;
 
 	out->cpu_va = cpu_va;
 	out->dma_addr = (u64)dma_addr;
@@ -737,7 +972,7 @@ void nv_rs_modeset_dma_free(struct nv_rs_modeset_dma_buf *buf)
  * entry is never returned to the allocator without a confirmed free. */
 void nv_rs_modeset_dma_park(struct nv_rs_modeset_dma_buf *buf, u32 gpu_id, u32 h_client);
 u32 nv_rs_modeset_dma_reclaim(u32 gpu_id);
-void nv_rs_modeset_dma_release_client(u32 gpu_id, u32 h_client);
+void nv_rs_modeset_dma_release_client(u32 gpu_id, u64 session_id, u32 h_client);
 void nv_rs_modeset_dma_drain(void);
 void nv_rs_modeset_sysmem_park(struct nv_rs_modeset_sysmem_park *p, u32 gpu_id, u32 h_client);
 
@@ -820,6 +1055,7 @@ void nv_rs_modeset_dma_park(struct nv_rs_modeset_dma_buf *buf, u32 gpu_id, u32 h
 	 * nv_rs_modeset_dma_free() once the firmware confirms the client free. */
 	r->buf = *buf;
 	r->gpu_id = gpu_id;
+	r->session_id = h->session_id;
 	r->h_client = h_client;
 	/* The descriptor is only cleared once its copy is on the list. */
 	memset(buf, 0, sizeof(*buf));
@@ -829,57 +1065,88 @@ void nv_rs_modeset_dma_park(struct nv_rs_modeset_dma_buf *buf, u32 gpu_id, u32 h
 	pr_warn("nvidia_rs: buffer parked for client 0x%x\n", h_client);
 }
 
+#define NV_RS_DMA_QUIESCED_BATCH 16U
+
+static bool nv_rs_dma_session_in_batch(u64 sid, u64 current_session,
+				       const struct nv_rs_dma_flr_verdict *flr,
+				       const u64 *sids, unsigned int n)
+{
+	unsigned int i;
+	if (flr && flr->gpu_id != 0 && nv_rs_dma_flr_covers_session(flr, sid, current_session))
+		return true;
+	for (i = 0; i < n; i++)
+		if (sids[i] == sid)
+			return true;
+	return false;
+}
+
+static u64 nv_rs_reclaim_quiesced_sessions[NV_RS_MODESET_QUIESCED_VERDICTS]; /* under nv_rs_retained_dma_lock */
+
 u32 nv_rs_modeset_dma_reclaim(u32 gpu_id)
 {
 	LIST_HEAD(todo);
 	LIST_HEAD(todo_sys);
+	LIST_HEAD(batch_dma);
+	LIST_HEAD(batch_sys);
 	struct nv_rs_retained_dma *r, *tmp;
 	struct nv_rs_modeset_sysmem_park *p, *ptmp;
+	struct nv_rs_dma_flr_verdict flr = {0};
+	u64 current_session = 0;
 	u32 released = 0;
+	unsigned int n;
 
+	/* Take the full quiesced verdict snapshot and active session in a single nv_rs_dma_gpu_lock
+	 * hold under nv_rs_retained_dma_lock so concurrent post-entry verdicts and remove/reprobe
+	 * transitions cannot mismatch current_session against the FLR verdict. */
 	mutex_lock(&nv_rs_retained_dma_lock);
+	n = nv_rs_dma_gpu_take_quiesced(gpu_id, nv_rs_reclaim_quiesced_sessions,
+					NV_RS_MODESET_QUIESCED_VERDICTS, &flr, &current_session);
+	if (n > 0 || flr.gpu_id != 0) {
+		list_for_each_entry_safe(r, tmp, &nv_rs_retained_dma_list, link) {
+			if (r->gpu_id != gpu_id ||
+			    !nv_rs_dma_session_in_batch(r->session_id, current_session, &flr,
+							nv_rs_reclaim_quiesced_sessions, n))
+				continue;
+			list_del(&r->link);
+			list_add_tail(&r->link, &batch_dma);
+		}
+		list_for_each_entry_safe(p, ptmp, &nv_rs_retained_sysmem_list, link) {
+			if (p->gpu_id != gpu_id ||
+			    !nv_rs_dma_session_in_batch(p->session_id, current_session, &flr,
+							nv_rs_reclaim_quiesced_sessions, n))
+				continue;
+			list_del(&p->link);
+			list_add_tail(&p->link, &batch_sys);
+		}
+	}
 	list_for_each_entry_safe(r, tmp, &nv_rs_retained_dma_list, link) {
-		if (r->gpu_id != gpu_id)
+		if (r->gpu_id != gpu_id || !nv_rs_dma_session_is_current(r->session_id, current_session))
 			continue;
 		list_del(&r->link);
 		list_add_tail(&r->link, &todo);
 	}
 	list_for_each_entry_safe(p, ptmp, &nv_rs_retained_sysmem_list, link) {
-		if (p->gpu_id != gpu_id)
+		if (p->gpu_id != gpu_id || !nv_rs_dma_session_is_current(p->session_id, current_session))
 			continue;
 		list_del(&p->link);
 		list_add_tail(&p->link, &todo_sys);
 	}
 	mutex_unlock(&nv_rs_retained_dma_lock);
 
-	/* Taken, not peeked at, and taken whether or not anything is parked right now: the verdict
-	 * settles the buffers of the teardown that wrote it, and once this GPU is open again a buffer
-	 * parked from now on belongs to the new session and must be released only on evidence about
-	 * that session. */
-	bool quiesced = nv_rs_dma_gpu_take_quiesced(gpu_id);
-
-	/* A GPU whose teardown recorded that the firmware was confirmed stopped has no server
-	 * left to ask.  The client handle died with it, so a retry could only report a missing
-	 * object or, worse, name a number a successor already owns.  The stop verdict is the
-	 * positive evidence the free would have given, and it settles the buffers here without
-	 * touching the firmware.  Without that verdict they stay parked for the next attempt. */
-	if (quiesced) {
-		list_for_each_entry_safe(r, tmp, &todo, link) {
-			list_del(&r->link);
-			pr_info("nvidia_rs: released the parked buffer of client 0x%x, its GPU was confirmed stopped\n",
-				r->h_client);
-			nv_rs_modeset_dma_free(&r->buf);
-			kfree(r);
-			released++;
-		}
-		list_for_each_entry_safe(p, ptmp, &todo_sys, link) {
-			list_del(&p->link);
-			pr_info("nvidia_rs: released the parked scanout backing of client 0x%x, its GPU was confirmed stopped\n",
-				p->h_client);
-			nv_rs_sysmem_park_release(p, true);
-			released++;
-		}
-		return released;
+	list_for_each_entry_safe(r, tmp, &batch_dma, link) {
+		list_del(&r->link);
+		pr_info("nvidia_rs: released the parked buffer of client 0x%x, its GPU session was confirmed stopped\n",
+			r->h_client);
+		nv_rs_modeset_dma_free(&r->buf);
+		kfree(r);
+		released++;
+	}
+	list_for_each_entry_safe(p, ptmp, &batch_sys, link) {
+		list_del(&p->link);
+		pr_info("nvidia_rs: released the parked scanout backing of client 0x%x, its GPU session was confirmed stopped\n",
+			p->h_client);
+		nv_rs_sysmem_park_release(p, true);
+		released++;
 	}
 
 	/* One free covers the whole client, so the retry runs client by client: each pass takes
@@ -952,7 +1219,7 @@ u32 nv_rs_modeset_dma_reclaim(u32 gpu_id)
  * OBJECT_NOT_FOUND; a second free would then only fail again and leave the buffers parked forever,
  * holding their slots against the per-GPU budget.  The caller has already established that the client
  * no longer exists, so the buffers are released here without touching the firmware. */
-void nv_rs_modeset_dma_release_client(u32 gpu_id, u32 h_client)
+void nv_rs_modeset_dma_release_client(u32 gpu_id, u64 session_id, u32 h_client)
 {
 	LIST_HEAD(todo);
 	LIST_HEAD(todo_sys);
@@ -964,13 +1231,19 @@ void nv_rs_modeset_dma_release_client(u32 gpu_id, u32 h_client)
 		return;
 	mutex_lock(&nv_rs_retained_dma_lock);
 	list_for_each_entry_safe(r, tmp, &nv_rs_retained_dma_list, link) {
-		if (r->gpu_id != gpu_id || r->h_client != h_client)
+		if (r->gpu_id != gpu_id || r->h_client != h_client ||
+		    r->session_id != session_id)
+			continue;
+		if (!nv_rs_dma_gpu_session_current_or_quiesced(gpu_id, r->session_id))
 			continue;
 		list_del(&r->link);
 		list_add_tail(&r->link, &todo);
 	}
 	list_for_each_entry_safe(p, ptmp, &nv_rs_retained_sysmem_list, link) {
-		if (p->gpu_id != gpu_id || p->h_client != h_client)
+		if (p->gpu_id != gpu_id || p->h_client != h_client ||
+		    p->session_id != session_id)
+			continue;
+		if (!nv_rs_dma_gpu_session_current_or_quiesced(gpu_id, p->session_id))
 			continue;
 		list_del(&p->link);
 		list_add_tail(&p->link, &todo_sys);
@@ -999,7 +1272,7 @@ void nv_rs_modeset_dma_drain(void)
 	LIST_HEAD(todo_sys);
 	struct nv_rs_retained_dma *r, *tmp;
 	struct nv_rs_modeset_sysmem_park *p, *ptmp;
-	unsigned int drained = 0, kept = 0;
+	unsigned int drained = 0, kept = 0, i;
 
 	mutex_lock(&nv_rs_retained_dma_lock);
 	list_splice_init(&nv_rs_retained_dma_list, &todo);
@@ -1015,7 +1288,7 @@ void nv_rs_modeset_dma_drain(void)
 		 * next while the device may still reach it through the ctxdma that binds it, and an
 		 * unrecoverable leak is the smaller fault.  The module is leaving, so nothing can
 		 * retry them. */
-		if (!nv_rs_dma_gpu_quiesced(r->gpu_id)) {
+		if (!nv_rs_dma_gpu_session_quiesced(r->gpu_id, r->session_id)) {
 			kept++;
 			continue;
 		}
@@ -1028,7 +1301,7 @@ void nv_rs_modeset_dma_drain(void)
 	/* The same verdict settles the parked scanout backings. */
 	list_for_each_entry_safe(p, ptmp, &todo_sys, link) {
 		list_del(&p->link);
-		if (!nv_rs_dma_gpu_quiesced(p->gpu_id)) {
+		if (!nv_rs_dma_gpu_session_quiesced(p->gpu_id, p->session_id)) {
 			kept++;
 			continue;
 		}
@@ -1042,6 +1315,14 @@ void nv_rs_modeset_dma_drain(void)
 		       kept);
 	if (drained)
 		pr_warn("nvidia_rs: drained %u parked buffer(s) and backing(s), the GPU is gone\n", drained);
+	for (i = 0; i < NV_RS_MODESET_QUIESCED_GPUS; i++) {
+		struct pci_dev *old_pdev;
+		mutex_lock(&nv_rs_dma_gpu_lock);
+		old_pdev = nv_rs_dma_active[i].pdev;
+		nv_rs_dma_active[i] = (struct nv_rs_dma_gpu_active_session){0};
+		mutex_unlock(&nv_rs_dma_gpu_lock);
+		if (old_pdev) pci_dev_put(old_pdev);
+	}
 }
 
 struct nv_rs_hda_wake_ctx {
@@ -1126,6 +1407,7 @@ EXPORT_SYMBOL(nv_rs_modeset_dma_reclaim);
 EXPORT_SYMBOL(nv_rs_modeset_dma_release_client);
 EXPORT_SYMBOL(nv_rs_modeset_sysmem_park);
 
+EXPORT_SYMBOL(nv_rs_modeset_gpu_quarantined);
 EXPORT_SYMBOL(nv_rs_modeset_get_rm_ops);
 EXPORT_SYMBOL(nv_rs_modeset_get_rm_ops_form);
 EXPORT_SYMBOL(nv_rs_modeset_alloc_stack);

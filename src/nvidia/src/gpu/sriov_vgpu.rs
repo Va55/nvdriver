@@ -96,13 +96,9 @@ fn vmmu_uses_turing_regs(family: ArchFamily) -> bool {
     )
 }
 
-fn vmmu_reg_accessible(word: u32) -> bool {
-    word != u32::MAX && word & 0xfff0_0000 != 0xbad0_0000
-}
-
 fn read_vmmu_word(io: &mut impl RegisterIo, offset: u32) -> Result<u32, NvStatus> {
     let value = io.read32(offset)?;
-    vmmu_reg_accessible(value)
+    (!super::bar0_poll::is_pri_fault_word(value))
         .then_some(value)
         .ok_or(status::INVALID_STATE)
 }

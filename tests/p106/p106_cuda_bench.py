@@ -27,6 +27,7 @@ import ctypes as C
 import json
 import math
 import os
+import re
 import statistics
 import sys
 import time
@@ -155,7 +156,13 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--self-test", action="store_true", help="validate the embedded PTX targets sm_61 and exit")
     args = ap.parse_args(argv)
     if args.self_test:
-        ok = b".target sm_61\n" in PTX_FMA_SM61 and b".entry fma_bench" in PTX_FMA_SM61
+        # Keep this PTX check local so this command works without p106_hw_suite.py.
+        directives = re.sub(rb"//[^\n]*|/\*[\s\S]*?\*/", b" ", PTX_FMA_SM61)
+        targets = re.findall(rb"^[ \t]*\.target[ \t]+([^,\s]+)", directives, re.M)
+        ok = targets == [b"sm_61"] and bool(re.search(
+            rb"^[ \t]*(?:\.visible[ \t]+)?\.entry[ \t]+fma_bench\s*\([^()]*\)\s*\{",
+            directives, re.M,
+        ))
         ok = ok and PTX_FMA_SM61.count(b"fma.rn.f32") == 8
 
         class BrokenStream:

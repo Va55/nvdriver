@@ -57,7 +57,7 @@ fn original_gp106_loader_and_start() {
             .events
             .iter()
             .any(|&(k, a, _)| k == 'w' && [BASE + 0x100, BASE + 0x130].contains(&a)));
-        start(&mut bus).unwrap();
+        crate::gpu::falcon_cpu::start(&mut bus, BASE).unwrap();
         let expected: Vec<_> =
             fs::read_to_string(root.join(std::format!("gp106-sec2-launch/loader-{index}.txt")))
                 .unwrap()

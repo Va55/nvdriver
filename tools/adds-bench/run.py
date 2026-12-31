@@ -212,7 +212,7 @@ def main():
         summary = analyse(raw_data.decode(),a.rounds,a.waiters)
         (a.output/"summary.json").write_text(json.dumps(summary,indent=2)+"\n")
         meta["status"] = "validated"
-    except Exception as exc:
+    except (Exception, KeyboardInterrupt) as exc:
         meta["status"] = "failed"
         meta["failure_type"] = type(exc).__name__
         raise

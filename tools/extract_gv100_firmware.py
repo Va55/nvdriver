@@ -96,12 +96,29 @@ MINION_BUNDLES = (0x1143968,)
 #                     _nv052065rm (0x1143308 PMU HS bl), _nv052097rm (0x1143740 PMU LS)
 #   GP10x (gp10x.fw): _nv016888rm (0x1143150 ACR HS + sigs), _nv052065rm (0x1143308 PMU HS bl),
 #                     _nv052098rm (0x1143768 PMU LS)
+# GP104 OBJBSP (NVDEC0) HS VPR scrubber bundle (`_nv018229rm`, `OBJBSP+0x260`, HAL 0x1f;
+# `firmware_pack::GP104_NVDEC_HS_BUNDLE` / `firmware_pack::GP104_NVDEC_HS_ENTRIES`):
+#   (tag, descriptor, decoded_size, flags)
+GP104_NVDEC_HS_BUNDLE = 0x1146f18
+GP104_NVDEC_HS_ENTRIES = (
+    (0x23, 0x114b318, 3584, 0xb),  # image
+    (0x18, 0x114b330, 36, 0xb),    # layout
+    (0x31, 0x114b348, 4, 0xa),     # patch loc
+    (0x32, 0x114b360, 4, 0xa),     # patch idx
+    (0x0d, 0x114b378, 16, 0xa),    # debug sig
+    (0x0e, 0x114b390, 16, 0xa),    # prod sig
+)
+GP104_NVDEC_HS_TAGS = tuple(tag for tag, *_ in GP104_NVDEC_HS_ENTRIES)
+
 LEGACY_FAMILY_BUNDLES = {
     "gm20x": (0x11432b8, 0x1143200, 0x1143248, 0x1143330, 0x11437b8, 0x1143790),
     "gp100": (0x1143290, 0x11431b8, 0x1143308, 0x1143740),
     "gp10x": (0x1143150, 0x1143308, 0x1143768, 0x11432e0),  # GP104 Devinit PMU loader
-    # ACR load, SEC2 boot loader, ACR unload image and signatures, PMU boot loader.
-    "gp104-runtime": (0x1143150, 0x11401d8, 0x11413c0, 0x11410e8, 0x11432e0),
+    # ACR load, SEC2 boot loader, ACR unload image and signatures, PMU boot loader,
+    # and GP104 NVDEC HS VPR scrubber bundle.
+    "gp104-runtime": (
+        0x1143150, 0x11401d8, 0x11413c0, 0x11410e8, 0x11432e0, GP104_NVDEC_HS_BUNDLE,
+    ),
 }
 
 # GM107 GR netlist: FECS/GPCCS non-secure images and init lists (`_nv032796rm`, HAL 0x18).
@@ -168,6 +185,7 @@ FAMILY_REQUIRED_TAGS = {
         (0x1143150, 0x3b), (0x1143150, 0x3a), (0x11401d8, 0x12), (0x11401d8, 0x23),
         (0x11413c0, 0x23), (0x11413c0, 0x18),
         (0x11410e8, 0x3d), (0x11410e8, 0x39), (0x11410e8, 0x3b), (0x11410e8, 0x3a),
+        *((GP104_NVDEC_HS_BUNDLE, tag) for tag in GP104_NVDEC_HS_TAGS),
     ),
 }
 
@@ -319,6 +337,7 @@ def verify_pack(pack_path: Path, family: str) -> None:
         raise SystemExit(f"firmware pack truncated record table: {pack_path}")
     seen_bundles = set()
     seen_tagged = set()
+    seen_tagged_meta = {}
     seen_descriptors = set()
     payload_ranges = []
     for index in range(count):
@@ -346,8 +365,14 @@ def verify_pack(pack_path: Path, family: str) -> None:
             (pay_off, pay_off + stored_bytes, index, stored_sha256, flags, decoded_size)
         )
         if bundle != 0:
+            key = (bundle, tag)
+            if key in seen_tagged:
+                raise SystemExit(
+                    f"firmware pack duplicate bundle/tag ({bundle:#x}, {tag:#x}) at {index}: {pack_path}"
+                )
             seen_bundles.add(bundle)
-            seen_tagged.add((bundle, tag))
+            seen_tagged.add(key)
+            seen_tagged_meta[key] = (descriptor_id, decoded_size, flags)
         seen_descriptors.add(descriptor_id)
     # Reject overlapping or repeated payload ranges before hashing so malformed
     # packs cannot amplify SHA-256 work by up to MAX_RECORDS times the file size.
@@ -415,6 +440,16 @@ def verify_pack(pack_path: Path, family: str) -> None:
             f"direct={[hex(x) for x in missing_direct]}, "
             f"tagged={[(hex(b), hex(t)) for b, t in missing_tagged]})"
         )
+    if family == "gp104-runtime":
+        for tag, exp_desc, exp_size, exp_flags in GP104_NVDEC_HS_ENTRIES:
+            actual = seen_tagged_meta[(GP104_NVDEC_HS_BUNDLE, tag)]
+            if actual != (exp_desc, exp_size, exp_flags):
+                act_desc, act_size, act_flags = actual
+                raise SystemExit(
+                    f"firmware pack {pack_path} GP104 NVDEC HS tag {tag:#x} metadata mismatch "
+                    f"(got descriptor={act_desc:#x} decoded_size={act_size} flags={act_flags:#x}, "
+                    f"expected descriptor={exp_desc:#x} decoded_size={exp_size} flags={exp_flags:#x})"
+                )
 
 
 def main(argv=None) -> int:

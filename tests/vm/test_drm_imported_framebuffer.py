@@ -38,7 +38,10 @@ typedef uint64_t u64;
 #define NV_RS_GEM_NVKMS 0
 #define NV_RS_GEM_DMABUF 1
 #define NV_RS_GEM_USERMEMORY 2
-struct drm_format_info { unsigned int num_planes, hsub, vsub; };
+#define DRM_FORMAT_ARGB8888 0x34325241U
+#define DRM_FORMAT_RGB565 0x36314752U
+#define DRM_FORMAT_P010 0x30313050U
+struct drm_format_info { unsigned int num_planes, hsub, vsub; u32 format; };
 struct drm_mode_fb_cmd2 { u32 width, height, flags, handles[4], pitches[4], offsets[4]; u64 modifier[4]; };
 struct drm_gem_object { u64 size; int refs; };
 struct drm_framebuffer {
@@ -96,7 +99,11 @@ static struct {
 #define to_nv_gem(obj) ((struct nv_rs_gem_object *)(obj))
 #define to_nv_fb(fb) ((struct nv_rs_drm_fb *)(fb))
 #define sg_dma_len(sg) ((sg)->len)
-#define drm_format_info_min_pitch(format, plane, width) (4U * (width))
+static u64 drm_format_info_min_pitch(const struct drm_format_info *fmt, unsigned int plane, u32 width) {
+    if (fmt->format == DRM_FORMAT_P010)
+        return (plane ? 4ULL : 2ULL) * width;
+    return (fmt->format == DRM_FORMAT_RGB565 ? 2ULL : 4ULL) * width;
+}
 #define drm_helper_mode_fill_fb_struct(dev, fb, fmt, cmd) do { \
     (fb)->width = (cmd)->width; (fb)->height = (cmd)->height; \
     (fb)->format = (fmt); \
@@ -151,7 +158,7 @@ static void check_window(int kind, unsigned int segments, uint8_t display_presen
     struct nv_rs_kms_device kms_dev = { 0 };
     struct drm_device dev = { .nv = { .kms_dev = &kms_dev, .modifiers = {0, DRM_FORMAT_MOD_INVALID},
                                       .caps = {display_present, window_class, 0x06U, 2U, 1U} } };
-    struct drm_format_info format = { .num_planes = 1, .hsub = 1, .vsub = 1 };
+    struct drm_format_info format = { .num_planes = 1, .hsub = 1, .vsub = 1, .format = DRM_FORMAT_ARGB8888 };
     struct scatterlist sg = {.len = 8192};
     struct sg_table sgt = {.nents = segments, .sgl = &sg};
     struct nv_rs_gem_object buf = {.base.size = 8192, .kind = kind,
@@ -268,9 +275,11 @@ static int cursor_check(u32 w, u32 h, u64 size, u32 offset, u32 cursor_w, u32 cu
             .caps = {window, 0xc67e, 0x06U, 2U, 1U},
         },
     };
+    struct drm_format_info format = { .num_planes = 1, .hsub = 1, .vsub = 1, .format = DRM_FORMAT_ARGB8888 };
     struct nv_rs_gem_object buf = { .base.size = size, .kind = NV_RS_GEM_NVKMS };
     struct nv_rs_drm_fb fb = {
-        .base = {.width = w, .height = h, .pitches = {w == 32 ? 128U : w * 4U}, .offsets = {offset}},
+        .base = {.width = w, .height = h, .format = &format,
+                 .pitches = {w == 32 ? 128U : w * 4U}, .offsets = {offset}},
         .nv_gem = &buf,
     };
     struct drm_plane plane = { .type = DRM_PLANE_TYPE_CURSOR, .dev = &dev };
@@ -280,6 +289,39 @@ static int cursor_check(u32 w, u32 h, u64 size, u32 offset, u32 cursor_w, u32 cu
     };
     return nv_rs_plane_atomic_check(&plane, &state);
 }
+static void check_surface(u32 width, u32 height, u32 offset, u64 size,
+                          u64 modifier, bool imported, int expected) {
+    struct nv_rs_kms_device kms_dev = { 0 };
+    struct drm_device dev = { .nv = {
+        .kms_dev = &kms_dev, .modifiers = {modifier, DRM_FORMAT_MOD_INVALID},
+        .caps = { 1, 0xc67eU, 0x06U, 2U, 1U },
+    } };
+    struct drm_format_info format = {
+        .num_planes = 2, .hsub = 2, .vsub = 2, .format = DRM_FORMAT_P010,
+    };
+    struct nv_rs_gem_object native = { .base.size = 32768, .kind = NV_RS_GEM_NVKMS };
+    struct nv_rs_gem_object second = {
+        .base.size = size, .kind = imported ? NV_RS_GEM_USERMEMORY : NV_RS_GEM_NVKMS,
+    };
+    struct drm_file file = { .objects = {&native, &second} };
+    struct drm_mode_fb_cmd2 cmd = {
+        .width = width, .height = height, .flags = DRM_MODE_FB_MODIFIERS,
+        .handles = {1, 2}, .pitches = {512, 256}, .offsets = {0, offset},
+        .modifier = {modifier, modifier},
+    };
+    struct drm_framebuffer *fb = nv_rs_fb_create(&dev, &file, &format, &cmd);
+
+    if (expected) {
+        assert(fb == ERR_PTR(expected));
+    } else {
+        assert((intptr_t)fb > 0);
+        drm_gem_object_put(fb->obj[0]);
+        drm_gem_object_put(fb->obj[1]);
+        free(fb);
+    }
+    assert(!native.base.refs && !second.base.refs);
+}
+
 int main(void) {
     for (u32 w = 32; w <= 256; w *= 2) {
         u64 size = w == 32 ? 8192 : w * w * 4;
@@ -292,6 +334,36 @@ int main(void) {
     assert(cursor_check(64, 32, 16384, 0U, 64, 32, true) == -EINVAL);
     assert(cursor_check(128, 128, 65536, 0U, 64, 64, true) == -EINVAL);
     assert(!cursor_check(48, 48, 16384, 1024U, 48, 48, false));
+    /* The second plane has 16 rows of 256 bytes, including final padding. */
+    check_surface(64, 32, 0, 4096, 0, false, 0);
+    check_surface(64, 32, 0, 4095, 0, false, -EINVAL);
+    check_surface(64, 32, 1023, 5120, 0, false, -EINVAL);
+    check_surface(64, 32, 1024, 5120, 0, false, 0);
+    check_surface(64, 32, 1024, 5119, 0x0300000000606010ULL, false, -EINVAL);
+    check_surface(64, 32, 1024, 5120, 0x0300000000606010ULL, false, 0);
+    /* Non-scanout memory skips NVKMS registration but still needs all pixels. */
+    check_surface(64, 32, 1, 4096, 0, true, 0);
+    check_surface(64, 32, 1, 3968, 0, true, -EINVAL);
+    /* Odd heights need a 17th chroma row, with its padding for native surfaces. */
+    check_surface(64, 33, 0, 4096, 0, false, -EINVAL);
+    check_surface(64, 33, 0, 4351, 0, false, -EINVAL);
+    check_surface(64, 33, 0, 4352, 0, false, 0);
+    check_surface(64, 33, 1024, 5375, 0x0300000000606010ULL, false, -EINVAL);
+    check_surface(64, 33, 1024, 5376, 0x0300000000606010ULL, false, 0);
+    /* P010 packs four bytes per UV pair. Width 65 needs 33 pairs, even on an even-height FB. */
+    check_surface(65, 32, 0, 3840 + 131, 0, true, -EINVAL);
+    check_surface(65, 32, 0, 3840 + 132, 0, true, 0);
+    check_surface(65, 33, 0, 4096 + 131, 0, true, -EINVAL);
+    check_surface(65, 33, 0, 4096 + 132, 0, true, 0);
+    check_surface(64, 33, 0, 4096 + 127, 0, true, -EINVAL);
+    check_surface(64, 33, 0, 4096 + 128, 0, true, 0);
+    /* With 129 pixels, 65 UV pairs no longer fit in a 256-byte pitch. */
+    check_surface(128, 32, 0, 4096, 0, false, 0);
+    check_surface(129, 32, 0, 4096, 0, false, -EINVAL);
+    /* Width one still occupies a UV pair, but one line is too short for 4:2:0. */
+    check_surface(1, 2, 0, 3, 0, true, -EINVAL);
+    check_surface(1, 2, 0, 4, 0, true, 0);
+    check_surface(64, 1, 0, 256, 0, false, -EINVAL);
     /* A window before C97E reads through a context DMA, which an import does not have. */
     check_window(NV_RS_GEM_DMABUF, 1, 1, 0x917c, -EINVAL, -EINVAL);
     check_window(NV_RS_GEM_DMABUF, 1, 1, 0x927c, -EINVAL, -EINVAL);
@@ -341,7 +413,39 @@ int main(void) {
                                        .handles = {1}, .pitches = {256}};
         struct drm_framebuffer *fb;
 
+        /* R580 normalizes plane zero at 32x32 with pitch 128 regardless
+         * of format. Registration still reports the original DRM pitch. */
+        dev.nv.caps.display_present = 1;
+        dev.nv.caps.window_channel_class = 0xc67e;
+        cmd.width = 32;
+        cmd.pitches[0] = 128;
+        nvkms.base.size = 4096;
+        format.format = DRM_FORMAT_RGB565;
         mock_prepare_scanout_calls = 0;
+        fb = nv_rs_fb_create(&dev, &file, &format, &cmd);
+        assert(fb == ERR_PTR(-EINVAL) && !nvkms.base.refs);
+        assert(!mock_prepare_scanout_calls);
+        nvkms.base.size = 8192;
+        fb = nv_rs_fb_create(&dev, &file, &format, &cmd);
+        assert((intptr_t)fb > 0 && fb->pitches[0] == 128);
+        drm_gem_object_put(fb->obj[0]);
+        free(fb);
+        assert(!nvkms.base.refs);
+        kmem.prepared = 0;
+
+        format.format = DRM_FORMAT_ARGB8888;
+        nvkms.base.size = 4096;
+        mock_prepare_scanout_calls = 0;
+        fb = nv_rs_fb_create(&dev, &file, &format, &cmd);
+        assert(fb == ERR_PTR(-EINVAL) && !nvkms.base.refs);
+        nvkms.base.size = 8192;
+        cmd.flags = 0;
+        cmd.offsets[0] = 256;
+        fb = nv_rs_fb_create(&dev, &file, &format, &cmd);
+        assert(fb == ERR_PTR(-EINVAL) && !nvkms.base.refs);
+        assert(!mock_prepare_scanout_calls);
+        cmd.flags = DRM_MODE_FB_MODIFIERS;
+        cmd.offsets[0] = 0;
         mock_prepare_scanout_rc = -ENOMEM;
         fb = nv_rs_fb_create(&dev, &file, &format, &cmd);
         assert(fb == ERR_PTR(-ENOMEM));

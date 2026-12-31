@@ -28,6 +28,8 @@
 //! Storage is fixed-size; a full table answers INSUFFICIENT_RESOURCES where the original
 //! would allocate.
 use crate::fifo::{self, RamfcParameters};
+use crate::gpu::cilp_preempt::ComputePreemptMode;
+use crate::gpu::legacy_hal::chip::ChipId;
 use crate::gpu::sm_errors::{self, SmError, SmErrorWords};
 use crate::mmu::ramin::Aperture;
 use crate::rmapi::channel_image::{self as image, Op, PdbWords};
@@ -154,6 +156,23 @@ pub const LEGACY_SUBCONTEXTS: u32 = 2;
 /// The ids of the two legacy shares.
 const LEGACY_IDS: u64 = (1 << LEGACY_SUBCONTEXTS) - 1;
 
+/// Subcontexts in one channel group (`kfifoGetMaxSubcontext_HAL`, `_nv005912rm` slot `0x170`):
+/// `1` on `GM107`/`GM108` (`_nv040325rm`), `2` on `GM200`–`GP108` (`_nv040327rm`), and `64` on
+/// `GV100`+ (`_nv040326rm`, where `maxwell_or_pascal` is `None`).
+pub const fn max_subcontexts_for_chip(maxwell_or_pascal: Option<ChipId>) -> u32 {
+    match maxwell_or_pascal {
+        Some(chip) if chip.is_maxwell_gen1() => 1,
+        Some(_) => 2,
+        None => MAX_SUBCONTEXTS,
+    }
+}
+
+/// How many legacy shares a handle of a group gets (`kchangrpapiSetLegacyMode_IMPL`): SYNC alone where a group has
+/// one subcontext (`GM107`/`GM108`), SYNC and ASYNC on the others.
+pub fn legacy_share_count(max_subcontexts: u32) -> usize {
+    LEGACY_SUBCONTEXTS.min(max_subcontexts.max(1)) as usize
+}
+
 /// Pick a free VEID in the heap order of kctxshareInitCommon_IMPL (channel REA Q4.3).
 pub fn select_veid(occupied: u64, limit: u32, flags: u32, requested: u32) -> Result<u32, NvStatus> {
     // The reservation bitmap represents at most 64 subcontexts.
@@ -195,7 +214,7 @@ pub fn with_channels_disabled<E: Engine + ?Sized>(
     engine: &mut E,
     gpu: u32,
     channels: impl Iterator<Item = u32>,
-    staying: impl Iterator<Item = u32>,
+    staying: impl Iterator<Item = (u32, Instance)>,
     op: impl FnOnce(&mut E) -> NvStatus,
 ) -> (NvStatus, NvStatus) {
     let mut disabled = status::OK;
@@ -204,8 +223,8 @@ pub fn with_channels_disabled<E: Engine + ?Sized>(
     }
     let stopped = group_status(op(engine), disabled);
     let mut enabled = status::OK;
-    for channel in staying {
-        enabled = group_status(engine.enable(gpu, channel), enabled);
+    for (channel, instance) in staying {
+        enabled = group_status(engine.enable(gpu, channel, instance), enabled);
     }
     (stopped, enabled)
 }
@@ -300,6 +319,18 @@ pub struct GrObject {
     pub external_space: bool,
     /// No other 0xc3c0 object exists in the group.
     pub first_in_group: bool,
+    /// On `gr_object_free`, clear this channel's instance-block GR WFI binding even
+    /// when `first_in_group` (`last`) is `false`.
+    pub unbind_instance: bool,
+    /// True when the last RM-managed (`!externally_owned`) GR object in the group is
+    /// being freed so `LiveEngine::gr_object_free` releases the RM TSG GR context.
+    pub release_rm_ctx: bool,
+    /// True when the channel remains scheduled/enabled in `Table` after `gr_object_free`
+    /// so `LiveEngine` restores its CCSR enable state after evicting WFI.
+    pub restore_enable: bool,
+    /// True when a channel is joining an already-scheduled group (`schedule_joined`) and
+    /// requires a saved golden GR context to share the live group's RM-managed GR context.
+    pub joining_scheduled_group: bool,
 }
 
 /// One phase of the channel construction during which the instance block is mapped.
@@ -337,10 +368,27 @@ pub trait Engine {
     /// manager, engine table, runlist buffers, scheduling enabled).
     fn present(&self, gpu: u32) -> bool;
 
+    /// Does this R580 GSP client advertise the indexed engine and retain its class row?
+    /// No live report means the caller must keep its existing fallback.
+    fn r580_class_engine_kept(
+        &mut self,
+        _gpu: u32,
+        _engine: crate::gpu::class_list_gmc::Eng,
+    ) -> bool {
+        false
+    }
+
     /// The ids of the kernel channels and groups alive on the GPU
     /// (`kfifoChidMgrAllocChid_IMPL` isolation domain HOST_KERNEL; group bitmap
     /// `pChidMgr->channelGrpMgr.pHwIdInUse`). No hardware access. Level 6.
     fn kernel_ids(&mut self, gpu: u32) -> KernelIds;
+
+    /// Whether hardware group (TSG) id `group` on `gpu` is reserved by a kernel
+    /// subsystem outside the 64-bit [`KernelIds::groups`] bitmap (for example UVM's
+    /// CE TSG range `32..160`). No hardware access.
+    fn group_id_reserved(&self, _gpu: u32, _group: u32) -> bool {
+        false
+    }
 
     /// Runlist of an engine given by its NV2080 type: column 3 of the engine table
     /// (`kfifoEngineInfoXlate_GV100` `_nv040256rm`; `mmu/engine_discovery.rs`, built from
@@ -350,6 +398,22 @@ pub trait Engine {
     /// GPU-object inputs of the RAMFC image (`_nv027965rm`, `_nv027989rm`,
     /// `_nv028020rm`). No hardware access.
     fn ramfc_policy(&mut self, gpu: u32) -> RamfcPolicy;
+
+    /// Pre-Volta RAMFC variant for architectures (Maxwell `0xb06f` / Pascal `0xc06f`) whose
+    /// instance blocks use the stock 580.178.04 pre-Volta RAMFC layout (`+0x30 = acquire_word`,
+    /// `+0x9c = 0x100`, Pascal-only `+0xf4 = 0x100` when `flag_3f9`/privileged else `0` without
+    /// Volta's `0x1000` bit, omitted on Maxwell per `_nv027966rm`, and `+0xac`/`+0xb8`/`+0xfc`
+    /// left zero) and have no Volta subcontext table (`+0x298..0x69f`) or fault method buffer
+    /// (`+0x220/+0x224`).
+    fn pre_volta_ramfc(&self, _gpu: u32) -> Option<image::PreVoltaRamfc> {
+        None
+    }
+
+    /// Whether the signed Pascal runtime owns the channel's RAMFC and compute-preemption
+    /// path on `gpu`. `false` keeps the legacy `0x20801210` answer.
+    fn uses_pascal_runtime_ramfc(&self, _gpu: u32) -> bool {
+        false
+    }
 
     /// `tmrGetCurrentTime` for a notification record: R 0x9410 (high word), R 0x9400 (low
     /// word), R 0x9410 again (the high word must not have changed). Returns the two words
@@ -384,6 +448,20 @@ pub trait Engine {
     /// is fatal at once and reaches PFIFO as an MMU fault (Xid 31).
     fn services_replayable_faults(&mut self, _gpu: u32) -> bool {
         true
+    }
+
+    /// Returns the Maxwell [`ChipId`] when `gpu` uses MMU v1 instance-block page directories
+    /// (`GM10x` `_nv040835rm`, `GM20x` `_nv040836rm`, with no Volta SCG subcontext table), or
+    /// `None` for MMU v2 GPUs (`GP100`+).
+    fn mmu_v1_chip(&self, _gpu: u32) -> Option<ChipId> {
+        None
+    }
+
+    /// Maximum subcontexts in one channel group (`kfifoGetMaxSubcontext_HAL`, `_nv005912rm`
+    /// slot `0x170`): `1` on `GM107`/`GM108` (`_nv040325rm`), `2` on `GM200`–`GP108`
+    /// (`_nv040327rm`), and `64` on `GV100`+ (`_nv040326rm`).
+    fn max_subcontexts(&self, _gpu: u32) -> u32 {
+        MAX_SUBCONTEXTS
     }
 
     /// `kchangrpAllocFaultMethodBuffers_GV100` + `kchangrpMapFaultMethodBuffers_GV100`:
@@ -475,6 +553,30 @@ pub trait Engine {
         true
     }
 
+    /// False while `gpu` holds `group` in GR context retirement quarantine so
+    /// `Table::allocate_group_id` skips the blocked ID on destroy-and-recreate.
+    fn group_id_available(&self, _gpu: u32, _group: u32) -> bool {
+        true
+    }
+
+    /// True while `gpu` holds an active RM-managed TSG GR context slot for `group`.
+    fn has_active_rm_gr_ctx(&self, _gpu: u32, _group: u32) -> bool {
+        false
+    }
+
+    /// True while `gpu` holds an active or unconfirmed-retired RM GR context
+    /// mapped into hardware page directory `space_pdb` (`0` = `rm_default_pdb`).
+    fn has_retained_rm_gr_ctx_in_pdb(&self, _gpu: u32, _space_pdb: u64) -> bool {
+        false
+    }
+
+    /// Releases `group`'s RM-managed TSG GR context once no live GR object or
+    /// retiring member channel in the group still uses it.
+    fn release_group_rm_gr_ctx(&mut self, _gpu: u32, _group: u32, _channels: &dyn RunlistOwner) {}
+
+    /// Retries pending release of any quarantined RM-managed TSG GR contexts on `gpu`.
+    fn retry_retained_rm_gr_ctxs(&mut self, _gpu: u32, _channels: &dyn RunlistOwner) {}
+
     /// The reserved VRAM pool and the slot's framebuffer address, if backed.
     fn pascal_userd_slot(&self, _gpu: u32, _channel: u32) -> Result<Option<(u64, u64)>, NvStatus> {
         Ok(None)
@@ -503,7 +605,7 @@ pub trait Engine {
     /// read of OBJFIFO+0x390 `_nv027717rm` (R the same register). The disable count of the
     /// physical channel is kept by the caller: this is only called when it is zero.
     /// An access that failed is reported on GV100, not on the older chips. Level 6.
-    fn enable(&mut self, gpu: u32, channel: u32) -> NvStatus;
+    fn enable(&mut self, gpu: u32, channel: u32, instance: Instance) -> NvStatus;
 
     /// A channel that should run could not be enabled again after a stop of its group:
     /// [`Table::retry_owed_enables`] has to be called later. No hardware access.
@@ -627,6 +729,29 @@ pub trait Engine {
     /// released. `true` when that can't be read. Asked for groups whose preempt was not confirmed.
     fn group_on_gpu(&mut self, _gpu: u32, _group: u32) -> bool {
         false
+    }
+
+    /// Reports whether the signed Pascal graphics owner has allocated this group's MAIN
+    /// context image. `NOT_SUPPORTED` when it has no such owner.
+    fn gp107_has_gr_main(&self, _gpu: u32, _group: u32) -> Result<bool, NvStatus> {
+        Err(status::NOT_SUPPORTED)
+    }
+
+    /// Whether a CILP request may reach MAIN on this GPU (`gp100_cilp`, GP100 only;
+    /// `gpu::pascal_cilp`). False keeps the CILP to CTA fallback.
+    fn gp100_cilp(&self, _gpu: u32) -> bool {
+        false
+    }
+
+    /// Changes the compute mode of a private Pascal MAIN image after the caller has
+    /// stopped and preempted the resident group.
+    fn gp107_write_compute_preemption(
+        &mut self,
+        _gpu: u32,
+        _group: u32,
+        _mode: ComputePreemptMode,
+    ) -> NvStatus {
+        status::NOT_SUPPORTED
     }
 
     /// Waits for any earlier pending `runlist_submit` on `(gpu, runlist)` to finish parsing so
@@ -1296,6 +1421,36 @@ pub trait RunlistOwner {
     fn has_client_entries(&self, _gpu: u32, _runlist: u32) -> bool {
         false
     }
+    /// Returns `true` when the channel slot at `(gpu, chid)` (live or `retire_pending`)
+    /// still owns `instance_addr`. Returns `false` once that channel has completed
+    /// hardware unbind and cleared its slot (including when a successor channel reuses `chid`).
+    fn channel_owns_instance(&self, _gpu: u32, _chid: u32, _instance_addr: u64) -> bool {
+        true
+    }
+    /// Returns `true` when the live channel occupying `(gpu, chid, instance_addr)` remains
+    /// enabled in `Table` (`!retire_pending && enabled && disables == 0`).
+    fn is_channel_instance_enabled(&self, _gpu: u32, _chid: u32, _instance_addr: u64) -> bool {
+        true
+    }
+    /// Returns `true` when the live, non-retiring channel occupying `(gpu, chid, instance_addr)`
+    /// belongs to a live RM-managed GR context (either owning a live RM GR object directly or
+    /// as a live member of `group_id` while that group still owns a live RM GR object), so
+    /// recovery must restore its GR WFI context binding before re-enabling the channel instead
+    /// of clearing WFI to `0x4/0`.
+    fn channel_instance_needs_rm_gr_binding(
+        &self,
+        _gpu: u32,
+        _group_id: u32,
+        _chid: u32,
+        _instance_addr: u64,
+    ) -> bool {
+        false
+    }
+    /// Compute preemption mode recorded for the group, if the engine wrote one
+    /// (`Engine::gp107_write_compute_preemption`).
+    fn gp107_compute_preemption(&self, _gpu: u32, _group: u32) -> Option<ComputePreemptMode> {
+        None
+    }
 }
 
 /// What a teardown does with scrub-on-free. Stock waits in `scrubberDestruct`,
@@ -1889,7 +2044,7 @@ impl Engine for NoEngine {
     fn bind(&mut self, _: u32, _: u32, _: u32) -> NvStatus {
         status::NOT_SUPPORTED
     }
-    fn enable(&mut self, _: u32, _: u32) -> NvStatus {
+    fn enable(&mut self, _: u32, _: u32, _: Instance) -> NvStatus {
         status::NOT_SUPPORTED
     }
     fn disable(&mut self, _: u32, _: u32) -> NvStatus {
@@ -2061,9 +2216,20 @@ pub struct Group {
     pub context: u32,
     pub graphics_context: u32,
     /// The two context shares `kchangrpapiSetLegacyMode_IMPL` made (SYNC, ASYNC), internal
-    /// 0x9067 children of the group; 0 for a share that the client freed. `None`: no channel without
+    /// 0x9067 children of the group; 0 for a share that the client freed, and for the ASYNC share of a
+    /// chip that has none ([`legacy_share_count`]). `None`: no channel without
     /// a context share was made under this handle.
     pub legacy_shares: Option<[u32; 2]>,
+    /// Effective compute preemption mode of the group's MAIN image (`0x20801210`). CILP is
+    /// stored only when `Engine::gp100_cilp` allows it; otherwise a CILP request is CTA.
+    pub compute_preemption: ComputePreemptMode,
+    /// A compute-preemption write reached MAIN but its rollback could not be verified, so
+    /// members stay disabled until a later write confirms the mode.
+    pub compute_preemption_unverified: bool,
+    /// A compute-preemption write or member restore failed; the next schedule retries the
+    /// restore before the group runs again. Members still to restart carry
+    /// [`Channel::compute_preemption_restore_pending`].
+    pub compute_preemption_restore_pending: bool,
     /// The group state word's "in use" bit (`*(group+0x1b0)[sd]` bit 1): set by the enable
     /// path of a schedule. A channel that joins such a group is scheduled at once.
     pub in_use: bool,
@@ -2249,6 +2415,10 @@ pub struct Channel {
     /// it should run ([`Table::retry_owed_enables`]). Separate from `enable_staged`: the schedule
     /// step was done, and a schedule retry must not do it again. Never set without `enabled`.
     pub enable_owed: bool,
+    /// A compute-preemption change left this member disabled (an unverified MAIN write or a
+    /// failed restore). The next schedule enables it again only after the group's mode is
+    /// verified; a stop or eviction of the channel cancels the debt in [`Channel::set_enabled`].
+    pub compute_preemption_restore_pending: bool,
     /// Physical channel +0x3b0 (allocation flags bit 6): the channel waits for its own
     /// 0xa06f0103. While it is set, no engine work was tried for the channel, so the schedule at
     /// allocation, the group schedule, fault recovery and the `_nv028267rm` teardown ops on
@@ -2281,11 +2451,13 @@ pub fn restarts() -> u64 {
 }
 
 impl Channel {
-    /// Records that the channel was switched on or off. Either way no enable is owed any more.
+    /// Records that the channel was switched on or off. Either way no enable is owed any more,
+    /// and a pending compute-preemption restore no longer applies.
     /// A confirmed stop of the time before a start says nothing about the channel after it.
     pub fn set_enabled(&mut self, enabled: bool) {
         self.enabled = enabled;
         self.enable_owed = false;
+        self.compute_preemption_restore_pending = false;
         self.stop_confirmed &= !enabled;
         self.stopped_by_mmu_fault &= !enabled;
     }
@@ -2312,6 +2484,8 @@ pub struct Object {
     pub engine_descriptor: u32,
     /// The NV2080 engine type 0x906f0101 reports.
     pub engine: u32,
+    /// True when `class` is a graphics/compute GR class on an RM-managed VA space.
+    pub rm_managed_gr: bool,
     /// Names this object for as long as the driver is loaded: its handle can be used again.
     pub serial: u64,
 }
@@ -2321,6 +2495,7 @@ pub struct Object {
 pub struct ChannelInfo {
     pub gpu: u32,
     pub id: u32,
+    pub cid: u32,
     pub runlist: u32,
     pub runlist_set: bool,
     pub group: u32,
@@ -2330,6 +2505,11 @@ pub struct ChannelInfo {
     pub space: u32,
     pub instance: Instance,
     pub context_bound: bool,
+    /// Whether the channel has an object whose engine is `ENGINE_GR0`. Compute objects count, so
+    /// a channel of the graphics copy engine may also contain one. False when the channel has no
+    /// `ENGINE_GR0` object, including when it has no engine objects or its last graphics object
+    /// has been freed.
+    pub has_graphics_object: bool,
 }
 
 /// Interleave mode actually submitted for a runlist build.
@@ -2433,6 +2613,7 @@ pub struct Table<A: RmAlloc = DefaultAlloc> {
     /// OBJSYS+0x180 `currentChannelUniqueId`: pre-incremented for every channel (`cid`)
     /// and every group (`tsgUniqueId`).
     pub unique: u32,
+    next_native_pin_id: u32,
     /// The last [`Object::serial`] given out.
     object_serial: u64,
     runlist_fallbacks: [RunlistFallbackSlot; FALLBACK_GPU_SLOTS],
@@ -2460,8 +2641,12 @@ struct SmErrorState {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct UvmPin {
     pub retained: u64,
+    pub client: u32,
+    pub handle: u32,
     pub gpu: u32,
     pub address: u64,
+    pub group_id: u32,
+    pub holds_gr_ctx: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -2570,6 +2755,7 @@ impl<A: RmAlloc> Table<A> {
             channels: Slab::new(),
             objects: Slab::new(),
             unique: 0,
+            next_native_pin_id: 0,
             object_serial: 0,
             runlist_fallbacks: [const { RunlistFallbackSlot::empty() }; FALLBACK_GPU_SLOTS],
             retired_userds: DynVec::new(),
@@ -2639,8 +2825,12 @@ impl<A: RmAlloc> Table<A> {
         };
         let pin = UvmPin {
             retained,
+            client,
+            handle,
             gpu: ch.gpu,
             address: ch.instance.address,
+            group_id: ch.group_id,
+            holds_gr_ctx: ch.runlist == 0,
         };
         match self.uvm_pins.insert(pin) {
             Some(_) => status::OK,
@@ -2653,37 +2843,83 @@ impl<A: RmAlloc> Table<A> {
         }
     }
 
-    /// Drops the pin of UVM retain `retained` and returns any retired instance block
-    /// whose final pin just ended so the caller can return it to the engine pool.
-    /// Reclaims any unused reservation when release precedes channel retirement.
-    pub fn uvm_unpin(&mut self, retained: u64) -> Option<(u32, u32, Instance)> {
+    /// Allocates a collision-free `(pin_id << 32)` lifetime pin token (low 32 bits `0`,
+    /// distinct from every `(client << 32) | object` handle pair where `object != 0` and
+    /// from `uvm_bridge` retain handles) and pins `(client, handle)` in `uvm_pins`.
+    pub fn uvm_pin_native(&mut self, client: u32, handle: u32) -> Result<u64, NvStatus> {
+        if self.channel(client, handle).is_none() {
+            return Err(status::INVALID_CHANNEL);
+        }
+        let max_probes = self.uvm_pins.len().saturating_add(4);
+        let mut candidate = 0u64;
+        for _ in 0..max_probes {
+            self.next_native_pin_id = self.next_native_pin_id.wrapping_add(1);
+            if self.next_native_pin_id == 0 {
+                self.next_native_pin_id = 1;
+            }
+            let tok = u64::from(self.next_native_pin_id) << 32;
+            if !self.uvm_pins.iter().flatten().any(|p| p.retained == tok) {
+                candidate = tok;
+                break;
+            }
+        }
+        if candidate == 0 {
+            return Err(status::NO_MEMORY);
+        }
+        let st = self.uvm_pin(candidate, client, handle);
+        if st == status::OK {
+            Ok(candidate)
+        } else {
+            Err(st)
+        }
+    }
+
+    pub fn uvm_pin_info(&self, retained: u64) -> Option<UvmPin> {
+        self.uvm_pins
+            .iter()
+            .flatten()
+            .copied()
+            .find(|p| p.retained == retained)
+    }
+
+    fn uvm_unpin_inner(
+        &mut self,
+        retained: u64,
+    ) -> Option<(u32, u32, bool, Option<(u32, Instance)>)> {
         let mut removed = None;
         for slot in self.uvm_pins.iter_mut() {
             if let Some(p) = *slot
                 && p.retained == retained
             {
                 *slot = None;
-                removed = Some((p.gpu, p.address));
+                removed = Some((p.gpu, p.address, p.group_id, p.holds_gr_ctx));
             }
         }
-        let (gpu, address) = removed?;
-        if self.uvm_pinned(gpu, address) {
-            return None;
-        }
-        for slot in self.deferred_instances.iter_mut() {
-            if let Some(d) = *slot
-                && d.gpu == gpu
-                && d.instance.address == address
-            {
-                *slot = None;
-                return if d.retired {
-                    Some((d.gpu, d.id, d.instance))
-                } else {
-                    None
-                };
+        let (gpu, address, group_id, holds_gr_ctx) = removed?;
+        let mut retired_inst = None;
+        if !self.uvm_pinned(gpu, address) {
+            for slot in self.deferred_instances.iter_mut() {
+                if let Some(d) = *slot
+                    && d.gpu == gpu
+                    && d.instance.address == address
+                {
+                    *slot = None;
+                    if d.retired {
+                        retired_inst = Some((d.id, d.instance));
+                    }
+                    break;
+                }
             }
         }
-        None
+        Some((gpu, group_id, holds_gr_ctx, retired_inst))
+    }
+
+    /// Drops the pin of UVM retain `retained` and returns any retired instance block
+    /// whose final pin just ended so the caller can return it to the engine pool.
+    /// Reclaims any unused reservation when release precedes channel retirement.
+    pub fn uvm_unpin(&mut self, retained: u64) -> Option<(u32, u32, Instance)> {
+        self.uvm_unpin_inner(retained)
+            .and_then(|(gpu, _, _, inst)| inst.map(|(id, instance)| (gpu, id, instance)))
     }
 
     /// Discards deferred channel instance records for `gpu` on runtime deactivation so
@@ -2696,12 +2932,34 @@ impl<A: RmAlloc> Table<A> {
         }
     }
 
-    /// Drops the pin of UVM retain `retained` and recycles any retired instance block
-    /// through `engine` once the last pin on `(gpu, address)` ends.
+    /// Drops the pin of UVM retain `retained`, recycles any retired instance block
+    /// through `engine` once the last pin on `(gpu, address)` ends, and releases any
+    /// deferred TSG GR context once the final UVM context holder for `(gpu, group_id)` ends.
     pub fn uvm_unpin_with_engine(&mut self, engine: &mut dyn Engine, retained: u64) {
-        if let Some((gpu, ch_id, inst)) = self.uvm_unpin(retained) {
-            engine.instance_free(gpu, ch_id, inst);
+        if let Some((gpu, group_id, holds_gr_ctx, retired_inst)) = self.uvm_unpin_inner(retained) {
+            if let Some((ch_id, inst)) = retired_inst {
+                engine.instance_free(gpu, ch_id, inst);
+            }
+            if holds_gr_ctx && !self.group_has_deferred_ctx_holder(gpu, group_id) {
+                let live_group = self.state_owning_group(gpu, group_id);
+                if !live_group
+                    .is_some_and(|(client, handle)| self.has_group_gr_object(client, handle))
+                {
+                    engine.release_group_rm_gr_ctx(gpu, group_id, self);
+                }
+            }
         }
+    }
+
+    fn has_uvm_gr_ctx_pin(&self, gpu: u32, group_id: u32) -> bool {
+        self.uvm_pins
+            .iter()
+            .flatten()
+            .any(|p| p.gpu == gpu && p.holds_gr_ctx && p.group_id == group_id)
+    }
+
+    fn group_has_deferred_ctx_holder(&self, gpu: u32, group_id: u32) -> bool {
+        self.has_retiring_group_member(gpu, group_id) || self.has_uvm_gr_ctx_pin(gpu, group_id)
     }
 
     fn uvm_pinned(&self, gpu: u32, address: u64) -> bool {
@@ -2722,6 +2980,14 @@ impl<A: RmAlloc> Table<A> {
     pub fn group_key(&self, client: u32, handle: u32) -> u32 {
         let copy = self.group(client, handle).and_then(|group| group.copy_of);
         copy.unwrap_or(handle)
+    }
+    /// The `(client, handle)` of the state-owning record (`copy_of.is_none()`) for `(gpu, group_id)`.
+    fn state_owning_group(&self, gpu: u32, group_id: u32) -> Option<(u32, u32)> {
+        self.groups
+            .iter()
+            .flatten()
+            .find(|group| group.gpu == gpu && group.id == group_id && group.copy_of.is_none())
+            .map(|group| (group.client, group.handle))
     }
     /// Of a handle of a group: its [`Self::group_key`], its own notifier and legacy shares. Not a
     /// second [`Group`] in the frame of `channel_alloc`.
@@ -2847,20 +3113,32 @@ impl<A: RmAlloc> Table<A> {
         self.unique
     }
 
+    fn is_kernel_group(kernel: &KernelIds, id: u32) -> bool {
+        id < 64 && kernel.groups >> id & 1 != 0
+    }
+
+    fn has_live_group(&self, gpu: u32, id: u32) -> bool {
+        self.groups
+            .iter()
+            .flatten()
+            .any(|group| group.gpu == gpu && group.id == id)
+    }
+
+    fn has_retiring_group_member(&self, gpu: u32, group_id: u32) -> bool {
+        self.channels
+            .iter()
+            .flatten()
+            .any(|ch| ch.gpu == gpu && ch.retire_pending && ch.group_id == group_id)
+    }
+
     /// `kfifoChidMgrAllocChannelGroupHwID_IMPL`: the least unused group id.
-    fn allocate_group_id(&self, gpu: u32, kernel: &KernelIds) -> Option<u32> {
-        (0..kernel.channels).find(|id| {
-            !(*id < 64 && kernel.groups >> id & 1 != 0)
-                && !self
-                    .groups
-                    .iter()
-                    .flatten()
-                    .any(|group| group.gpu == gpu && group.id == *id)
-                && !self
-                    .channels
-                    .iter()
-                    .flatten()
-                    .any(|ch| ch.gpu == gpu && ch.retire_pending && ch.group_id == *id)
+    fn allocate_group_id(&self, gpu: u32, kernel: &KernelIds, engine: &dyn Engine) -> Option<u32> {
+        (0..kernel.channels).find(|&id| {
+            !Self::is_kernel_group(kernel, id)
+                && engine.group_id_available(gpu, id)
+                && !engine.group_id_reserved(gpu, id)
+                && !self.has_live_group(gpu, id)
+                && !self.group_has_deferred_ctx_holder(gpu, id)
         })
     }
 
@@ -2869,14 +3147,10 @@ impl<A: RmAlloc> Table<A> {
     ///
     /// The ids are those below `kernel.channels`. Without a running engine there are none, and 0 are
     /// in use, whatever the table still holds; the engine that starts again finds them in use.
-    pub fn group_ids_in_use(&self, gpu: u32, kernel: &KernelIds) -> u32 {
+    pub fn group_ids_in_use(&self, gpu: u32, kernel: &KernelIds, engine: &dyn Engine) -> u32 {
         if kernel.channels == 0 {
             return 0;
         }
-        let live = |id: u32| {
-            let mut groups = self.groups.iter().flatten();
-            groups.any(|group| group.gpu == gpu && group.id == id)
-        };
         let retired = |ch: &&Channel| ch.gpu == gpu && ch.retire_pending;
         let mut count = kernel.groups.count_ones();
         count += self
@@ -2888,7 +3162,20 @@ impl<A: RmAlloc> Table<A> {
         // A retired channel keeps the id of its freed group; count each such id once.
         for (index, ch) in self.channels.iter().flatten().filter(retired).enumerate() {
             let mut before = self.channels.iter().flatten().filter(retired).take(index);
-            if !live(ch.group_id) && before.all(|other| other.group_id != ch.group_id) {
+            if !self.has_live_group(gpu, ch.group_id)
+                && before.all(|other| other.group_id != ch.group_id)
+            {
+                count += 1;
+            }
+        }
+        // Reserved engine TSG ids (e.g. pre-Volta UVM CE range `32..160`) are unavailable to
+        // `allocate_group_id`; count each reserved id below `kernel.channels` once.
+        for id in 0..kernel.channels {
+            if engine.group_id_reserved(gpu, id)
+                && !Self::is_kernel_group(kernel, id)
+                && !self.has_live_group(gpu, id)
+                && !self.has_retiring_group_member(gpu, id)
+            {
                 count += 1;
             }
         }
@@ -2968,8 +3255,9 @@ impl<A: RmAlloc> Table<A> {
         }
         // kchangrpInit: group id, default timeslice, the heaps, the method buffers, the
         // unique id.
+        engine.retry_retained_rm_gr_ctxs(request.gpu, self);
         let kernel = engine.kernel_ids(request.gpu);
-        let Some(id) = self.allocate_group_id(request.gpu, &kernel) else {
+        let Some(id) = self.allocate_group_id(request.gpu, &kernel, engine) else {
             // `_nv040225rm` with a full bitmap.
             return status::NO_FREE_FIFOS;
         };
@@ -3014,6 +3302,9 @@ impl<A: RmAlloc> Table<A> {
             context,
             graphics_context,
             legacy_shares: None,
+            compute_preemption: ComputePreemptMode::Wfi,
+            compute_preemption_unverified: false,
+            compute_preemption_restore_pending: false,
             in_use: false,
             schedule_pending: SchedulePending::None,
             mmu_fault: None,
@@ -3036,12 +3327,10 @@ impl<A: RmAlloc> Table<A> {
         // Keep the group's fault method buffers mapped until every unretired
         // member channel has confirmed retirement so CE_SHIM cannot fault or
         // alias recycled BAR2 slots while a bound channel is still draining.
-        let has_unretired_member = self
-            .channels
-            .iter()
-            .flatten()
-            .any(|ch| ch.gpu == group.gpu && ch.retire_pending && ch.group_id == group.id);
-        if !has_unretired_member {
+        if !self.group_has_deferred_ctx_holder(group.gpu, group.id) {
+            engine.release_group_rm_gr_ctx(group.gpu, group.id, self);
+        }
+        if !self.has_retiring_group_member(group.gpu, group.id) {
             engine.method_buffers_free(group.gpu, group.id);
             engine.method_buffers_reuse(group.gpu, group.method_buffers);
         }
@@ -3085,11 +3374,17 @@ impl<A: RmAlloc> Table<A> {
     }
 
     /// `kctxshareInitCommon_IMPL`: the subcontext id of a share with these flags.
-    fn allocate_veid(group: &mut Group, flags: u32, requested: u32) -> Result<u32, NvStatus> {
+    fn allocate_veid(
+        group: &mut Group,
+        max_subcontexts: u32,
+        flags: u32,
+        requested: u32,
+    ) -> Result<u32, NvStatus> {
+        let cap = max_subcontexts.clamp(1, MAX_SUBCONTEXTS);
         let limit = if group.legacy {
-            LEGACY_SUBCONTEXTS
+            legacy_share_count(cap) as u32
         } else {
-            MAX_SUBCONTEXTS
+            cap
         };
         let veid = select_veid(group.subcontexts, limit, flags, requested)?;
         group.subcontexts |= 1 << veid;
@@ -3137,12 +3432,13 @@ impl<A: RmAlloc> Table<A> {
         if !engine.present(group.gpu) {
             return status::NOT_SUPPORTED;
         }
+        let max_subcontexts = engine.max_subcontexts(group.gpu);
         let Some(slot_idx) = self.shares.alloc_slot() else {
             return status::INSUFFICIENT_RESOURCES;
         };
         let veid = {
             let group = self.group_mut(request.client, key).expect("found above");
-            match Self::allocate_veid(group, flags, requested) {
+            match Self::allocate_veid(group, max_subcontexts, flags, requested) {
                 Ok(veid) => veid,
                 Err(status) => return status,
             }
@@ -3190,17 +3486,19 @@ impl<A: RmAlloc> Table<A> {
     }
 
     /// Sets which subcontext ids of the group `key` are taken: the ones of its shares under every handle, and
-    /// in a legacy group both while a handle has not made its own two shares: stock made those with the copy.
+    /// in a legacy group all legacy ones while a handle has not made its own shares: stock made those with the copy.
     pub fn update_ids(&mut self, client: u32, key: u32) {
         // A copy's own record does not say that the group is a legacy one.
-        let legacy = self.group(client, key).is_some_and(|group| group.legacy);
+        let legacy = self.group(client, key).filter(|group| group.legacy);
         let mut groups = self.groups.iter().flatten();
-        let owed = legacy
-            && groups.any(|group| {
+        let owed = legacy.filter(|_| {
+            groups.any(|group| {
                 let same = group.client == client && group.copy_of.unwrap_or(group.handle) == key;
                 same && group.legacy_shares.is_none()
-            });
-        let owed = if owed { LEGACY_IDS } else { 0 };
+            })
+        });
+        // Only a group with all its legacy ids is copied, so the ones to keep are taken already: one or two, by chip.
+        let owed = owed.map_or(0, |group| group.subcontexts & LEGACY_IDS);
         let shares = self.shares.iter().flatten();
         let shares = shares
             .filter(|share| share.client == client && self.group_key(client, share.group) == key);
@@ -3450,14 +3748,24 @@ impl<A: RmAlloc> Table<A> {
                     cleanup_rm_group(self, engine);
                     return status::INVALID_STATE;
                 }
-                let (Some(sync), Some(asynchronous)) = (
-                    (request.internal)(parent, CLASS_SHARE),
-                    (request.internal)(parent, CLASS_SHARE),
-                ) else {
+                let legacy_count = legacy_share_count(engine.max_subcontexts(request.gpu));
+                let Some(sync) = (request.internal)(parent, CLASS_SHARE) else {
                     cleanup_rm_group(self, engine);
                     return status::INSUFFICIENT_RESOURCES;
                 };
+                let asynchronous = if legacy_count >= 2 {
+                    let Some(asynchronous) = (request.internal)(parent, CLASS_SHARE) else {
+                        cleanup_rm_group(self, engine);
+                        return status::INSUFFICIENT_RESOURCES;
+                    };
+                    asynchronous
+                } else {
+                    0
+                };
                 for (handle, veid) in [(sync, 0), (asynchronous, 1)] {
+                    if handle == 0 {
+                        continue;
+                    }
                     if self
                         .shares
                         .insert(Share {
@@ -3479,7 +3787,8 @@ impl<A: RmAlloc> Table<A> {
                     .group_mut(request.client, group_handle)
                     .expect("found above");
                 group.legacy = true;
-                group.subcontexts = LEGACY_IDS;
+                // The ids of the shares made above: SYNC's alone where a group has one subcontext.
+                group.subcontexts = (1 << legacy_count) - 1;
                 let own = self.group_mut(request.client, parent);
                 own.expect("found above").legacy_shares = Some([sync, asynchronous]);
                 [sync, asynchronous]
@@ -3791,6 +4100,7 @@ impl<A: RmAlloc> Table<A> {
             recovery_unconfirmed: false,
             enable_staged: false,
             enable_owed: false,
+            compute_preemption_restore_pending: false,
             // A refusal of the start at once is before the first engine step too.
             flag_3b0: flag_3b0 || group.in_use,
             rm_group,
@@ -3801,7 +4111,7 @@ impl<A: RmAlloc> Table<A> {
         if group.in_use && !flag_3b0 {
             // `_nv019338rm` step 5: a channel that joins a group in use is scheduled by
             // `_nv019368rm` itself (`_nv028267rm(.., 1, 1, 0, 0, 0)`), unless phys+0x3b0.
-            let result = self.schedule_joined(engine, request.client, request.handle);
+            let result = self.schedule_joined(engine, resolver, request.client, request.handle);
             if result != status::OK {
                 self.channel_free(engine, request.client, request.handle);
                 return result;
@@ -3820,16 +4130,91 @@ impl<A: RmAlloc> Table<A> {
         status::OK
     }
 
+    fn has_group_gr_object(&self, client: u32, group: u32) -> bool {
+        self.objects.iter().flatten().any(|object| {
+            object.client == client
+                && is_gr_class(object.class)
+                && self
+                    .channel(client, object.channel)
+                    .is_some_and(|member| member.group == group)
+        })
+    }
+
+    fn has_group_rm_gr_object(&self, client: u32, group: u32) -> bool {
+        self.objects.iter().flatten().any(|object| {
+            object.client == client
+                && object.rm_managed_gr
+                && self
+                    .channel(client, object.channel)
+                    .is_some_and(|member| member.group == group)
+        })
+    }
+
+    /// True when any live GR object on `gpu` belongs to a channel whose`(client, space)`
+    /// satisfies `matches_space`.
+    pub fn has_rm_gr_object_matching(
+        &self,
+        gpu: u32,
+        mut matches_space: impl FnMut(u32, u32) -> bool,
+    ) -> bool {
+        self.objects.iter().flatten().any(|object| {
+            is_gr_class(object.class)
+                && self
+                    .channel(object.client, object.channel)
+                    .is_some_and(|ch| ch.gpu == gpu && matches_space(object.client, ch.space))
+        })
+    }
+
+    fn sibling_gr_object(
+        group_id: u32,
+        channel: &Channel,
+        external_space: bool,
+        unbind_instance: bool,
+        restore_enable: bool,
+        joining_scheduled_group: bool,
+    ) -> GrObject {
+        GrObject {
+            group: group_id,
+            channel: channel.id,
+            veid: channel.veid,
+            instance: channel.instance,
+            external_space,
+            first_in_group: false,
+            unbind_instance,
+            release_rm_ctx: false,
+            restore_enable,
+            joining_scheduled_group,
+        }
+    }
+
     /// Bind, enable, runlist membership and flush for one channel that joined a
     /// scheduled group.
-    fn schedule_joined(&mut self, engine: &mut dyn Engine, client: u32, handle: u32) -> NvStatus {
+    fn schedule_joined(
+        &mut self,
+        engine: &mut dyn Engine,
+        resolver: &dyn Resolver,
+        client: u32,
+        handle: u32,
+    ) -> NvStatus {
         let Some(channel) = self.channel(client, handle) else {
             return status::INVALID_STATE;
         };
-        if Self::is_graphics(engine, &channel, channel.runlist) != Some(false) {
+        if self
+            .group(client, channel.group)
+            .is_some_and(|group| group.compute_preemption_unverified)
+        {
+            return status::INVALID_STATE;
+        }
+        let Some(graphics) = Self::is_graphics(engine, &channel, channel.runlist) else {
+            return status::NOT_SUPPORTED;
+        };
+        let external = resolver
+            .space(client, channel.space)
+            .is_ok_and(|space| space.space.externally_owned);
+        if graphics && external {
             // The runlist add `_nv028159rm` refuses a channel for which `_nv040004rm` is
-            // false (0x40); that predicate was not read. A graphics channel cannot be
-            // context-bound at this point, so its outcome here is not established.
+            // false (0x40); that predicate was not read. A graphics channel in an
+            // externally owned VA space cannot be context-bound at this point.
             return status::NOT_SUPPORTED;
         }
         if channel.runlist == 0 && engine.gr_reset_in_flight(channel.gpu) {
@@ -3849,8 +4234,24 @@ impl<A: RmAlloc> Table<A> {
                 return status::BUSY_RETRY;
             }
         }
+        let joined_gr =
+            if graphics && !external && self.has_group_rm_gr_object(client, channel.group) {
+                let gr_obj =
+                    Self::sibling_gr_object(channel.group_id, &channel, false, true, false, true);
+                engine.retry_retained_rm_gr_ctxs(channel.gpu, self);
+                let result = engine.gr_object_alloc(channel.gpu, &gr_obj);
+                if result != status::OK {
+                    return result;
+                }
+                Some(gr_obj)
+            } else {
+                None
+            };
         let Ok(word) = fifo::ccsr_binding(channel.instance.address, channel.instance.aperture)
         else {
+            if let Some(gr_obj) = joined_gr.as_ref() {
+                engine.gr_object_free(channel.gpu, gr_obj);
+            }
             return status::INVALID_STATE;
         };
         // As before the start of a group: an MMU fault from before this start must not stop the channel.
@@ -3861,10 +4262,16 @@ impl<A: RmAlloc> Table<A> {
         }
         let result = engine.bind(channel.gpu, channel.id, word);
         if result != status::OK {
+            if let Some(gr_obj) = joined_gr.as_ref() {
+                engine.gr_object_free(channel.gpu, gr_obj);
+            }
             return result;
         }
-        let result = engine.enable(channel.gpu, channel.id);
+        let result = engine.enable(channel.gpu, channel.id, channel.instance);
         if result != status::OK {
+            if let Some(gr_obj) = joined_gr.as_ref() {
+                engine.gr_object_free(channel.gpu, gr_obj);
+            }
             return result;
         }
         if let Some(channel) = self.channel_mut(client, handle) {
@@ -3894,11 +4301,24 @@ impl<A: RmAlloc> Table<A> {
     ) -> Result<Option<usize>, NvStatus> {
         let gpu = physical.gpu;
         let instance = physical.instance;
+        let mmu_v1_chip = engine.mmu_v1_chip(gpu);
         let replay = engine.services_replayable_faults(gpu);
-        let base = PdbWords::new(
-            &physical.directory,
-            physical.space.space.fault_capable && replay,
-        );
+        let (base, limit) = if let Some(chip) = mmu_v1_chip {
+            PdbWords::new_v1(
+                chip,
+                &physical.directory,
+                physical.space.space.big_page == 64 * 1024,
+                physical.space.space.limit,
+            )?
+        } else {
+            (
+                PdbWords::new(
+                    &physical.directory,
+                    physical.space.space.fault_capable && replay,
+                ),
+                physical.space.space.limit,
+            )
+        };
         let mut roots = DynVec::new();
         if !roots.try_push((physical.directory.address, physical.directory.sysmem)) {
             return Err(status::NO_MEMORY);
@@ -4008,10 +4428,10 @@ impl<A: RmAlloc> Table<A> {
                 space.fault_capable && replay,
             )))
         };
-        let mut result = image::directory_words(base, physical.space.space.limit, &mut |op| {
-            apply(engine, gpu, instance, op)
-        });
-        if result == status::OK {
+        let pre_volta = engine.pre_volta_ramfc(gpu);
+        let mut result =
+            image::directory_words(base, limit, &mut |op| apply(engine, gpu, instance, op));
+        if result == status::OK && mmu_v1_chip.is_none() && pre_volta.is_none() {
             result =
                 image::subcontext_words(&mut space_of, &mut |op| apply(engine, gpu, instance, op));
         }
@@ -4019,7 +4439,7 @@ impl<A: RmAlloc> Table<A> {
         if result != status::OK {
             return Err(result);
         }
-        // `_nv028300rm`.
+        // `_nv028300rm` (GV100+) or pre-Volta Maxwell/Pascal RAMFC setup.
         let policy = engine.ramfc_policy(gpu);
         let parameters = RamfcParameters {
             gpfifo_va: physical.gpfifo,
@@ -4041,7 +4461,13 @@ impl<A: RmAlloc> Table<A> {
         }
         let mut result = engine.instance_zero(gpu, instance, 0, image::RAMFC_BYTES);
         if result == status::OK {
-            result = ramfc(&parameters, &mut |op| apply(engine, gpu, instance, op));
+            result = if let Some(layout) = pre_volta {
+                image::ramfc_words_pre_volta(&parameters, layout, &mut |op| {
+                    apply(engine, gpu, instance, op)
+                })
+            } else {
+                ramfc(&parameters, &mut |op| apply(engine, gpu, instance, op))
+            };
         }
         engine.instance_end(gpu, instance, Phase::Ramfc);
         if result != status::OK {
@@ -4199,12 +4625,12 @@ impl<A: RmAlloc> Table<A> {
         resolver: &dyn Resolver,
         request: &ObjectRequest,
     ) -> NvStatus {
-        let Some((ch_gpu, ch_group, ch_id, ch_veid, ch_instance, ch_space)) = self
+        let Some((ch_gpu, ch_group, ch_id, ch_veid, ch_instance, ch_space, ch_enabled)) = self
             .channels
             .iter()
             .flatten()
             .find(|c| c.client == request.client && c.handle == request.parent)
-            .map(|c| (c.gpu, c.group, c.id, c.veid, c.instance, c.space))
+            .map(|c| (c.gpu, c.group, c.id, c.veid, c.instance, c.space, c.enabled))
         else {
             return status::INVALID_OBJECT_PARENT;
         };
@@ -4296,38 +4722,88 @@ impl<A: RmAlloc> Table<A> {
         if result != status::OK {
             return result;
         }
+        let mut rm_managed_gr = false;
         if is_gr_class(request.class) {
             let Some(group) = self.group(request.client, ch_group) else {
                 return status::INVALID_STATE;
             };
-            let first_in_group = !self.objects.iter().flatten().any(|object| {
-                object.client == request.client
-                    && is_gr_class(object.class)
-                    && self
-                        .channels
-                        .iter()
-                        .flatten()
-                        .find(|other| {
-                            other.client == request.client && other.handle == object.channel
-                        })
-                        .is_some_and(|other| other.group == ch_group)
-            });
+            let first_in_group = !self.has_group_gr_object(request.client, ch_group);
             let external_space = resolver
                 .space(request.client, ch_space)
                 .is_ok_and(|space| space.space.externally_owned);
-            let result = engine.gr_object_alloc(
-                ch_gpu,
-                &GrObject {
-                    group: group.id,
-                    channel: ch_id,
-                    veid: ch_veid,
-                    instance: ch_instance,
-                    external_space,
-                    first_in_group,
-                },
-            );
+            rm_managed_gr = !external_space;
+            let first_rm_in_group =
+                !external_space && !self.has_group_rm_gr_object(request.client, ch_group);
+            engine.retry_retained_rm_gr_ctxs(ch_gpu, self);
+            let had_rm_gr_ctx = first_rm_in_group && engine.has_active_rm_gr_ctx(ch_gpu, group.id);
+            let release_on_rollback = (first_in_group || (first_rm_in_group && !had_rm_gr_ctx))
+                && !self.group_has_deferred_ctx_holder(ch_gpu, group.id);
+            let primary = GrObject {
+                group: group.id,
+                channel: ch_id,
+                veid: ch_veid,
+                instance: ch_instance,
+                external_space,
+                first_in_group,
+                unbind_instance: first_rm_in_group,
+                release_rm_ctx: false,
+                restore_enable: ch_enabled,
+                joining_scheduled_group: false,
+            };
+            let result = engine.gr_object_alloc(ch_gpu, &primary);
             if result != status::OK {
                 return result;
+            }
+            if first_rm_in_group {
+                let mut failed_sibling: Option<(u32, NvStatus)> = None;
+                for other in self.members(request.client, ch_group) {
+                    if other.handle == request.parent {
+                        continue;
+                    }
+                    let other_ext = resolver
+                        .space(request.client, other.space)
+                        .is_ok_and(|space| space.space.externally_owned);
+                    if other_ext {
+                        continue;
+                    }
+                    let gr_obj =
+                        Self::sibling_gr_object(group.id, other, false, true, other.enabled, false);
+                    let sibling_st = engine.gr_object_alloc(ch_gpu, &gr_obj);
+                    if sibling_st != status::OK {
+                        failed_sibling = Some((other.handle, sibling_st));
+                        break;
+                    }
+                }
+                if let Some((failed_handle, sibling_st)) = failed_sibling {
+                    for other in self.members(request.client, ch_group) {
+                        if other.handle == request.parent {
+                            continue;
+                        }
+                        if other.handle == failed_handle {
+                            break;
+                        }
+                        let other_ext = resolver
+                            .space(request.client, other.space)
+                            .is_ok_and(|space| space.space.externally_owned);
+                        if other_ext {
+                            continue;
+                        }
+                        let gr_obj = Self::sibling_gr_object(
+                            group.id,
+                            other,
+                            false,
+                            true,
+                            other.enabled,
+                            false,
+                        );
+                        engine.gr_object_free(ch_gpu, &gr_obj);
+                    }
+                    engine.gr_object_free(ch_gpu, &primary);
+                    if release_on_rollback {
+                        engine.release_group_rm_gr_ctx(ch_gpu, group.id, self);
+                    }
+                    return sibling_st;
+                }
             }
         } else if request.class == CLASS_NVDEC || request.class == CLASS_NVENC {
             let result =
@@ -4344,6 +4820,7 @@ impl<A: RmAlloc> Table<A> {
             class: request.class,
             engine_descriptor: descriptor,
             engine: engine_type,
+            rm_managed_gr,
             serial: self.object_serial,
         });
         status::OK
@@ -4373,13 +4850,28 @@ impl<A: RmAlloc> Table<A> {
         let Some(group) = self.group(client, channel.group) else {
             return;
         };
-        let last = !self.objects.iter().flatten().any(|other| {
-            other.client == client
-                && is_gr_class(other.class)
-                && self
-                    .channel(client, other.channel)
-                    .is_some_and(|member| member.group == channel.group)
-        });
+        let last = !self.has_group_gr_object(client, channel.group);
+        let external_space = resolver
+            .space(client, channel.space)
+            .is_ok_and(|space| space.space.externally_owned);
+        let last_rm = !external_space && !self.has_group_rm_gr_object(client, channel.group);
+        let release_rm_ctx = last && !self.group_has_deferred_ctx_holder(channel.gpu, group.id);
+        if last_rm {
+            for other in self
+                .members(client, channel.group)
+                .filter(|other| other.handle != object.channel)
+            {
+                let other_ext = resolver
+                    .space(client, other.space)
+                    .is_ok_and(|space| space.space.externally_owned);
+                if other_ext {
+                    continue;
+                }
+                let gr_obj =
+                    Self::sibling_gr_object(group.id, other, false, true, other.enabled, false);
+                engine.gr_object_free(channel.gpu, &gr_obj);
+            }
+        }
         engine.gr_object_free(
             channel.gpu,
             &GrObject {
@@ -4387,12 +4879,17 @@ impl<A: RmAlloc> Table<A> {
                 channel: channel.id,
                 veid: channel.veid,
                 instance: channel.instance,
-                external_space: resolver
-                    .space(client, channel.space)
-                    .is_ok_and(|space| space.space.externally_owned),
+                external_space,
                 first_in_group: last,
+                unbind_instance: last_rm,
+                release_rm_ctx: false,
+                restore_enable: channel.enabled,
+                joining_scheduled_group: false,
             },
         );
+        if release_rm_ctx {
+            engine.release_group_rm_gr_ctx(channel.gpu, group.id, self);
+        }
     }
 
     /// Encodes a TSG timeslice in microseconds into `(timeout, scale)` for the RAMRL
@@ -4935,6 +5432,9 @@ impl<A: RmAlloc> Table<A> {
         let Some(group) = self.group(client, handle) else {
             return status::INVALID_OBJECT;
         };
+        if group.compute_preemption_unverified {
+            return status::INVALID_STATE;
+        }
         let Some(runlist) = self.schedule_runlist(engine, &group) else {
             return status::INVALID_STATE;
         };
@@ -5031,6 +5531,7 @@ impl<A: RmAlloc> Table<A> {
         let mut was_enabled = [0u64; 2];
         let mut was_on_runlist = [0u64; 2];
         let mut was_enable_staged = [0u64; 2];
+        let mut was_restore_pending = [0u64; 2];
         let mut did_dec_disable = [0u64; 2];
         let set_bit = |bits: &mut [u64; 2], idx: usize| {
             if idx < MAX_GROUP_CHANNELS {
@@ -5057,6 +5558,9 @@ impl<A: RmAlloc> Table<A> {
             if channel.enable_staged {
                 set_bit(&mut was_enable_staged, touched);
             }
+            if channel.compute_preemption_restore_pending {
+                set_bit(&mut was_restore_pending, touched);
+            }
             // The index still advances, so the undo stays aligned.
             if channel.stop_began
                 || channel.flag_3b0
@@ -5066,7 +5570,11 @@ impl<A: RmAlloc> Table<A> {
                 continue;
             }
             let need_bind = !(group_was_pending && channel.bound && channel.on_runlist);
-            let need_enable = !skip_enable && !(group_was_pending && channel.enable_staged);
+            // A member left disabled by a compute-preemption change is enabled again once the
+            // mode is verified: every caller of `schedule_members` refuses an unverified group.
+            let need_enable = !skip_enable
+                && (channel.compute_preemption_restore_pending
+                    || !(group_was_pending && channel.enable_staged));
             if need_bind {
                 let Ok(word) =
                     fifo::ccsr_binding(channel.instance.address, channel.instance.aperture)
@@ -5090,7 +5598,7 @@ impl<A: RmAlloc> Table<A> {
                 channel.disables = channel.disables.saturating_sub(1);
                 if channel.disables == 0 {
                     channel.number_start();
-                    let result = engine.enable(channel.gpu, channel.id);
+                    let result = engine.enable(channel.gpu, channel.id, channel.instance);
                     if result != status::OK {
                         touched += 1;
                         bind_err = Some(result);
@@ -5114,6 +5622,7 @@ impl<A: RmAlloc> Table<A> {
                 &was_enabled,
                 &was_on_runlist,
                 &was_enable_staged,
+                &was_restore_pending,
                 &did_dec_disable,
             );
             return err;
@@ -5124,7 +5633,12 @@ impl<A: RmAlloc> Table<A> {
         let (st, _, submit_attempted) = self.submit_runlist_internal(engine, group.gpu, runlist);
         if st == status::OK {
             if let Some(group) = self.group_mut(client, handle) {
-                group.schedule_pending = SchedulePending::None;
+                group.compute_preemption_restore_pending &= skip_enable;
+                group.schedule_pending = if group.compute_preemption_restore_pending {
+                    SchedulePending::Stage
+                } else {
+                    SchedulePending::None
+                };
             }
         } else if !submit_attempted {
             self.rollback_schedule_state(
@@ -5138,6 +5652,7 @@ impl<A: RmAlloc> Table<A> {
                 &was_enabled,
                 &was_on_runlist,
                 &was_enable_staged,
+                &was_restore_pending,
                 &did_dec_disable,
             );
         } else if let Some(group) = self.group_mut(client, handle) {
@@ -5163,6 +5678,7 @@ impl<A: RmAlloc> Table<A> {
         was_enabled: &[u64; 2],
         was_on_runlist: &[u64; 2],
         was_enable_staged: &[u64; 2],
+        was_restore_pending: &[u64; 2],
         did_dec_disable: &[u64; 2],
     ) {
         let get_bit = |bits: &[u64; 2], idx: usize| -> bool {
@@ -5187,6 +5703,7 @@ impl<A: RmAlloc> Table<A> {
                 channel.disables = channel.disables.saturating_add(1);
             }
             channel.enable_staged = get_bit(was_enable_staged, m);
+            channel.compute_preemption_restore_pending = get_bit(was_restore_pending, m);
             // A runlist can list a member that EVICT_CTX took `bound` from: it stays bound.
             if !get_bit(was_bound, m) && !get_bit(was_on_runlist, m) && channel.bound {
                 // Not confirmed: the channel stays bound, so its free keeps the instance.
@@ -5197,6 +5714,160 @@ impl<A: RmAlloc> Table<A> {
             group.in_use = was_in_use;
             group.schedule_pending = was_schedule_pending;
         }
+    }
+
+    /// `0x20801210` `NV2080_CTRL_CMD_GR_SET_CTXSW_PREEMPTION_MODE` (`_nv033514rm`): applies a
+    /// compute-mode change to the TSG or the TSG containing the supplied channel. The unchanged
+    /// graphics-mode field is independent of this CUDA compute path.
+    #[inline(never)]
+    pub fn set_gp107_compute_preemption(
+        &mut self,
+        engine: &mut dyn Engine,
+        gpu: u32,
+        client: u32,
+        params: &[u8],
+    ) -> NvStatus {
+        if params.len() != 32 {
+            return status::INVALID_PARAM_STRUCT;
+        }
+        let flags = word(params, 0);
+        let handle = word(params, 4);
+        let group_handle = if self.group(client, handle).is_some() {
+            self.group_key(client, handle)
+        } else if let Some(channel) = self.channel(client, handle) {
+            self.group_key(client, channel.group)
+        } else {
+            return status::OBJECT_NOT_FOUND;
+        };
+        let Some(group) = self.group(client, group_handle) else {
+            return status::OBJECT_NOT_FOUND;
+        };
+        if group.gpu != gpu {
+            return status::INVALID_OBJECT;
+        }
+        if flags & 2 != 0 {
+            return status::NOT_SUPPORTED;
+        }
+        let mode = if flags & 1 == 0 {
+            group.compute_preemption
+        } else {
+            // CILP falls back to CTA (RMFailOnNoCILP=0; stock divergence SD-5145): PR 332 saw
+            // FECS wedge in CILP save on GP102. Only `gp100_cilp` on a GP100 lets CILP through
+            // (`gpu::pascal_cilp`).
+            match crate::gpu::pascal_cilp::requested_compute_mode(
+                word(params, 12),
+                engine.gp100_cilp(gpu),
+            ) {
+                Some(mode) => mode,
+                None => return status::INVALID_ARGUMENT,
+            }
+        };
+
+        let has_main = match engine.gp107_has_gr_main(gpu, group.id) {
+            Ok(has_main) => has_main,
+            Err(status) => return status,
+        };
+        let mut result = status::OK;
+        let mut restore_failed = false;
+        let mut mode_unverified = group.compute_preemption_unverified;
+        let mode_applied = if has_main {
+            let mut restore_attempts = 0;
+            if group.in_use {
+                result = engine.runlist_wait(gpu, group.runlist);
+                if result != status::OK {
+                    return result;
+                }
+                // A member left disabled by a failed restore may still run (its enable may
+                // have reached hardware), so disable restore debt before writing MAIN too.
+                for channel in self
+                    .members(client, group_handle)
+                    .filter(|ch| ch.enabled || ch.compute_preemption_restore_pending)
+                {
+                    if channel.enabled {
+                        // The command may have reached the channel before its verification
+                        // failed, so the attempted member is part of the restore below.
+                        restore_attempts += 1;
+                    }
+                    result = engine.disable(gpu, channel.id);
+                    if result != status::OK {
+                        break;
+                    }
+                }
+                if result == status::OK {
+                    result = engine.preempt_group(gpu, group.id, true, None);
+                }
+            }
+            if result == status::OK {
+                result = engine.gp107_write_compute_preemption(gpu, group.id, mode);
+                // The write can reach MAIN before a flush or readback fails.
+                mode_unverified = result != status::OK
+                    && engine.gp107_write_compute_preemption(
+                        gpu,
+                        group.id,
+                        group.compute_preemption,
+                    ) != status::OK;
+            }
+            let mode_applied = result == status::OK;
+            for channel in self
+                .channels
+                .iter_mut()
+                .flatten()
+                .filter(|ch| {
+                    !ch.retire_pending
+                        && ch.client == client
+                        && ch.group == group_handle
+                        && ch.enabled
+                })
+                .take(restore_attempts)
+            {
+                if mode_unverified {
+                    // Keep `enable_staged`: the restore debt is per channel, so a stop in
+                    // between (`mark_stopped`, `evict_ctx`) cancels it without making the
+                    // member look unstaged to a later retry.
+                    channel.set_enabled(false);
+                    channel.compute_preemption_restore_pending = true;
+                    continue;
+                }
+                let restore = engine.enable(gpu, channel.id, channel.instance);
+                if restore == status::OK {
+                    channel.compute_preemption_restore_pending = false;
+                } else {
+                    channel.set_enabled(false);
+                    channel.compute_preemption_restore_pending = true;
+                    restore_failed = true;
+                    if result == status::OK {
+                        result = restore;
+                    }
+                }
+            }
+            mode_applied
+        } else {
+            // Carry the requested mode into this TSG's first private clone.
+            mode_unverified = false;
+            true
+        };
+        // Restore debt left on a member by an earlier call still counts, so the group flag
+        // is recomputed here rather than only ever set.
+        let mut restore_debt = restore_failed || mode_unverified;
+        if !restore_debt {
+            for ch in self.members(client, group_handle) {
+                if ch.compute_preemption_restore_pending {
+                    restore_debt = true;
+                    break;
+                }
+            }
+        }
+        if let Some(group) = self.group_mut(client, group_handle) {
+            if mode_applied {
+                group.compute_preemption = mode;
+            }
+            group.compute_preemption_unverified = mode_unverified;
+            group.compute_preemption_restore_pending = restore_debt;
+            if group.compute_preemption_restore_pending {
+                group.schedule_pending = SchedulePending::Stage;
+            }
+        }
+        result
     }
 
     /// 0xa06c0103 `NVA06C_CTRL_CMD_SET_TIMESLICE` (8 bytes: timesliceUs).
@@ -5419,7 +6090,7 @@ impl<A: RmAlloc> Table<A> {
             members().map(|member| member.id),
             members()
                 .filter(|member| member.enabled)
-                .map(|member| member.id),
+                .map(|member| (member.id, member.instance)),
             op,
         );
         self.owe_enables(engine, gpu, client, group, enabled);
@@ -5463,7 +6134,8 @@ impl<A: RmAlloc> Table<A> {
                 && !channel.retire_pending
                 && engine.present(channel.gpu)
             {
-                channel.enable_owed = engine.enable(channel.gpu, channel.id) != status::OK;
+                channel.enable_owed =
+                    engine.enable(channel.gpu, channel.id, channel.instance) != status::OK;
                 owed |= channel.enable_owed;
             }
         }
@@ -5492,6 +6164,9 @@ impl<A: RmAlloc> Table<A> {
         let Some(group) = self.group(client, group_handle) else {
             return status::INVALID_OBJECT;
         };
+        if group.compute_preemption_unverified {
+            return status::INVALID_STATE;
+        }
         // In a group in use, a channel that is not on the runlist was allocated with delayed
         // scheduling and has not started, or its stop began, or a recovery took it off. `bound`
         // cannot decide this: EVICT_CTX clears it for each member.
@@ -6022,6 +6697,7 @@ impl<A: RmAlloc> Table<A> {
                 group.in_use = false;
             }
             group.schedule_pending = SchedulePending::None;
+            group.compute_preemption_restore_pending = false;
         }
         self.keep_sm_errors(engine, gpu, instance_address);
         // 3. Write Xid error notifier (index 0) on every channel in the faulting TSG.
@@ -6206,7 +6882,7 @@ impl<A: RmAlloc> Table<A> {
                 .channel_mut(client, handle)
                 .filter(|channel| channel.enabled)
             {
-                channel.enable_owed = engine.enable(gpu, id) != status::OK;
+                channel.enable_owed = engine.enable(gpu, id, channel.instance) != status::OK;
                 if channel.enable_owed {
                     engine.enable_owed(gpu);
                 }
@@ -6429,7 +7105,7 @@ impl<A: RmAlloc> Table<A> {
         };
         let group_id = self.group(target_client, group_handle).map_or(0, |g| g.id);
         // The channel stays off, whatever the preempt does: no later enable of the group's members
-        // may turn it on again.
+        // may turn it on again, a compute-preemption restore included.
         if let Some(ch) = self.channels[ch_index].as_mut() {
             ch.set_enabled(false);
         }
@@ -6540,12 +7216,7 @@ impl<A: RmAlloc> Table<A> {
             self.unbind_retired(engine, gpu, runlist, group_id);
             return true;
         }
-        let owner = self
-            .groups
-            .iter()
-            .flatten()
-            .find(|group| group.gpu == gpu && group.id == group_id && group.copy_of.is_none())
-            .map(|group| (group.client, group.handle));
+        let owner = self.state_owning_group(gpu, group_id);
         let members = || {
             owner
                 .into_iter()
@@ -6568,7 +7239,7 @@ impl<A: RmAlloc> Table<A> {
                 .take(MAX_GROUP_CHANNELS)
                 .filter(|member| member.enabled)
                 .fold(status::OK, |failure, member| {
-                    group_status(engine.enable(gpu, member.id), failure)
+                    group_status(engine.enable(gpu, member.id, member.instance), failure)
                 });
             self.owe_enables(engine, gpu, client, group, enabled);
         }
@@ -6606,7 +7277,7 @@ impl<A: RmAlloc> Table<A> {
             // Not all chips have that status. The runlist no longer lists the channels, so a
             // preempt that completes now takes them off the GPU for good. Without it the channels,
             // the group id and its BAR2 method buffers stay reserved. The same applies to a channel
-            // that is still bound.
+            // that is still bound or has an unconfirmed disable rollback.
             if !self.stop_retired(engine, gpu, runlist, gid, stopping == Some(gid)) {
                 continue;
             }
@@ -6616,23 +7287,33 @@ impl<A: RmAlloc> Table<A> {
                 else {
                     continue;
                 };
+                let needs_userd_release = ch.userd_aperture == Aperture::Video
+                    || (ch.userd_aperture == Aperture::SystemCoherent && ch.userd_pages != 0);
+                if memory_os.is_none()
+                    && needs_userd_release
+                    && !self
+                        .retired_userds
+                        .reserve_total(self.retired_userds.len().saturating_add(1))
+                {
+                    continue;
+                }
                 self.free_channel_instance(engine, idx, &ch);
-                let group_still_owned = self
-                    .groups
+                let live_group = self.state_owning_group(ch.gpu, gid);
+                if !self.group_has_deferred_ctx_holder(ch.gpu, gid)
+                    && !live_group
+                        .is_some_and(|(client, handle)| self.has_group_gr_object(client, handle))
+                {
+                    engine.release_group_rm_gr_ctx(ch.gpu, gid, self);
+                }
+                let any_channel_with_gid = self
+                    .channels
                     .iter()
                     .flatten()
-                    .any(|g| g.gpu == ch.gpu && g.id == gid)
-                    || self
-                        .channels
-                        .iter()
-                        .flatten()
-                        .any(|other| other.gpu == ch.gpu && other.group_id == gid);
-                if !group_still_owned {
+                    .any(|other| other.gpu == ch.gpu && other.group_id == gid);
+                if live_group.is_none() && !any_channel_with_gid {
                     engine.method_buffers_free(ch.gpu, gid);
                 }
-                if ch.userd_aperture == Aperture::Video
-                    || (ch.userd_aperture == Aperture::SystemCoherent && ch.userd_pages != 0)
-                {
+                if needs_userd_release {
                     let userd = RetiredUserd::of(&ch);
                     if let Some(target) = memory_os.as_deref_mut() {
                         release_userd_orphan(self, target.memory, target.os, engine, &userd);
@@ -6924,7 +7605,7 @@ impl<A: RmAlloc> Table<A> {
             self.for_each_member_in_order(client, group_handle, count, |member| {
                 engine.channel_status(gpu, member.id);
                 if member.enabled && member.id != id {
-                    enabled = group_status(engine.enable(gpu, member.id), enabled);
+                    enabled = group_status(engine.enable(gpu, member.id, member.instance), enabled);
                 }
             });
             self.owe_enables(engine, gpu, client, group_handle, enabled);
@@ -7241,6 +7922,7 @@ impl<A: RmAlloc> Table<A> {
     /// (`channel_free_internal`), so the stopped channel stays off. `enable_staged` is left as it
     /// was: a retry of a group schedule whose submit timed out enables only the members whose
     /// enable is not yet staged, so clearing it would let that retry enable the stopped channel.
+    /// `set_enabled(false)` also cancels a compute-preemption restore debt.
     /// Returns false when the client has no such channel.
     pub fn mark_stopped(&mut self, client: u32, channel: u32) -> bool {
         match self.channel_mut(client, channel) {
@@ -7260,6 +7942,7 @@ impl<A: RmAlloc> Table<A> {
         Some(ChannelInfo {
             gpu: channel.gpu,
             id: channel.id,
+            cid: channel.cid,
             runlist: channel.runlist,
             runlist_set: channel.runlist_set,
             group: channel.group,
@@ -7269,7 +7952,51 @@ impl<A: RmAlloc> Table<A> {
             space: channel.space,
             instance: channel.instance,
             context_bound: channel.context_bound,
+            has_graphics_object: self.objects.iter().flatten().any(|object| {
+                object.client == client
+                    && object.channel == channel.handle
+                    && object.engine == ENGINE_GR0
+            }),
         })
+    }
+
+    /// Resolves `(client, handle, gpu)` strictly for the live (`!retire_pending`) channel
+    /// authorized by UVM retain `retained` (`(client, handle, gpu, instance.address)`), so
+    /// wrapping `cid` reuse or handle reallocation can never redirect bind/stop to another
+    /// channel.
+    pub fn live_channel_handles_by_uvm_pin(&self, retained: u64) -> Option<(u32, u32, u32)> {
+        let pin = self.uvm_pin_info(retained)?;
+        self.channels
+            .iter()
+            .flatten()
+            .find(|ch| {
+                !ch.retire_pending
+                    && ch.client == pin.client
+                    && ch.handle == pin.handle
+                    && ch.gpu == pin.gpu
+                    && ch.instance.address == pin.address
+            })
+            .map(|ch| (ch.client, ch.handle, ch.gpu))
+    }
+
+    /// Resolves `(gpu, runlist, group_id, chid, instance)` for an unconfirmed `retire_pending`
+    /// channel record pinned by UVM retain `retained`.
+    pub fn retiring_channel_by_uvm_pin_full(
+        &self,
+        retained: u64,
+    ) -> Option<(u32, u32, u32, u32, Instance)> {
+        let pin = self.uvm_pin_info(retained)?;
+        self.channels
+            .iter()
+            .flatten()
+            .find(|ch| ch.retire_pending && ch.gpu == pin.gpu && ch.instance.address == pin.address)
+            .map(|ch| (ch.gpu, ch.runlist, ch.group_id, ch.id, ch.instance))
+    }
+
+    /// Resolves `(gpu, runlist)` for any `retire_pending` channel record pinned by UVM retain `retained`.
+    pub fn retiring_channel_by_uvm_pin(&self, retained: u64) -> Option<(u32, u32)> {
+        self.retiring_channel_by_uvm_pin_full(retained)
+            .map(|(gpu, runlist, _, _, _)| (gpu, runlist))
     }
 }
 
@@ -7336,10 +8063,54 @@ impl<A: RmAlloc> RunlistOwner for Table<A> {
             .flatten()
             .any(|ch| ch.gpu == gpu && ch.runlist == runlist && (ch.on_runlist || ch.bound))
     }
+    fn channel_owns_instance(&self, gpu: u32, chid: u32, instance_addr: u64) -> bool {
+        self.channels
+            .iter()
+            .flatten()
+            .any(|ch| ch.gpu == gpu && ch.id == chid && ch.instance.address == instance_addr)
+    }
+    fn is_channel_instance_enabled(&self, gpu: u32, chid: u32, instance_addr: u64) -> bool {
+        self.channels.iter().flatten().any(|ch| {
+            !ch.retire_pending
+                && ch.gpu == gpu
+                && ch.id == chid
+                && ch.instance.address == instance_addr
+                && ch.enabled
+                && ch.disables == 0
+        })
+    }
+    fn channel_instance_needs_rm_gr_binding(
+        &self,
+        gpu: u32,
+        group_id: u32,
+        chid: u32,
+        instance_addr: u64,
+    ) -> bool {
+        self.channels.iter().flatten().any(|ch| {
+            !ch.retire_pending
+                && ch.gpu == gpu
+                && ch.id == chid
+                && ch.instance.address == instance_addr
+                && (self.objects.iter().flatten().any(|obj| {
+                    obj.client == ch.client && obj.channel == ch.handle && obj.rm_managed_gr
+                }) || (ch.group != 0
+                    && ch.group_id == group_id
+                    && self.has_group_rm_gr_object(ch.client, ch.group)))
+        })
+    }
+    fn gp107_compute_preemption(&self, gpu: u32, group: u32) -> Option<ComputePreemptMode> {
+        self.groups
+            .iter()
+            .flatten()
+            .find(|entry| entry.gpu == gpu && entry.id == group && entry.copy_of.is_none())
+            .map(|entry| entry.compute_preemption)
+    }
 }
 
 #[cfg(test)]
 mod unit_tests {
+    extern crate std;
+
     use super::*;
     use crate::rmapi::memory::NoOs;
 
@@ -7415,7 +8186,7 @@ mod unit_tests {
         fn bind(&mut self, _: u32, _: u32, _: u32) -> NvStatus {
             status::OK
         }
-        fn enable(&mut self, _: u32, _: u32) -> NvStatus {
+        fn enable(&mut self, _: u32, _: u32, _: Instance) -> NvStatus {
             status::OK
         }
         fn disable(&mut self, _: u32, _: u32) -> NvStatus {
@@ -7542,6 +8313,9 @@ mod unit_tests {
                 context: 0,
                 graphics_context: 0,
                 legacy_shares: None,
+                compute_preemption: ComputePreemptMode::Wfi,
+                compute_preemption_unverified: false,
+                compute_preemption_restore_pending: false,
                 in_use: false,
                 schedule_pending: SchedulePending::None,
                 mmu_fault: None,
@@ -7593,6 +8367,7 @@ mod unit_tests {
                 sm_errors_since: 0,
                 enable_staged: false,
                 enable_owed: false,
+                compute_preemption_restore_pending: false,
                 context_bound: false,
                 rm_group: 0,
                 retire_pending: false,
@@ -7660,6 +8435,14 @@ mod unit_tests {
         );
     }
 
+    #[derive(Debug, PartialEq, Eq)]
+    enum PreemptionOp {
+        Disable(u32),
+        Preempt(u32),
+        Write(u32, ComputePreemptMode),
+        Enable(u32),
+    }
+
     struct ScheduleRetryEngine {
         fail_submit: Option<NvStatus>,
         video_statuses: [NvStatus; 2],
@@ -7673,7 +8456,13 @@ mod unit_tests {
         fail_unbind_channel: Option<u32>,
         preempt_calls: u32,
         observed_allow_gr_reset: Option<bool>,
+        preemption_owner_available: bool,
+        preemption_mode: Option<ComputePreemptMode>,
+        fail_preemption_writes: u8,
+        preemption_ops: std::vec::Vec<PreemptionOp>,
+        cilp: bool,
         binds: u32,
+        unbinds: u32,
         enables: u32,
         submits: u32,
         emitted_channels: u32,
@@ -7694,7 +8483,13 @@ mod unit_tests {
                 fail_unbind_channel: None,
                 preempt_calls: 0,
                 observed_allow_gr_reset: None,
+                preemption_owner_available: true,
+                preemption_mode: None,
+                fail_preemption_writes: 0,
+                preemption_ops: std::vec::Vec::new(),
+                cilp: false,
                 binds: 0,
+                unbinds: 0,
                 enables: 0,
                 submits: 0,
                 emitted_channels: 0,
@@ -7773,8 +8568,11 @@ mod unit_tests {
             self.binds += 1;
             status::OK
         }
-        fn enable(&mut self, _: u32, channel: u32) -> NvStatus {
+        fn enable(&mut self, _: u32, channel: u32, _: Instance) -> NvStatus {
             self.enables += 1;
+            if self.preemption_mode.is_some() {
+                self.preemption_ops.push(PreemptionOp::Enable(channel));
+            }
             if self.fail_enable_channel == Some(channel) {
                 status::INVALID_STATE
             } else {
@@ -7788,6 +8586,9 @@ mod unit_tests {
             self.channels_retired += 1;
         }
         fn disable(&mut self, _: u32, channel: u32) -> NvStatus {
+            if self.preemption_mode.is_some() {
+                self.preemption_ops.push(PreemptionOp::Disable(channel));
+            }
             if self.fail_disable_channel == Some(channel) {
                 status::INVALID_STATE
             } else {
@@ -7796,6 +8597,7 @@ mod unit_tests {
         }
         fn channel_idle(&mut self, _: u32, _: u32) {}
         fn unbind(&mut self, _: u32, channel: u32) -> NvStatus {
+            self.unbinds += 1;
             if self.fail_unbind_channel == Some(channel) {
                 status::INVALID_STATE
             } else {
@@ -7828,7 +8630,11 @@ mod unit_tests {
         fn set_timeslice(&mut self, _: u32, _: Option<u32>, _: u32, _: u64) -> NvStatus {
             status::OK
         }
-        fn preempt_group(&mut self, _: u32, _: u32, _: bool, _: Option<u32>) -> NvStatus {
+        fn preempt_group(&mut self, _: u32, group: u32, wait: bool, _: Option<u32>) -> NvStatus {
+            if self.preemption_mode.is_some() {
+                assert!(wait);
+                self.preemption_ops.push(PreemptionOp::Preempt(group));
+            }
             self.preempt_calls += 1;
             if self.fail_first_preempt && self.preempt_calls == 1 {
                 NvStatus(0x65) // NV_ERR_TIMEOUT
@@ -7847,6 +8653,29 @@ mod unit_tests {
         }
         fn gr_reset_in_flight(&self, _: u32) -> bool {
             self.gr_reset_busy
+        }
+        fn gp107_has_gr_main(&self, _: u32, _: u32) -> Result<bool, NvStatus> {
+            if !self.preemption_owner_available {
+                return Err(status::NOT_SUPPORTED);
+            }
+            Ok(self.preemption_mode.is_some())
+        }
+        fn gp100_cilp(&self, _: u32) -> bool {
+            self.cilp
+        }
+        fn gp107_write_compute_preemption(
+            &mut self,
+            _: u32,
+            group: u32,
+            mode: ComputePreemptMode,
+        ) -> NvStatus {
+            self.preemption_ops.push(PreemptionOp::Write(group, mode));
+            self.preemption_mode = Some(mode);
+            if self.fail_preemption_writes > 0 {
+                self.fail_preemption_writes -= 1;
+                return status::INVALID_STATE;
+            }
+            status::OK
         }
         fn gr_object_alloc(&mut self, _: u32, _: &GrObject) -> NvStatus {
             status::OK
@@ -7897,6 +8726,9 @@ mod unit_tests {
             context: 0,
             graphics_context: 0,
             legacy_shares: None,
+            compute_preemption: ComputePreemptMode::Wfi,
+            compute_preemption_unverified: false,
+            compute_preemption_restore_pending: false,
             in_use: false,
             schedule_pending: SchedulePending::None,
             mmu_fault: None,
@@ -7908,7 +8740,7 @@ mod unit_tests {
             physical: 0,
             gpu: 0,
             group,
-            group_id: 0,
+            group_id: 1,
             share: 0,
             space: 0,
             veid: 0,
@@ -7948,6 +8780,7 @@ mod unit_tests {
             sm_errors_since: 0,
             enable_staged: false,
             enable_owed: false,
+            compute_preemption_restore_pending: false,
             context_bound: false,
             rm_group: 0,
             retire_pending: false,
@@ -8257,6 +9090,7 @@ mod unit_tests {
             sm_errors_since: 0,
             enable_staged: false,
             enable_owed: false,
+            compute_preemption_restore_pending: false,
             context_bound: false,
             rm_group: 0,
             retire_pending: false,
@@ -8361,8 +9195,8 @@ mod unit_tests {
             fn bind(&mut self, g: u32, c: u32, w: u32) -> NvStatus {
                 self.inner.bind(g, c, w)
             }
-            fn enable(&mut self, g: u32, c: u32) -> NvStatus {
-                self.inner.enable(g, c)
+            fn enable(&mut self, g: u32, c: u32, i: Instance) -> NvStatus {
+                self.inner.enable(g, c, i)
             }
             fn disable(&mut self, g: u32, c: u32) -> NvStatus {
                 self.inner.disable(g, c)
@@ -8450,6 +9284,9 @@ mod unit_tests {
                 context: 0,
                 graphics_context: 0,
                 legacy_shares: None,
+                compute_preemption: ComputePreemptMode::Wfi,
+                compute_preemption_unverified: false,
+                compute_preemption_restore_pending: false,
                 in_use: true,
                 schedule_pending: SchedulePending::None,
                 mmu_fault: None,
@@ -8501,6 +9338,7 @@ mod unit_tests {
                 sm_errors_since: 0,
                 enable_staged: true,
                 enable_owed: false,
+                compute_preemption_restore_pending: false,
                 context_bound: false,
                 rm_group: 0,
                 retire_pending: false,
@@ -8605,8 +9443,8 @@ mod unit_tests {
             fn bind(&mut self, g: u32, c: u32, w: u32) -> NvStatus {
                 self.inner.bind(g, c, w)
             }
-            fn enable(&mut self, g: u32, c: u32) -> NvStatus {
-                self.inner.enable(g, c)
+            fn enable(&mut self, g: u32, c: u32, i: Instance) -> NvStatus {
+                self.inner.enable(g, c, i)
             }
             fn disable(&mut self, g: u32, c: u32) -> NvStatus {
                 self.inner.disable(g, c)
@@ -8706,6 +9544,9 @@ mod unit_tests {
             context: 0,
             graphics_context: 0,
             legacy_shares: None,
+            compute_preemption: ComputePreemptMode::Wfi,
+            compute_preemption_unverified: false,
+            compute_preemption_restore_pending: false,
             in_use: true,
             schedule_pending: SchedulePending::None,
             mmu_fault: None,
@@ -8757,6 +9598,7 @@ mod unit_tests {
             sm_errors_since: 0,
             enable_staged: true,
             enable_owed: false,
+            compute_preemption_restore_pending: false,
             context_bound: false,
             rm_group: 0,
             retire_pending: false,
@@ -8844,6 +9686,7 @@ mod unit_tests {
             sm_errors_since: 0,
             enable_staged: true,
             enable_owed: false,
+            compute_preemption_restore_pending: false,
             context_bound: false,
             rm_group: 0,
             retire_pending: false,
@@ -9011,8 +9854,8 @@ mod unit_tests {
             fn bind(&mut self, g: u32, c: u32, w: u32) -> NvStatus {
                 self.inner.bind(g, c, w)
             }
-            fn enable(&mut self, g: u32, c: u32) -> NvStatus {
-                self.inner.enable(g, c)
+            fn enable(&mut self, g: u32, c: u32, i: Instance) -> NvStatus {
+                self.inner.enable(g, c, i)
             }
             fn disable(&mut self, g: u32, c: u32) -> NvStatus {
                 self.inner.disable(g, c)
@@ -9109,6 +9952,9 @@ mod unit_tests {
             context: 0,
             graphics_context: 0,
             legacy_shares: None,
+            compute_preemption: ComputePreemptMode::Wfi,
+            compute_preemption_unverified: false,
+            compute_preemption_restore_pending: false,
             in_use: true,
             schedule_pending: SchedulePending::None,
             mmu_fault: None,
@@ -9204,6 +10050,7 @@ mod unit_tests {
             sm_errors_since: 0,
             enable_staged: true,
             enable_owed: false,
+            compute_preemption_restore_pending: false,
             context_bound: false,
             rm_group: 0,
             retire_pending: false,
@@ -9256,6 +10103,7 @@ mod unit_tests {
             sm_errors_since: 0,
             enable_staged: true,
             enable_owed: false,
+            compute_preemption_restore_pending: false,
             context_bound: false,
             rm_group: 0,
             retire_pending: false,
@@ -9337,6 +10185,9 @@ mod unit_tests {
                 context: 0,
                 graphics_context: 0,
                 legacy_shares: None,
+                compute_preemption: ComputePreemptMode::Wfi,
+                compute_preemption_unverified: false,
+                compute_preemption_restore_pending: false,
                 in_use: true,
                 schedule_pending: SchedulePending::None,
                 mmu_fault: None,
@@ -9388,6 +10239,7 @@ mod unit_tests {
                     sm_errors_since: 0,
                     enable_staged: true,
                     enable_owed: false,
+                    compute_preemption_restore_pending: false,
                     context_bound: true,
                     rm_group: 0,
                     retire_pending: false,
@@ -9706,6 +10558,68 @@ mod unit_tests {
     }
 
     #[test]
+    fn pre_volta_ramfc_slots_match_stock_580_and_omit_pbentry_trap() {
+        let params = RamfcParameters {
+            gpfifo_va: 0x1_2345_6000,
+            gpfifo_entries: 1024,
+            channel_id: 7,
+            veid: 3,
+            device_mask: 0,
+            default_device: 0,
+            acquire_timeout_ms: 0,
+            acquire_timeout_enabled: false,
+            privileged: true,
+            flag_3f9: true,
+            engine_mode_84c: Some(2),
+            method_buffer: Some(0xdead_beef_0000),
+        };
+        let (slots, len) =
+            image::ramfc_pre_volta_slots(&params, image::PreVoltaRamfc::Pascal).unwrap();
+        let slots = &slots[..len];
+        assert_eq!(slots.len(), 11);
+        assert!(slots.contains(&(0x10, 0xface)));
+        assert!(slots.contains(&(0x30, 0x7fff_f902)));
+        assert!(slots.contains(&(0x48, 0x2345_6000)));
+        assert!(slots.contains(&(0x4c, 0x000a_0001)));
+        assert!(slots.contains(&(0x84, 0x2040_0000)));
+        assert!(slots.contains(&(0x94, 0x3000_0001)));
+        assert!(slots.contains(&(0x9c, 0x100)));
+        assert!(slots.contains(&(0xe4, 0x20)));
+        assert!(slots.contains(&(0xe8, 7)));
+        assert!(slots.contains(&(0xf4, 0x100)));
+        assert!(slots.contains(&(0xf8, 0x1000_3080)));
+        // Must NOT set Volta's 0x1000 PBENTRY trap bit in 0xf4, non-stock 0xac/0xb8/0xfc,
+        // or Volta-only 0x218 (VEID) / 0x220-0x224 (method buffer).
+        assert!(!slots
+            .iter()
+            .any(|&(off, _)| matches!(off, 0xac | 0xb8 | 0xfc | 0x218 | 0x220 | 0x224)));
+
+        // Maxwell (GM107..GM206, stock _nv027966rm): 0xf4 is never written even with flag_3f9/privileged.
+        let (mx_slots, mx_len) =
+            image::ramfc_pre_volta_slots(&params, image::PreVoltaRamfc::Maxwell).unwrap();
+        let mx_slots = &mx_slots[..mx_len];
+        assert_eq!(mx_slots.len(), 10);
+        assert!(!mx_slots.iter().any(|&(off, _)| off == 0xf4));
+        assert!(mx_slots.contains(&(0x9c, 0x100)));
+        assert!(mx_slots.contains(&(0xe4, 0x20)));
+        assert!(mx_slots.contains(&(0xf8, 0x1000_3080)));
+
+        // Unprivileged Pascal channel with acquire timeout enabled: 0xe4=0, 0xf4=0, 0x30=acquire_word.
+        let unpriv = RamfcParameters {
+            acquire_timeout_enabled: true,
+            privileged: false,
+            flag_3f9: false,
+            ..params
+        };
+        let (unpriv_slots, unpriv_len) =
+            image::ramfc_pre_volta_slots(&unpriv, image::PreVoltaRamfc::Pascal).unwrap();
+        let unpriv_slots = &unpriv_slots[..unpriv_len];
+        assert!(unpriv_slots.contains(&(0x30, 0xf735_a902)));
+        assert!(unpriv_slots.contains(&(0xe4, 0)));
+        assert!(unpriv_slots.contains(&(0xf4, 0)));
+    }
+
+    #[test]
     fn each_running_group_visits_one_enabled_channel_per_group_on_gpu() {
         let mut t = Table::new();
         let rows = [
@@ -9740,6 +10654,818 @@ mod unit_tests {
         assert_eq!(
             (run(&mut t, true), run(&mut t, true).1),
             (([0x2000, 0, 0, 0], 1), 0)
+        );
+    }
+    #[test]
+    fn gp107_preemption_rejects_bad_params_and_gfxp_without_mutation() {
+        struct EmptyRunlists;
+        impl RunlistOwner for EmptyRunlists {
+            fn submit_runlist(&self, _: &mut dyn Engine, _: u32, _: u32) -> NvStatus {
+                status::OK
+            }
+        }
+        let (client, group, channel) = (0xc1d0_0001u32, 0xa06c_0001u32, 0xc06f_0001u32);
+        let mut table = Table::new();
+        seed_group_and_channel(&mut table, client, group, channel);
+        let mut engine = ScheduleRetryEngine::new(None);
+        let mut params = [0u8; 32];
+        put(&mut params, 0, 1);
+        put(&mut params, 4, group);
+        put(&mut params, 12, 1);
+
+        assert_eq!(
+            table.set_gp107_compute_preemption(&mut engine, 0, client, &params[..31]),
+            status::INVALID_PARAM_STRUCT
+        );
+        put(&mut params, 0, 2);
+        assert_eq!(
+            table.set_gp107_compute_preemption(&mut engine, 0, client, &params),
+            status::NOT_SUPPORTED
+        );
+        put(&mut params, 0, 1);
+        put(&mut params, 12, 3);
+        assert_eq!(
+            table.set_gp107_compute_preemption(&mut engine, 0, client, &params),
+            status::INVALID_ARGUMENT
+        );
+        put(&mut params, 4, 0xdead_0001);
+        put(&mut params, 12, 1);
+        assert_eq!(
+            table.set_gp107_compute_preemption(&mut engine, 0, client, &params),
+            status::OBJECT_NOT_FOUND
+        );
+        put(&mut params, 4, group);
+        assert_eq!(
+            table.set_gp107_compute_preemption(&mut engine, 1, client, &params),
+            status::INVALID_OBJECT
+        );
+        assert_eq!(
+            table.gp107_compute_preemption(0, 1),
+            Some(ComputePreemptMode::Wfi)
+        );
+        assert!(engine.preemption_ops.is_empty());
+
+        // A channel handle resolves to its group; with no MAIN the mode is staged only.
+        put(&mut params, 4, channel);
+        assert_eq!(
+            table.set_gp107_compute_preemption(&mut engine, 0, client, &params),
+            status::OK
+        );
+        assert_eq!(
+            table.gp107_compute_preemption(0, 1),
+            Some(ComputePreemptMode::Cta)
+        );
+        assert_eq!(table.gp107_compute_preemption(1, 1), None);
+        assert_eq!(table.gp107_compute_preemption(0, 2), None);
+        assert_eq!(EmptyRunlists.gp107_compute_preemption(0, 1), None);
+        assert!(engine.preemption_ops.is_empty());
+
+        // Flags bit 0 clear preserves the current mode and ignores the mode word.
+        put(&mut params, 0, 0);
+        put(&mut params, 12, 3);
+        assert_eq!(
+            table.set_gp107_compute_preemption(&mut engine, 0, client, &params),
+            status::OK
+        );
+        assert_eq!(
+            table.gp107_compute_preemption(0, 1),
+            Some(ComputePreemptMode::Cta)
+        );
+        assert!(engine.preemption_ops.is_empty());
+
+        // The default Engine hooks refuse and leave the recorded mode unchanged.
+        let mut no_engine = NoEngine;
+        put(&mut params, 0, 1);
+        put(&mut params, 12, 0);
+        assert_eq!(
+            table.set_gp107_compute_preemption(&mut no_engine, 0, client, &params),
+            status::NOT_SUPPORTED
+        );
+        assert_eq!(
+            table.gp107_compute_preemption(0, 1),
+            Some(ComputePreemptMode::Cta)
+        );
+        assert!(!no_engine.gp100_cilp(0));
+        assert_eq!(
+            no_engine.gp107_write_compute_preemption(0, 1, ComputePreemptMode::Cta),
+            status::NOT_SUPPORTED
+        );
+    }
+
+    #[test]
+    fn gp107_compute_preemption_falls_back_from_cilp_to_cta() {
+        use PreemptionOp::{Disable, Enable, Preempt, Write};
+        let (client, group, channel) = (0xc1d0_0001u32, 0xa06c_0001u32, 0xc06f_0001u32);
+        let mut table = Table::new();
+        seed_group_and_channel(&mut table, client, group, channel);
+        let mut engine = ScheduleRetryEngine::new(None);
+        let mut params = [0u8; 32];
+        put(&mut params, 0, 1);
+        put(&mut params, 4, group);
+
+        // Before MAIN exists: CILP (2) is accepted with OK and staged as CTA.
+        put(&mut params, 12, 2);
+        assert_eq!(
+            table.set_gp107_compute_preemption(&mut engine, 0, client, &params),
+            status::OK
+        );
+        assert_eq!(
+            table.gp107_compute_preemption(0, 1),
+            Some(ComputePreemptMode::Cta)
+        );
+        assert!(engine.preemption_ops.is_empty());
+
+        // Reset to WFI, schedule and materialize MAIN, then request CILP (2) again.
+        put(&mut params, 12, 0);
+        assert_eq!(
+            table.set_gp107_compute_preemption(&mut engine, 0, client, &params),
+            status::OK
+        );
+        assert_eq!(
+            table.schedule(&mut engine, &DummyResolver, client, group, &[1, 0, 0]),
+            status::OK
+        );
+        engine.preemption_mode = table.gp107_compute_preemption(0, 1);
+
+        put(&mut params, 12, 2);
+        assert_eq!(
+            table.set_gp107_compute_preemption(&mut engine, 0, client, &params),
+            status::OK
+        );
+        assert_eq!(
+            engine.preemption_ops,
+            [
+                Disable(2),
+                Preempt(1),
+                Write(1, ComputePreemptMode::Cta),
+                Enable(2),
+            ]
+        );
+        assert_eq!(engine.preemption_mode, Some(ComputePreemptMode::Cta));
+        assert_eq!(
+            table.gp107_compute_preemption(0, 1),
+            Some(ComputePreemptMode::Cta)
+        );
+
+        // Out-of-range compute preemption modes still fail with INVALID_ARGUMENT.
+        engine.preemption_ops.clear();
+        put(&mut params, 12, 3);
+        assert_eq!(
+            table.set_gp107_compute_preemption(&mut engine, 0, client, &params),
+            status::INVALID_ARGUMENT
+        );
+        assert!(engine.preemption_ops.is_empty());
+    }
+
+    #[test]
+    fn gp107_compute_preemption_passes_cilp_with_gp100_cilp() {
+        use PreemptionOp::{Disable, Enable, Preempt, Write};
+        let (client, group, channel) = (0xc1d0_0001u32, 0xa06c_0001u32, 0xc06f_0001u32);
+        let mut table = Table::new();
+        seed_group_and_channel(&mut table, client, group, channel);
+        let mut engine = ScheduleRetryEngine::new(None);
+        engine.cilp = true;
+        let mut params = [0u8; 32];
+        put(&mut params, 0, 1);
+        put(&mut params, 4, group);
+
+        // Before MAIN exists: CILP is staged as CILP; MAIN gets it when it is made.
+        put(&mut params, 12, 2);
+        assert_eq!(
+            table.set_gp107_compute_preemption(&mut engine, 0, client, &params),
+            status::OK
+        );
+        assert_eq!(
+            table.gp107_compute_preemption(0, 1),
+            Some(ComputePreemptMode::Cilp)
+        );
+        assert!(engine.preemption_ops.is_empty());
+
+        put(&mut params, 12, 0);
+        assert_eq!(
+            table.set_gp107_compute_preemption(&mut engine, 0, client, &params),
+            status::OK
+        );
+        assert_eq!(
+            table.schedule(&mut engine, &DummyResolver, client, group, &[1, 0, 0]),
+            status::OK
+        );
+        engine.preemption_mode = table.gp107_compute_preemption(0, 1);
+
+        // A live change goes through the same stop, preempt, write and enable as CTA does.
+        put(&mut params, 12, 2);
+        assert_eq!(
+            table.set_gp107_compute_preemption(&mut engine, 0, client, &params),
+            status::OK
+        );
+        assert_eq!(
+            engine.preemption_ops,
+            [
+                Disable(2),
+                Preempt(1),
+                Write(1, ComputePreemptMode::Cilp),
+                Enable(2),
+            ]
+        );
+        assert_eq!(
+            table.gp107_compute_preemption(0, 1),
+            Some(ComputePreemptMode::Cilp)
+        );
+
+        // CTA and out-of-range words are unchanged by the parameter.
+        engine.preemption_ops.clear();
+        put(&mut params, 12, 1);
+        assert_eq!(
+            table.set_gp107_compute_preemption(&mut engine, 0, client, &params),
+            status::OK
+        );
+        assert_eq!(
+            table.gp107_compute_preemption(0, 1),
+            Some(ComputePreemptMode::Cta)
+        );
+        engine.preemption_ops.clear();
+        put(&mut params, 12, 3);
+        assert_eq!(
+            table.set_gp107_compute_preemption(&mut engine, 0, client, &params),
+            status::INVALID_ARGUMENT
+        );
+        assert!(engine.preemption_ops.is_empty());
+    }
+
+    #[test]
+    fn gp107_preemption_updates_main_and_recovers_failed_enable() {
+        use PreemptionOp::{Disable, Enable, Preempt, Write};
+        let (client, group, channel) = (0xc1d0_0001u32, 0xa06c_0001u32, 0xc06f_0001u32);
+        let mut table = Table::new();
+        seed_group_and_channel(&mut table, client, group, channel);
+        let second_channel = channel + 1;
+        let slot = table.channels.alloc_slot().unwrap();
+        table.channels[slot] = Some(Channel {
+            handle: second_channel,
+            id: 3,
+            cid: 3,
+            ..table.channel(client, channel).unwrap()
+        });
+        let mut engine = ScheduleRetryEngine::new(None);
+        let mut params = [0u8; 32];
+        put(&mut params, 0, 1);
+        put(&mut params, 4, group);
+        put(&mut params, 12, 1);
+        engine.preemption_owner_available = false;
+        assert_eq!(
+            table.set_gp107_compute_preemption(&mut engine, 0, client, &params),
+            status::NOT_SUPPORTED
+        );
+        assert_eq!(
+            table.gp107_compute_preemption(0, 1),
+            Some(ComputePreemptMode::Wfi)
+        );
+        engine.preemption_owner_available = true;
+        assert_eq!(
+            table.set_gp107_compute_preemption(&mut engine, 0, client, &params),
+            status::OK
+        );
+        assert_eq!(
+            table.gp107_compute_preemption(0, 1),
+            Some(ComputePreemptMode::Cta)
+        );
+        assert!(engine.preemption_ops.is_empty());
+        put(&mut params, 12, 0);
+        assert_eq!(
+            table.set_gp107_compute_preemption(&mut engine, 0, client, &params),
+            status::OK
+        );
+
+        assert_eq!(
+            table.schedule(&mut engine, &DummyResolver, client, group, &[1, 0, 0]),
+            status::OK
+        );
+        engine.preemption_mode = table.gp107_compute_preemption(0, 1);
+        // Restore a previously disabled member on a later stop error, without writing MAIN.
+        engine.fail_disable_channel = Some(3);
+        put(&mut params, 12, 2);
+        assert_eq!(
+            table.set_gp107_compute_preemption(&mut engine, 0, client, &params),
+            status::INVALID_STATE
+        );
+        assert_eq!(
+            engine.preemption_ops,
+            [Disable(2), Disable(3), Enable(2), Enable(3)]
+        );
+        assert_eq!(engine.preemption_mode, Some(ComputePreemptMode::Wfi));
+        engine.preemption_ops.clear();
+
+        engine.fail_disable_channel = None;
+        // The MAIN write lands, but its readback fails.
+        engine.fail_preemption_writes = 1;
+        assert_eq!(
+            table.set_gp107_compute_preemption(&mut engine, 0, client, &params),
+            status::INVALID_STATE
+        );
+        assert_eq!(
+            engine.preemption_ops,
+            [
+                Disable(2),
+                Disable(3),
+                Preempt(1),
+                Write(1, ComputePreemptMode::Cta),
+                Write(1, ComputePreemptMode::Wfi),
+                Enable(2),
+                Enable(3)
+            ]
+        );
+        assert_eq!(engine.preemption_mode, Some(ComputePreemptMode::Wfi));
+        engine.preemption_ops.clear();
+
+        // If the rollback cannot be verified either, keep both members disabled.
+        engine.fail_preemption_writes = 2;
+        assert_eq!(
+            table.set_gp107_compute_preemption(&mut engine, 0, client, &params),
+            status::INVALID_STATE
+        );
+        assert_eq!(
+            engine.preemption_ops,
+            [
+                Disable(2),
+                Disable(3),
+                Preempt(1),
+                Write(1, ComputePreemptMode::Cta),
+                Write(1, ComputePreemptMode::Wfi)
+            ]
+        );
+        engine.preemption_ops.clear();
+        assert_eq!(
+            table.schedule(&mut engine, &DummyResolver, client, group, &[1, 0, 0]),
+            status::INVALID_STATE
+        );
+        assert_eq!(
+            table.schedule_joined(&mut engine, &DummyResolver, client, second_channel),
+            status::INVALID_STATE
+        );
+        assert!(engine.preemption_ops.is_empty());
+
+        // Verify the recorded mode before scheduling can enable members again.
+        put(&mut params, 12, 0);
+        assert_eq!(
+            table.set_gp107_compute_preemption(&mut engine, 0, client, &params),
+            status::OK
+        );
+        assert_eq!(
+            engine.preemption_ops,
+            [
+                Disable(2),
+                Disable(3),
+                Preempt(1),
+                Write(1, ComputePreemptMode::Wfi)
+            ]
+        );
+        engine.preemption_ops.clear();
+        assert_eq!(
+            table.schedule(&mut engine, &DummyResolver, client, group, &[1, 0, 0]),
+            status::OK
+        );
+        assert_eq!(engine.preemption_ops, [Enable(2), Enable(3)]);
+        engine.preemption_ops.clear();
+
+        put(&mut params, 12, 2);
+        engine.fail_enable_channel = Some(2);
+        assert_eq!(
+            table.set_gp107_compute_preemption(&mut engine, 0, client, &params),
+            status::INVALID_STATE
+        );
+        assert_eq!(
+            engine.preemption_ops,
+            [
+                Disable(2),
+                Disable(3),
+                Preempt(1),
+                Write(1, ComputePreemptMode::Cta),
+                Enable(2),
+                Enable(3)
+            ]
+        );
+        assert_eq!(engine.preemption_mode, Some(ComputePreemptMode::Cta));
+        assert_eq!(
+            table.gp107_compute_preemption(0, 1),
+            Some(ComputePreemptMode::Cta)
+        );
+        assert!(!table.channel(client, channel).unwrap().enabled);
+        assert!(table.channel(client, second_channel).unwrap().enabled);
+        assert_eq!(
+            table.group(client, group).unwrap().schedule_pending,
+            SchedulePending::Stage
+        );
+
+        engine.fail_enable_channel = None;
+        engine.preemption_ops.clear();
+        assert_eq!(
+            table.schedule(&mut engine, &DummyResolver, client, group, &[1, 0, 1]),
+            status::OK
+        );
+        assert!(engine.preemption_ops.is_empty());
+        assert_eq!(
+            table.group(client, group).unwrap().schedule_pending,
+            SchedulePending::Stage
+        );
+        assert_eq!(
+            table.schedule(&mut engine, &DummyResolver, client, group, &[1, 0, 0]),
+            status::OK
+        );
+        assert_eq!(engine.preemption_ops, [Enable(2)]);
+        assert!(table.channel(client, channel).unwrap().enabled);
+        assert_eq!(
+            table.group(client, group).unwrap().schedule_pending,
+            SchedulePending::None
+        );
+    }
+
+    /// A group with two members scheduled on a runlist and MAIN present, so a compute-preemption
+    /// change takes the disable/preempt/write/restore path.
+    fn scheduled_preemption_group_of_two() -> (Table, ScheduleRetryEngine, u32, u32, u32, u32) {
+        let (client, group, first) = (0xc1d0_0001u32, 0xa06c_0001u32, 0xc06f_0001u32);
+        let second = first + 1;
+        let mut table = Table::new();
+        seed_group_and_channel(&mut table, client, group, first);
+        let second_member = {
+            let member = table.channel_mut(client, first).unwrap();
+            member.physical = 0xc572_0002;
+            let mut second_member = *member;
+            second_member.handle = second;
+            second_member.id = 3;
+            second_member.cid = 3;
+            second_member.physical = 0xc572_0003;
+            second_member.instance = Instance {
+                address: 0x5000,
+                aperture: Aperture::Video,
+            };
+            second_member
+        };
+        let slot = table.channels.alloc_slot().unwrap();
+        table.channels[slot] = Some(second_member);
+        let mut engine = ScheduleRetryEngine::new(None);
+        assert_eq!(
+            table.schedule(&mut engine, &DummyResolver, client, group, &[1, 0, 0]),
+            status::OK
+        );
+        engine.preemption_mode = table.gp107_compute_preemption(0, 1);
+        engine.preemption_ops.clear();
+        (table, engine, client, group, first, second)
+    }
+
+    fn set_preemption_mode(
+        table: &mut Table,
+        engine: &mut ScheduleRetryEngine,
+        client: u32,
+        handle: u32,
+        mode: u32,
+    ) -> NvStatus {
+        let mut params = [0u8; 32];
+        put(&mut params, 0, 1);
+        put(&mut params, 4, handle);
+        put(&mut params, 12, mode);
+        table.set_gp107_compute_preemption(engine, 0, client, &params)
+    }
+
+    #[test]
+    fn gp107_preemption_restores_member_whose_disable_failed() {
+        use PreemptionOp::{Disable, Enable};
+        let (mut table, mut engine, client, group, first, second) =
+            scheduled_preemption_group_of_two();
+        let first_id = table.channel(client, first).unwrap().id;
+
+        // The disable of the first member reaches it but fails verification: restoration
+        // includes that attempted member.
+        engine.fail_disable_channel = Some(first_id);
+        assert_eq!(
+            set_preemption_mode(&mut table, &mut engine, client, group, 1),
+            status::INVALID_STATE
+        );
+        assert_eq!(engine.preemption_ops, [Disable(first_id), Enable(first_id)]);
+        let member = table.channel(client, first).unwrap();
+        assert!(member.enabled && !member.compute_preemption_restore_pending);
+
+        // If restoring the attempted member also fails, the retry state is kept and a later
+        // schedule restores it.
+        engine.preemption_ops.clear();
+        engine.fail_enable_channel = Some(first_id);
+        assert_eq!(
+            set_preemption_mode(&mut table, &mut engine, client, group, 1),
+            status::INVALID_STATE
+        );
+        assert_eq!(engine.preemption_ops, [Disable(first_id), Enable(first_id)]);
+        let member = table.channel(client, first).unwrap();
+        assert!(!member.enabled && member.compute_preemption_restore_pending);
+        assert_eq!(
+            table.group(client, group).unwrap().schedule_pending,
+            SchedulePending::Stage
+        );
+        assert!(
+            table
+                .group(client, group)
+                .unwrap()
+                .compute_preemption_restore_pending
+        );
+        assert!(table.channel(client, second).unwrap().enabled);
+
+        engine.fail_disable_channel = None;
+        engine.fail_enable_channel = None;
+        engine.preemption_ops.clear();
+        assert_eq!(
+            table.schedule(&mut engine, &DummyResolver, client, group, &[1, 0, 0]),
+            status::OK
+        );
+        assert_eq!(engine.preemption_ops, [Enable(first_id)]);
+        let member = table.channel(client, first).unwrap();
+        assert!(member.enabled && !member.compute_preemption_restore_pending);
+        assert_eq!(
+            table.group(client, group).unwrap().schedule_pending,
+            SchedulePending::None
+        );
+    }
+
+    #[test]
+    fn gp107_unverified_mode_refuses_channel_schedule_alone_path() {
+        let (mut table, mut engine, client, group, first, second) =
+            scheduled_preemption_group_of_two();
+        let second_id = table.channel(client, second).unwrap().id;
+
+        // A failed MAIN write whose rollback is unverified leaves the group unverified.
+        engine.fail_preemption_writes = 2;
+        assert_eq!(
+            set_preemption_mode(&mut table, &mut engine, client, group, 1),
+            status::INVALID_STATE
+        );
+        assert!(
+            table
+                .group(client, group)
+                .unwrap()
+                .compute_preemption_unverified
+        );
+
+        // Recovery keeps `in_use` and leaves its marker on the second member; freeing that
+        // member clears the marker while `in_use` and the unverified mode remain.
+        engine.fail_unbind_channel = Some(second_id);
+        let mut os = NoOs;
+        assert!(table
+            .rc_recover_by_instance(&mut engine, &mut os, 0, 0x4000, 31, 0)
+            .is_some());
+        let recovered = table.group(client, group).unwrap();
+        assert!(recovered.in_use);
+        assert_eq!(recovered.schedule_pending, SchedulePending::None);
+        assert!(table.channel(client, second).unwrap().recovery_unconfirmed);
+        assert!(!table.channel(client, first).unwrap().recovery_unconfirmed);
+
+        engine.fail_unbind_channel = None;
+        // The teardown's unwaited preempt is not part of this schedule-path check.
+        engine.preemption_mode = None;
+        table.channel_free(&mut engine, client, second);
+        assert!(table.channel(client, second).is_none());
+        assert!(table
+            .members(client, group)
+            .all(|member| !member.recovery_unconfirmed));
+
+        // A plain enable of the remaining member would take the alone path, but the
+        // unverified mode refuses the group.
+        engine.preemption_ops.clear();
+        let enables = engine.enables;
+        assert_eq!(
+            table.channel_schedule(&mut engine, &DummyResolver, client, first, &[1, 0, 0]),
+            status::INVALID_STATE
+        );
+        assert_eq!(engine.enables, enables);
+        assert!(!table.channel(client, first).unwrap().enabled);
+        assert!(engine.preemption_ops.is_empty());
+    }
+
+    #[test]
+    fn gp107_restore_failure_debt_is_cancelled_by_mark_stopped() {
+        let (mut table, mut engine, client, group, first, second) =
+            scheduled_preemption_group_of_two();
+        let first_id = table.channel(client, first).unwrap().id;
+
+        // A mode change whose restore of the first member fails leaves that member disabled
+        // with restore debt; the mode itself is applied and verified.
+        engine.fail_enable_channel = Some(first_id);
+        assert_eq!(
+            set_preemption_mode(&mut table, &mut engine, client, group, 1),
+            status::INVALID_STATE
+        );
+        let state = table.group(client, group).unwrap();
+        assert!(!state.compute_preemption_unverified);
+        assert!(state.compute_preemption_restore_pending);
+        assert_eq!(state.schedule_pending, SchedulePending::Stage);
+        let member = table.channel(client, first).unwrap();
+        assert!(
+            !member.enabled && member.enable_staged && member.compute_preemption_restore_pending
+        );
+        assert!(table.channel(client, second).unwrap().enabled);
+
+        // Stopping that member for UVM cancels the restore debt, so the retry schedule leaves
+        // it disabled.
+        assert!(table.mark_stopped(client, first));
+        assert!(
+            !table
+                .channel(client, first)
+                .unwrap()
+                .compute_preemption_restore_pending
+        );
+        engine.fail_enable_channel = None;
+        engine.preemption_ops.clear();
+        let enables = engine.enables;
+        assert_eq!(
+            table.schedule(&mut engine, &DummyResolver, client, group, &[1, 0, 0]),
+            status::OK
+        );
+        assert!(engine.preemption_ops.is_empty());
+        assert_eq!(engine.enables, enables);
+        assert!(!table.channel(client, first).unwrap().enabled);
+        assert!(table.channel(client, second).unwrap().enabled);
+        assert_eq!(
+            table.group(client, group).unwrap().schedule_pending,
+            SchedulePending::None
+        );
+    }
+
+    #[test]
+    fn gp107_unverified_restore_debt_is_cancelled_by_stop_or_eviction() {
+        use PreemptionOp::{Disable, Enable, Preempt, Write};
+
+        // A member stopped for UVM stays disabled when the verified schedule restores the
+        // other debt member.
+        let (mut table, mut engine, client, group, first, second) =
+            scheduled_preemption_group_of_two();
+        let second_id = table.channel(client, second).unwrap().id;
+        engine.fail_preemption_writes = 2;
+        assert_eq!(
+            set_preemption_mode(&mut table, &mut engine, client, group, 1),
+            status::INVALID_STATE
+        );
+        let state = table.group(client, group).unwrap();
+        assert!(state.compute_preemption_unverified && state.compute_preemption_restore_pending);
+        assert_eq!(state.schedule_pending, SchedulePending::Stage);
+        for handle in [first, second] {
+            let member = table.channel(client, handle).unwrap();
+            assert!(
+                !member.enabled
+                    && member.enable_staged
+                    && member.compute_preemption_restore_pending
+            );
+        }
+        assert!(table.mark_stopped(client, first));
+        assert!(
+            !table
+                .channel(client, first)
+                .unwrap()
+                .compute_preemption_restore_pending
+        );
+        engine.preemption_ops.clear();
+        assert_eq!(
+            set_preemption_mode(&mut table, &mut engine, client, group, 0),
+            status::OK
+        );
+        assert_eq!(
+            engine.preemption_ops,
+            [Disable(3), Preempt(1), Write(1, ComputePreemptMode::Wfi)]
+        );
+        assert!(
+            !table
+                .group(client, group)
+                .unwrap()
+                .compute_preemption_unverified
+        );
+        engine.preemption_ops.clear();
+        let enables = engine.enables;
+        assert_eq!(
+            table.schedule(&mut engine, &DummyResolver, client, group, &[1, 0, 0]),
+            status::OK
+        );
+        assert_eq!(engine.preemption_ops, [Enable(second_id)]);
+        assert_eq!(engine.enables, enables + 1);
+        assert!(!table.channel(client, first).unwrap().enabled);
+        let restored = table.channel(client, second).unwrap();
+        assert!(restored.enabled && !restored.compute_preemption_restore_pending);
+        assert_eq!(
+            table.group(client, group).unwrap().schedule_pending,
+            SchedulePending::None
+        );
+
+        // An evicted member also stays disabled through mode verification and the schedule.
+        let (mut table, mut engine, client, group, first, second) =
+            scheduled_preemption_group_of_two();
+        let second_id = table.channel(client, second).unwrap().id;
+        engine.fail_preemption_writes = 2;
+        assert_eq!(
+            set_preemption_mode(&mut table, &mut engine, client, group, 1),
+            status::INVALID_STATE
+        );
+        let mut evict = [0u8; 20];
+        put(&mut evict, 16, first);
+        assert_eq!(table.evict_ctx(&mut engine, client, &evict), status::OK);
+        assert!(
+            !table
+                .channel(client, first)
+                .unwrap()
+                .compute_preemption_restore_pending
+        );
+        engine.preemption_ops.clear();
+        assert_eq!(
+            set_preemption_mode(&mut table, &mut engine, client, group, 0),
+            status::OK
+        );
+        assert!(
+            !table
+                .group(client, group)
+                .unwrap()
+                .compute_preemption_unverified
+        );
+        engine.preemption_ops.clear();
+        let enables = engine.enables;
+        assert_eq!(
+            table.schedule(&mut engine, &DummyResolver, client, group, &[1, 0, 0]),
+            status::OK
+        );
+        assert_eq!(engine.preemption_ops, [Enable(second_id)]);
+        assert_eq!(engine.enables, enables + 1);
+        assert!(!table.channel(client, first).unwrap().enabled);
+        let restored = table.channel(client, second).unwrap();
+        assert!(restored.enabled && !restored.compute_preemption_restore_pending);
+    }
+
+    #[test]
+    fn gp107_mode_request_disables_restore_debt_member_before_main_write() {
+        use PreemptionOp::{Disable, Enable, Preempt, Write};
+
+        let (mut table, mut engine, client, group, first, second) =
+            scheduled_preemption_group_of_two();
+        let first_id = table.channel(client, first).unwrap().id;
+        let second_id = table.channel(client, second).unwrap().id;
+        let group_id = table.group(client, group).unwrap().id;
+
+        // The first member's restore enable fails: it is recorded disabled with restore debt,
+        // although that enable may have reached it.
+        engine.fail_enable_channel = Some(first_id);
+        assert_eq!(
+            set_preemption_mode(&mut table, &mut engine, client, group, 1),
+            status::INVALID_STATE
+        );
+        let member = table.channel(client, first).unwrap();
+        assert!(!member.enabled && member.compute_preemption_restore_pending);
+        assert!(table.channel(client, second).unwrap().enabled);
+        assert_eq!(
+            table.group(client, group).unwrap().schedule_pending,
+            SchedulePending::Stage
+        );
+
+        // If disabling the restore-debt member fails, the enabled member whose disable was
+        // not attempted is not restored, and the restore debt remains.
+        engine.fail_enable_channel = None;
+        engine.fail_disable_channel = Some(first_id);
+        engine.preemption_ops.clear();
+        assert_eq!(
+            set_preemption_mode(&mut table, &mut engine, client, group, 0),
+            status::INVALID_STATE
+        );
+        assert_eq!(engine.preemption_ops, [Disable(first_id)]);
+        let member = table.channel(client, first).unwrap();
+        assert!(!member.enabled && member.compute_preemption_restore_pending);
+        assert!(table.channel(client, second).unwrap().enabled);
+
+        // Otherwise the next mode request disables the recorded-disabled restore-debt member
+        // before MAIN, restores only the enabled member, and leaves the debt for the schedule.
+        engine.fail_disable_channel = None;
+        engine.preemption_ops.clear();
+        assert_eq!(
+            set_preemption_mode(&mut table, &mut engine, client, group, 0),
+            status::OK
+        );
+        assert_eq!(
+            engine.preemption_ops,
+            [
+                Disable(first_id),
+                Disable(second_id),
+                Preempt(group_id),
+                Write(group_id, ComputePreemptMode::Wfi),
+                Enable(second_id),
+            ]
+        );
+        let member = table.channel(client, first).unwrap();
+        assert!(!member.enabled && member.compute_preemption_restore_pending);
+        let enabled = table.channel(client, second).unwrap();
+        assert!(enabled.enabled && !enabled.compute_preemption_restore_pending);
+
+        engine.preemption_ops.clear();
+        let enables = engine.enables;
+        assert_eq!(
+            table.schedule(&mut engine, &DummyResolver, client, group, &[1, 0, 0]),
+            status::OK
+        );
+        assert_eq!(engine.preemption_ops, [Enable(first_id)]);
+        assert_eq!(engine.enables, enables + 1);
+        let restored = table.channel(client, first).unwrap();
+        assert!(restored.enabled && !restored.compute_preemption_restore_pending);
+        assert_eq!(
+            table.group(client, group).unwrap().schedule_pending,
+            SchedulePending::None
         );
     }
 }

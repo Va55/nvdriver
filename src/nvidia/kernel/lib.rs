@@ -80,6 +80,8 @@ mod gr_bringup;
 mod gsp_bringup;
 mod gsp_quarantine;
 #[cfg(not(nv_rs_edu_guest))]
+mod gsp_retire;
+#[cfg(not(nv_rs_edu_guest))]
 mod gsp_route;
 #[allow(dead_code)]
 mod gv11b_platform;
@@ -470,7 +472,7 @@ pub unsafe extern "C" fn nv_rs_gpu_software_prepare(storage: *mut gpu::KernelGpu
     }
 }
 
-/// Polls live telemetry for `/sys/class/hwmon` on an active GA10x+ (GSP-RM) or GP102 GPU.
+/// Polls live telemetry for `/sys/class/hwmon` on an active GA10x+ (GSP-RM) or GP100/GP102 GPU.
 ///
 /// # Safety
 /// - If `out` is non-null, it must be valid, properly aligned, initialized, and exclusively

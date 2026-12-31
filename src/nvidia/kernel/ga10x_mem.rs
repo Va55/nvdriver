@@ -416,13 +416,17 @@ impl PtWindow {
     }
 }
 
-/// The GPU behind `pci` is removed or its DMA was revoked (lost during a suspend, AER); null counts as removed.
+/// The GPU behind `pci` is removed, frozen by AER, or has had its DMA revoked.
 ///
 /// # Safety
 /// `pci` is null or a live PCI adapter handle.
 pub(crate) unsafe fn pci_gone(pci: *mut c_void) -> bool {
-    // SAFETY: the caller's contract; both accept null
-    unsafe { nv_rs_pci_is_removed(pci) || crate::pci::nv_rs_pci_is_suspend_dma_revoked(pci) }
+    // SAFETY: the caller provides a live handle or null, which all three checks accept.
+    unsafe {
+        nv_rs_pci_is_removed(pci)
+            || crate::pci::nv_rs_pci_is_aer_mmio_blocked(pci)
+            || crate::pci::nv_rs_pci_is_suspend_dma_revoked(pci)
+    }
 }
 
 impl Ga10xMem {

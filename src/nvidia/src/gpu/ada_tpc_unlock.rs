@@ -32,6 +32,7 @@
 //!      clean GSP unload restores `orig_ovr` after both GSP and SEC2 falcons halt.
 
 use crate::gpu::ada_tensor_unlock::{PLM_WRITE_LEVEL0_ENABLE, PMC_BOOT_42};
+use crate::gpu::bar0_poll::{is_pri_error_word, is_pri_fault_word};
 use crate::gpu::registers::RegisterIo;
 
 /// Maximum number of physical GPC slots on Ada (`AD102` has 12 GPCs).
@@ -232,16 +233,6 @@ pub const fn clamp_drop_delay_ms(raw: u32) -> u16 {
 }
 
 #[inline]
-const fn is_pri_fault(v: u32) -> bool {
-    (v & 0xfff0_0000) == 0xbad0_0000
-}
-
-#[inline]
-const fn is_bad_read(v: u32) -> bool {
-    v == u32::MAX || is_pri_fault(v)
-}
-
-#[inline]
 pub const fn status_opt_tpc_gpc_reg(gpc: usize) -> u32 {
     ADA_STATUS_OPT_TPC_GPC_BASE + (gpc as u32) * 4
 }
@@ -314,7 +305,7 @@ pub fn probe_ada_tpc_reconfig<R: RegisterIo>(regs: &mut R) -> AdaTpcProbe {
     let Ok(boot42) = regs.read32(PMC_BOOT_42) else {
         return out;
     };
-    if is_bad_read(boot42) {
+    if is_pri_fault_word(boot42) {
         return out;
     }
     let die_id = ((boot42 >> 20) & 0xfff) as u16;
@@ -330,7 +321,7 @@ pub fn probe_ada_tpc_reconfig<R: RegisterIo>(regs: &mut R) -> AdaTpcProbe {
         return out;
     };
     // `0xffff_ffff` is a valid Level-0-open PLM (PCI bus-gone was already caught by `boot42`).
-    if is_pri_fault(plm) || is_bad_read(status_opt_gpc) {
+    if is_pri_error_word(plm) || is_pri_fault_word(status_opt_gpc) {
         return out;
     }
 
@@ -359,7 +350,7 @@ pub fn probe_ada_tpc_reconfig<R: RegisterIo>(regs: &mut R) -> AdaTpcProbe {
             g += 1;
             continue;
         };
-        if is_bad_read(status) {
+        if is_pri_fault_word(status) {
             g += 1;
             continue;
         }
@@ -377,12 +368,12 @@ pub fn probe_ada_tpc_reconfig<R: RegisterIo>(regs: &mut R) -> AdaTpcProbe {
             g += 1;
             continue;
         };
-        if is_bad_read(opt_dis)
-            || is_bad_read(reconf)
-            || is_bad_read(defective)
-            || is_bad_read(disable_cp)
-            || is_bad_read(ctrl)
-            || is_bad_read(ovr)
+        if is_pri_fault_word(opt_dis)
+            || is_pri_fault_word(reconf)
+            || is_pri_fault_word(defective)
+            || is_pri_fault_word(disable_cp)
+            || is_pri_fault_word(ctrl)
+            || is_pri_fault_word(ovr)
         {
             g += 1;
             continue;
@@ -627,7 +618,7 @@ impl AdaTpcOvrHandoff {
                 let Ok(st_rb) = regs.read32(status_opt_tpc_gpc_reg(g)) else {
                     return Err(g as u8);
                 };
-                if is_bad_read(ovr_rb) || is_bad_read(st_rb) || ovr_rb != target_ovr {
+                if is_pri_fault_word(ovr_rb) || is_pri_fault_word(st_rb) || ovr_rb != target_ovr {
                     return Err(g as u8);
                 }
                 let cand = u32::from(self.candidate_mask[g]);
@@ -651,7 +642,7 @@ impl AdaTpcOvrHandoff {
             if (self.target_gpc_mask & bit) != 0 {
                 let orig = u32::from(self.orig_ovr[g]);
                 let verified = regs.write32(gpc_ovr_reg(g), orig).is_ok()
-                    && matches!(regs.read32(gpc_ovr_reg(g)), Ok(rb) if !is_bad_read(rb) && rb == orig);
+                    && matches!(regs.read32(gpc_ovr_reg(g)), Ok(rb) if !is_pri_fault_word(rb) && rb == orig);
                 if verified {
                     self.target_gpc_mask &= !bit;
                 }
@@ -773,7 +764,7 @@ impl AdaTpcOvrHandoff {
                 else {
                     return self.rollback(regs, AdaTpcRollbackReason::BusError, 0);
                 };
-                if is_bad_read(r) || is_bad_read(w) {
+                if is_pri_fault_word(r) || is_pri_fault_word(w) {
                     return self.rollback(regs, AdaTpcRollbackReason::BusError, w);
                 }
                 if (w & WPR_LOCK_BIT) != 0 {
@@ -793,7 +784,7 @@ impl AdaTpcOvrHandoff {
                 let Ok(w) = regs.read32(WPR_ALLOW_WRITE) else {
                     return self.rollback(regs, AdaTpcRollbackReason::BusError, 0);
                 };
-                if is_bad_read(w) {
+                if is_pri_fault_word(w) {
                     return self.rollback(regs, AdaTpcRollbackReason::BusError, w);
                 }
                 if (w & WPR_LOCK_BIT) != 0 {
@@ -818,7 +809,7 @@ impl AdaTpcOvrHandoff {
                 let Ok(w) = regs.read32(WPR_ALLOW_WRITE) else {
                     return self.rollback(regs, AdaTpcRollbackReason::BusError, 0);
                 };
-                if is_bad_read(w) {
+                if is_pri_fault_word(w) {
                     return self.rollback(regs, AdaTpcRollbackReason::BusError, w);
                 }
                 if (w & WPR_LOCK_BIT) != 0 {

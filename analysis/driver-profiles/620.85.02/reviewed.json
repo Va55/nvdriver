@@ -99,6 +99,50 @@
   "evidence": "f80e37692952b9a0",
   "note": "GR_COPY_GOLDEN_CTX_IMAGE (GMCAPI_PHYSICAL, DYNAMIC NVKV in per gmcapi_gr.h, 0 B out, flags 0): CPU->GSP physical command (never sent as GSP->CPU event; zero CPU-RM callers in 620.73.04). Added gmcapi_cmd::GR_COPY_GOLDEN_CTX_IMAGE, gr_copy_keys + encode_gr_copy_golden_ctx_image NVKV encoder, check_gmc_request validation, and profile table dispatch coverage in gsp_gmc.rs / gsp_gmc_tests.rs."
  },
+ "hardware:chip-id:GB202": {
+  "evidence": "2241dfc92fff85d9",
+  "note": "Verified PMC_BOOT_42 identity 0x1b2 (434) from ogkm-620.85.02 g_hal_archimpl.h and nv_ref.h; routed via local_class_db."
+ },
+ "hardware:chip-id:GB203": {
+  "evidence": "1cc8a0407d2e567f",
+  "note": "Verified PMC_BOOT_42 identity 0x1b3 (435, RTX 5070 Ti) from ogkm-620.85.02 g_hal_archimpl.h and nv_ref.h; routed via local_class_db."
+ },
+ "hardware:chip-id:GB205": {
+  "evidence": "2cf89f76572f37d3",
+  "note": "Verified PMC_BOOT_42 identity 0x1b5 (437) from ogkm-620.85.02 g_hal_archimpl.h and nv_ref.h; routed via local_class_db."
+ },
+ "hardware:chip-id:GB206": {
+  "evidence": "d1597c1ed375fa33",
+  "note": "Verified PMC_BOOT_42 identity 0x1b6 (438) from ogkm-620.85.02 g_hal_archimpl.h and nv_ref.h; routed via local_class_db."
+ },
+ "hardware:chip-id:GB207": {
+  "evidence": "e02b82372917e78a",
+  "note": "Verified PMC_BOOT_42 identity 0x1b7 (439) from ogkm-620.85.02 g_hal_archimpl.h and nv_ref.h; routed via local_class_db."
+ },
+ "hardware:class-db:GB202": {
+  "evidence": "2b1c9573297d9cf3",
+  "note": "Extracted from ogkm-620.85.02 g_gpu_class_list.c with ENG_SEC2 mapped to Eng::Sec2(0x26) matching gpu.c:7018-7020; admitted in LOCAL_CLASS_CHIPS with FSP/FMC 256 B R620 boot args."
+ },
+ "hardware:class-db:GB203": {
+  "evidence": "ea8b7879c1831e9e",
+  "note": "Extracted from ogkm-620.85.02 g_gpu_class_list.c (169 descriptors, ENG_SEC2 -> Eng::Sec2(0x26) per gpu.c:7018-7020); admitted in LOCAL_CLASS_CHIPS and covered by gb203_620_class_db_filters_sec2_by_caps."
+ },
+ "hardware:class-db:GB205": {
+  "evidence": "d45e78e5b2ec0373",
+  "note": "Extracted from ogkm-620.85.02 g_gpu_class_list.c with ENG_SEC2 -> Eng::Sec2(0x26) per gpu.c:7018-7020; admitted in LOCAL_CLASS_CHIPS."
+ },
+ "hardware:class-db:GB206": {
+  "evidence": "d45e78e5b2ec0373",
+  "note": "Extracted from ogkm-620.85.02 g_gpu_class_list.c with ENG_SEC2 -> Eng::Sec2(0x26) per gpu.c:7018-7020; admitted in LOCAL_CLASS_CHIPS."
+ },
+ "hardware:class-db:GB207": {
+  "evidence": "d12764c320388dbf",
+  "note": "Extracted from ogkm-620.85.02 g_gpu_class_list.c with ENG_SEC2 -> Eng::Sec2(0x26) per gpu.c:7018-7020; admitted in LOCAL_CLASS_CHIPS."
+ },
+ "hardware:engine-type:NV2080_ENGINE_TYPE_SEC2": {
+  "evidence": "a49737253d7cdebd",
+  "note": "NV2080_ENGINE_TYPE_SEC2 = 0x26 (38, cl2080_notification.h:329); gpuCheckEngineWithOrderList_KERNEL (gpu.c:7018-7020) checks RM_ENGINE_TYPE_SEC2 in engineCaps, wired as Eng::Sec2(0x26) -> ReportedEngine::Caps(0x26)."
+ },
  "key:si:DEFAULT_TIMEOUT_US_COMPUTE_MODE": {
   "evidence": "9c4f1bae8392f7c9",
   "note": "d3742889: encode_system_info sends it as _kgspEncodeSystemInfo 620.85.02 does (kernel_gsp.c 6165-6168); values are the profile facts defaults.timeout_us_* from g_gpu_nvoc.h (third word of the SEQ32_3U)"

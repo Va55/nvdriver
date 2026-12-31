@@ -25,6 +25,7 @@ HARNESS = """#include <assert.h>
 typedef uint32_t u32; typedef uint64_t u64; typedef struct { int v; } atomic_t;
 typedef struct { bool held; } spinlock_t; typedef struct { int d; } wait_queue_head_t;
 struct mutex { bool held; int w; }; struct completion { unsigned done; int w; };
+struct work_struct { int unused; };
 struct delayed_work { int d; }; struct miscdevice { int d; }; struct nv_rs_gpu_key { int d; };
 struct nv_rs_pci { int id; }; struct task_struct { int id; };
 /*STRUCT*/
@@ -64,7 +65,8 @@ static unsigned long wait_for_completion_timeout(struct completion *c, unsigned 
     while (!c->done) { c->w++; comp_w++; pthread_cond_broadcast(&cv); swait(); c->w--; comp_w--; }
     c->done--; pthread_mutex_unlock(&mu); return 1;
 }
-static int nv_rs_pci_call_unless_suspend_revoked(struct nv_rs_pci *p, void (*cb)(void *), void *x) { (void)p; if (cb) cb(x); return 0; }
+static int nv_rs_pci_call_while_operational(struct nv_rs_pci *p, void (*cb)(void *), void *x) { (void)p; if (cb) cb(x); return 0; }
+static bool nv_rs_pci_is_aer_recovering(struct nv_rs_pci *p) { (void)p; return false; }
 struct device;
 static struct device *nv_rs_pci_device(struct nv_rs_pci *p) { (void)p; return NULL; }
 static void nv_rs_hwmon_worker_ready(struct device *dev) { (void)dev; }

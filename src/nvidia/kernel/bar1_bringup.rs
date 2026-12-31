@@ -71,6 +71,12 @@ unsafe extern "C" {
     fn nv_rs_hwmon_publish_gv100_thermal_limits(
         pci: *mut c_void, max_mc: i32, crit_mc: i32, thermal1_sets_max: bool,
     );
+    #[cfg(not(nv_rs_edu_guest))]
+    fn nv_rs_runtime_bar1_sample_begin(pci: *mut c_void) -> u64;
+    #[cfg(not(nv_rs_edu_guest))]
+    fn nv_rs_runtime_bar1_sample_publish(ticket: u64, bytes: u64);
+    #[cfg(not(nv_rs_edu_guest))]
+    fn nv_rs_runtime_bar1_sample_retire(ticket: u64);
     fn nv_rs_runtime_gr_reset_complete(pci: *mut c_void, rc: i32);
     fn nv_rs_runtime_hshub_get_args(pci: *mut c_void, out_cfg4: *mut u32);
     fn nv_rs_runtime_hshub_complete(pci: *mut c_void, rc: i32);
@@ -181,6 +187,7 @@ struct Bar1Io<'a, 'pages> {
     check_pri_reads: bool,
     default_us: u32,
     deadline_ns: u64,
+    wait_timed_out: bool,
     /// Pages of the pool, highest first, and which are in use.
     pool: Bar1LevelPool,
     /// BAR2 offsets handed out.
@@ -263,7 +270,9 @@ impl bar2_setup::Io for Bar1Io<'_, '_> {
         self.deadline_ns = bar1_deadline(self.default_us);
     }
     fn timeout_check(&mut self, _wait: bar2_setup::Wait) -> NvStatus {
-        bar1_wait(self.deadline_ns)
+        let status = bar1_wait(self.deadline_ns);
+        self.wait_timed_out |= status != NvStatus::OK;
+        status
     }
     /// Not used by the BAR1 module.
     fn l2_invalidate_evict(&mut self, _flags: u32) -> Result<(), NvStatus> {
@@ -450,6 +459,7 @@ pub(crate) fn run(
         check_pri_reads: false,
         default_us,
         deadline_ns: 0,
+        wait_timed_out: false,
         pool: Bar1LevelPool { pages, used },
         placed: 0,
         bar2_base: BAR2_BASE,
@@ -809,7 +819,8 @@ impl DeferredRuntimeHold {
     pub(crate) fn finish_deferred_runtime_hold(
         &mut self,
         pci: *mut c_void,
-        retire_engine: impl FnOnce() -> bool,
+        after_aer_reset: bool,
+        retire_engine: impl FnOnce(Option<&mut dyn FnMut() -> Result<(), i32>>) -> bool,
     ) -> Result<(), i32> {
         let state = self.state();
         if let Some(flush) = state.flush.as_mut() {
@@ -817,14 +828,17 @@ impl DeferredRuntimeHold {
             if command == u32::MAX {
                 return Err(-5);
             }
-            if command & PCI_BUS_MASTER != 0 {
+            if after_aer_reset {
+                // A failed earlier window must restore its flush address and keep DMA off.
+                flush.master_was_on = false;
+            } else if command & PCI_BUS_MASTER != 0 {
                 flush.master_was_on = true;
                 flush.retire_disabled_master = false;
             } else if !flush.retire_disabled_master {
                 flush.master_was_on = false;
             }
         }
-        state.retire_flush(pci)?;
+        RuntimeFlush::retire_pending(&mut state.flush, pci)?;
         let mut io = PraminBar1Io {
             pci,
             pages: &state.pages,
@@ -833,32 +847,36 @@ impl DeferredRuntimeHold {
             default_us: state.default_us,
             deadline_ns: 0,
         };
-        if !state.space.is_bound() && !state.space.needs_destroy() {
+        if !after_aer_reset && !state.space.is_bound() && !state.space.needs_destroy() {
             return retire_engine_and_bar2(
                 &mut state.deferred_fifo_unload,
                 &mut state.deferred_post_unload_skip_reset,
                 &mut state.bar2_disable_pending,
                 &mut state.space,
                 &mut io,
-                retire_engine,
+                || retire_engine(None),
             );
         }
-        let flush = state.flush.insert(RuntimeFlush::new(pci)?);
-        let result = flush.program(pci).and_then(|()| {
+        let flush = state.flush.insert(RuntimeFlush::new(pci, after_aer_reset)?);
+        let result = (|| {
+            if !after_aer_reset {
+                flush.program(pci, false)?;
+            }
             io.restore_window().map_err(|_| -5)?;
+            let mut enable_aer_flush = || flush.program(pci, true);
             retire_engine_and_bar2(
                 &mut state.deferred_fifo_unload,
                 &mut state.deferred_post_unload_skip_reset,
                 &mut state.bar2_disable_pending,
                 &mut state.space,
                 &mut io,
-                retire_engine,
+                || retire_engine(after_aer_reset.then_some(&mut enable_aer_flush)),
             )?;
             state.space_torndown = true;
             release_runtime_space(&mut state.space, &mut state.mapped_va, &state.plan, &mut io)
                 .map_err(|_| -5)
-        });
-        state.retire_flush(pci)?;
+        })();
+        RuntimeFlush::retire_pending(&mut state.flush, pci)?;
         result
     }
 
@@ -901,7 +919,7 @@ impl DeferredRuntimeHold {
         previous: u32,
         master_was_on: bool,
     ) {
-        let mut flush = RuntimeFlush::new(pci).unwrap();
+        let mut flush = RuntimeFlush::new(pci, false).unwrap();
         flush.previous = previous;
         flush.master_was_on = master_was_on;
         flush.programmed = true;
@@ -911,20 +929,9 @@ impl DeferredRuntimeHold {
     pub(crate) fn retire_removed(&mut self) {
         if let Some(flush) = self.state().flush.as_mut() {
             // SAFETY: The PCI owner has drained DMA and retains the device until this context
-            // closes, and `&mut self` grants exclusive access to `flush.dma`.
-            let _ = unsafe { flush.dma.force_close() };
+            // closes.
+            unsafe { flush.retire_removed() };
         }
-    }
-}
-
-#[cfg(not(nv_rs_edu_guest))]
-impl RuntimeHoldState {
-    fn retire_flush(&mut self, pci: *mut c_void) -> Result<(), i32> {
-        if let Some(flush) = self.flush.as_mut() {
-            flush.retire(pci)?;
-            self.flush = None;
-        }
-        Ok(())
     }
 }
 
@@ -938,7 +945,7 @@ impl Drop for DeferredRuntimeHold {
 }
 
 #[cfg(not(nv_rs_edu_guest))]
-struct RuntimeFlush {
+pub(crate) struct RuntimeFlush {
     dma: LinuxDma,
     backing: Option<Backing>,
     mapping: Option<DeviceMapping>,
@@ -951,14 +958,15 @@ struct RuntimeFlush {
 #[cfg(not(nv_rs_edu_guest))]
 impl RuntimeFlush {
     #[inline(never)]
-    fn new(pci: *mut c_void) -> Result<Self, i32> {
+    pub(crate) fn new(pci: *mut c_void, after_aer_reset: bool) -> Result<Self, i32> {
         let previous = read_pri32(pci, FLUSH_ADDRESS_REGISTER).map_err(|_| -5)?;
         let command = pci_read32_checked(pci, u64::from(PCI_COMMAND)).map_err(|_| -5)?;
-        if command == u32::MAX {
+        let master_was_on = command & PCI_BUS_MASTER != 0;
+        if command == u32::MAX || (after_aer_reset && master_was_on) {
             return Err(-5);
         }
-        // SAFETY: `pci` is a live `nv_rs_pci` adapter token owned by the deferred runtime hold,
-        // and `dma` is closed in `retire` or `retire_removed` before the device is torn down.
+        // SAFETY: The caller pins the live `nv_rs_pci` token for retirement. The owner retains
+        // this context until `retire` or `retire_removed` closes it.
         let mut dma = unsafe { LinuxDma::from_owned_pci(pci, 32) }.map_err(|e| e.0)?;
         let backing = match dma.allocate(FLUSH_BYTES, PAGE) {
             Ok(backing) => backing,
@@ -980,13 +988,13 @@ impl RuntimeFlush {
             backing: Some(backing),
             mapping: Some(mapping),
             previous,
-            master_was_on: command & PCI_BUS_MASTER != 0,
+            master_was_on,
             retire_disabled_master: false,
             programmed: false,
         })
     }
 
-    fn program(&mut self, pci: *mut c_void) -> Result<(), i32> {
+    pub(crate) fn program(&mut self, pci: *mut c_void, after_aer_reset: bool) -> Result<(), i32> {
         let address = self.mapping.ok_or(-5)?.address;
         let reg = u64::from(FLUSH_ADDRESS_REGISTER);
         let value = (address >> FLUSH_ADDRESS_SHIFT) as u32;
@@ -996,13 +1004,35 @@ impl RuntimeFlush {
             return Err(-5);
         }
         if !self.master_was_on {
-            // SAFETY: `pci` is a live `nv_rs_pci` adapter token for the active deferred runtime hold.
-            let error = unsafe { nv_rs_pci_bus_master(pci, true) };
+            // SAFETY: The live PCI token is pinned. The AER callback reaches this only after
+            // verifying that the engine cannot submit DMA and the flush target is pinned.
+            let error = unsafe {
+                if after_aer_reset {
+                    crate::pci::nv_rs_pci_aer_enable_mmu_flush(pci)
+                } else {
+                    nv_rs_pci_bus_master(pci, true)
+                }
+            };
             if error != 0 {
                 return Err(error);
             }
         }
         Ok(())
+    }
+
+    pub(crate) fn retire_pending(slot: &mut Option<Self>, pci: *mut c_void) -> Result<(), i32> {
+        if let Some(flush) = slot.as_mut() {
+            flush.retire(pci)?;
+            *slot = None;
+        }
+        Ok(())
+    }
+
+    /// # Safety
+    /// The PCI owner has drained DMA and retains the device until this context closes.
+    pub(crate) unsafe fn retire_removed(&mut self) {
+        // SAFETY: The caller has confirmed that the removed device cannot reach the flush page.
+        let _ = unsafe { self.dma.force_close() };
     }
 
     fn disable_bus_master(pci: *mut c_void) -> i32 {
@@ -1311,6 +1341,7 @@ pub(crate) fn run_runtime_hold(
         check_pri_reads: true,
         default_us,
         deadline_ns: 0,
+        wait_timed_out: false,
         pool: Bar1LevelPool { pages, used: [false; POOL] },
         placed: 0,
         bar2_base: BAR2_BASE_RUNTIME,
@@ -1327,6 +1358,9 @@ pub(crate) fn run_runtime_hold(
     // SAFETY: `pci` is a live `nv_rs_pci` token owned by `guard`, and the reserved slot is
     // paired with `complete_runtime_bar1` before returning.
     let slot = unsafe { crate::rmapi_node::reserve_runtime_bar1(pci) }.map_err(RuntimeHoldError::Startup)?;
+    // SAFETY: The runtime lease pins pci through bring-up and retirement. Only
+    // the dedicated PCI worker can get a publication ticket.
+    let sample_ticket = unsafe { nv_rs_runtime_bar1_sample_begin(pci) };
     let initialized = space.instance_block_zero_checked(&mut io, plan)
         .and_then(|()| space.init_checked(&mut io, plan));
     let (started, startup) = if initialized == Ok(NvStatus::OK) {
@@ -1367,6 +1401,9 @@ pub(crate) fn run_runtime_hold(
         if !use_dynamic {
             io.note(NOTE_MAP, mapped.map_or(u32::MAX, |va| (va >> 12) as u32));
         }
+        // Space::map preserves stock's wait-error handling. Require a confirmed
+        // invalidate and flush sequence for the saved measurement.
+        let initial_bar1_verified = mapped.is_some() && !io.wait_timed_out;
         // SAFETY: The runtime lease keeps `pci` live. The caller holds the RM API lock
         // and activation acquires the node lock in that order.
         let startup = unsafe {
@@ -1375,6 +1412,7 @@ pub(crate) fn run_runtime_hold(
                 main_ctx_size,
                 mapped.unwrap_or(0),
                 if mapped.is_some() { map_bytes } else { 0 },
+                initial_bar1_verified,
                 use_dynamic,
                 computed.usable,
                 nvlink_ready,
@@ -1388,6 +1426,13 @@ pub(crate) fn run_runtime_hold(
         } else {
             startup
         };
+        let startup = startup.map(|facts| {
+            if let Some(bytes) = facts.bar1_static_bytes {
+                // SAFETY: This worker owns the ticket and passes the verified length by value.
+                unsafe { nv_rs_runtime_bar1_sample_publish(sample_ticket, bytes) };
+            }
+            facts.thermal_limits
+        });
         let startup = startup.and_then(|mut limits| {
             // SAFETY: `pci` is a live `nv_rs_pci` token owned by `guard`, and `cfg` is a valid
             // 4-element `[u32; 4]` out-buffer for `nv_rs_runtime_hshub_get_args`.
@@ -1429,6 +1474,9 @@ pub(crate) fn run_runtime_hold(
     } else {
         (false, Err(-5))
     };
+    // SAFETY: This worker still owns the ticket. Retire it before releasing
+    // any of the runtime's BAR1 mappings.
+    unsafe { nv_rs_runtime_bar1_sample_retire(sample_ticket) };
     let mut io = Bar1Io { pages: None, ..io };
     let retirement = if started {
         // SAFETY: `pci` is a live `nv_rs_pci` token owned by `guard` and `activate_runtime`
@@ -1797,6 +1845,7 @@ mod runtime_hold_tests {
                 check_pri_reads: true,
                 default_us: 1,
                 deadline_ns: 0,
+                wait_timed_out: false,
                 pool: Bar1LevelPool { pages: [0; POOL], used: [false; POOL] },
                 placed: 0,
                 bar2_base: BAR2_BASE_RUNTIME,

@@ -527,6 +527,15 @@ int main(int argc, char **argv)
             if (!crtc)
                 continue;
             on = crtc->mode_valid && crtc->buffer_id != 0;
+            if (on) {
+                /* DPMS off can retain both the mode and the primary framebuffer. */
+                int found;
+                uint32_t is_active = prop_value(fd, crtc->crtc_id, DRM_MODE_OBJECT_CRTC,
+                                                "ACTIVE", &found);
+
+                if (found && !is_active)
+                    on = 0;
+            }
             if (on)
                 active++;
             printf("CRTC %u active=%d fb=%u mode=%ux%u@%u\n", crtc->crtc_id,

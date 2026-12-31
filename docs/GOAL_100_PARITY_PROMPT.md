@@ -1,4 +1,4 @@
-/goal Perform a closed-world, exhaustive REA parity audit and port of NVIDIA 580.178.04 into nvidia-driver-rs until ZERO unported functionality remains.
+/goal Perform a closed-world, exhaustive REA parity audit and port of NVIDIA 580.178.04 into nvdriver until ZERO unported functionality remains.
 
 ## Core Rule
 Do NOT sample "top N gaps" and stop. You MUST enumerate the COMPLETE surface of the original 580.178.04 driver binaries on disk (`target/stock-580-kmods/nvidia/nv-kernel.o_binary`, `target/stock-580-kmods/nvidia.ko`, `target/stock-580-kmods/nvidia-uvm.ko`, `target/stock-580-kmods/nvidia-modeset.ko`, `target/stock-580-kmods/nvidia-drm.ko`, `target/stock-580-kmods/nvidia-peermem.ko`, plus userspace callers `libcuda.so.1`, `libnvidia-ml.so.1`, `libGLX_nvidia.so`) using REA MCP tools (`inspect_kernel_module`, `inspect_with_objdump`, `open_binary`, `procedure_pseudo_code`, `procedure_assembly`, `procedure_callees`, `xrefs`, `build_reconstruction_obligation_ledger`, `evaluate_reconstruction_coverage`).

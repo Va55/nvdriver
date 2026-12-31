@@ -5,10 +5,11 @@
 //! [`read_topology`] finds the active GPCs, TPCs and PPCs, and writes nothing. [`init`] replays
 //! `sw_nonctx`, copies the FB MMU words into the GPC MMUs, and programs zcull, the active LTC and
 //! ROP counts and the exception enables; its caller has just reset GR and lets no channel reach it.
+use super::bar0_poll::{checked, Wait, WaitError};
 use super::gr_golden::{
-    crstr_share, encode_crstr_tile_map, gp100, gp100::PPCS_PER_GPC, is_pri_error, pascal_tile_map,
-    GoldenRegions, Io, PascalTopology, GENERIC, GPC_STRIDE, GPC_UNICAST_BASE, GR_ACTIVITY_PENDING,
-    MAX_POLLS, PPC_IN_GPC_BASE, PPC_STRIDE, TIMEOUT, TPC_IN_GPC_BASE, TPC_STRIDE,
+    crstr_share, encode_crstr_tile_map, gp100, gp100::PPCS_PER_GPC, pascal_tile_map, GoldenRegions,
+    Io, PascalTopology, GENERIC, GPC_STRIDE, GPC_UNICAST_BASE, GR_ACTIVITY_PENDING, MAX_POLLS,
+    PPC_IN_GPC_BASE, PPC_STRIDE, TIMEOUT, TPC_IN_GPC_BASE, TPC_STRIDE,
 };
 use super::pascal_sm_order::{PesMasks, MAX_GPCS, MAX_TPCS_PER_GPC};
 use crate::le::idx;
@@ -59,12 +60,23 @@ const fn gpc_register(gpc: u32, offset: u32) -> u32 {
     GPC_UNICAST_BASE + gpc * GPC_STRIDE + offset
 }
 
-fn read<I: Io>(io: &mut I, register: u32) -> Result<u32, NvStatus> {
-    let value = io.read32(register);
-    if is_pri_error(value) {
-        return Err(TIMEOUT);
-    }
-    Ok(value)
+/// Reads `register`. A failed read is [`TIMEOUT`].
+pub(super) fn read<I: Io>(io: &mut I, register: u32) -> Result<u32, NvStatus> {
+    checked(io.read32(register)).map_err(|_| TIMEOUT)
+}
+
+/// Waits up to [`MAX_POLLS`] reads, 1 us apart. A failed read ends the wait, with [`TIMEOUT`] too.
+pub(super) fn wait<I: Io>(
+    io: &mut I,
+    read: impl FnMut(&mut I) -> Result<u32, WaitError>,
+    ready: impl FnMut(u32) -> bool,
+) -> Result<(), NvStatus> {
+    let limit = Wait {
+        tries: MAX_POLLS,
+        step_us: 1,
+    };
+    let done = limit.until(io, read, I::delay_us, ready);
+    done.map(drop).map_err(|_| TIMEOUT)
 }
 
 fn set_bits<I: Io>(io: &mut I, register: u32, bits: u32) -> Result<(), NvStatus> {
@@ -149,14 +161,12 @@ fn init_gpc_mmu<I: Io>(io: &mut I) -> Result<(), NvStatus> {
 
 /// Waits for `NV_PGRAPH_ACTIVITY` to clear. The golden path's `wait_gr_idle` returns at once
 /// here, since no context is resident yet.
-fn wait_quiet<I: Io>(io: &mut I) -> Result<(), NvStatus> {
-    for _ in 0..MAX_POLLS {
-        if read(io, GR_ACTIVITY_PENDING)? & 1 == 0 {
-            return Ok(());
-        }
-        io.delay_us(1);
-    }
-    Err(TIMEOUT)
+pub(super) fn wait_quiet<I: Io>(io: &mut I) -> Result<(), NvStatus> {
+    wait(
+        io,
+        |io| checked(io.read32(GR_ACTIVITY_PENDING)),
+        |pending| pending & 1 == 0,
+    )
 }
 
 /// `gf100_gr_init_vsc_stream_master`, `gf100_gr_init_zcull`, `gm200_gr_init_num_active_ltcs` and
@@ -243,8 +253,10 @@ fn init_exceptions<I: Io>(io: &mut I, topology: &Topology) -> Result<(), NvStatu
                 (0x224, 0xc000_0000),
                 (0x084, 0xc000_0000),
                 (0x430, 0xc000_0000),
-                (0x644, 0x00df_fffe),
-                (0x64c, 0x105),
+                // Warp and global ESR report masks as stock 580.178.04 leaves them on a Tesla
+                // P100 (docs/FIELD-REPORT-tesla-p100-stock-baseline.md, section 4).
+                (0x644, 0x00d3_eff2),
+                (0x64c, 0x17f),
             ] {
                 io.write32(base + offset, value);
             }

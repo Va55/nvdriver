@@ -71,7 +71,7 @@ fn service(result: Result<NvStatus, NvStatus>) -> Result<NvStatus, Error> {
 }
 /// Exact028157 mantissa/exponent reduction used by selected027984 acquire
 /// timeout policy. Inputs are an unsigned64 duration and16/4-bit field widths.
-fn acquire_word(p: RamfcParameters) -> u32 {
+pub(crate) fn acquire_word(p: RamfcParameters) -> u32 {
     if p.acquire_timeout_ms == 0 && !p.acquire_timeout_enabled {
         return 0x7ffff902;
     }

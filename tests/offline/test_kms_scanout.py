@@ -462,11 +462,11 @@ drmModeObjectProperties *drmModeObjectGetProperties(int fd, uint32_t obj_id, uin
         p->props[0] = 1;  p->prop_values[0] = 0; /* CRTC_ID */
         p->props[1] = 14; p->prop_values[1] = (obj_id == 20) ? 77 : 0; /* EDID blob_id */
     } else if (obj_type == DRM_MODE_OBJECT_CRTC) {
-        p->count_props = 2;
+        p->count_props = env_int("FAIL_ATOMIC_CAP") ? 0 : 2;
         p->props = calloc(2, sizeof(uint32_t));
         p->prop_values = calloc(2, sizeof(uint64_t));
-        p->props[0] = 2; p->prop_values[0] = 0; /* MODE_ID */
-        p->props[1] = 3; p->prop_values[1] = 0; /* ACTIVE */
+        p->props[0] = 2; p->prop_values[0] = 42; /* MODE_ID */
+        p->props[1] = 3; p->prop_values[1] = env_int("CRTC_ACTIVE"); /* ACTIVE */
     } else {
         p->count_props = 11;
         p->props = calloc(11, sizeof(uint32_t));
@@ -646,6 +646,16 @@ class KmsScanoutTests(unittest.TestCase):
         self.assertIn("CONNECTOR Virtual-1 connected modes=1 type=Virtual class=virtual", res.stdout)
         c = self._counters(res.stderr)
         self.assertEqual(c["blob0"], 0)
+
+    def test_status_checks_active_even_when_mode_and_framebuffer_are_retained(self) -> None:
+        for active, legacy, expected in ((0, 0, 0), (1, 0, 1), (0, 1, 1)):
+            with self.subTest(active=active, legacy=legacy):
+                res = self._run("--status", extra_env={
+                    "CRTC_ACTIVE": str(active), "FAIL_ATOMIC_CAP": str(legacy),
+                })
+                self.assertEqual(res.returncode, 0 if expected else 4, res.stderr)
+                self.assertIn(f"CRTC 10 active={expected} fb=500 mode=64x64@60", res.stdout)
+                self.assertIn(f"RESULT status active_crtcs={expected}", res.stdout)
 
     def test_modeset_fails_fast_when_atomic_cap_rejected(self) -> None:
         res = self._run("--card", "/dev/dri/card0", "--frames", "2", "--hold-ms", "0",

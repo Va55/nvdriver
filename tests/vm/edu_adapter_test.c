@@ -404,6 +404,7 @@ u32 nv_rs_rmapi_os_alloc_pages(u64 count,u64 page,bool contiguous,u32 cache,u64 
 u32 nv_rs_rmapi_os_alloc_gtt(u32 gpu_id,u64 count,u64 *token);
 bool nv_rs_rmapi_gtt_coherent(u32 gpu_id,u64 token);
 void nv_rs_rmapi_os_free_pages(u64 token);
+void nv_rs_rmapi_free_gtt_late(bool late);
 u32 nv_rs_rmapi_os_page_phys(u64 token,u64 page_index,u64 *phys);
 u32 nv_rs_rmapi_os_page_dma(u32 gpu_id,u64 token,u64 page_index,u64 *dma_out);
 u32 nv_rs_rmapi_os_kernel_write(u32 gpu_id,u64 token,u64 offset,const u8 *bytes,size_t length);
@@ -463,6 +464,20 @@ static bool rmapi_page_cache_is(u64 phys,u32 cache)
 {
  return rmapi_pte_cache_is((unsigned long)page_address(pfn_to_page(phys>>PAGE_SHIFT)),rmapi_expected_linear_mode(cache));
 }
+struct rmapi_free_work{struct work_struct work;u64 token;};
+static void rmapi_free_work_fn(struct work_struct *work)
+{
+ nv_rs_rmapi_os_free_pages(container_of(work,struct rmapi_free_work,work)->token);
+}
+/* Frees `token` from another task. */
+static void rmapi_free_elsewhere(u64 token)
+{
+ struct rmapi_free_work free={.token=token};
+ INIT_WORK_ONSTACK(&free.work,rmapi_free_work_fn);
+ schedule_work(&free.work);
+ flush_work(&free.work);
+ destroy_work_on_stack(&free.work);
+}
 /* The guest sets a 1 MiB cap. Cross multiple DMA batches and exhaust it across two records. */
 static int rmapi_gtt_check(u32 gpu_id)
 {
@@ -474,8 +489,16 @@ static int rmapi_gtt_check(u32 gpu_id)
  if(!e&&nv_rs_rmapi_os_page_dma(gpu_id,second,half-1,&dma))e=-EIO;
  if(!e&&!nv_rs_rmapi_gtt_coherent(gpu_id,second))e=-EIO;
  if(!e&&nv_rs_rmapi_os_alloc_gtt(gpu_id,1,&extra)!=0x51)e=-EINVAL;
+ /* a late free ends the record at once, and gives its pages back with the second call */
+ nv_rs_rmapi_free_gtt_late(true);
  if(first)nv_rs_rmapi_os_free_pages(first);
  if(!e&&nv_rs_rmapi_gtt_coherent(gpu_id,first))e=-EINVAL;
+ if(!e&&nv_rs_rmapi_os_alloc_gtt(gpu_id,1,&extra)!=0x51)e=-EINVAL;
+ /* what another task frees meanwhile gives its pages back at once */
+ if(second)rmapi_free_elsewhere(second);
+ second=0;
+ if(!e&&nv_rs_rmapi_os_alloc_gtt(gpu_id,half,&second))e=-ENOMEM;
+ nv_rs_rmapi_free_gtt_late(false);
  if(!e&&nv_rs_rmapi_os_alloc_gtt(gpu_id,half,&extra))e=-ENOMEM;
  if(extra)nv_rs_rmapi_os_free_pages(extra);
  if(second)nv_rs_rmapi_os_free_pages(second);
@@ -812,10 +835,10 @@ static int rmapi_start(void)
  if(!e)e=rmapi_user_pages_memtype_check(1);
  if(!e)e=rmapi_user_pages_memtype_check(2);
  if(!e)e=rmapi_user_pages_split_check();
- if(e){nv_rs_rmapi_node_gpu_remove(rmapi_gpu);pci_dev_put(rmapi_gpu);rmapi_gpu=NULL;nv_rs_rmapi_node_exit();return e;}
+ if(e){nv_rs_rmapi_node_gpu_remove(rmapi_gpu,NULL);pci_dev_put(rmapi_gpu);rmapi_gpu=NULL;nv_rs_rmapi_node_exit();return e;}
  return 0;
 }
-static void rmapi_stop(void){if(!rmapi_gpu)return;nv_rs_rmapi_node_gpu_remove(rmapi_gpu);pci_dev_put(rmapi_gpu);rmapi_gpu=NULL;nv_rs_rmapi_node_exit();}
+static void rmapi_stop(void){if(!rmapi_gpu)return;nv_rs_rmapi_node_gpu_remove(rmapi_gpu,NULL);pci_dev_put(rmapi_gpu);rmapi_gpu=NULL;nv_rs_rmapi_node_exit();}
 static int __init start(void){int e=nv_rs_event_workqueue_init();if(e)return e;e=vm_software_manager_init();if(e){WARN_ON(vm_software_manager_shutdown());nv_rs_event_workqueue_destroy();return e;}e=pci_register_driver(&driver);if(e){WARN_ON(vm_software_manager_shutdown());nv_rs_event_workqueue_destroy();return e;}if(!passed){pci_unregister_driver(&driver);WARN_ON(vm_software_manager_shutdown());nv_rs_event_workqueue_destroy();return -ENODEV;}e=vm_gp100?0:rmapi_start();if(e){pci_unregister_driver(&driver);WARN_ON(vm_software_manager_shutdown());nv_rs_event_workqueue_destroy();return e;}return 0;}
 static void __exit stop(void){rmapi_stop();pci_unregister_driver(&driver);nv_rs_event_workqueue_destroy();WARN_ON(vm_software_manager_shutdown());}
 module_init(start);module_exit(stop);MODULE_LICENSE("Dual MIT/GPL");MODULE_DESCRIPTION("Guest-only PCI/DMA/IRQ adapter validation on QEMU EDU");

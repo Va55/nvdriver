@@ -30,6 +30,17 @@ class Pairs(unittest.TestCase):
                                pr(2, ["HANDOFF.md", "reports/a.json", "y"])])
         self.assertEqual(pairs, [])
 
+    def test_unequal_file_sets_score_the_same_in_either_order(self):
+        larger = pr(1, ["a", "b", "c", "d", "e"], "larger")
+        for files, expected in ((["a", "b", "c"], []), (["a", "b", "c", "d"], [{
+            "a": 1, "b": 2, "ratio": 0.8, "shared": 4,
+            "title_a": "larger", "title_b": "smaller",
+        }])):
+            smaller = pr(2, files, "smaller")
+            for prs in ([larger, smaller], [smaller, larger]):
+                with self.subTest(files=files, order=[p["number"] for p in prs]):
+                    self.assertEqual(pd.find_pairs(prs), expected)
+
     def test_only_filtered_files_never_match(self):
         self.assertEqual(pd.find_pairs([pr(1, ["HANDOFF.md"]), pr(2, ["HANDOFF.md"])]), [])
 

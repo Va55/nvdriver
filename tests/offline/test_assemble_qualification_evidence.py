@@ -29,10 +29,24 @@ class AssemblyTests(unittest.TestCase):
         (self.root / name).write_text(json.dumps(fragment))
         return name
 
+    def test_empty_build_receipt_reports_its_path(self):
+        name = self.save("empty-build-receipt.json", {})
+        (self.root / name).write_bytes(b"")
+        matrix, verdict = self.row(0x17, build_receipt=name)
+        self.assertEqual(matrix["schema"], 2)
+        self.assertTrue(any(f"{name}: invalid JSON" in reason for reason in verdict["rows"][0]["blockers"]))
+
+    def test_undecodable_build_receipt_reports_its_path(self):
+        name = "undecodable-build-receipt.json"
+        (self.root / name).write_bytes(b'{"name":"\xff"}')
+        _, verdict = self.row(0x17, build_receipt=name)
+        self.assertTrue(any(f"{name}: invalid JSON" in reason for reason in verdict["rows"][0]["blockers"]))
+
     def test_one_row_is_not_full_qualification(self):
         m, v = self.row(0x17)
         self.assertEqual(len(m["architectures"]), 1)
         self.assertEqual(v["architectures_passing"], 1)
+        self.assertIn("at least 2 passing architectures required; got 1", v["content_checked_gate_blockers"])
         self.assertFalse(v["passes_declared_checks"])
         self.assertFalse(v["rows"][0]["blockers"])
 

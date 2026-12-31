@@ -51,7 +51,7 @@ The attempt begins before the existing initialization step. The capture records
 the already-prepared bootloader input (bundled image or external container),
 external booter inputs before handle release, and the final bundled load/unload
 pair after release fallback is settled. On non-FMC paths it also hashes the
-existing VBIOS copy (including its normalized padding), not a new ROM read.
+existing VBIOS copy (the image chain read from the PROM, without padding), not a new ROM read.
 An explicit required-role mask records the existing FMC/non-FMC path selection.
 The parser requires role 0 (bootloader) for FMC and all four roles (bootloader,
 load/unload booters, copied VBIOS) otherwise; missing hashes and inconsistent

@@ -19,6 +19,15 @@
    user names, local paths, MAC/IP addresses and raw diagnostics. It keeps
    the GPU model, PCI vendor/device ID, software versions, settings and
    measurements. The tool never uploads results.
+
+   For incomplete runs, each capture in `result.json` keeps its `passed` and
+   `interrupted` flags, a scrubbed `stop` reason (or `null`), and structured
+   `worker_errors`. Recorded metrics can be partial or skipped; a skipped
+   metric has no statistics. A metric that was never recorded may be absent.
+   The `tests` object contains only recognized test summaries with a supported
+   status and numeric duration. The `llm` object may be empty when no backend
+   metadata was recorded. Missing entries do not indicate a successful run.
+
 4. Open a [Real-Silicon GPU Bring-up Report issue](../../.github/ISSUE_TEMPLATE/gpu_bringup_report.yml)
    and use its requested **Benchmark** field to paste `report.md` and attach
    `result.json`. If the issue form rejects a JSON attachment, use a ZIP.

@@ -1,6 +1,9 @@
+import contextlib
 import importlib.util
+import io
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
 ROOT = Path(__file__).resolve().parents[2]
 _spec = importlib.util.spec_from_file_location("pr_labels", ROOT / "tools/pr_labels.py")
@@ -96,6 +99,21 @@ class Completeness(unittest.TestCase):
 class LabelNameEncoding(unittest.TestCase):
     def test_slash_is_one_path_segment(self):
         self.assertEqual(pl.quote("size/XS", safe=""), "size%2FXS")
+
+
+class ApplyGuards(unittest.TestCase):
+    def test_missing_replacement_leaves_existing_label(self):
+        stderr = io.StringIO()
+        with (
+            patch.object(pl, "repo_labels", return_value={"size/S"}),
+            patch.object(pl, "fetch_files", return_value=[f("Makefile", 1)]),
+            patch.object(pl, "fetch_labels", return_value={"size/S"}),
+            patch.object(pl, "_gh", side_effect=AssertionError("unexpected label write")) as gh,
+            contextlib.redirect_stderr(stderr),
+        ):
+            self.assertEqual(pl.main(["--pr", "1", "--apply"]), 1)
+        gh.assert_not_called()
+        self.assertIn("labels missing in repo: size/XS", stderr.getvalue())
 
 
 class PrForSha(unittest.TestCase):

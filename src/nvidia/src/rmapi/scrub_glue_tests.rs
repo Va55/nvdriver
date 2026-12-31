@@ -128,7 +128,7 @@ impl Engine for Scripted {
     fn bind(&mut self, _: u32, _: u32, _: u32) -> NvStatus {
         status::NOT_SUPPORTED
     }
-    fn enable(&mut self, _: u32, _: u32) -> NvStatus {
+    fn enable(&mut self, _: u32, _: u32, _: Instance) -> NvStatus {
         status::NOT_SUPPORTED
     }
     fn disable(&mut self, _: u32, _: u32) -> NvStatus {

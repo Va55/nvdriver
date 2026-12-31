@@ -756,6 +756,16 @@ nv_rs_hook_missing_580_dir() { # nv_rs_hook_missing_580_dir STOCK_DIR
     ! grep -Eq -- "(^|[[:space:]/\"'])$1([[:space:]/\"';]|$)" "${NV_RS_BOOT_HOOK}"
 }
 
+# 0 when an installed boot hook is not known to load nvidia_rs_dma_retention.ko before nvidia_rs.ko: one that
+# install_desktop_boot.sh wrote before nvidia_rs imported from that module. insmod resolves no dependencies, so it
+# could not load such a core.
+nv_rs_hook_lacks_dma_retention() {
+    [ -f "${NV_RS_BOOT_HOOK}" ] || return 1
+    ! awk '$1 == "insmod" && $2 ~ /\/nvidia_rs_dma_retention\.ko"?$/ { helper = 1 }
+        $1 == "insmod" && $2 ~ /\/nvidia_rs\.ko"?$/ { core = 1; if (!helper) early = 1 }
+        END { exit !(core && !early) }' "${NV_RS_BOOT_HOOK}"
+}
+
 # 0 when a kernel-loadable GSP-RM firmware file for VER matching PCI_BDF's chip family is
 # found by fw_file_exists; 2 when only a compressed file exists and kernel decompression
 # support is unknown (preserving fw_file_exists's note on stderr); 1 when absent.

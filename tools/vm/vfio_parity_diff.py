@@ -633,24 +633,22 @@ def config_problems(stock_report: Any, rust_report: Any, *, same_invocation: boo
             out.append({"field": f"config.host_inputs.{arm}", "problem": (
                 "--home-mount/--extra-blk contents are not hashed, so such reports are refused; only the two arms of one "
                 "parity invocation (which passes neither option) are accepted")})
-    # Verify the Rust report's staged rust_module.sha256 is present and matches
-    # config.ignored_inputs["kernel-open/nvidia_rs.ko"].
-    rust_mod = rust_report.get("rust_module")
-    r_ignored = r_cfg.get("ignored_inputs")
-    staged_sha = rust_mod.get("sha256") if isinstance(rust_mod, dict) else None
-    live_sha = r_ignored.get("kernel-open/nvidia_rs.ko") if isinstance(r_ignored, dict) else None
-    if (
-        not isinstance(staged_sha, str)
-        or not re.fullmatch(r"[0-9a-f]{64}", staged_sha)
-        or not isinstance(live_sha, str)
-        or staged_sha != live_sha
-    ):
-        out.append({
-            "field": "rust_module.sha256",
-            "rust_module": staged_sha,
-            "ignored_inputs": live_sha,
-            "problem": "staged rust_module.sha256 missing or does not match config.ignored_inputs['kernel-open/nvidia_rs.ko']",
-        })
+    # Each module the rust guest loaded must be the live one its configuration names.
+    rvg = _rvg()
+    rust_mod, ignored = rust_report.get("rust_module"), r_cfg.get("ignored_inputs")
+    rust_mod = rust_mod if isinstance(rust_mod, dict) else {}
+    ignored = ignored if isinstance(ignored, dict) else {}
+    for rel, key in rvg.RUST_MODULE_DIGESTS.items():
+        if rel == rvg.LIVE_RUST_HELPER and key not in rust_mod and rel not in ignored:
+            continue  # an older runner: nvidia_rs.ko had no helper module
+        staged_sha, live_sha = rust_mod.get(key), ignored.get(rel)
+        if not isinstance(staged_sha, str) or not re.fullmatch(r"[0-9a-f]{64}", staged_sha) or staged_sha != live_sha:
+            out.append({
+                "field": f"rust_module.{key}",
+                "rust_module": staged_sha,
+                "ignored_inputs": live_sha,
+                "problem": f"staged rust_module.{key} missing or does not match config.ignored_inputs[{rel!r}]",
+            })
     return out
 
 
@@ -1285,9 +1283,11 @@ def _main(argv: list[str] | None, flag: Any) -> int:
         if args.cmd is None and _rvg().USERSPACE_DIR in workload_cmd and not (ROOT / _rvg().USERSPACE_DIR).is_dir():
             ap.error(f"the default workload needs {ROOT / _rvg().USERSPACE_DIR} (the stock 580.178.04 userspace libraries), "
                      "which is missing; install it there or pass --cmd")
-        rust_ko = ROOT / _rvg().LIVE_RUST_MODULE
-        if not rust_ko.is_file():
-            ap.error(f"missing Rust driver module {rust_ko}; build it (`make modules`) before running live parity")
+        for rust_ko in (ROOT / rel for rel in _rvg().RUST_MODULE_DIGESTS):
+            if rust_ko.is_file() and not rust_ko.is_symlink():  # staging for the rust arm does not follow links
+                continue
+            ap.error(f"Rust driver module {rust_ko} is missing or not a regular file; build it (`make modules`) "
+                     "before running live parity")
 
         def do_run() -> dict[str, Any]:
             arms = {}

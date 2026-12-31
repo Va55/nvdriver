@@ -65,23 +65,40 @@ static bool in_worker;
 #define mutex_lock(m) assert(!in_worker || (m) != &nv_rs_uvm_fault_poll_mutex)
 #define mutex_unlock(m) ((void)(m))
 #define mutex_trylock(m) (true)
+#define DEFINE_SPINLOCK(n) int n
+#define spin_lock(l) assert((*(l))++ == 0)
+#define spin_unlock(l) assert((*(l))-- == 1)
 #define queue_delayed_work(wq, work, delay) (queued = true)
 #define cancel_delayed_work_sync(work) (queued = false)
 #define pr_info(...) ((void)0)
 static char xid[256], note[256];
 #define pr_err(...) snprintf(xid, sizeof(xid), __VA_ARGS__)
 #define pr_info_ratelimited(...) snprintf(note, sizeof(note), __VA_ARGS__)
-static bool nv_rs_rmapi_node_trylock(void) { return node_locked = true; }
+static u32 rmapi_tries, fail_rmapi_try;
+static bool nv_rs_rmapi_node_trylock(void)
+{
+    assert(!node_locked);
+    if (++rmapi_tries == fail_rmapi_try)
+        return false;
+    return node_locked = true;
+}
 static void nv_rs_rmapi_node_unlock(void) { node_locked = false; }
 /* Cancelled faults of stock's rings, and whether their recovery asks to come again. */
 static u32 cancels, delivered;
 /* Passes until the pages that a take left out are mapped. */
 static u32 owed_passes;
-static bool busy, second;
+static bool busy, second, pending_replay, notify_during_pass;
+void nv_rs_uvm_fault_poll_start(void);
 static u32 nv_rs_uvm_service_replayable_faults(bool legacy, u32 *mapped, u32 *replays, u32 *gpu,
-                                               u64 *inst, u64 *va)
+                                               u64 *inst, u64 *va, bool *keep_legacy_polling)
 {
     (void)mapped; (void)replays;
+    *keep_legacy_polling = legacy && pending_replay;
+    if (notify_during_pass) {
+        notify_during_pass = false;
+        assert(legacy);
+        nv_rs_uvm_fault_poll_start();
+    }
     if (legacy && owed_passes)
         owed_passes--;
     if (legacy && cancels) {
@@ -95,7 +112,8 @@ static u32 nv_rs_uvm_service_replayable_faults(bool legacy, u32 *mapped, u32 *re
 static u32 nv_rs_rmapi_rc_recover_fault(u32 gpu, u64 inst, u32 xid, bool cancelled, u32 *ch,
                                         u32 *tsg, u32 *diag, bool *stale, bool *retry)
 {
-    (void)gpu; (void)inst; (void)xid; (void)cancelled; (void)ch; (void)tsg; (void)diag;
+    assert(gpu == 7 && inst == 0x1000 && xid == 31 && cancelled);
+    (void)ch; (void)tsg; (void)diag;
     *stale = second;
     *retry = busy;
     delivered += !busy;
@@ -123,6 +141,23 @@ static void tick(void)
 }
 int main(void)
 {
+    assert(!queued && !nv_rs_uvm_fault_poll_active);
+    pending_replay = true;
+    nv_rs_uvm_fault_poll_start();
+    tick();
+    assert(queued && nv_rs_uvm_fault_poll_active == NV_RS_UVM_FAULT_POLL_LEGACY);
+    pending_replay = false;
+    tick();
+    assert(!queued && !nv_rs_uvm_fault_poll_active);
+
+    /* A notification during an empty pass must survive its transition to idle. */
+    nv_rs_uvm_fault_poll_start();
+    notify_during_pass = true;
+    tick();
+    assert(queued && nv_rs_uvm_fault_poll_active == NV_RS_UVM_FAULT_POLL_LEGACY);
+    tick();
+    assert(!queued && !nv_rs_uvm_fault_poll_active);
+
     /* Stock took the only ring: the legacy stop leaves the worker to the cancels. */
     nv_rs_uvm_fault_poll_start();
     cancels = 2;
@@ -135,12 +170,14 @@ int main(void)
     tick();
     assert(delivered == 2 && !cancels && !queued && !nv_rs_uvm_fault_poll_active);
     /* With a serviced ring the worker goes on for that one only. */
+    pending_replay = true;
     nv_rs_uvm_fault_poll_start();
     cancels = 1;
     nv_rs_uvm_fault_poll_cancels();
     tick();
     assert(delivered == 3 && queued && nv_rs_uvm_fault_poll_active == NV_RS_UVM_FAULT_POLL_LEGACY);
     nv_rs_uvm_fault_poll_stop();
+    pending_replay = false;
     assert(!queued);
     /* A second page of a run that its Xid 31 ended: a line, but no second Xid. */
     assert(strstr(xid, "31, Channel") && !note[0]);
@@ -193,6 +230,39 @@ int main(void)
     assert(interleave_clear_mask == 0);
     assert(nv_rs_uvm_fault_poll_active == 0 && queued);
     queued = false;
+
+    /* A cancelled replayable fault still reaches Xid 31 after the ring is idle. */
+    nv_rs_uvm_fault_poll_start();
+    cancels = 1;
+    busy = true;
+    tick();
+    assert(queued && cancels == 1 && nv_rs_uvm_fault_poll_active == NV_RS_UVM_FAULT_POLL_CANCEL);
+    busy = false;
+    tick();
+    assert(!queued && !cancels && !nv_rs_uvm_fault_poll_active);
+
+    /* An IRQ pass leaves a second ready cancellation after hardware polling stops.
+     * A competing RM caller takes the node lock between the worker's passes. */
+    u32 before = delivered;
+    pending_replay = false;
+    cancels = 2;
+    fail_rmapi_try = rmapi_tries + 2;
+    nv_rs_uvm_fault_poll_start();
+    tick();
+    assert(delivered == before + 1 && cancels == 1);
+    assert(queued && nv_rs_uvm_fault_poll_active == NV_RS_UVM_FAULT_POLL_CANCEL);
+    tick();
+    assert(delivered == before + 2 && !cancels && !queued && !nv_rs_uvm_fault_poll_active);
+
+    /* A pass that did not deliver a cancellation still checks the queue. */
+    nv_rs_uvm_fault_poll_r620(true);
+    cancels = 1;
+    tick();
+    assert(delivered == before + 2 && queued && cancels == 1);
+    assert(nv_rs_uvm_fault_poll_active == (NV_RS_UVM_FAULT_POLL_R620 | NV_RS_UVM_FAULT_POLL_CANCEL));
+    nv_rs_uvm_fault_poll_r620(false);
+    tick();
+    assert(delivered == before + 3 && !cancels && !queued && !nv_rs_uvm_fault_poll_active);
     return 0;
 }
 """
@@ -212,6 +282,7 @@ class UvmFaultWorker(unittest.TestCase):
 
         code = [part(r"(?:^#define NV_RS_UVM_FAULT_POLL_\w+ \d+\n)+"),
                 part(r"^static atomic_t nv_rs_uvm_fault_poll_active[^\n]*"),
+                part(r"^static DEFINE_SPINLOCK\(nv_rs_uvm_fault_poll_irq_lock\);"),
                 function("static void nv_rs_uvm_fault_work_fn(struct work_struct *work)"),
                 function("static void nv_rs_uvm_fault_poll_set_locked("),
                 function("static void nv_rs_uvm_fault_poll_want("),

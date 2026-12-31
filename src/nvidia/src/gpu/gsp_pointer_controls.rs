@@ -34,7 +34,8 @@
 //! `T *` members.
 
 use super::gsp_rpc::GspAbiVersion;
-use crate::rmapi::escape;
+use crate::le::idx;
+use crate::rmapi::{escape, status};
 
 /// Every control the RM of 620.73.04 exports (the NVOC method tables, `generated/g_*_nvoc.c`)
 /// whose parameter struct holds an `NvP64`, directly or in a nested struct or union, less the
@@ -179,6 +180,39 @@ pub const POINTER_CONTROLS: [u32; 13] = [
     0x2080_1301, // NV2080_CTRL_CMD_FB_GET_INFO
     0x2080_1802, // NV2080_CTRL_CMD_BUS_GET_INFO
 ];
+
+pub const SET_MSA_PROPERTIES: u32 = 0x0073_136a;
+pub(crate) const MSA_DEBUG_BYTES: usize = 26;
+
+pub(crate) fn msa_debug_ptr(params: &[u8]) -> Option<u64> {
+    (params.len() == 64).then(|| idx::u64(params, 56))
+}
+
+/// Send even a disabled MSA override. Only the optional debug values come back to V1.
+/// [S] rmapi_deprecated_control.c:658–735, [D] _nv012972rm.
+#[inline(never)]
+pub fn set_msa_properties(
+    params: &[u8],
+    debug: &mut [u8],
+    control: impl FnOnce(u32, &mut [u8]) -> u32,
+) -> u32 {
+    let Some(ptr) = msa_debug_ptr(params) else {
+        return status::INVALID_ARGUMENT.0;
+    };
+    let expected = if ptr == 0 { 0 } else { MSA_DEBUG_BYTES };
+    if debug.len() != expected {
+        return status::INVALID_ARGUMENT.0;
+    }
+    let mut v2 = [0u8; 80];
+    idx::copy(&mut v2[..52], params);
+    v2[52] = u8::from(ptr != 0);
+    idx::copy(&mut v2[54..], debug);
+    let st = control(crate::rmapi::ctrl_ext9::CMD_DISP73_1381, &mut v2);
+    if st == 0 {
+        idx::copy(debug, &v2[54..]);
+    }
+    st
+}
 
 /// Whether the parameters of `cmd` hold a user pointer under `abi` that stock of that release
 /// does not send to GSP-RM flat, or stock never sends it flat for another reason:

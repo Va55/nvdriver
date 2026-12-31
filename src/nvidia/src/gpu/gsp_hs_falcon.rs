@@ -11,7 +11,7 @@
 //! - `kvbiosRomImgFindPciHeader_TU102` & FWSEC patching (`kern_vbios_tu102.c`)
 //! - `ksec2GetGenericBlUcode_TU102` (`kernel_sec2_tu102.c`)
 
-use crate::gpu::registers::RegisterIo;
+use crate::gpu::{falcon_cpu, registers::RegisterIo};
 use crate::le::idx;
 use nv_rs_abi::NvStatus;
 
@@ -721,17 +721,6 @@ fn dma_transfer_ga102(
     wait_dmatrf(io, regs, true, max_polls, delay_us)
 }
 
-/// Starts a Falcon CPU matching `kflcnStartCpu_TU102` (`CPUCTL_ALIAS` when `ALIAS_EN` set).
-pub fn start_falcon_cpu_tu102(io: &mut impl RegisterIo, regs: FalconRegs) -> Result<(), NvStatus> {
-    let cpuctl = io.read32(regs.reg_base + flcn_off::CPUCTL)?;
-    let reg = if (cpuctl & flcn_off::CPUCTL_ALIAS_EN) != 0 {
-        regs.reg_base + flcn_off::CPUCTL_ALIAS
-    } else {
-        regs.reg_base + flcn_off::CPUCTL
-    };
-    io.write32(reg, flcn_off::CPUCTL_STARTCPU)
-}
-
 /// Polls `CPUCTL` bit 4 (`HALTED`) until set (`kflcnWaitForHalt`).
 #[inline(never)]
 pub fn wait_falcon_halt(
@@ -1062,7 +1051,7 @@ pub fn execute_hs_falcon_ga102(
         io.write32(regs.reg_base + flcn_off::BOOTVEC, params.imem_va)?;
         io.write32(regs.reg_base + flcn_off::MAILBOX0, params.mailbox0_in)?;
         io.write32(regs.reg_base + flcn_off::MAILBOX1, params.mailbox1_in)?;
-        start_falcon_cpu_tu102(io, regs)?;
+        falcon_cpu::start(io, regs.reg_base)?;
         wait_falcon_halt(io, regs, params.max_poll_iters, &mut delay_us)
     })();
     if let Err(err) = exec_res {
@@ -1142,7 +1131,7 @@ fn execute_core_resume_ga102_inner<I: RegisterIo>(
     }
     let resume_res: Result<(), NvStatus> = (|| {
         program_boot_args(io)?;
-        start_falcon_cpu_tu102(io, sec2)?;
+        falcon_cpu::start(io, sec2.reg_base)?;
         let mut reloaded = false;
         for _ in 0..400_000u32 {
             let s14 = io.read32(NV_PGC6_BSI_SECURE_SCRATCH_14)?;
@@ -1404,7 +1393,7 @@ pub fn handle_exec_hs_binary_ga102(
             flcn_off::FLCN_ERR_BINARY_NOT_STARTED,
         )?;
         io.write32(gsp.reg_base + flcn_off::BOOTVEC, params.ucode_imem_va)?;
-        start_falcon_cpu_tu102(io, gsp)?;
+        falcon_cpu::start(io, gsp.reg_base)?;
         wait_falcon_halt(io, gsp, 200_000, &mut delay_us)
     })();
     if let Err(err) = exec_res {
@@ -1586,7 +1575,7 @@ pub fn handle_exec_generic_bootloader_ga102(
             flcn_off::FLCN_ERR_BINARY_NOT_STARTED,
         )?;
         cpu_started = true;
-        start_falcon_cpu_tu102(io, gsp)?;
+        falcon_cpu::start(io, gsp.reg_base)?;
         wait_falcon_halt(io, gsp, 200_000, &mut delay_us)?;
         Ok(())
     })();

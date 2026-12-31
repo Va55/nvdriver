@@ -41,7 +41,188 @@ def failed(code, count):
     return {"error": bench.error(code, "test", "cuda"), "count": count}
 
 
+class HmmCuda(cuda.Cuda):
+    """Run the kernel's byte patterns on the CPU at synchronization."""
+    ordinal = 0
+    pci_bdf = None
+
+    def __init__(self, *, corrupt=None, fail_sync=None):
+        self.events = []
+        self.corrupt = corrupt
+        self.fail_sync = fail_sync
+        self.launches = 0
+
+    def get(self, kind, name, *args):
+        if name == "cuDeviceGetAttribute":
+            return {88: 1, 100: 0}[args[0]]
+        if name == "cuModuleGetFunction" and args[1] != b"increment":
+            raise AssertionError(args)
+        return 1
+
+    def __call__(self, name, *args):
+        if name == "cuLaunchKernel":
+            self.launches += 1
+            self.address = cuda.DEVICE_PTR.from_address(args[9][0]).value
+            self.size = args[1] * args[4] * 4
+            if self.size != cuda.MIB:
+                raise AssertionError(self.size)
+            self.events.append(("launch", self.size))
+        elif name == "cuCtxSynchronize":
+            if self.launches == self.fail_sync:
+                raise cuda.CudaError(name, 999)
+            data = cuda.C.string_at(self.address, self.size)
+            self.events.append(("sync", data[0]))
+            cuda.C.memmove(self.address, data.translate(bytes(range(1, 256)) + b"\0"), self.size)
+            if self.launches == self.corrupt:
+                cuda.C.memset(self.address + self.size - 1, 0, 1)
+
+
 class DriverBenchTest(unittest.TestCase):
+    def hmm_worker(self, cu, reps=1, warmup_clock=(0, 1)):
+        output = io.StringIO()
+        with (patch.object(cuda, "Cuda", return_value=cu),
+              patch.object(cuda.time, "monotonic", side_effect=warmup_clock)):
+            bench.worker("hmm_1_mib", 0, None, reps, output)
+        return [json.loads(line) for line in output.getvalue().splitlines()]
+
+    def test_hmm_times_three_synchronized_passes_per_fresh_mapping(self):
+        cu = HmmCuda()
+        ticks = iter([0, 10_000, 20_000, 22_000, 30_000, 36_000] * 4)
+        mappings = []
+        allocate, check = cuda.anonymous_mapping, cuda.verify_host_bytes
+
+        def mapping(size):
+            mappings.append(allocate(size))
+            return mappings[-1]
+
+        def clock():
+            cu.events.append("clock")
+            return next(ticks)
+
+        def verify(host, size, expected):
+            cu.events.append(("verify", expected))
+            check(host, size, expected)
+
+        with (patch.object(cuda, "anonymous_mapping", mapping), patch.object(cuda.time, "perf_counter_ns", clock),
+              patch.object(cuda, "verify_host_bytes", verify)):
+            rows = self.hmm_worker(cu, reps=2, warmup_clock=(0, 0.2, 0.5))
+        self.assertEqual(len(mappings), 4)
+        self.assertTrue(all(buffer.closed for buffer in mappings))
+        launch = ("launch", cuda.MIB)
+        self.assertEqual(cu.events, [
+            "clock", launch, ("sync", 0), "clock",
+            "clock", launch, ("sync", 1), "clock", ("verify", 2),
+            "clock", launch, ("sync", 0xA5), "clock", ("verify", 0xA6),
+        ] * 4)
+        self.assertEqual(rows, [{"trial": {
+            f"hmm_1_mib_{phase}_us": {"value": value, "bytes": cuda.MIB, "page_bytes": cuda.PAGE}
+            for phase, value in (("first_touch", 10), ("retouch", 2), ("after_cpu_write", 6))
+        }}] * 2)
+
+    def test_hmm_excludes_unsupported_devices_before_context_creation(self):
+        for attrs in ([0], [1, 1]):
+            cu = Mock(device=0)
+            cu.get.side_effect = attrs
+            with self.subTest(attrs=attrs):
+                self.assertEqual(self.hmm_worker(cu)[0]["error"]["code"], "unsupported")
+                cu.context.assert_not_called()
+
+    def test_hmm_discards_all_timings_when_any_pass_corrupts_the_last_byte(self):
+        for launch in (4, 5, 6):
+            with self.subTest(launch=launch):
+                row, = self.hmm_worker(HmmCuda(corrupt=launch))
+                for sample in row["trial"].values():
+                    self.assertNotIn("value", sample)
+                    self.assertEqual(sample["error"]["code"], "incorrect_data")
+
+    def test_hmm_failed_drain_keeps_mapping_until_worker_exit(self):
+        cu = HmmCuda(fail_sync=4)
+        with patch.object(cuda, "ABANDONED_MAPPINGS", []) as retained:
+            trial, failure = self.hmm_worker(cu, reps=2)
+            self.assertEqual(failure["error"]["code"], "cuda_drain_failed")
+            self.assertEqual(cu.launches, 4)
+            buffer, = retained
+            self.addCleanup(buffer.close)
+            self.assertFalse(buffer.closed)
+            self.assertTrue(all("error" in row for row in trial["trial"].values()))
+
+    def test_hmm_interrupted_drain_retains_mapping(self):
+        class InterruptedCuda(HmmCuda):
+            def __init__(self, fails_drain):
+                super().__init__()
+                self.fails_drain = fails_drain
+                self.sync_attempts = 0
+
+            def __call__(self, name, *args):
+                if name == "cuCtxSynchronize":
+                    self.sync_attempts += 1
+                    if self.sync_attempts == 1:
+                        raise cuda.CudaError(name, 999) if self.fails_drain else KeyboardInterrupt()
+                    if self.sync_attempts == 2 and self.fails_drain:
+                        raise KeyboardInterrupt()
+                return super().__call__(name, *args)
+
+        for fails_drain in (False, True):
+            with self.subTest(fails_drain=fails_drain):
+                cu = InterruptedCuda(fails_drain)
+                allocate = cuda.anonymous_mapping
+                mappings = []
+
+                def mapping(size):
+                    buffer = allocate(size)
+                    mappings.append(buffer)
+                    self.addCleanup(buffer.close)
+                    return buffer
+
+                with (patch.object(cuda, "ABANDONED_MAPPINGS", []) as retained,
+                      patch.object(cuda, "anonymous_mapping", mapping),
+                      self.assertRaises(KeyboardInterrupt)):
+                    self.hmm_worker(cu)
+                self.assertEqual(cu.sync_attempts, 2)
+                self.assertEqual(cu.launches, 1)
+                buffer, = mappings
+                self.assertEqual(buffer.closed, not fails_drain)
+                self.assertEqual(retained, [buffer] if fails_drain else [])
+
+    def test_hmm_migration_policy_and_comparison(self):
+        with tempfile.TemporaryDirectory() as tmp, patch.object(bench, "MODULE_ROOT", Path(tmp)):
+            for path, module, enabled, disabled in (
+                    ("nvidia_uvm/parameters/uvm_disable_sam_migration", "nvidia", "N", "Y"),
+                    ("nvidia_rs/parameters/uvm_hmm_migration", "nvidia_rs", "1", "0")):
+                parameter = Path(tmp) / path
+                parameter.parent.mkdir(parents=True)
+                self.assertEqual(bench.hmm_migration(module), "unknown")
+                for value, expected in ((enabled, "enabled"), (disabled, "disabled"), ("?", "unknown")):
+                    parameter.write_text(value + "\n")
+                    self.assertEqual(bench.hmm_migration(module), expected)
+        name = "hmm_16_mib_first_touch_us"
+        a, b = [capture(module, {name: samples([v] * 5, 16 * cuda.MIB)})
+                for module, v in (("nvidia", 10), ("nvidia_rs", 5))]
+        a["driver"]["hmm_migration"] = "enabled"
+        b["driver"]["hmm_migration"] = "disabled"
+        self.assertIn("HMM migration disabled", bench.compare(a, b))
+        self.assertEqual(bench.metric_comparison(a, b, 5)[name], (None, "different workloads"))
+        b["driver"]["hmm_migration"] = "enabled"
+        self.assertEqual(bench.metric_comparison(a, b, 5)[name], (0.5, "better"))
+        self.assertEqual(bench.share.identity(a["driver"], [])["hmm_migration"], "enabled")
+
+    def test_hmm_runs_only_the_requested_size(self):
+        args = bench.parse_args(["run", "--only", "hmm_1_mib", "--reps", "1"])
+        driver = capture("nvidia", {})["driver"]
+        events = [[{"identity": driver}], self.hmm_worker(HmmCuda())]
+        with (patch.object(bench, "driver_identity", return_value=driver),
+              patch.object(bench, "preflight", return_value=None),
+              patch.object(bench, "check_health", return_value=None),
+              patch.object(bench, "execute_worker", side_effect=events) as worker,
+              patch.object(bench, "hmm_migration", return_value="disabled"),
+              patch.object(bench, "persistence_mode", return_value="unknown"), redirect_stdout(io.StringIO())):
+            report = bench.run(args)
+        bench.validate(report)
+        self.assertEqual(worker.call_args_list, [call(args, "identity", 1), call(args, "hmm_1_mib", 1)])
+        self.assertEqual(report["driver"]["hmm_migration"], "disabled")
+        self.assertEqual(bench.HMM_SIZES.keys() & report["tests"].keys(), {"hmm_1_mib"})
+        self.assertEqual(report["tests"]["hmm_1_mib"]["status"], "OK")
+
     def test_managed_untouched_times_allocation_and_free_separately(self):
         probe, size, metrics = bench.CASES["managed_untouched"]
         self.assertEqual(size, 64 * cuda.MIB)
@@ -162,6 +343,16 @@ class DriverBenchTest(unittest.TestCase):
         self.assertIn("| 0.500× | better |", result.stdout)
         self.assertIn("1 better / 0 worse / 0 within noise / 0 unavailable", result.stdout)
         self.assertNotIn("different workloads", result.stdout)
+
+    def test_combined_results_compare_equivalent_pci_id_spellings(self):
+        stock = capture("nvidia", {"init_us": samples([40] * 5)})
+        candidate = capture("nvidia_rs", {"init_us": samples([20] * 5)})
+        stock["driver"]["pci_device_id"] = "10de:00ab"
+        candidate["driver"]["pci_device_id"] = "10DE:00AB"
+        bundles = [(Path("pair.json"), [stock, candidate], 5, None)]
+        self.assertIn("0.500× better", results_table.render_combined(bundles))
+        candidate["driver"]["pci_device_id"] = "10DE:00AC"
+        self.assertIn("different workloads", results_table.render_combined(bundles))
 
     def test_compare_rejects_different_pci_device_ids(self):
         measurements = {"init_us": samples([10] * 5)}
@@ -318,7 +509,7 @@ class DriverBenchTest(unittest.TestCase):
         self.assertIn(bench.llm.OPT_IN_COST, output.getvalue())
         self.assertIn("--list --json", output.getvalue())
 
-    def test_llm_is_off_by_default(self):
+    def test_llm_and_hmm_are_off_by_default(self):
         reason = "not selected (opt-in: add --llm; downloads ~2 GB and takes several minutes)"
         for profile in ([], ["--quick"]):
             with (self.subTest(profile=profile), patch.object(bench, "driver_identity",
@@ -329,6 +520,7 @@ class DriverBenchTest(unittest.TestCase):
                 report = bench.run(args)
                 worker.assert_not_called()
             self.assertEqual(report["llm"], {})
+            self.assertFalse(bench.HMM_SIZES.keys() & report["tests"].keys())
             for case in ("llm_cuda", "llm_vulkan"):
                 self.assertEqual(report["tests"][case]["status"], "SKIP")
                 self.assertEqual(report["tests"][case]["reason"], reason)
@@ -380,6 +572,10 @@ class DriverBenchTest(unittest.TestCase):
                 if entry["default"] == "opt-in" or entry["unloads_driver"] or entry["needs_root"]:
                     self.assertTrue(entry["ask_user"].strip())
             by_name = {entry["name"]: entry for entry in data}
+            for size in (1, 16, 64, 256):
+                case = f"hmm_{size}_mib"
+                self.assertEqual(by_name[case]["default"], "opt-in")
+                self.assertEqual(bench.CASES[case][1], size * cuda.MIB)
             self.assertEqual(by_name["llm"]["default"], "opt-in")
             self.assertGreater(by_name["llm"]["downloads_bytes"], 0)
             self.assertTrue(by_name["module"]["unloads_driver"])
@@ -1012,7 +1208,7 @@ class DriverBenchTest(unittest.TestCase):
         extra = list(bench.metric_names("vram_3072_mib"))
         names.extend(extra)
         a = capture("nvidia", {name: samples([10] * 5) for name in names})
-        b = capture("nvidia_rs", {name: samples([10 * (7 - index / 2)] * 5)
+        b = capture("nvidia_rs", {name: samples([10 * (len(names) - index)] * 5)
                                  for index, name in enumerate(names)})
         table = bench.compare(a, b)
         headings = [line[4:] for line in table.splitlines() if line.startswith("### ")]
@@ -1287,6 +1483,35 @@ class DriverBenchTest(unittest.TestCase):
             field = (out / "field-report-benchmark.md").read_text()
             self.assertTrue(field.endswith(f"[Benchmark result.json]({link})\n"))
 
+    def test_summary_labels_incomplete_headlines_per_run(self):
+        name = "pinned_h2d_gbps"
+        full = samples([5] * 5, 32 * cuda.MIB)
+        partial = samples([5], 32 * cuda.MIB) + [failed(801, 4)]
+        worker = {"case": "pinned", **bench.error(999, "transfer", "cuda")}
+
+        def summary(*runs):
+            for run in runs:
+                bench.validate(run)
+            bundle = (Path("capture.json"), runs, bench.DEFAULT_MIN_EFFECT, None)
+            text = results_table.render(Path("."), [bundle])
+            return [line for line in text.splitlines() if "](capture.json)" in line]
+
+        single = capture("nvidia_rs", {name: partial})
+        self.assertIn("| 5 GB/s (partial 1/5) |", summary(single)[0])
+        single["worker_errors"].append(worker)
+        self.assertIn("| 5 GB/s (partial 1/5) (worker failed) |", summary(single)[0])
+
+        stock = capture("nvidia", {name: full})
+        candidate = capture("nvidia_rs", {name: full, "pageable_d2h_gbps": [failed(801, 5)]})
+        stock["worker_errors"].append(dict(worker, source="cleanup"))
+        candidate["worker_errors"].append(worker)
+        first, second = summary(stock, candidate)
+        self.assertIn("| 5 GB/s |", first)
+        self.assertIn("| 5 GB/s (worker failed) | — |", second)
+        self.assertEqual(second.count("worker failed"), 1)
+        self.assertIn("| 0 | 0 | 0 |", second)
+        self.assertIn("[B](capture.json)", second)
+
     def test_shared_results_keep_visible_and_pre_redaction_mismatches(self):
         rate = "llm_cuda_tg128_tps"
         stock = capture("nvidia", {"init_us": samples([100] * 5), rate: samples([30] * 5)})
@@ -1329,6 +1554,7 @@ class DriverBenchTest(unittest.TestCase):
             "pinned_h2d_gbps": samples([20] * 10, 32 * cuda.MIB),
             "bar1_cpu_read_gbps": [{"error": bench.error("bar1_unsupported", "BAR1 DMA-BUF mmap"), "count": 10}],
             "managed_gpu_first_touch_pages_per_s": samples([2_000_000] * 10),
+            "hmm_16_mib_first_touch_us": samples([20_000] * 10, 16 * cuda.MIB),
             "empty_kernel_submit_us": samples([10] * 10),
             "smi_wall_us": samples([40_000] * 10),
             "llm_cuda_tg128_tps": samples([40] * 10),
@@ -1338,6 +1564,7 @@ class DriverBenchTest(unittest.TestCase):
             "pinned_h2d_gbps": samples([10] * 10, 32 * cuda.MIB),
             "bar1_cpu_read_gbps": good_stock["metrics"]["bar1_cpu_read_gbps"]["trials"],
             "managed_gpu_first_touch_pages_per_s": samples([2_001_000] * 10),
+            "hmm_16_mib_first_touch_us": samples([30_000] * 10, 16 * cuda.MIB),
             "empty_kernel_submit_us": samples([8] * 5) + [failed(999, 5)],
             "llm_cuda_tg128_tps": samples([55] * 10),
         }, reps=10)
@@ -1716,6 +1943,28 @@ class LlamaBenchTest(unittest.TestCase):
                 llm.choose_device("vulkan", gpu, listing, 2500 * llm.MIB)
             with self.assertRaisesRegex(llm.Skip, "Vulkan ICD"):
                 llm.choose_device("vulkan", gpu, "", 1100 * llm.MIB)
+
+    def test_vulkan_device_prefers_unique_full_name(self):
+        gpu = {"device_name": "NVIDIA GeForce RTX 3060"}
+        base = "Vulkan0: GeForce RTX 3060 (8192 MiB, 7200 MiB free)\n"
+        variant = "Vulkan1: NVIDIA GeForce RTX 3060 Ti (8192 MiB, 7200 MiB free)\n"
+        duplicate = "Vulkan2: NVIDIA GEFORCE RTX 3060 (8192 MiB, 7200 MiB free)\n"
+
+        def choose(listing):
+            return llm.choose_device("vulkan", gpu, listing, 1100 * llm.MIB)
+
+        with patch.dict(os.environ, {}, clear=True):
+            self.assertEqual(choose(variant + base), "Vulkan0")
+            self.assertEqual(choose(duplicate + variant), "Vulkan2")
+            self.assertEqual(choose(variant), "Vulkan1")
+            with self.assertRaisesRegex(llm.Skip, "no unique Vulkan"):
+                choose(duplicate + base + variant)
+            with self.assertRaisesRegex(llm.Skip, "no unique Vulkan"):
+                choose(variant + variant.replace("Vulkan1", "Vulkan2").replace(" Ti ", " Laptop GPU "))
+            with self.assertRaisesRegex(llm.Skip, "GPU memory free"):
+                choose(variant + base.replace("7200", "300"))
+            os.environ["LLAMA_VULKAN_DEVICE"] = "Vulkan1"
+            self.assertEqual(choose(variant + base), "Vulkan1")
 
     def test_tar_rejects_escaping_paths_and_links(self):
         with tempfile.TemporaryDirectory() as tmp:

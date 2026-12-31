@@ -419,3 +419,381 @@ fn end_of_push_release_uses_a_sys_membar() {
     );
     assert_eq!(sys[5] & ce::LAUNCH_DMA_FLUSH_TYPE_GL, 0);
 }
+
+#[test]
+fn wfi_membar_matches_stock_and_rolls_back_atomically() {
+    assert_eq!(
+        run(0, |p| p.wfi_membar(Membar::None)).0,
+        stock::WAIT_FOR_IDLE
+    );
+    let mut want_gpu = stock::WAIT_FOR_IDLE.to_vec();
+    want_gpu.extend_from_slice(stock::MEMBAR_GPU);
+    assert_eq!(run(0, |p| p.wfi_membar(Membar::Gpu)).0, want_gpu);
+    let mut want_sys = stock::WAIT_FOR_IDLE.to_vec();
+    want_sys.extend_from_slice(stock::MEMBAR_SYS);
+    assert_eq!(run(0, |p| p.wfi_membar(Membar::Sys)).0, want_sys);
+
+    // WFI takes 2 dwords and MEMBAR takes 5 (total 7); limits 0..7 must roll back cleanly,
+    // leaving prior dwords and flags untouched.
+    for mb in [Membar::Gpu, Membar::Sys] {
+        for room in 0..want_gpu.len() as u32 {
+            let mut words = [0u32; 16];
+            let mut p = Push::new(&mut words[..], 2 + room, stock::CE_CLASS);
+            p.wait_for_idle().unwrap();
+            p.set_flag(flag::CE_NEXT_PIPELINED | flag::NEXT_MEMBAR_GPU);
+            assert_eq!(p.wfi_membar(mb), Err(PushError::Full), "{mb:?} room={room}");
+            assert_eq!(p.dwords(), 2);
+            assert_eq!(p.flags(), flag::CE_NEXT_PIPELINED | flag::NEXT_MEMBAR_GPU);
+        }
+    }
+}
+
+#[test]
+fn invalidate_pdb_checks_nonzero_alignment_and_width() {
+    for ap in [Aperture::Vid, Aperture::Sys] {
+        assert_eq!(
+            invalidate_pdb(0x1000, ap),
+            Some(Phys {
+                address: 0x1000,
+                aperture: ap,
+            })
+        );
+        let max_valid = (1u64 << 59) - 0x1000;
+        assert_eq!(
+            invalidate_pdb(max_valid, ap),
+            Some(Phys {
+                address: max_valid,
+                aperture: ap,
+            })
+        );
+        assert_eq!(invalidate_pdb(0, ap), None);
+        assert_eq!(invalidate_pdb(0x1800, ap), None);
+        assert_eq!(invalidate_pdb(1 << 59, ap), None);
+        assert_eq!(invalidate_pdb(!0xfffu64, ap), None);
+    }
+}
+
+#[test]
+fn map_2m_encodes_stock_merge_order_for_vid_and_sys_and_validates() {
+    #[derive(Debug, PartialEq, Eq)]
+    enum Ev {
+        Wfi,
+        Membar(Membar),
+        Fill {
+            dst: u64,
+            val: u64,
+            elems: u32,
+            ap: Aperture,
+            pipelined: bool,
+            flushed: bool,
+            disable_plc: bool,
+        },
+        InvalVa {
+            pdb: Phys,
+            at: u64,
+            bytes: u64,
+            level: u32,
+            membar: Membar,
+        },
+    }
+    let decode = |words: &[u32]| -> Vec<Ev> {
+        let mut evs = Vec::new();
+        let mut regs = [0u32; 0x1000];
+        let mut at = 0usize;
+        while at < words.len() {
+            let (hdr, cnt) = (words[at], ((words[at] >> 16) & 0x1fff) as usize);
+            for (i, &w) in words[at + 1..][..cnt].iter().enumerate() {
+                let m = ((hdr & 0xfff) + i as u32) << 2;
+                regs[(m >> 2) as usize] = w;
+                let r = |reg: u32| regs[(reg >> 2) as usize];
+                let pair = |reg: u32| u64::from(r(reg)) << 32 | u64::from(r(reg + 4));
+                match m {
+                    host::WFI => evs.push(Ev::Wfi),
+                    host::MEM_OP_D if w == host::MEM_OP_D_OPERATION_MEMBAR => {
+                        evs.push(Ev::Membar(
+                            if r(host::MEM_OP_C) & host::MEM_OP_C_MEMBAR_TYPE_MEMBAR != 0 {
+                                Membar::Gpu
+                            } else {
+                                Membar::Sys
+                            },
+                        ));
+                    }
+                    host::MEM_OP_D
+                        if w >> 27
+                            == host::MEM_OP_D_OPERATION_MMU_TLB_INVALIDATE_TARGETED >> 27 =>
+                    {
+                        let a = r(host::MEM_OP_A);
+                        let c = r(host::MEM_OP_C);
+                        let mb = if a & host::MEM_OP_A_SYSMEMBAR_EN != 0 {
+                            Membar::Sys
+                        } else if c & host::MEM_OP_C_ACK_TYPE_GLOBALLY != 0 {
+                            Membar::Gpu
+                        } else {
+                            Membar::None
+                        };
+                        let pdb_ap = if c & host::MEM_OP_C_PDB_APERTURE_SYS_MEM_COHERENT != 0 {
+                            Aperture::Sys
+                        } else {
+                            Aperture::Vid
+                        };
+                        let pdb_addr = u64::from(w & 0x07ff_ffff) << 32 | u64::from(c & !0xfff);
+                        evs.push(Ev::InvalVa {
+                            pdb: Phys {
+                                address: pdb_addr,
+                                aperture: pdb_ap,
+                            },
+                            at: u64::from(r(host::MEM_OP_B)) << 32 | u64::from(a & !0xfff),
+                            bytes: 0x1000 << (a & 0x3f),
+                            level: (c >> host::MEM_OP_C_PAGE_TABLE_LEVEL_SHIFT) & 0x7,
+                            membar: mb,
+                        });
+                    }
+                    ce::LAUNCH_DMA if w & ce::LAUNCH_DMA_REMAP_ENABLE != 0 => {
+                        let ap = if r(ce::SET_DST_PHYS_MODE) == ce::PHYS_MODE_TARGET_COHERENT_SYSMEM
+                        {
+                            Aperture::Sys
+                        } else {
+                            Aperture::Vid
+                        };
+                        evs.push(Ev::Fill {
+                            dst: pair(ce::OFFSET_OUT_UPPER),
+                            val: u64::from(r(ce::SET_REMAP_CONST_A + 4)) << 32
+                                | u64::from(r(ce::SET_REMAP_CONST_A)),
+                            elems: r(ce::LINE_LENGTH_IN),
+                            ap,
+                            pipelined: (w & 3) == ce::LAUNCH_DMA_DATA_TRANSFER_TYPE_PIPELINED,
+                            flushed: w & ce::LAUNCH_DMA_FLUSH_ENABLE != 0,
+                            disable_plc: w & ce::LAUNCH_DMA_DISABLE_PLC != 0,
+                        });
+                    }
+                    _ => {}
+                }
+            }
+            at += 1 + cnt;
+        }
+        evs
+    };
+
+    let window = 0x7f00_0000_0000;
+    let slot_addr = 0x17_b0a0_1020;
+    let pte = 0x0000_0001_2340_0003;
+    let expected_level = host::PAGE_TABLE_LEVEL_UP_TO_PDE3 - INVALIDATE_DEPTH;
+
+    for class in [stock::CE_CLASS, stock::TURING_CE_CLASS] {
+        let disable_plc = ce::plc_mode(class) != 0;
+        for pdb_ap in [Aperture::Vid, Aperture::Sys] {
+            let pdb = Phys {
+                address: 0x2000_0000,
+                aperture: pdb_ap,
+            };
+            for ap in [Aperture::Vid, Aperture::Sys] {
+                let slot_mb = match ap {
+                    Aperture::Vid => Membar::Gpu,
+                    Aperture::Sys => Membar::Sys,
+                };
+                for after_copy in [false, true] {
+                    let mut words = [0u32; 128];
+                    let mut p = Push::new(&mut words[..], 128, class);
+                    let m = Map2M {
+                        pdb,
+                        window,
+                        slot: Phys {
+                            address: slot_addr,
+                            aperture: ap,
+                        },
+                        pte,
+                    };
+                    m.encode(&mut p, after_copy).unwrap();
+                    let used = p.dwords() as usize;
+                    assert_eq!(p.flags(), 0);
+                    let mut want = Vec::new();
+                    if after_copy {
+                        want.push(Ev::Wfi);
+                        want.push(Ev::Membar(Membar::Gpu));
+                    }
+                    want.extend([
+                        Ev::Fill {
+                            dst: slot_addr,
+                            val: 0,
+                            elems: 2,
+                            ap,
+                            pipelined: true,
+                            flushed: false,
+                            disable_plc,
+                        },
+                        Ev::Wfi,
+                        Ev::Membar(slot_mb),
+                        Ev::InvalVa {
+                            pdb,
+                            at: window,
+                            bytes: WINDOW_2M,
+                            level: expected_level,
+                            membar: Membar::None,
+                        },
+                        Ev::Fill {
+                            dst: slot_addr,
+                            val: pte,
+                            elems: 1,
+                            ap,
+                            pipelined: true,
+                            flushed: false,
+                            disable_plc,
+                        },
+                        Ev::Wfi,
+                        Ev::Membar(slot_mb),
+                        Ev::InvalVa {
+                            pdb,
+                            at: window,
+                            bytes: WINDOW_2M,
+                            level: expected_level,
+                            membar: Membar::None,
+                        },
+                    ]);
+                    assert_eq!(
+                        decode(&words[..used]),
+                        want,
+                        "{class:#x} pdb={pdb_ap:?} slot={ap:?} after_copy={after_copy}"
+                    );
+                }
+            }
+        }
+    }
+
+    // Invalid inputs leave the push and its flags untouched.
+    let pdb = Phys {
+        address: 0x2000_0000,
+        aperture: Aperture::Vid,
+    };
+    let mut words = [0u32; 128];
+    let bad = [
+        Map2M {
+            pdb,
+            window: window + 0x1000,
+            slot: Phys {
+                address: slot_addr,
+                aperture: Aperture::Vid,
+            },
+            pte,
+        },
+        Map2M {
+            pdb,
+            window,
+            slot: Phys {
+                address: slot_addr + 8,
+                aperture: Aperture::Vid,
+            },
+            pte,
+        },
+        Map2M {
+            pdb,
+            window,
+            slot: Phys {
+                address: 0,
+                aperture: Aperture::Sys,
+            },
+            pte,
+        },
+        Map2M {
+            pdb,
+            window,
+            slot: Phys {
+                address: 1 << 49,
+                aperture: Aperture::Vid,
+            },
+            pte,
+        },
+        Map2M {
+            pdb: Phys {
+                address: 0,
+                aperture: Aperture::Vid,
+            },
+            window,
+            slot: Phys {
+                address: slot_addr,
+                aperture: Aperture::Vid,
+            },
+            pte,
+        },
+        Map2M {
+            pdb: Phys {
+                address: 0x1800,
+                aperture: Aperture::Sys,
+            },
+            window,
+            slot: Phys {
+                address: slot_addr,
+                aperture: Aperture::Vid,
+            },
+            pte,
+        },
+        Map2M {
+            pdb: Phys {
+                address: 1 << 59,
+                aperture: Aperture::Vid,
+            },
+            window,
+            slot: Phys {
+                address: slot_addr,
+                aperture: Aperture::Vid,
+            },
+            pte,
+        },
+        Map2M {
+            pdb,
+            window,
+            slot: Phys {
+                address: slot_addr,
+                aperture: Aperture::Vid,
+            },
+            pte: 0,
+        },
+        Map2M {
+            pdb,
+            window,
+            slot: Phys {
+                address: slot_addr,
+                aperture: Aperture::Vid,
+            },
+            pte: pte & !1,
+        },
+    ];
+    for b in bad {
+        let mut p = Push::new(&mut words[..], 128, stock::CE_CLASS);
+        p.set_flag(flag::CE_NEXT_PIPELINED | flag::NEXT_MEMBAR_GPU);
+        assert_eq!(b.encode(&mut p, true), Err(PushError::Invalid));
+        assert_eq!(
+            (p.dwords(), p.flags()),
+            (0, flag::CE_NEXT_PIPELINED | flag::NEXT_MEMBAR_GPU)
+        );
+    }
+
+    // Atomic rollback on PushError::Full across every partial-method boundary.
+    let good = Map2M {
+        pdb,
+        window,
+        slot: Phys {
+            address: slot_addr,
+            aperture: Aperture::Vid,
+        },
+        pte,
+    };
+    for after_copy in [false, true] {
+        let mut full_probe = Push::new(&mut words[..], 128, stock::CE_CLASS);
+        good.encode(&mut full_probe, after_copy).unwrap();
+        let needed = full_probe.dwords();
+        for room in 0..needed {
+            let mut p_full = Push::new(&mut words[..], 2 + room, stock::CE_CLASS);
+            p_full.wait_for_idle().unwrap();
+            p_full.set_flag(flag::CE_NEXT_PIPELINED | flag::NEXT_MEMBAR_GPU);
+            assert_eq!(
+                good.encode(&mut p_full, after_copy),
+                Err(PushError::Full),
+                "after_copy={after_copy} room={room}"
+            );
+            assert_eq!(
+                (p_full.dwords(), p_full.flags()),
+                (2, flag::CE_NEXT_PIPELINED | flag::NEXT_MEMBAR_GPU)
+            );
+        }
+    }
+}

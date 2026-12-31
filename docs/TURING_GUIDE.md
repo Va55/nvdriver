@@ -177,11 +177,45 @@ signing, firmware copy, `MODPROBE_ARGS` persistence and `AUTOLOAD` behaviour are
 
 ### Option B — manual load for development or a single test
 
-First build `kernel-open/nvidia_rs.ko` with the build-only steps in
+First build `kernel-open/nvidia_rs.ko` and `kernel-open/nvidia_rs_dma_retention.ko` with the build-only steps in
 [docs/INSTALL.md](INSTALL.md#option-b-build-only--safe-offline-verification-does-not-touch-your-running-gpu)
-(`cargo test --workspace --lib` and `make modules`); the manual load below needs that file. With Secure Boot
-on, sign the module with an enrolled key first ([docs/INSTALL.md](INSTALL.md) Step 3): the build-only steps do not,
-and the kernel refuses an unsigned module. Then stop the GPU users, pause udev so that it does not load the stock
+(`cargo test --workspace --lib` and `make modules`); the manual load below needs both files. With Secure Boot
+on, sign both modules with an enrolled key first:
+
+```sh
+sudo sh tools/sign_modules.sh kernel-open/nvidia_rs_dma_retention.ko kernel-open/nvidia_rs.ko
+```
+
+The script uses the default MOK paths; set `MOK_KEY` and `MOK_CERT` if your keys are elsewhere
+([docs/INSTALL.md](INSTALL.md) Step 3). The build-only steps do not sign, and the kernel refuses an unsigned module.
+On NixOS `/lib/modules/<kver>/build` is not populated, so the script cannot find `sign-file` and exits with an error.
+Point it at the kernel development tree that contains `scripts/sign-file`, for example
+`sudo KERNEL_OUTPUT=<path-to-kernel-dev> sh tools/sign_modules.sh ...`, or sign the modules by the signing steps in
+[docs/INSTALL.md](INSTALL.md) Step 3 instead.
+Then load the helper module. If this step prints an error, stop here: the stock driver is still in place.
+
+```sh
+# nvidia_rs.ko imports symbols from this helper module, and insmod resolves no dependencies.
+# A helper from an earlier build stays loaded. srcversion can match after a rebuild with other flags, so compare the
+# GNU build-id as well. If the two differ, or the build-id cannot be read, stop. `sudo rmmod nvidia_rs_dma_retention`
+# is safe only while nvidia_rs is not loaded. If the helper is in use, do not force it: it still holds DMA memory of
+# a GPU, until that GPU is unplugged or the host reboots.
+(
+  if [ -d /sys/module/nvidia_rs_dma_retention ]; then
+    note_dir=$(mktemp -d) || exit 1
+    note_ok=no
+    objcopy -O binary --only-section=.note.gnu.build-id kernel-open/nvidia_rs_dma_retention.ko "$note_dir/dma_retention.note" &&
+      sudo cmp -s "$note_dir/dma_retention.note" /sys/module/nvidia_rs_dma_retention/notes/.note.gnu.build-id && note_ok=yes
+    rm -rf "$note_dir"
+    [ "$note_ok" = yes ] ||
+      { echo "nvidia_rs_dma_retention build-id differs from the new build or cannot be read: see the comment above" >&2; exit 1; }
+  else
+    sudo insmod kernel-open/nvidia_rs_dma_retention.ko
+  fi
+)
+```
+
+Now stop the GPU users, pause udev so that it does not load the stock
 driver again, and swap the modules:
 
 ```sh

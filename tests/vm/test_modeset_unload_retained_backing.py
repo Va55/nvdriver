@@ -136,23 +136,43 @@ static void nv_rs_modeset_vram_free(u32 gpu_id, u64 token)
 }
 
 /* Stop verdicts: consumed by the reclaimer, only read by the drain. */
+#define NV_RS_MODESET_QUIESCED_VERDICTS 64U
+#define NV_RS_DMA_QUIESCED_BATCH 16U
+#define NV_RS_MODESET_QUIESCED_GPUS 1U
 static u32 quiesced_gpu[4];
-static bool nv_rs_dma_gpu_quiesced(u32 gpu_id)
+static struct nv_rs_dma_gpu_active_session { u32 gpu_id; u64 session_id; void *pdev; } nv_rs_dma_active[1];
+static u64 nv_rs_reclaim_quiesced_sessions[NV_RS_MODESET_QUIESCED_VERDICTS];
+static int nv_rs_dma_gpu_lock;
+static void pci_dev_put(void *p) { (void)p; }
+static bool nv_rs_dma_gpu_session_quiesced(u32 gpu_id, u64 sid)
 {
+    (void)sid;
     for (unsigned int i = 0; i < 4; i++)
-        if (quiesced_gpu[i] == gpu_id)
-            return true;
+        if (quiesced_gpu[i] == gpu_id) return true;
     return false;
 }
-static bool nv_rs_dma_gpu_take_quiesced(u32 gpu_id)
+static bool nv_rs_dma_gpu_session_current_or_quiesced(u32 gpu_id, u64 sid)
 {
-    for (unsigned int i = 0; i < 4; i++) {
+    return sid == 1ULL || nv_rs_dma_gpu_session_quiesced(gpu_id, sid);
+}
+struct nv_rs_dma_flr_verdict { u32 gpu_id; u64 before_session_id; };
+static bool nv_rs_dma_flr_covers_session(const struct nv_rs_dma_flr_verdict *flr, u64 sid, u64 active_sid)
+{
+    if (flr->before_session_id == 0) return sid == 0 || active_sid == 0 || sid != active_sid;
+    return sid != 0 && sid < flr->before_session_id;
+}
+static unsigned int nv_rs_dma_gpu_take_quiesced(u32 gpu_id, u64 *out_sids, unsigned int max, struct nv_rs_dma_flr_verdict *out_flr, u64 *out_active_session)
+{
+    (void)out_sids;
+    if (out_active_session) *out_active_session = 1ULL;
+    if (out_flr) *out_flr = (struct nv_rs_dma_flr_verdict){0};
+    for (unsigned int i = 0; i < 4 && max > 0; i++)
         if (quiesced_gpu[i] == gpu_id) {
             quiesced_gpu[i] = 0;
-            return true;
+            out_sids[0] = 1ULL;
+            return 1;
         }
-    }
-    return false;
+    return 0;
 }
 
 /* The firmware's answer to the root free, per client; anything not listed is refused. */
@@ -248,7 +268,7 @@ static void park_vram(u64 token, u32 gpu_id, u32 h_client)
     assert(e);
     e->mem.vram_token = token;
     list_add_tail(&e->link, &session);
-    kms_park_retained_mem_list(&session, gpu_id, h_client);
+    kms_park_retained_mem_list(&session, gpu_id, h_client, 1ULL);
     assert(list_empty(&session));
 }
 
@@ -259,6 +279,7 @@ static void park_dma_buf(u32 gpu_id, u32 h_client)
     assert(r);
     r->buf.os_handle = malloc(1);
     r->gpu_id = gpu_id;
+    r->session_id = 1ULL;
     r->h_client = h_client;
     list_add_tail(&r->link, &nv_rs_retained_dma_list);
 }
@@ -288,9 +309,9 @@ int main(void)
     make_entry(&session_c3, 1, 0x31, false, false);
     park_dma_buf(gpu_a, 0xc1);
 
-    kms_park_retained_mem_list(&session_c1, gpu_a, 0xc1);
-    kms_park_retained_mem_list(&session_c2, gpu_a, 0xc2);
-    kms_park_retained_mem_list(&session_c3, gpu_b, 0xc3);
+    kms_park_retained_mem_list(&session_c1, gpu_a, 0xc1, 1ULL);
+    kms_park_retained_mem_list(&session_c2, gpu_a, 0xc2, 1ULL);
+    kms_park_retained_mem_list(&session_c3, gpu_b, 0xc3, 1ULL);
     assert(list_empty(&session_c1) && list_empty(&session_c2) && list_empty(&session_c3));
     /* Nothing is released at unload: the firmware may still read through the refused ctxdma. */
     assert(unmap_calls == 0 && put_page_calls == 0 && released_pin_count == 0 && kvfree_calls == 0);
@@ -334,10 +355,12 @@ int main(void)
         LIST_HEAD(session_c4);
 
         make_entry(&session_c4, 1, 0x41, false, false);
-        kms_park_retained_mem_list(&session_c4, gpu_a, 0xc4);
-        nv_rs_modeset_dma_release_client(gpu_a, 0xc5);
+        kms_park_retained_mem_list(&session_c4, gpu_a, 0xc4, 1ULL);
+        nv_rs_modeset_dma_release_client(gpu_a, 1ULL, 0xc5);
         assert(list_count(&nv_rs_retained_sysmem_list) == 1);
-        nv_rs_modeset_dma_release_client(gpu_a, 0xc4);
+        nv_rs_modeset_dma_release_client(gpu_a, 2ULL, 0xc4);
+        assert(list_count(&nv_rs_retained_sysmem_list) == 1);
+        nv_rs_modeset_dma_release_client(gpu_a, 1ULL, 0xc4);
         assert(list_empty(&nv_rs_retained_sysmem_list) && op_calls == 5 && pin_released(0x41));
     }
 
@@ -350,8 +373,8 @@ int main(void)
 
         make_entry(&session_c6, 2, 0x61, false, false);
         make_entry(&session_c7, 1, 0x71, false, false);
-        kms_park_retained_mem_list(&session_c6, gpu_b, 0xc6);
-        kms_park_retained_mem_list(&session_c7, gpu_a, 0xc7);
+        kms_park_retained_mem_list(&session_c6, gpu_b, 0xc6, 1ULL);
+        kms_park_retained_mem_list(&session_c7, gpu_a, 0xc7, 1ULL);
         quiesced_gpu[1] = gpu_b;
         pins_before = released_pin_count;
         pages_before = put_page_calls;
@@ -374,7 +397,7 @@ int main(void)
         assert(freed_vram_count == 1 && freed_vram[0] == (on_a | 0x81));
 
         park_vram(0x82, gpu_a, 0xc9);
-        nv_rs_modeset_dma_release_client(gpu_a, 0xc9);
+        nv_rs_modeset_dma_release_client(gpu_a, 1ULL, 0xc9);
         assert(freed_vram_count == 2 && freed_vram[1] == (on_a | 0x82));
 
         /* GPU B's stop verdict from above is still there. */
@@ -413,18 +436,20 @@ class UnloadRetainedBackingTests(unittest.TestCase):
             for signature in (
                 "static void nv_rs_sysmem_park_release(struct nv_rs_modeset_sysmem_park *p, bool release_pin)\n{",
                 "void nv_rs_modeset_sysmem_park(struct nv_rs_modeset_sysmem_park *p, u32 gpu_id, u32 h_client)\n{",
+                "static bool nv_rs_dma_session_is_current(u64 entry_session, u64 current_session)\n{",
+                "static bool nv_rs_dma_session_in_batch(u64 sid, u64 current_session,\n\t\t\t\t       const struct nv_rs_dma_flr_verdict *flr,\n\t\t\t\t       const u64 *sids, unsigned int n)\n{",
                 "u32 nv_rs_modeset_dma_reclaim(u32 gpu_id)\n{",
-                "void nv_rs_modeset_dma_release_client(u32 gpu_id, u32 h_client)\n{",
+                "void nv_rs_modeset_dma_release_client(u32 gpu_id, u64 session_id, u32 h_client)\n{",
                 "void nv_rs_modeset_dma_drain(void)\n{",
             )
         )
         park = extract_function(
             modeset,
-            "static void kms_park_retained_mem_list(struct list_head *list, u32 gpu_id, u32 h_client)\n{",
+            "static void kms_park_retained_mem_list(struct list_head *list, u32 gpu_id, u32 h_client,\n\t\t\t\t       u64 dma_session_id)\n{",
         )
         # The unload loop must hand the session's list over before it frees the session.
         exit_fn = extract_function(modeset, "static void __exit nv_rs_modeset_exit(void)\n{")
-        handoff = exit_fn.index("kms_park_retained_mem_list(&s->retained_mem_list, s->gpu_id, s->h_client);")
+        handoff = exit_fn.index("kms_park_retained_mem_list(&s->retained_mem_list, s->gpu_id, s->h_client,\n\t\t\t\t\t   s->dma_session_id);")
         self.assertLess(handoff, exit_fn.index("kfree(s);", handoff))
 
         program = "\n".join(

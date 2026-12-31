@@ -378,8 +378,7 @@ fn touch<R: RegisterIo>(io: &mut R, register: u32, bits: u32) -> Result<(), Erro
 }
 
 /// Up to 10 ms in steps of 10 us, for the states a falcon reaches at once.
-/// `bar0_poll::poll_until_checked` wants the read and the delay as two closures, which cannot both
-/// borrow one [`Host`].
+/// `bar0_poll::Wait` is for one register and an `NvStatus`; these states have an [`Error`].
 fn settle<H: Host>(
     host: &mut H,
     mut ready: impl FnMut(&mut H) -> Result<bool, Error>,

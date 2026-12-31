@@ -179,6 +179,43 @@ class Tests(unittest.TestCase):
                 metadata = json.loads((output / "metadata.json").read_text())
                 self.assertEqual(metadata["status"], "validated" if actual == bdf else "failed")
 
+    def test_mid_run_failure_preserves_partial_output_without_summary(self):
+        bdf = "0000:c5:00.0"
+        query = subprocess.CompletedProcess(
+            [], 0, stdout=f"{bdf}, GPU-test, Fixture, 0, 0, 1, 2, 40\n",
+        )
+        for failure in (KeyboardInterrupt(), InterruptedError(), subprocess.TimeoutExpired("test", 1)):
+            with self.subTest(failure=type(failure).__name__), tempfile.TemporaryDirectory() as tmp:
+                base = Path(tmp)
+                output = base / "run"
+                for filename in ("run.py", "cuda_wait", "cuda_wait.cu"):
+                    (base / filename).touch()
+                args = ["run.py", "--mode", "stream", "--waiters", "1", "--rounds", "2",
+                        "--pattern", "idle", "--label", "test", "--pci-bdf", bdf,
+                        "--expect-pci-driver", "nvidia_rs", "--output", str(output)]
+                partial = HEADER + "0,0,100,50,2,5,1\n"
+
+                def simulate(cmd, *, stdout, stderr, failure=failure, **kwargs):
+                    stdout.write(partial)
+                    stderr.write("interrupted\n")
+                    raise failure
+
+                with patch("sys.argv", args), patch("run.__file__", str(base / "run.py")), \
+                     patch("run.binding", return_value={"pci_driver": "nvidia_rs"}), \
+                     patch.object(Path, "is_file", return_value=False), \
+                     patch("run.subprocess.run", return_value=query), \
+                     patch("run.run_child", side_effect=simulate), \
+                     patch("run.analyse") as analyse_partial:
+                    with self.assertRaises(type(failure)):
+                        run.main()
+                analyse_partial.assert_not_called()
+                metadata = json.loads((output / "metadata.json").read_text())
+                self.assertEqual(metadata["status"], "failed")
+                self.assertEqual(metadata["failure_type"], type(failure).__name__)
+                self.assertEqual((output / "raw.csv").read_text(), partial)
+                self.assertEqual((output / "stderr.log").read_text(), "interrupted\n")
+                self.assertFalse((output / "summary.json").exists())
+
     def test_cuda_verifies_target_before_activation(self):
         source = Path(__file__).with_name("cuda_wait.cu").read_text()
         steps = ("cudaDeviceGetByPCIBusId(&device, argv[5])", "cudaDeviceGetPCIBusId(",

@@ -17,7 +17,8 @@ typedef uint32_t u32;
 typedef uint64_t u64;
 struct task_struct { int result; unsigned puts; };
 struct pm_state { bool suspended, resume_failed; };
-struct nv_rs_pci { int id; };
+struct nv_rs_pci { int id; bool aer_recovering; };
+static bool nv_rs_pci_is_aer_recovering(struct nv_rs_pci *p) { return p ? p->aer_recovering : false; }
 struct device;
 static struct device *nv_rs_pci_device(struct nv_rs_pci *p) { (void)p; return NULL; }
 struct nv_rs_gpu_owner {
@@ -241,8 +242,8 @@ static void complete_all(unsigned *p)
     record(active->pci, 'X');
 }
 
-static int nv_rs_pci_call_unless_suspend_revoked(struct nv_rs_pci *pci,
-                                                 void (*publish)(void *), void *ctx)
+static int nv_rs_pci_call_while_operational(struct nv_rs_pci *pci,
+                                            void (*publish)(void *), void *ctx)
 {
     assert(!runtime_owner_lock);
     assert(pci == (publish ? active : nv_rs_runtime_owners[0])->pci);
@@ -288,7 +289,7 @@ static int nv_rs_gpu_first_open(int *key)
     }
     assert(hwmon_staged == !test->revoke && !hwmon_ready);
     if (test->aer) {
-        active->aer_recovering = true;
+        active->pci->aer_recovering = true;
         nv_rs_hwmon_worker_stop(nv_rs_pci_device(active->pci));
     }
     if (test->unparked)
@@ -336,9 +337,9 @@ static void schedule_wait(struct nv_rs_gpu_owner *owner, const int *wq, bool pen
     switch (++waits) {
     case 1: // timeout
         assert(!pending);
-        if (owner->aer_recovering) {
+        if (owner->pci->aer_recovering) {
             assert(open_gpu_locked(owner) == -EBUSY && !hwmon_ready);
-            owner->aer_recovering = false;
+            owner->pci->aer_recovering = false;
         }
         check_reuse(owner);
         nv_rs_runtime_set_short_wait(owner->pci, true);
@@ -370,14 +371,15 @@ static void schedule_wait(struct nv_rs_gpu_owner *owner, const int *wq, bool pen
 static void check_admission(struct pm_state *pm)
 {
     // No worker task here, so the task fallback cannot hide a missing gate.
-    struct nv_rs_gpu_owner owner = {.gpu = pm};
+    struct nv_rs_pci pci = {.id = 1};
+    struct nv_rs_gpu_owner owner = {.pci = &pci, .gpu = pm};
     active = &owner;
     owner.open_removing = true;
     assert(open_gpu_locked(&owner) == -ENODEV);
     owner.open_removing = false;
-    owner.aer_recovering = true;
+    pci.aer_recovering = true;
     assert(open_gpu_locked(&owner) == -EBUSY);
-    owner.aer_recovering = false;
+    pci.aer_recovering = false;
     owner.runtime_starting = 1;
     assert(open_gpu_locked(&owner) == -EBUSY);
     owner.runtime_starting = 0;
@@ -506,7 +508,7 @@ void run_cases(void)
         {"revoked and teardown fails", "ADFEX", .revoke = -19, .teardown = -22, .result = -22},
     };
     struct pm_state pm = {0};
-    struct nv_rs_pci target = {1}, peer = {2};
+    struct nv_rs_pci target = {.id = 1}, peer = {.id = 2};
     struct task_struct other = {0};
     struct nv_rs_gpu_owner sibling = {.pci = &peer, .runtime_task = &other};
     nv_rs_runtime_owners[0] = &sibling;

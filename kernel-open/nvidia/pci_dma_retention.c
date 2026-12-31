@@ -91,7 +91,8 @@ static void nv_rs_pci_free_claim(struct nv_rs_pci_claim *claim)
     if (claim->bar1_wc) iounmap(claim->bar1_wc);
     if (claim->bar1) pci_iounmap(pdev, claim->bar1);
     pci_iounmap(pdev, claim->bar0);
-    pci_disable_device(pdev);
+    if (pci_is_enabled(pdev))
+        pci_disable_device(pdev);
     pci_release_region(pdev, 0);
     if (claim->devinit_dma_retained)
         dev_info(&pdev->dev, "Devinit DMA cleanup complete; BAR0 released\n");
@@ -117,17 +118,23 @@ static void nv_rs_pci_unpin_claim(void)
 #endif
 }
 
+static bool nv_rs_pci_claim_dma_config_matches(struct nv_rs_pci_claim *claim)
+{
+    struct device *dev = &claim->pdev->dev;
+    if (claim->dma_ops == get_dma_ops(dev) &&
+        claim->dma_domain == iommu_get_domain_for_dev(dev) &&
+        claim->dma_ranges == dev->dma_range_map)
+        return true;
+    dev_warn(dev, "Retained DMA cleanup refused: original DMA configuration unavailable. "
+             "If it cannot be restored, reboot is required to release the claim.\n");
+    return false;
+}
+
 static int nv_rs_pci_confirm_claim_idle(struct nv_rs_pci_claim *claim)
 {
     struct pci_dev *pdev = claim->pdev;
-    struct device *dev = &pdev->dev;
-
-    if (claim->dma_ops != get_dma_ops(dev) || claim->dma_domain != iommu_get_domain_for_dev(dev) ||
-        claim->dma_ranges != dev->dma_range_map) {
-        dev_warn(dev, "Retained DMA cleanup refused: original DMA configuration unavailable. "
-                 "If it cannot be restored, reboot is required to release the claim.\n");
+    if (!nv_rs_pci_claim_dma_config_matches(claim))
         return -EBUSY;
-    }
     if (pci_dev_is_disconnected(pdev))
         return 0;
     /* A bus-master drain or config/boot0 FLR check alone does not prove GSP firmware
@@ -183,6 +190,44 @@ int nvdriver_pci_recover_claim(struct pci_dev *pdev)
     return error;
 }
 
+bool nvdriver_pci_has_retained_claim(struct device *dev)
+{
+    struct nv_rs_pci_claim *claim;
+    bool found = false;
+    mutex_lock(&claim_lock);
+    for (claim = retained_claims; claim; claim = claim->next) {
+        if (&claim->pdev->dev == dev && claim->dma) { found = true; break; }
+    }
+    mutex_unlock(&claim_lock);
+    return found;
+}
+/*
+ * Callers must hold the PCI device lock immediately after a completed root-initiated FLR
+ * (release_retained_store -> nv_rs_pci_flr_unbound). That FLR provides firmware-halt proof, so
+ * this path intentionally bypasses nv_rs_pci_confirm_claim_idle() while still verifying
+ * nv_rs_pci_claim_dma_config_matches() before freeing backing memory.
+ */
+unsigned int nvdriver_pci_release_retained_after_flr(struct device *dev)
+{
+    struct nv_rs_pci_claim **link, *claim;
+    unsigned int freed = 0;
+    mutex_lock(&claim_lock);
+    for (link = &retained_claims; (claim = *link); ) {
+        if (&claim->pdev->dev != dev || !claim->dma || !nv_rs_pci_claim_dma_config_matches(claim)) {
+            link = &claim->next;
+            continue;
+        }
+        *link = claim->next;
+        nv_rs_dma_context_reap_abandoned(claim->dma);
+        claim->dma = NULL;
+        nv_rs_pci_free_claim(claim);
+        nv_rs_pci_unpin_claim();
+        ++freed;
+    }
+    mutex_unlock(&claim_lock);
+    return freed;
+}
+
 static inline void nv_rs_pci_claim_bus_event(struct pci_dev *pdev, unsigned long event)
 {
     if (event == BUS_NOTIFY_UNBOUND_DRIVER || event == BUS_NOTIFY_DEL_DEVICE)
@@ -197,6 +242,8 @@ EXPORT_SYMBOL_GPL(nvdriver_pci_drain_dma);
 EXPORT_SYMBOL_GPL(nvdriver_pci_reap_claim_dma);
 EXPORT_SYMBOL_GPL(nvdriver_pci_release_claim);
 EXPORT_SYMBOL_GPL(nvdriver_pci_recover_claim);
+EXPORT_SYMBOL_GPL(nvdriver_pci_has_retained_claim);
+EXPORT_SYMBOL_GPL(nvdriver_pci_release_retained_after_flr);
 
 static int nv_rs_pci_claim_notify(struct notifier_block *notifier, unsigned long event, void *data)
 {
@@ -223,4 +270,7 @@ module_exit(nv_rs_pci_claim_exit);
 MODULE_LICENSE("Dual MIT/GPL");
 MODULE_DESCRIPTION("PCI GSP DMA claim retention across nvidia_rs unload");
 #endif
+#else
+bool nvdriver_pci_has_retained_claim(struct device *dev) { (void)dev; return false; }
+unsigned int nvdriver_pci_release_retained_after_flr(struct device *dev) { (void)dev; return 0; }
 #endif

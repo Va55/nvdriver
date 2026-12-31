@@ -41,13 +41,15 @@
 //! still refused here on every chip.
 //!
 //! The big page size of a space that names none ([`default_big_page`]) is 128 KiB on
-//! GM10x: stock's 0x801806 replies on four Tesla M10 dies and a Quadro K1200 (all GM107,
-//! bare metal, #1185) give 128 KiB, 27 coverage bits and a 0x4_0000-byte 4 KiB table for
+//! GM10x and GM206: stock's 0x801806 replies on four Tesla M10 dies and a Quadro K1200
+//! (all GM107, bare metal, #1185) and on a Quadro M2200 Mobile (GM206, 10de:1436, bare
+//! metal 580.178.04) give 128 KiB, 27 coverage bits and a 0x4_0000-byte 4 KiB table for
 //! the device default and for a new space with `bigPageSize` 0. No such reply exists for
-//! GM20x; it keeps the 64 KiB of GV100. Stock also accepts an explicit 64 KiB request on
-//! GM107 and reports the 64 KiB geometry, as [`construct`] does; whether the MMU then
-//! walks that space with 64 KiB pages is not established (GM10x has no per-space big
-//! page bit in the instance block, `ChipProfile::supports_per_vas_big_page`).
+//! GM200 or GM204; they keep the 64 KiB of GV100. Stock also accepts an explicit 64 KiB
+//! request on GM107 and GM206 and reports the 64 KiB geometry, as [`construct`] does;
+//! whether the MMU then walks that space with 64 KiB pages is not established on GM10x
+//! (GM10x has no per-space big page bit in the instance block,
+//! `ChipProfile::supports_per_vas_big_page`).
 use crate::gpu::chip_arch::MmuFormat;
 use crate::rmapi::status;
 use nv_rs_abi::NvStatus;

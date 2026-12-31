@@ -2316,6 +2316,165 @@ fn pwr_channel_poll_mask_includes_quadro_channel_ten() {
     assert_eq!(idx::u32(&payload, 0x1c), 0xff);
 }
 
+const PCIE_TOPOLOGY: usize = 0x400;
+const PCIE_CHANNELS: usize = PCIE_TOPOLOGY + 6;
+const PCIE_RELATIONSHIPS: usize = PCIE_CHANNELS + 20 * 22;
+const PCIE_REL_STRIDE: usize = 27;
+
+// The two archived layouts, projected onto the VBIOS fields the qualifier uses.
+fn pcie_input_rail_rom(quadro: bool) -> Vec<u8> {
+    let mut rom = pmgr_rom();
+    rom.resize(PCIE_RELATIONSHIPS + 15 * PCIE_REL_STRIDE, 0);
+    rom[0x7c..0x80].copy_from_slice(&(PCIE_TOPOLOGY as u32).to_le_bytes());
+    rom[PCIE_TOPOLOGY..PCIE_CHANNELS].copy_from_slice(&[
+        0x20,
+        6,
+        22,
+        20,
+        PCIE_REL_STRIDE as u8,
+        15,
+    ]);
+    for (channel, [class, rail, first, last]) in [
+        (0, [2, 0xf5, 0, 2]),
+        (1, [2, 0xf6, 1, 3]),
+        (2, [1, 0xf7, 1, 0]),
+        (3, [1, 0xff, 0, 0]),
+        (4, [1, 0xfc, 0, 1]),
+        (5, [1, 0xfa, 0, 2]),
+        (6, [2, 0xfb, 1, 2]),
+        (7, [2, 0xf1, 5, 6]),
+        (8, [1, 0xff, 3, 0]),
+        (9, [1, 0xfa, 3, 1]),
+        (15, [1, 0xfc, 3, 2]),
+    ]
+    .into_iter()
+    .chain(quadro.then_some((10, [1, 0xfb, 0, 3])))
+    {
+        let at = PCIE_CHANNELS + channel * 22;
+        rom[at..at + 2].copy_from_slice(&[class, rail]);
+        rom[at + 6..at + 8].copy_from_slice(&0x1000u16.to_le_bytes());
+        rom[at + 14..at + 16].copy_from_slice(&[first, last]);
+    }
+    for (i, channel) in [3, 4, 5].into_iter().enumerate() {
+        let at = PCIE_RELATIONSHIPS + i * PCIE_REL_STRIDE;
+        rom[at..at + 6].copy_from_slice(&[1, channel, 0, 0x10, 0, 0]);
+    }
+    rom[PMGR_SENSORS + 3] = 4;
+    for (i, resistance) in [0x0500u16; 3].into_iter().enumerate() {
+        let at = PMGR_SENSOR_ROW + 5 + i * 2;
+        rom[at..at + 2].copy_from_slice(&resistance.to_le_bytes());
+    }
+    rom[PMGR_SENSOR_ROW + 21..][..2].copy_from_slice(&[1, 0]);
+    rom[PMGR_SENSOR_ROW + 3 * 21..][..2].copy_from_slice(&[1, 5]);
+    rom[PMGR_I2C + 4 + 5 * 4] = 0x4b;
+    rom
+}
+
+#[test]
+fn pcie_input_rails_require_proven_mask_relationships_and_shunts() {
+    for (quadro, request_mask, poll_mask) in [(false, 0x83ff, 0xff), (true, 0x87ff, 0x4ff)] {
+        let rom = pcie_input_rail_rom(quadro);
+        let qualify = |rom: &[u8], mask| {
+            let vb = Vbios::new(rom, 0, rom.len() as u32, 0).unwrap();
+            verified_pcie_input_rails(&vb, mask)
+        };
+        assert!(qualify(&rom, request_mask));
+        assert!(!qualify(&rom, poll_mask));
+        assert!(!qualify(&rom, request_mask & !(1 << 6)));
+        for (offset, replacement) in [
+            (PMGR_SENSOR_ROW + 2, 0),                         // integer shunts
+            (PMGR_SENSOR_ROW + 8, 1),                         // wrong shunt resistance
+            (PMGR_SENSOR_ROW + 3 * 21 + 1, 0),                // poll formerly excluded VRM slots
+            (PCIE_CHANNELS + 3 * 22 + 1, 0xfb),               // wrong slot rail
+            (PCIE_CHANNELS + 4 * 22 + 15, 2),                 // repeated provider
+            (PCIE_CHANNELS + 5 * 22 + 1, 0xff),               // ambiguous slot rail
+            (PCIE_CHANNELS + 6 * 22 + 14, 0),                 // external includes slot
+            (PCIE_RELATIONSHIPS + PCIE_REL_STRIDE + 1, 3),    // external links to slot
+            (PCIE_RELATIONSHIPS + PCIE_REL_STRIDE + 3, 0x20), // doubled weight
+        ] {
+            let mut changed = rom.clone();
+            changed[offset] = replacement;
+            assert!(!qualify(&changed, request_mask), "ROM byte {offset:#x}");
+            assert!(qualify(&rom, request_mask));
+        }
+    }
+}
+
+#[test]
+fn pcie_input_rail_copy_out_distinguishes_missing_slots_and_valid_zero() {
+    for (rail, channel, word) in [
+        (PcieInputRail::Slot, 3, 3u32),
+        (PcieInputRail::External, 6, 1),
+    ] {
+        assert_eq!(rail.copy_out_offset(), copy_out_power_at(channel) - 12);
+        assert_eq!(
+            rail.decode_mw(|at| {
+                assert_eq!(
+                    at,
+                    rail.copy_out_offset(),
+                    "unwritten slot must stop before power read"
+                );
+                Some(0)
+            }),
+            None
+        );
+        for (mw, expected) in [
+            (None, None),
+            (Some(0), Some(0)),
+            (Some(1), Some(1)),
+            (Some(u32::MAX), None),
+        ] {
+            assert_eq!(replay_pcie_input(rail, channel, word, mw), expected);
+        }
+    }
+}
+
+fn replay_pcie_input(rail: PcieInputRail, channel: u8, word: u32, mw: Option<u32>) -> Option<u32> {
+    let power_offset = copy_out_power_at(channel);
+    rail.decode_mw(|at| {
+        if at == power_offset - 12 {
+            Some(word)
+        } else {
+            assert_eq!(at, power_offset);
+            mw
+        }
+    })
+}
+
+#[test]
+fn pcie_input_rail_decoder_replays_archived_power() {
+    use std::collections::BTreeMap;
+
+    let archive = include_str!("../../../../tests/offline/fixtures/gv100_power_rails.csv");
+    let mut paired = BTreeMap::new();
+    for line in archive.lines().skip(1) {
+        let fields: Vec<_> = line.split(',').collect();
+        let [capture, gpu, sequence, channel, _, raw_mw, _, _, _, slot_type] = fields[..] else {
+            panic!("unexpected rail archive row: {line}");
+        };
+        let (rail, channel, projected_type) = match channel {
+            "3" => (PcieInputRail::Slot, 3, 3u32),
+            "6" => (PcieInputRail::External, 6, 1u32),
+            _ => continue,
+        };
+        let mw: u32 = raw_mw.parse().unwrap();
+        // Older stage-91 observations recorded mW/mA only. Use the known ROM/PMU
+        // type for replay and check the actual type word wherever stage 921 saved it.
+        let word = slot_type.parse().unwrap_or(projected_type);
+        assert_eq!(
+            replay_pcie_input(rail, channel, word, Some(mw)),
+            Some(mw),
+            "{line}"
+        );
+        let present = paired.entry((capture, gpu, sequence)).or_insert(0u8);
+        let bit = 1 << rail as u32;
+        assert_eq!(*present & bit, 0, "{line}");
+        *present |= bit;
+    }
+    assert_eq!(paired.len(), 15);
+    assert!(paired.values().all(|&present| present == 0b11));
+}
+
 /// The #136 PCIe board without a trailing `PWR_CHRELATIONSHIP` table: four type-2 devices
 /// sharing inputs 1 and 2. Because the fallback sub-group is input-keyed and would collide,
 /// we build the device-keyed slots and emit an empty sub-group header (count=0, mask=0)

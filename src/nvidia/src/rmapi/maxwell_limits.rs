@@ -19,16 +19,23 @@ const LIMIT_RATED_TDP: u32 = 0x2a;
 const LIMIT_APPLICATIONS_GPC: u32 = 0x3d;
 /// The virtual P-state entry with the rated clock, in our `0x2080a0a4` as in stock's reply.
 const RATED_ENTRY: u32 = 2;
-/// The graphics clock as our `0x20809064` names it. Stock names GPC2CLK, `0x1000`.
+/// The graphics clock as our `0x20809064` names it when the clock tables of the VBIOS were not read.
+/// Else, as on stock, it names GPC2CLK.
 const GPCCLK: u32 = 0x1;
+const GPC2CLK: u32 = crate::gpu::gp100_clock_domains::GPC2CLK;
 
-/// The rated TDP clock in kHz (the default applications clock) of a GM107 board whose VBIOS names
-/// that P-state (`0x2080a080` bit 2).
-pub(crate) fn rated_khz(gpu: &GpuFacts) -> Option<u32> {
-    let named = matches!(gpu.arch(), [0x110, 7, _]) && gpu.vbios_perf_points? & 4 != 0;
-    gpu.vbios_clocks
-        .map(|clocks| clocks.base_gpc_khz)
-        .filter(|&khz| named && khz != 0)
+/// The rated TDP clock (the default applications clock) of a GM107 board whose VBIOS names that
+/// P-state (`0x2080a080` bit 2): the graphics domain of our `0x20809064` and its clock in kHz.
+pub(crate) fn rated_clock(gpu: &GpuFacts) -> Option<(u32, u32)> {
+    if !matches!(gpu.arch(), [0x110, 7, _]) || gpu.vbios_perf_points? & 4 == 0 {
+        return None;
+    }
+    if let Some(tables) = &gpu.vbios_gm107_clocks {
+        let khz = tables.with_table(|clocks| clocks?.rated_gpc2_khz())?;
+        return Some((GPC2CLK, khz));
+    }
+    let khz = gpu.vbios_clocks?.base_gpc_khz;
+    (khz != 0).then_some((GPCCLK, khz))
 }
 
 /// `0x20809014` on GM107 (`_nv057525rm`): the clock that the domain gives for the clock asked.
@@ -80,7 +87,8 @@ fn limit_exists(id: u32) -> bool {
 ///
 /// Stock divergence SD-4868b.
 #[inline(never)]
-pub(crate) fn limits_status(rated_khz: u32, params: &mut [u8]) -> NvStatus {
+pub(crate) fn limits_status(rated: (u32, u32), params: &mut [u8]) -> NvStatus {
+    let (graphics, rated_khz) = rated;
     if params.len() < 4 + 256 * LIMIT_ENTRY {
         return status::INVALID_PARAM_STRUCT;
     }
@@ -98,7 +106,7 @@ pub(crate) fn limits_status(rated_khz: u32, params: &mut [u8]) -> NvStatus {
         // (type, value, domain or second index, domain of the result, result, enabled)
         let (kind, value, domain, out_domain, out, enabled) = match id {
             LIMIT_RATED_TDP => (3, RATED_ENTRY, RATED_ENTRY, 0, RATED_ENTRY, 1u8),
-            LIMIT_APPLICATIONS_GPC => (2, rated_khz, GPCCLK, GPCCLK, rated_khz, 1),
+            LIMIT_APPLICATIONS_GPC => (2, rated_khz, graphics, graphics, rated_khz, 1),
             _ => (0, 0, 0, 0, 0xffff_ffff, 0),
         };
         put(params, at + 4, kind);

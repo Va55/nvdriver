@@ -381,6 +381,7 @@ static void kms_close_device(struct nv_rs_kms_device *dev)
 
 #ifdef __KERNEL__
 static int mock_rearm_rc;
+static bool mock_rearm_head0_ok;
 static u32 mock_rearm_calls;
 static u32 mock_rearm_last_gpu;
 static u32 mock_rearm_last_head;
@@ -389,7 +390,7 @@ static int nv_rs_modeset_rearm_vblank_intr(u32 gpu_id, u32 head)
     mock_rearm_calls++;
     mock_rearm_last_gpu = gpu_id;
     mock_rearm_last_head = head;
-    return mock_rearm_rc;
+    return head == 0u && mock_rearm_head0_ok ? 0 : mock_rearm_rc;
 }
 #endif
 
@@ -548,9 +549,11 @@ int main(void)
     assert(disable_one(&file_a, 1, 99) == -EINVAL);
     assert(disable_one(&file_a, 1, 0) == -EINVAL);
 
-    /* Disable succeeds once; the same handle is then unknown. */
+    /* Disable succeeds once; the same handle is then unknown. Each control holds two allocations (control + mapping). */
     assert(disable_one(&file_a, 1, 1) == 0);
+    assert(live_allocs == 6 && atomic_read(&kdev.vblank_sem_count) == 3);
     assert(disable_one(&file_a, 1, 1) == -EINVAL);
+    assert(live_allocs == 6 && atomic_read(&kdev.vblank_sem_count) == 3);
 
     /* Re-enable after disable reuses the lowest free handle. */
     assert(enable_one(&file_a, 1, 0, &h3) == 0);
@@ -667,22 +670,34 @@ int main(void)
     assert(mock_rearm_calls == 1u && !kdev.heads[0].vblank_irq_armed && !kdev.heads[1].vblank_irq_armed);
     assert(live_allocs == 0);
 
-    /* 3. Stale vblank_irq_armed == true is cleared to false on -EBUSY and -ENODEV. */
+    /* 3. A refused rearm clears head 0's stale flag and leaves unvisited head 1 armed. */
     kdev.heads[0].vblank_irq_armed = true;
     kdev.heads[1].vblank_irq_slot = 1;
     kdev.heads[1].vblank_irq_armed = true;
     mock_rearm_calls = 0u;
     mock_rearm_rc = -EBUSY;
     assert(enable_one(&file_a, 1, 0, &h1) == -EOPNOTSUPP);
-    assert(mock_rearm_calls == 1u && !kdev.heads[0].vblank_irq_armed);
+    assert(mock_rearm_calls == 1u && !kdev.heads[0].vblank_irq_armed && kdev.heads[1].vblank_irq_armed);
     kdev.heads[0].vblank_irq_armed = true;
     kdev.heads[1].vblank_irq_armed = true;
     mock_rearm_calls = 0u;
     mock_rearm_rc = -ENODEV;
     assert(enable_one(&file_a, 1, 0, &h1) == -EOPNOTSUPP);
-    assert(mock_rearm_calls == 1u && !kdev.heads[0].vblank_irq_armed);
+    assert(mock_rearm_calls == 1u && !kdev.heads[0].vblank_irq_armed && kdev.heads[1].vblank_irq_armed);
 
-    /* 4. Unregistered slot skips rearm and still refuses with -EOPNOTSUPP. */
+    /* 4. Head 0 stays armed after a successful rearm even if head 1 refuses ENABLE. */
+    kdev.heads[0].vblank_irq_armed = false;
+    kdev.heads[1].vblank_irq_armed = true;
+    mock_rearm_calls = 0u;
+    mock_rearm_head0_ok = true;
+    mock_rearm_rc = -EBUSY;
+    assert(enable_one(&file_a, 1, 0, &h1) == -EOPNOTSUPP);
+    assert(mock_rearm_calls == 2u && mock_rearm_last_head == 1u);
+    assert(kdev.heads[0].vblank_irq_armed && !kdev.heads[1].vblank_irq_armed);
+    assert(list_empty(&file_a.vblank_sems) && live_allocs == 0);
+    mock_rearm_head0_ok = false;
+
+    /* 5. Unregistered slot skips rearm and still refuses with -EOPNOTSUPP. */
     kdev.heads[0].vblank_irq_slot = -1;
     kdev.heads[0].vblank_irq_armed = false;
     kdev.heads[1].vblank_irq_slot = -1;

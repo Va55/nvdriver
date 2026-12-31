@@ -30,6 +30,12 @@ use crate::gpu::gsp_boot::{
 };
 use crate::gpu::gsp_hs_falcon::{flcn_off, FalconRegs};
 use crate::gpu::msix::{GFW_BOOT, GFW_BOOT_PLM};
+use crate::gpu::rom_descriptors::lookup_base;
+use crate::gpu::rom_prom::read_formatted;
+use crate::gpu::rom_validate::{
+    is_header_signature, is_image_signature, npde_revision_supported, SafetyError,
+};
+use nv_rs_abi::NvStatus;
 
 pub const fn is_turing(family: GspFirmwareChipFamily) -> bool {
     matches!(
@@ -1215,11 +1221,6 @@ const FB_FLUSH_FAST_READS: u32 = 1000;
 /// (`kmemsysDoCacheOp_GM107`).
 const FB_FLUSH_TIMEOUT_US: u64 = 100_000;
 
-#[inline]
-const fn is_legacy_flush_pri_error(word: u32) -> bool {
-    (word & 0xfff0_0000) == 0xbad0_0000
-}
-
 /// Waits for an FB flush started by writing 1 to [`UFLUSH_FB_FLUSH`]: [`FB_FLUSH_FAST_READS`] reads without the
 /// clock, then up to [`FB_FLUSH_TIMEOUT_US`] with `pause` between reads. The second loop is the kernel's
 /// `poll_busy`, taken here so host tests can drive the clock. Returns `Ok(())` once idle, `Err(EIO)` if
@@ -1233,8 +1234,8 @@ pub fn fb_flush_wait(
 ) -> Bar1Result {
     // The wait's result once a read settles it, `None` while busy.
     let mut settled = || match read() {
-        u32::MAX => Some(Err(ETIMEDOUT)),
-        v if is_legacy_flush_pri_error(v) => Some(Err(EIO)),
+        v if super::bar0_poll::is_bus_loss_word(v) => Some(Err(ETIMEDOUT)),
+        v if super::bar0_poll::is_pri_error_word(v) => Some(Err(EIO)),
         v if v & FB_FLUSH_BUSY == 0 => Some(Ok(())),
         _ => None,
     };
@@ -1730,17 +1731,147 @@ const NPDE: u32 = 0x4544_504e;
 /// `s_vbiosParseFwsecUcodeDescFromBit` accepts.
 const FALCON_APP_FWSEC: [u8; 2] = [0x05, 0x85];
 
-/// Where the PCI ROM image starts in the PROM. Some boards (A100 PCIe) wrap the PROM in an `"NVGI"` header and put
-/// the first `0x55aa` image at a later 512-byte boundary; every other PROM starts with the image at 0. `rd32` reads
-/// the little-endian word at a 4-byte-aligned PROM offset below `len`.
-pub fn pci_rom_offset(rd32: impl Fn(usize) -> u32, len: usize) -> usize {
-    if len < 4 || rd32(0) != u32::from_le_bytes(*b"NVGI") {
-        return 0;
+/// Bytes `kgspExtractVbiosFromRom_TU102` may address: `s_getBaseBiosMaxSize_TU102`, also the PROM window.
+pub const VBIOS_MAX_BYTES: u32 = 0x10_0000;
+const NV_ERR_INVALID_DATA: NvStatus = NvStatus(0x25);
+const NV_ERR_INVALID_OFFSET: NvStatus = NvStatus(0x37);
+
+/// The VBIOS copy `kgspExtractVbiosFromRom_TU102` (580.178.04 `_nv041266rm`) takes from the PROM: `size` bytes
+/// from PROM offset `base`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct VbiosExtent {
+    pub base: u32,
+    pub size: u32,
+    pub expansion_rom_offset: u32,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum VbiosExtentError {
+    /// The NV status the original returns.
+    Status(NvStatus),
+    /// A non-last image of length 0: the original loops forever on it (stock divergence SD-1173v).
+    NonProgressing,
+}
+
+impl From<SafetyError> for VbiosExtentError {
+    /// An offset that does not fit 32 bits is one past the PROM window.
+    fn from(error: SafetyError) -> Self {
+        match error {
+            SafetyError::Bounds => Self::Status(NV_ERR_INVALID_OFFSET),
+            SafetyError::NonProgressing => Self::NonProgressing,
+        }
     }
-    (0x200..=len - 4)
-        .step_by(0x200)
-        .find(|&o| rd32(o) & 0xffff == u32::from(ROM_SIG))
-        .unwrap_or(0)
+}
+
+impl VbiosExtent {
+    /// The PROM range to copy: whole words inside the PROM window, never empty. The original copies an empty or
+    /// window-crossing range without checking (stock divergence SD-1173v).
+    pub fn copy_range(&self) -> Result<(u32, usize)> {
+        let end = self.base.checked_add(self.size).ok_or(Error::BadLayout)?;
+        if self.size == 0 || !(self.base | self.size).is_multiple_of(4) || end > VBIOS_MAX_BYTES {
+            return Err(Error::BadLayout);
+        }
+        Ok((self.base, self.size as usize))
+    }
+}
+
+/// `s_locateExpansionRoms`: walks the image chain from `pci` (PCI data `IMAGE_LEN`, or an `"NPDE"` rev 1.0/1.1
+/// extension's `SUBIMAGE_LEN` and last-image bit) to the last image; returns the chain's bytes and the expansion
+/// ROM offset. `read(offset, width)` is the formatted PROM read. The reads and their order are the original's;
+/// `_nv060125rm` (`rom_prom`) reads more of each image, so the two walks stay apart.
+fn locate_expansion_roms(
+    read: &mut impl FnMut(u32, u32) -> core::result::Result<u32, VbiosExtentError>,
+    pci: u32,
+) -> core::result::Result<(u32, u32), VbiosExtentError> {
+    let mut read = |base: u32, offset: u32, width: u32| {
+        read(base.checked_add(offset).ok_or(SafetyError::Bounds)?, width)
+    };
+    // The plain sums below cannot wrap: a read at or past the 1 MiB window fails before its result is added.
+    let mut block = pci;
+    let (mut ext_rom, mut base_rom) = (0u32, 0u32);
+    loop {
+        let header = block.wrapping_add(read(block, 0x18, 2)?);
+        if !is_header_signature(read(header, 0, 4)?) {
+            return Err(VbiosExtentError::Status(NV_ERR_INVALID_DATA));
+        }
+        let mut last = read(header, 0x15, 1)? & 0x80 != 0;
+        let image_len = read(header, 0x10, 2)?;
+        let mut sub_len = image_len;
+        let npde = header.wrapping_add(read(header, 0xa, 2)?).wrapping_add(0xf) & !0xf;
+        if read(npde, 0, 4)? == NPDE && npde_revision_supported(read(npde, 4, 2)?) {
+            let len = read(npde, 6, 2)?;
+            sub_len = read(npde, 8, 2)?;
+            if len > 0xa {
+                last = read(npde, 0xa, 1)? & 0x80 != 0;
+            } else if sub_len < image_len {
+                last = false;
+            }
+        }
+        let code_type = read(header, 0x14, 1)?;
+        let offset = block.wrapping_sub(pci);
+        let size = sub_len * 512;
+        if ext_rom == 0 && code_type == 0xe0 {
+            ext_rom = offset;
+        } else if base_rom == 0 && code_type == 0 {
+            base_rom = size;
+        }
+        if last {
+            let expansion = if ext_rom > 0 && base_rom > 0 {
+                ext_rom.wrapping_sub(base_rom)
+            } else {
+                0
+            };
+            return Ok((offset.wrapping_add(size), expansion));
+        }
+        if size == 0 {
+            return Err(VbiosExtentError::NonProgressing);
+        }
+        block = block.wrapping_add(size);
+    }
+}
+
+/// `kgspExtractVbiosFromRom_TU102` up to the copy: the PCI ROM signature at 0, else at the offset the IFR header
+/// names (`s_romImgFindPciHeader_TU102`, the same decode as `_nv059939rm`), then the image chain's length, refused
+/// above [`VBIOS_MAX_BYTES`]. `rd32` reads the word at a 4-byte-aligned PROM offset below [`VBIOS_MAX_BYTES`].
+pub fn vbios_extent(
+    mut rd32: impl FnMut(u32) -> u32,
+) -> core::result::Result<VbiosExtent, VbiosExtentError> {
+    let mut read = |offset: u32, width: u32| {
+        read_formatted(
+            VBIOS_MAX_BYTES as usize,
+            offset,
+            width,
+            VbiosExtentError::Status(NV_ERR_INVALID_OFFSET),
+            |aligned| Ok(rd32(aligned)),
+        )
+    };
+    let mut base = 0;
+    let mut sig = read(0, 2)?;
+    if !is_image_signature(sig) {
+        // The shared decode refuses a version 3 directory offset that wraps where the original's 32-bit sum
+        // goes on with the wrapped offset (stock divergence SD-1173v).
+        base = match lookup_base(true, &mut read)? {
+            Ok(base) => base,
+            // Where `_nv059939rm` calls an IFR version unsupported, this caller returns invalid data.
+            Err(NvStatus::NOT_SUPPORTED) => {
+                return Err(VbiosExtentError::Status(NV_ERR_INVALID_DATA))
+            }
+            Err(status) => return Err(VbiosExtentError::Status(status)),
+        };
+        sig = read(base, 2)?;
+    }
+    if !is_image_signature(sig) {
+        return Err(VbiosExtentError::Status(NV_ERR_INVALID_DATA));
+    }
+    let (size, expansion_rom_offset) = locate_expansion_roms(&mut read, base)?;
+    if size > VBIOS_MAX_BYTES {
+        return Err(VbiosExtentError::Status(NV_ERR_INVALID_DATA));
+    }
+    Ok(VbiosExtent {
+        base,
+        size,
+        expansion_rom_offset,
+    })
 }
 
 /// Walks the PCI images, finds the BIT table, its falcon-ucode table (`'p'` version 2) and FWSEC's descriptor in
@@ -1801,8 +1932,11 @@ fn find_fwsec_inner(rom: &[u8], want_v2: Option<bool>) -> Result<VbiosFwsec> {
                 .ok_or(Error::Truncated)?
                 & !0xf;
             if kind != 0x70 && rd32(rom, n).ok() == Some(NPDE) {
-                size = u32::from(rd16(rom, n.checked_add(8).ok_or(Error::Truncated)?)?) * 512;
-                last = rd8(rom, n.checked_add(0xa).ok_or(Error::Truncated)?)? & 0x80 != 0;
+                let rev = rd16(rom, n.checked_add(4).ok_or(Error::Truncated)?)?;
+                if npde_revision_supported(u32::from(rev)) {
+                    size = u32::from(rd16(rom, n.checked_add(8).ok_or(Error::Truncated)?)?) * 512;
+                    last = rd8(rom, n.checked_add(0xa).ok_or(Error::Truncated)?)? & 0x80 != 0;
+                }
             }
             Ok((size, kind, last))
         })();
@@ -2959,6 +3093,12 @@ pub const fn control_copies_params_on_error(cmd: u32, st: u32) -> bool {
     matches!(cmd, 0x0073_0108 | 0x0073_1341 | 0x0073_1343 | 0x0073_1383)
         && st != 0
         && st != crate::rmapi::status::NOT_SUPPORTED.0
+}
+
+/// `rmapiRpcFlags` (+0x14) of a flat `GSP_RM_CONTROL` request: bit 0 (`RMAPI_RPC_FLAGS_COPYOUT_ON_ERROR`) iff the
+/// method is exported with `RMCTRL_FLAGS_COPYOUT_ON_ERROR` (0x800) (580.178.04 `rpc.c:10987`; `_nv054867rm`).
+pub fn control_rpc_flags(cmd: u32) -> u32 {
+    crate::rmapi::server::control_copies_out_on_error(cmd) as u32
 }
 
 /// The transport a large RPC runs on.
@@ -5282,44 +5422,367 @@ mod tests {
         assert!(mmu_v3::pde_child(pd4_entry).is_some());
     }
 
-    #[test]
-    fn nvgi_wrapped_prom_starts_at_the_first_pci_rom_image() {
-        // A100 PCIe 40 GB PROM: an "NVGI" header, then the PCI ROM image (0x55aa) at 0x5e00.
-        let mut prom = vec![0u8; 0x1_0000];
-        prom[..4].copy_from_slice(b"NVGI");
-        prom[0x5dc..0x5de].copy_from_slice(&[0x55, 0xaa]); // unaligned 0x55aa bytes inside the header area
-        prom[0x5e00..0x5e02].copy_from_slice(&[0x55, 0xaa]);
-        let rd32 = |p: &[u8], o: usize| u32::from_le_bytes([p[o], p[o + 1], p[o + 2], p[o + 3]]);
-        assert_eq!(pci_rom_offset(|o| rd32(&prom, o), prom.len()), 0x5e00);
-        // A plain ROM (and an NVGI header with no PCI image) keeps offset 0.
-        let mut plain = vec![0u8; 0x1000];
-        plain[..2].copy_from_slice(&[0x55, 0xaa]);
-        assert_eq!(pci_rom_offset(|o| rd32(&plain, o), plain.len()), 0);
-        let mut bare = vec![0u8; 0x1000];
-        bare[..4].copy_from_slice(b"NVGI");
-        assert_eq!(pci_rom_offset(|o| rd32(&bare, o), bare.len()), 0);
+    /// One PCI ROM image at `at`: PCIR at `at + 0x1c` (length 0x18), an optional NPDE at `at + 0x40`
+    /// (`rev`, `len`, `SUBIMAGE_LEN`, last-image byte).
+    fn rom_image(
+        rom: &mut [u8],
+        at: usize,
+        blocks: u16,
+        code_type: u8,
+        last: bool,
+        npde: Option<(u16, u16, u16, u8)>,
+    ) {
+        rom[at..at + 2].copy_from_slice(&[0x55, 0xaa]);
+        rom[at + 0x18..at + 0x1a].copy_from_slice(&0x1cu16.to_le_bytes());
+        let h = at + 0x1c;
+        rom[h..h + 4].copy_from_slice(b"PCIR");
+        rom[h + 0xa..h + 0xc].copy_from_slice(&0x18u16.to_le_bytes());
+        rom[h + 0x10..h + 0x12].copy_from_slice(&blocks.to_le_bytes());
+        rom[h + 0x14] = code_type;
+        rom[h + 0x15] = if last { 0x80 } else { 0 };
+        if let Some((rev, len, sub, last)) = npde {
+            let n = at + 0x40;
+            rom[n..n + 4].copy_from_slice(b"NPDE");
+            rom[n + 4..n + 6].copy_from_slice(&rev.to_le_bytes());
+            rom[n + 6..n + 8].copy_from_slice(&len.to_le_bytes());
+            rom[n + 8..n + 0xa].copy_from_slice(&sub.to_le_bytes());
+            rom[n + 0xa] = last;
+        }
+    }
+
+    /// `vbios_extent` over `rom`, and every PROM word offset it read.
+    fn extent_of(
+        rom: &[u8],
+    ) -> (
+        core::result::Result<VbiosExtent, VbiosExtentError>,
+        Vec<u32>,
+    ) {
+        let mut reads = Vec::new();
+        let r = vbios_extent(|o| {
+            assert_eq!(o % 4, 0, "unaligned PROM read");
+            assert!(o < VBIOS_MAX_BYTES, "PROM read past the window");
+            reads.push(o);
+            let o = o as usize;
+            rom.get(o..o + 4)
+                .map_or(0xffff_ffff, |w| u32::from_le_bytes(w.try_into().unwrap()))
+        });
+        (r, reads)
     }
 
     #[test]
-    fn short_prom_reads_only_whole_words_below_len() {
-        // `rd32` may read only a whole word below `len`; a reader that indexes the slice panics otherwise.
-        let rd32 = |p: &[u8], o: usize| {
-            u32::from_le_bytes(p[o..o + 4].try_into().expect("read past the PROM"))
+    fn vbios_extent_is_the_image_chain_with_npde_subimages() {
+        // GA10x layout: base image (type 0) whose PCIR says 0x80 blocks but whose NPDE says 0x40 and not last,
+        // an EFI image (type 3), then the 0xe0 expansion image whose NPDE carries the last-image bit.
+        let mut rom = vec![0u8; 0x10_0000];
+        rom_image(&mut rom, 0, 0x80, 0, true, Some((0x101, 0x14, 0x40, 0)));
+        rom_image(&mut rom, 0x8000, 0x30, 3, false, None);
+        rom_image(
+            &mut rom,
+            0xe000,
+            0x200,
+            0xe0,
+            false,
+            Some((0x100, 0x14, 0x100, 0x80)),
+        );
+        let (r, reads) = extent_of(&rom);
+        assert_eq!(
+            r,
+            Ok(VbiosExtent {
+                base: 0,
+                size: 0xe000 + 0x100 * 512,
+                expansion_rom_offset: 0xe000 - 0x8000,
+            })
+        );
+        assert!(reads.iter().all(|&o| o < 0xe000 + 0x60), "{reads:x?}");
+        assert_eq!(r.unwrap().copy_range(), Ok((0, 0x2e000)));
+    }
+
+    #[test]
+    fn vbios_extent_npde_revision_and_short_npde_rules() {
+        // NPDE rev 0x102 is ignored: the PCIR length and last bit stand.
+        let mut rom = vec![0u8; 0x4000];
+        rom_image(&mut rom, 0, 4, 0, true, Some((0x102, 0x14, 1, 0)));
+        assert_eq!(extent_of(&rom).0.map(|e| e.size), Ok(4 * 512));
+        // A short NPDE (len <= 0xa) with a smaller subimage clears the PCIR last bit: the walk goes on.
+        let mut rom = vec![0u8; 0x4000];
+        rom_image(&mut rom, 0, 4, 0, true, Some((0x100, 0xa, 2, 0x80)));
+        rom_image(&mut rom, 0x400, 2, 0xe0, true, None);
+        assert_eq!(
+            extent_of(&rom).0,
+            Ok(VbiosExtent {
+                base: 0,
+                size: 0x800,
+                expansion_rom_offset: 0
+            })
+        );
+        // A short NPDE whose subimage is not smaller keeps the PCIR last bit.
+        let mut rom = vec![0u8; 0x4000];
+        rom_image(&mut rom, 0, 4, 0, true, Some((0x100, 0xa, 4, 0)));
+        assert_eq!(extent_of(&rom).0.map(|e| e.size), Ok(0x800));
+    }
+
+    #[test]
+    fn vbios_extent_refuses_wrapped_ifr_v3_directory_before_reading_it() {
+        // Stock's 32-bit LEA wraps 0xffff_f800 + 0x1000 to 0x800 and accepts
+        // this directory. This is an intentional hardening deviation, not an
+        // original-equality vector.
+        let mut rom = vec![0u8; 0x1_0000];
+        rom[..4].copy_from_slice(b"NVGI");
+        rom[4..8].copy_from_slice(&(3u32 << 8).to_le_bytes());
+        rom[8..12].copy_from_slice(&0x20u32.to_le_bytes());
+        rom[0x20..0x24].copy_from_slice(&0xffff_f800u32.to_le_bytes());
+        rom[0x800..0x804].copy_from_slice(b"RFRD");
+        rom[0x808..0x80c].copy_from_slice(&0x6000u32.to_le_bytes());
+        rom_image(&mut rom, 0x6000, 8, 0, true, None);
+        let (result, reads) = extent_of(&rom);
+        assert_eq!(result, Err(VbiosExtentError::Status(NV_ERR_INVALID_OFFSET)));
+        assert!(!reads.contains(&0x800));
+    }
+
+    #[test]
+    fn vbios_extent_finds_the_image_through_the_ifr_header() {
+        let ifr = |version: u32, rom: &mut [u8]| {
+            rom[..4].copy_from_slice(b"NVGI");
+            rom[4..8].copy_from_slice(&((0x10 << 16) | (version << 8)).to_le_bytes());
+            rom[8..12].copy_from_slice(&0x20u32.to_le_bytes());
         };
-        for len in 0..4 {
-            let p = vec![0u8; len];
-            assert_eq!(pci_rom_offset(|o| rd32(&p, o), len), 0);
+        // IFR v1/v2: the image offset is at FIXED_DATA_SIZE + 4.
+        for v in [1, 2] {
+            let mut rom = vec![0u8; 0x1_0000];
+            ifr(v, &mut rom);
+            rom[0x14..0x18].copy_from_slice(&0x5e00u32.to_le_bytes());
+            rom_image(&mut rom, 0x5e00, 8, 0, true, None);
+            assert_eq!(
+                extent_of(&rom).0,
+                Ok(VbiosExtent {
+                    base: 0x5e00,
+                    size: 0x1000,
+                    expansion_rom_offset: 0
+                })
+            );
         }
-        // An NVGI PROM of 0x201 bytes: the word at 0x200 does not fit, so it is not read.
-        let mut p = vec![0u8; 0x201];
-        p[..4].copy_from_slice(b"NVGI");
-        p[0x200] = 0x55;
-        assert_eq!(pci_rom_offset(|o| rd32(&p, o), p.len()), 0);
-        // The last whole word fits: an image at 0x200 in a 0x204-byte PROM is found.
-        let mut p = vec![0u8; 0x204];
-        p[..4].copy_from_slice(b"NVGI");
-        p[0x200..0x202].copy_from_slice(&[0x55, 0xaa]);
-        assert_eq!(pci_rom_offset(|o| rd32(&p, o), p.len()), 0x200);
+        // IFR v3: TOTAL_DATA_SIZE -> flash status offset; ROM directory 4 KiB later, "RFRD", image offset at +8.
+        let mut rom = vec![0u8; 0x1_0000];
+        ifr(3, &mut rom);
+        rom[0x20..0x24].copy_from_slice(&0x1000u32.to_le_bytes());
+        rom[0x2000..0x2004].copy_from_slice(b"RFRD");
+        rom[0x2008..0x200c].copy_from_slice(&0x6000u32.to_le_bytes());
+        rom_image(&mut rom, 0x6000, 8, 0, true, None);
+        assert_eq!(
+            extent_of(&rom).0.map(|e| (e.base, e.size)),
+            Ok((0x6000, 0x1000))
+        );
+        // A wrong directory signature, an unknown IFR version and a misaligned offset are refused.
+        let mut bad = rom.clone();
+        bad[0x2000] = 0;
+        assert_eq!(
+            extent_of(&bad).0,
+            Err(VbiosExtentError::Status(NvStatus(0x25)))
+        );
+        for v in [0, 4] {
+            let mut bad = vec![0u8; 0x1_0000];
+            ifr(v, &mut bad);
+            assert_eq!(
+                extent_of(&bad).0,
+                Err(VbiosExtentError::Status(NvStatus(0x25)))
+            );
+        }
+        let mut bad = vec![0u8; 0x1_0000];
+        ifr(1, &mut bad);
+        bad[0x14..0x18].copy_from_slice(&0x5e02u32.to_le_bytes());
+        assert_eq!(
+            extent_of(&bad).0,
+            Err(VbiosExtentError::Status(NvStatus(0x1e)))
+        );
+        // No ROM signature and no IFR header: offset 0, still no signature.
+        assert_eq!(
+            extent_of(&[0u8; 0x1000]).0,
+            Err(VbiosExtentError::Status(NvStatus(0x25)))
+        );
+    }
+
+    #[test]
+    fn vbios_extent_bounded_failures() {
+        // A bad PCI data signature.
+        let mut rom = vec![0u8; 0x4000];
+        rom_image(&mut rom, 0, 4, 0, true, None);
+        rom[0x1c] = b'X';
+        assert_eq!(
+            extent_of(&rom).0,
+            Err(VbiosExtentError::Status(NvStatus(0x25)))
+        );
+        // A chain that runs off the PROM window: the next header read is refused before it is made.
+        let mut rom = vec![0u8; 0x10_0000];
+        rom_image(&mut rom, 0, 0x7ff, 0, false, None);
+        rom_image(&mut rom, 0x7ff * 512, 1, 0xe0, false, None);
+        let (r, reads) = extent_of(&rom);
+        assert_eq!(r, Err(VbiosExtentError::Status(NvStatus(0x37))));
+        assert!(reads.iter().all(|&o| o < VBIOS_MAX_BYTES));
+        // A last image that reaches past 1 MiB.
+        let mut rom = vec![0u8; 0x10_0000];
+        rom_image(&mut rom, 0, 0x800 + 1, 0, true, None);
+        assert_eq!(
+            extent_of(&rom).0,
+            Err(VbiosExtentError::Status(NvStatus(0x25)))
+        );
+        // A non-last image of length 0 ends the walk instead of looping on it.
+        let mut rom = vec![0u8; 0x4000];
+        rom_image(&mut rom, 0, 0, 0, false, None);
+        assert_eq!(extent_of(&rom).0, Err(VbiosExtentError::NonProgressing));
+        // A last image of length 0 and a chain ending past the window copy nothing.
+        let mut rom = vec![0u8; 0x4000];
+        rom_image(&mut rom, 0, 0, 0, true, None);
+        assert_eq!(
+            extent_of(&rom).0.map(|e| e.copy_range()),
+            Ok(Err(Error::BadLayout))
+        );
+        let e = VbiosExtent {
+            base: 0x5e00,
+            size: 0x10_0000,
+            expansion_rom_offset: 0,
+        };
+        assert_eq!(e.copy_range(), Err(Error::BadLayout));
+        // Whole PROM words only: an unaligned base is refused, an aligned range may end at the window's end.
+        let e = VbiosExtent {
+            base: 2,
+            size: 4,
+            expansion_rom_offset: 0,
+        };
+        assert_eq!(e.copy_range(), Err(Error::BadLayout));
+        let e = VbiosExtent {
+            base: VBIOS_MAX_BYTES - 4,
+            size: 4,
+            expansion_rom_offset: 0,
+        };
+        assert_eq!(e.copy_range(), Ok((VBIOS_MAX_BYTES - 4, 4)));
+    }
+
+    struct VbiosExtentCase {
+        name: &'static str,
+        len: usize,
+        images: &'static [(usize, u16, u8, bool, Option<(u16, u16, u16, u8)>)],
+        words: &'static [(usize, u32)],
+        bytes: &'static [(usize, u8)],
+        status: u32,
+        base: u32,
+        size: u32,
+        expansion_rom_offset: u32,
+        window_crossing: bool,
+        trace_count: usize,
+        trace_digest: u64,
+    }
+
+    include!("vbios_extent_vectors.rs");
+
+    #[test]
+    fn vbios_extent_matches_the_original_instructions() {
+        for c in VBIOS_EXTENT_CASES {
+            let mut rom = vec![0u8; c.len];
+            for &(at, blocks, code_type, last, npde) in c.images {
+                rom_image(&mut rom, at, blocks, code_type, last, npde);
+            }
+            for &(at, v) in c.words {
+                rom[at..at + 4].copy_from_slice(&v.to_le_bytes());
+            }
+            for &(at, v) in c.bytes {
+                rom[at] = v;
+            }
+            let (r, reads) = extent_of(&rom);
+            let digest = reads
+                .iter()
+                .flat_map(|o| o.to_le_bytes())
+                .fold(0xcbf2_9ce4_8422_2325u64, |h, b| {
+                    (h ^ u64::from(b)).wrapping_mul(0x100_0000_01b3)
+                });
+            assert_eq!(
+                (reads.len(), digest),
+                (c.trace_count, c.trace_digest),
+                "{}",
+                c.name
+            );
+            match r {
+                Ok(e) => {
+                    assert_eq!(c.status, 0, "{}", c.name);
+                    assert_eq!(
+                        (e.base, e.size, e.expansion_rom_offset),
+                        (c.base, c.size, c.expansion_rom_offset),
+                        "{}",
+                        c.name
+                    );
+                    assert_eq!(
+                        e.copy_range().is_err(),
+                        c.window_crossing || c.size == 0,
+                        "{}",
+                        c.name
+                    );
+                }
+                Err(VbiosExtentError::Status(s)) => assert_eq!(s.0, c.status, "{}", c.name),
+                Err(VbiosExtentError::NonProgressing) => panic!("{}: not an original case", c.name),
+            }
+        }
+    }
+
+    #[test]
+    fn fwsec_offsets_past_the_copied_chain_are_refused() {
+        // The copy ends at the chain: a FWSEC image past it is an error, not zeros.
+        let extent = VbiosExtent {
+            base: 0,
+            size: 0x800,
+            expansion_rom_offset: 0,
+        };
+        let (_, copied) = extent.copy_range().unwrap();
+        let mut prom = vec![0u8; 0x1000];
+        let v = VbiosFwsec {
+            desc: 0x100,
+            ..VbiosFwsec::default()
+        };
+        // One signature after the 0x2c-byte descriptor, so the image starts at 0x2ac.
+        wr32(
+            &mut prom,
+            0x100,
+            (0x2c + FWSEC_SIG_BYTES) << 16 | 3 << 8 | 1,
+        )
+        .unwrap();
+        wr32(&mut prom, 0x100 + 20, 0x300).unwrap();
+        wr32(&mut prom, 0x100 + 36, 1 << 24).unwrap();
+        // IMEM + DMEM end exactly at the copied end, then four bytes past it.
+        wr32(&mut prom, 0x100 + 32, 0x254).unwrap();
+        assert!(parse_fwsec(&prom[..copied], &v).is_ok());
+        wr32(&mut prom, 0x100 + 32, 0x258).unwrap();
+        assert!(matches!(
+            parse_fwsec(&prom[..copied], &v),
+            Err(Error::Truncated)
+        ));
+        assert!(parse_fwsec(&prom, &v).is_ok());
+    }
+
+    #[test]
+    fn fwsec_npde_revisions_match_extent_discovery() {
+        for (rev, size) in [(0x100, 0x8000), (0x101, 0x8000), (0x102, 0x1_0000)] {
+            let mut rom = rom_with_fwsec();
+            rom_image(&mut rom, 0, 0x80, 0, true, Some((rev, 0x14, 0x40, 0x80)));
+            let (extent, reads) = extent_of(&rom);
+            let extent =
+                extent.unwrap_or_else(|e| panic!("rev {rev:#x}: {e:?}, reads {reads:#x?}"));
+            assert_eq!(extent.size, size, "rev {rev:#x}");
+            assert_eq!(find_fwsec(&rom).unwrap().image0_size, size, "rev {rev:#x}");
+        }
+    }
+
+    #[test]
+    fn fwsec_parser_uses_the_discovered_copy_boundary() {
+        let mut rom = rom_with_fwsec();
+        rom_image(&mut rom, 0, 0x80, 0, true, Some((0x101, 0x14, 0x40, 0x80)));
+        let extent = extent_of(&rom).0.unwrap();
+        let (base, bytes) = extent.copy_range().unwrap();
+        let copied = &rom[base as usize..][..bytes];
+        assert_eq!(copied.len(), 0x8000);
+        assert!(find_fwsec(copied).is_ok());
+
+        wr32(&mut rom, 0x306, 0x7ff0).unwrap();
+        wr32(&mut rom, 0x7ff0, 44 << 16 | 3 << 8 | 1).unwrap();
+        let copied = &rom[base as usize..][..bytes];
+        assert!(find_fwsec(copied).is_err());
     }
 
     #[test]
@@ -8479,6 +8942,23 @@ mod tests {
         assert_eq!(route_control_copyback(Ok((0, false)), 0), Some(Ok(false)));
         assert_eq!(route_control_copyback(Ok((0, true)), 16), Some(Ok(true)));
         assert_eq!(route_control_copyback(Ok((unsupported, false)), 16), None);
+    }
+
+    #[test]
+    fn ga10x_control_rpc_flags_follow_copyout_on_error_exports() {
+        for cmd in [
+            0x0073_0108,
+            0x0073_1341,
+            0x0073_1343,
+            0x0073_137d,
+            0x0073_1383,
+            0x2080_1238,
+        ] {
+            assert_eq!(control_rpc_flags(cmd), 1, "{cmd:#x}");
+        }
+        for cmd in [0x0073_1360, 0x0073_1362, 0x2080_0102, 0xdead_beef] {
+            assert_eq!(control_rpc_flags(cmd), 0, "{cmd:#x}");
+        }
     }
 
     #[test]

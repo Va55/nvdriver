@@ -11,7 +11,8 @@ Measures:
 
 Emits one JSON object on stdout with `"passed": true` on success.
 Transfer bandwidth is reported only after final destination validation outside
-the timed loops; use the same script revision for comparisons.
+the timed loops. GEMM checks the final product for finite values after
+timing. Use the same script revision for comparisons.
 """
 from __future__ import annotations
 
@@ -57,9 +58,12 @@ def resolve_llama_paths() -> tuple[Path, Path, str]:
     return bin_path, model_path, ":".join(ld_parts)
 
 
-def cuda_event_bench(fn, warmup: int = 5, iters: int = 20, *, before_timing=None) -> float:
-    """Returns average GPU time per iteration in seconds using CUDA events."""
+def cuda_event_bench(fn, warmup: int = 5, iters: int = 20, *, before_timing=None, check_last=None) -> float:
+    """Time CUDA events, optionally validating the last result after timing."""
     import torch
+
+    if iters <= 0:
+        raise ValueError("iters must be positive")
 
     for _ in range(warmup):
         fn()
@@ -69,13 +73,22 @@ def cuda_event_bench(fn, warmup: int = 5, iters: int = 20, *, before_timing=None
     start = torch.cuda.Event(enable_timing=True)
     end = torch.cuda.Event(enable_timing=True)
     start.record()
-    for _ in range(iters):
-        fn()
+    if check_last is None:
+        for _ in range(iters):
+            fn()
+    else:
+        # Keep only the final result. Holding the previous one across
+        # each call would require space for two output matrices.
+        for _ in range(iters - 1):
+            fn()
+        last = fn()
     end.record()
     torch.cuda.synchronize()
     elapsed_ms = start.elapsed_time(end)
     if not math.isfinite(elapsed_ms) or elapsed_ms <= 0:
         raise ValueError(f"invalid CUDA event interval: {elapsed_ms} ms for {iters} iterations")
+    if check_last is not None:
+        check_last(last)
     return elapsed_ms / 1000.0 / iters
 
 
@@ -98,7 +111,13 @@ def _bench_gemm(torch, dev, dtype, warmup: int, iters: int) -> float:
     m = 8192
     x = torch.randn((m, m), dtype=dtype, device=dev)
     y = torch.randn((m, m), dtype=dtype, device=dev)
-    dt = cuda_event_bench(lambda: torch.mm(x, y), warmup=warmup, iters=iters)
+
+    def check_product(product):
+        low, high = torch.aminmax(product)
+        if not (math.isfinite(low.item()) and math.isfinite(high.item())):
+            raise RuntimeError(f"{dtype} GEMM: nonfinite final product")
+
+    dt = cuda_event_bench(lambda: torch.mm(x, y), warmup=warmup, iters=iters, check_last=check_product)
     return (2.0 * m * m * m) / dt / 1e12
 
 

@@ -6,9 +6,16 @@ MOCK_SYSFS_H = r"""
 #include <linux/types.h>
 #include <stdio.h>
 
-struct attribute { const char *name; unsigned int mode; };
-struct attribute_group { const char *name; struct attribute **attrs; };
+typedef unsigned short umode_t;
+struct kobject { int unused; };
+struct attribute { const char *name; umode_t mode; };
+struct attribute_group {
+    const char *name;
+    struct attribute **attrs;
+    umode_t (*is_visible)(struct kobject *, struct attribute *, int);
+};
 struct device;
+#define kobj_to_dev(kobj) container_of(kobj, struct device, kobj)
 struct device_driver;
 struct device_attribute {
     struct attribute attr;
@@ -26,6 +33,8 @@ struct driver_attribute {
     struct driver_attribute driver_attr_##_name = { .attr = { .name = #_name, .mode = 0200 }, .store = _name##_store }
 #define DEVICE_ATTR_RO(_name) \
     struct device_attribute dev_attr_##_name = { .attr = { .name = #_name, .mode = 0444 }, .show = _name##_show }
+#define __ATTR(_name, _mode, _show, _store) \
+    { .attr = { .name = #_name, .mode = _mode }, .show = _show, .store = _store }
 #define ATTRIBUTE_GROUPS(_name) \
     static const struct attribute_group _name##_group = { .attrs = _name##_attrs }; \
     static const struct attribute_group *_name##_groups[] = { &_name##_group, NULL }
@@ -54,20 +63,41 @@ const char *nv_rs_gpu_owner_worker_state(const struct nv_rs_gpu_owner *owner)
     return owner->worker_state;
 }
 
+static int (*mock_vram_read)(const struct nv_rs_gpu_owner *, struct nv_rs_client_vram_snapshot *);
+
+void nv_rs_gpu_owner_set_rm_minor(struct nv_rs_gpu_owner *owner, int minor)
+{
+    owner->rm_minor = minor;
+}
+
+int nv_rs_gpu_owner_read_client_vram(const struct nv_rs_gpu_owner *owner,
+                                    struct nv_rs_client_vram_snapshot *out)
+{
+    assert(mock_reading_status);
+    return mock_vram_read ? mock_vram_read(owner, out) : -ENODATA;
+}
+
 static void assert_binding_attr_result(struct pci_dev *pdev, const struct pci_driver *drv,
                                        const char *name, const char *value, ssize_t expected)
 {
     const struct attribute_group **groups = drv->driver.dev_groups;
     char buf[4096];
+    int index = 0;
 
     assert(groups && groups[0] && !groups[1]);
     assert(strcmp(groups[0]->name, "nvdriver") == 0);
-    for (struct attribute **entry = groups[0]->attrs; *entry; entry++) {
+    for (struct attribute **entry = groups[0]->attrs; *entry; entry++, index++) {
         if (strcmp((*entry)->name, name) != 0)
             continue;
         struct device_attribute *attr = container_of(*entry, struct device_attribute, attr);
 
-        assert(attr->attr.mode == 0444 && attr->show && !attr->store);
+        assert(groups[0]->is_visible);
+        umode_t mode = groups[0]->is_visible(&pdev->dev.kobj, *entry, index);
+        if (expected == -ENOENT) {
+            assert(mode == 0);
+            return;
+        }
+        assert(mode == 0444 && attr->show && !attr->store);
         mock_reading_status = true;
         ssize_t ret = attr->show(&pdev->dev, attr, buf);
         mock_reading_status = false;

@@ -243,7 +243,6 @@ type MsgqHead = [u8; MSGQ_HEAD_BYTES];
 const QUEUE_BYTES: u64 = 0x4_0000;
 /// GSP pages per radix3 level-2 table page.
 const RADIX3_L2_PAGES: u64 = 512;
-const VBIOS_BYTES: usize = 0x10_0000;
 const RPC_TIMEOUT_MS: u64 = 10_000;
 pub(crate) const RPC_TIMEOUT_US: u64 = RPC_TIMEOUT_MS * 1000;
 /// 580.178.04 `RPC_TIMEOUT_GPU_RESET_THRESHOLD`, 615.71.09+ `RmGspRpcTimeoutGpuResetThreshold` (default).
@@ -942,11 +941,14 @@ const HS_NAMES: [&[u8]; 4] = [
 ];
 
 /// The VBIOS copy as a slice (not tied to a borrow of the state, so DMA writes can follow while it is in use).
-fn rom_slice(p: *mut u8) -> &'static [u8] {
+/// `len` is the image chain `vbios_copy` read: a span past it is refused, not read as zeros.
+fn rom_slice(p: *mut u8, len: usize) -> &'static [u8] {
     if p.is_null() {
         return &[];
     }
-    unsafe { core::slice::from_raw_parts(p, VBIOS_BYTES) }
+    // SAFETY: a non-null `p` is the buffer of `len` bytes `vbios_copy` allocated and filled; `vbios_free` clears both
+    // fields with it, and no caller keeps the slice past the boot step that reads it.
+    unsafe { core::slice::from_raw_parts(p, len) }
 }
 
 /// Decoded `NV_VGPU_MSG_EVENT_POST_EVENT` (`0x1003`, `rpc_post_event_v17_00`) payload
@@ -1142,6 +1144,7 @@ pub(crate) struct Ga10xGsp {
     vb: fw::VbiosFwsec,
     fwsec: fw::Fwsec,
     vbios: *mut u8,
+    vbios_len: usize,
     booter_load: Hs,
     booter_unload: Hs,
     fwsec_sb: Hs,
@@ -1276,6 +1279,10 @@ pub(crate) struct Ga10xGsp {
     /// front before it grows.
     rc_notify: AutoKernelVec<RcNotify>,
     rc_notify_head: usize,
+    /// Optional pre-launch PCIe link-speed override callback installed by `ga10x::boot` for
+    /// the duration of `ga10x_gsp::boot` (deferred until attach preflight passes).
+    pcie_gen_ctx: *const c_void,
+    pcie_gen_hook: Option<unsafe fn(*const c_void, *mut c_void) -> Result<(), i32>>,
 }
 
 /// Whether Booter is told to start GSP-RM of the GPU behind `pci` with boost clocks
@@ -1650,7 +1657,7 @@ impl Ga10xGsp {
         let at = sigs_off as usize + idx as usize * size;
         let booters = booters_for(self.fw_family, self.release);
         let src: &[u8] = match (sig_src, booters) {
-            (1, _) => rom_slice(self.vbios),
+            (1, _) => rom_slice(self.vbios, self.vbios_len),
             (2, Some((load, _))) => load,
             (3, Some((_, unload))) => unload,
             _ => return Err(EINVAL),
@@ -1779,38 +1786,83 @@ impl Ga10xGsp {
     }
 
     // ---- VBIOS and FWSEC ----
+    fn vbios_free(&mut self) {
+        if !self.vbios.is_null() {
+            // SAFETY: `self.vbios` came from `nv_rs_clock_store_alloc` in `vbios_copy` and is cleared right below,
+            // so it is freed once.
+            unsafe { nv_rs_clock_store_free(self.vbios.cast()) };
+            self.vbios = ptr::null_mut();
+        }
+        self.vbios_len = 0;
+    }
+
+    /// `kgspExtractVbiosFromRom_TU102`: copy only the PROM image chain (from the IFR-named offset on an "NVGI"
+    /// PROM), not the whole 1 MiB window.
     #[inline(never)]
-    fn vbios_load(&mut self) -> Result<(), i32> {
-        let p = unsafe { nv_rs_clock_store_alloc(VBIOS_BYTES) }.cast::<u8>();
+    fn vbios_copy(&mut self) -> Result<(), i32> {
+        self.vbios_free();
+        let extent = fw::vbios_extent(|o| self.rd(0x30_0000 + o)).map_err(|e| {
+            let (status, looped) = match e {
+                fw::VbiosExtentError::Status(s) => (u64::from(s.0), 0),
+                fw::VbiosExtentError::NonProgressing => (0, 1),
+            };
+            self.error(
+                b"VBIOS: PROM image chain refused (NV status, zero-length image)\0",
+                status,
+                looped,
+                0,
+                0,
+            );
+            EINVAL
+        })?;
+        let (base, len) = extent.copy_range().map_err(|e| {
+            self.error(
+                b"VBIOS: PROM image chain outside the window (base, bytes)\0",
+                u64::from(extent.base),
+                u64::from(extent.size),
+                0,
+                0,
+            );
+            fw_errno(e)
+        })?;
+        // SAFETY: `nv_rs_clock_store_alloc` returns null or a zeroed buffer of `len` bytes that this state owns.
+        let p = unsafe { nv_rs_clock_store_alloc(len) }.cast::<u8>();
         if p.is_null() {
             return Err(ENOMEM);
         }
+        // SAFETY: `p` is that buffer, `len` bytes long, and nothing else refers to it before it is stored below.
+        // `copy_range` gives a whole number of words, so the loop writes every byte of it.
+        let rom = unsafe { core::slice::from_raw_parts_mut(p, len) };
+        let mut i = 0usize;
+        while i < len {
+            nv_rs_core::le::idx::put_u32(rom, i, self.rd(0x30_0000 + base + i as u32));
+            i += 4;
+        }
         self.vbios = p;
+        self.vbios_len = len;
+        self.note(
+            b"VBIOS: PROM image chain (base, bytes, expansion ROM offset)\0",
+            u64::from(base),
+            len as u64,
+            u64::from(extent.expansion_rom_offset),
+            0,
+        );
+        Ok(())
+    }
+
+    #[inline(never)]
+    fn vbios_load(&mut self) -> Result<(), i32> {
         let mut c50 = 0u32;
         unsafe { nv_rs_ga10x_cfg_read32(self.pci, 0x50, &mut c50) };
         if c50 & 1 != 0 {
             unsafe { nv_rs_ga10x_cfg_write32(self.pci, 0x50, c50 & !1) }; // PROM readable (ROM shadow off)
         }
-        let rom = unsafe { core::slice::from_raw_parts_mut(p, VBIOS_BYTES) };
-        // An "NVGI"-wrapped PROM (A100 PCIe) has its PCI ROM image later: copy from there, zero the tail, and never
-        // read past the PROM window.
-        let base = fw::pci_rom_offset(|o| self.rd(0x30_0000 + o as u32), VBIOS_BYTES);
-        for b in &mut rom[VBIOS_BYTES - base..] {
-            unsafe { ptr::write_volatile(b, 0) }; // volatile: no memset call in the module
-        }
-        let mut i = 0usize;
-        while i < VBIOS_BYTES - base {
-            let v = self.rd(0x30_0000 + (base + i) as u32).to_le_bytes();
-            rom[i] = v[0];
-            rom[i + 1] = v[1];
-            rom[i + 2] = v[2];
-            rom[i + 3] = v[3];
-            i += 4;
-        }
+        let copied = self.vbios_copy();
         if c50 & 1 != 0 {
             unsafe { nv_rs_ga10x_cfg_write32(self.pci, 0x50, c50) };
         }
-        let rom: &[u8] = rom;
+        copied?;
+        let rom = rom_slice(self.vbios, self.vbios_len);
         let (vb, is_v2) = fw::find_fwsec_for_family(rom, self.fw_family).map_err(|e| {
             self.error(
                 b"VBIOS: no FWSEC (error)\0",
@@ -1883,7 +1935,7 @@ impl Ga10xGsp {
             h.buf.alloc_into(dma, u64::from(u.image_len))?;
         }
         let r = (|| -> Result<(), i32> {
-            let rom = rom_slice(self.vbios);
+            let rom = rom_slice(self.vbios, self.vbios_len);
             let image =
                 fw::span(rom, rom_image as usize, rom_image_len as usize).map_err(fw_errno)?;
             let dmem_len = (rom_image_len - u.imem_size) as usize;
@@ -1940,7 +1992,7 @@ impl Ga10xGsp {
             h.buf.alloc_into(dma, (code_len + data_len) as u64)?;
         }
         let r = (|| -> Result<(), i32> {
-            let rom = rom_slice(self.vbios);
+            let rom = rom_slice(self.vbios, self.vbios_len);
             let code =
                 fw::span(rom, f.rom_code as usize, f.imem_size as usize).map_err(fw_errno)?;
             let data =
@@ -6096,7 +6148,7 @@ impl Ga10xGsp {
             return Err(EIO);
         }
         self.fwr(GSP, 0x080, 0); // the bootloader's appVersion
-        if !self.riscv_active() {
+        if !self.riscv_active() && !(self.gmc && self.gsp_suspended()) {
             self.dump(b"RISC-V not active after the GSP-FMC\0");
             return Err(EIO);
         }
@@ -6215,7 +6267,7 @@ impl Ga10xGsp {
             // transactional GA10x booter replacement. No stale pair is logged.
             let fmc = self.is_fmc_boot();
             if !fmc {
-                self.observe_aux(3, 2, rom_slice(self.vbios));
+                self.observe_aux(3, 2, rom_slice(self.vbios, self.vbios_len));
                 if self.tu_falcons() || self.fw_family == GspFirmwareChipFamily::Ga10x {
                     if let Some((load, unload)) = booters_for(self.fw_family, self.release) {
                         self.observe_aux(1, 0, load);
@@ -6386,28 +6438,14 @@ impl Ga10xGsp {
                 nv_rs_rmapi_set_tensor_fp32_rate(gpu_id, final_rate as u8);
             }
         }
-        // Opt-in PCIe link-speed override (Gen1->Gen2/Gen3/Gen4 for CMP/legacy hosts, #168).
-        {
-            let mut io = PciRegIo(self.pci, None);
-            match crate::adapter_start::apply_opt_in_pcie_gen_override(
-                self.pci,
-                &mut io,
-                nv_rs_core::gpu::pcie_bif::PcieSpeed::Gen4,
-                false,
-                sleep_us,
-            ) {
-                Ok(Some((before, target, after))) => {
-                    self.note(
-                        b"PCIe link speed override (before, target, after)\0",
-                        before as u64,
-                        target as u64,
-                        after as u64,
-                        0,
-                    );
-                }
-                Ok(None) => {}
-                Err(error) => return Err(error),
-            }
+        // Opt-in PCIe link-speed override (Gen1->Gen2/Gen3/Gen4 for CMP/legacy hosts, #168),
+        // deferred until attach preflight (GMC family, WPR2-already-up, DMA, init) passes.
+        if let Some(hook) = self.pcie_gen_hook.take() {
+            let ctx = self.pcie_gen_ctx;
+            self.pcie_gen_ctx = ptr::null();
+            // SAFETY: `pcie_gen_ctx` was installed by `ga10x::boot` from a live `GpuLease`
+            // that outlives this synchronous `ga10x_gsp::boot` call and is cleared on exit.
+            unsafe { hook(ctx, self.pci) }?;
         }
         // each branch sets launch_reached at its first step that can start firmware on a falcon
         if fsp::boots_through_cot(self.fw_family) {
@@ -6512,10 +6550,7 @@ impl Ga10xGsp {
             }
         }
         // the VBIOS copy is no longer needed (FWSEC-SB is built)
-        if !self.vbios.is_null() {
-            unsafe { nv_rs_clock_store_free(self.vbios.cast()) };
-            self.vbios = ptr::null_mut();
-        }
+        self.vbios_free();
         // Opt-in GA100 (A100 / CMP 170HX) post-GSP HBM2e clock override (default 0=leave unchanged, #170).
         if self.fw_family == nv_rs_core::gpu::gsp_boot::GspFirmwareChipFamily::Ga100 {
             self.apply_opt_in_ga100_hbm()?;
@@ -7085,10 +7120,7 @@ impl Ga10xGsp {
         if self.xid.front().is_some() {
             self.log_xids(unsafe { nv_rs_pci_gpu_id(self.pci) }, true, |_| None);
         }
-        if !self.vbios.is_null() {
-            unsafe { nv_rs_clock_store_free(self.vbios.cast()) };
-            self.vbios = ptr::null_mut();
-        }
+        self.vbios_free();
         if !self.elem.is_null() {
             unsafe { nv_rs_clock_store_free(self.elem.cast()) };
             self.elem = ptr::null_mut();
@@ -8302,10 +8334,7 @@ impl Ga10xGsp {
             u64::from(s.internal_client) << 32 | u64::from(s.internal_device),
         );
         // the VBIOS copy is no longer needed (FWSEC-SB is built)
-        if !self.vbios.is_null() {
-            unsafe { nv_rs_clock_store_free(self.vbios.cast()) };
-            self.vbios = ptr::null_mut();
-        }
+        self.vbios_free();
         Ok(())
     }
 
@@ -10322,12 +10351,93 @@ fn stale_prelaunch_cleanup_retains_programmed_flush_dma() {
     assert!(gsp.sysmem_flush.live);
 }
 
+/// `vbios_copy` over the register fixture: an "NVGI" PROM whose IFR header names a one-block image at 0x200.
+#[cfg(test)]
+#[test]
+fn vbios_copy_takes_the_image_chain_the_ifr_header_names() {
+    struct RegsOff;
+    impl Drop for RegsOff {
+        fn drop(&mut self) {
+            unsafe { fixture_gsp_regs(false) };
+        }
+    }
+    const PROM: u32 = 0x30_0000;
+    const IMAGE: u32 = 0x200;
+    unsafe { fixture_gsp_regs(true) };
+    let _regs_off = RegsOff;
+    let mut state = alloc_state().unwrap();
+    let gsp = state.get();
+    for (at, word) in [
+        (0, u32::from_le_bytes(*b"NVGI")),
+        (4, 0x10 << 16 | 1 << 8), // IFR version 1 with 0x10 bytes of fixed data: the image offset is at 0x14
+        (0x14, IMAGE),
+        (IMAGE, 0xaa55),
+        (IMAGE + 0x18, 0x1c), // the PCI data structure is at +0x1c
+        (IMAGE + 0x1c, u32::from_le_bytes(*b"PCIR")),
+        (IMAGE + 0x24, 0x18 << 16), // its length, at +0x26
+        (IMAGE + 0x2c, 1),          // one 512-byte block
+        (IMAGE + 0x30, 0x80 << 8),  // code type 0, last image
+        (IMAGE + 0x1fc, 0x1234_5678),
+        (IMAGE + 0x200, 0xdead_beef), // the word after the chain
+    ] {
+        gsp.wr(PROM + at, word);
+    }
+    unsafe { fixture_access_reset() };
+    assert_eq!(gsp.vbios_copy(), Ok(()));
+    assert_eq!(gsp.vbios_len, 0x200);
+    let rom = rom_slice(gsp.vbios, gsp.vbios_len);
+    assert_eq!(rom[..2], [0x55, 0xaa]);
+    assert_eq!(rom[0x1c..0x20], *b"PCIR");
+    assert_eq!(rom[0x1fc..], 0x1234_5678u32.to_le_bytes());
+    // Only PROM words below the end of the chain were read, and nothing was written.
+    let accesses = unsafe { fixture_access_count() };
+    assert!(accesses > 0x200 / 4);
+    for i in 0..accesses {
+        let (mut kind, mut offset, mut value) = (0u32, 0u64, 0u32);
+        assert!(unsafe { fixture_access(i, &mut kind, &mut offset, &mut value) });
+        assert_eq!(kind, u32::from(b'r'));
+        assert!((u64::from(PROM)..u64::from(PROM + IMAGE + 0x200)).contains(&offset));
+    }
+    // A chain the walk refuses is reported and leaves no copy, the earlier one included.
+    gsp.wr(PROM + IMAGE + 0x1c, 0);
+    let errors = unsafe { fixture_ga10x_errors() };
+    assert_eq!(gsp.vbios_copy(), Err(EINVAL));
+    assert!(gsp.vbios.is_null());
+    assert_eq!(gsp.vbios_len, 0);
+    assert_eq!(unsafe { fixture_ga10x_errors() }, errors + 1);
+}
+
 pub(crate) struct BootFailure {
     pub error: i32,
     pub dma_leaked: bool,
     pub pending_hbm: u32,
     pub launch_reached: bool,
     pub retained: Option<Heap<Ga10xGsp>>,
+}
+
+/// Installs the pre-launch PCIe link-speed override callback on `h` for the duration of
+/// a synchronous [`boot`] call.
+///
+/// # Safety
+/// `ctx` must remain valid for all accesses performed by `hook` until [`boot`] returns
+/// or [`clear_pcie_gen_hook`] is called, and `hook` must not retain `ctx` or the PCI token
+/// passed to it after returning.
+pub(crate) unsafe fn set_pcie_gen_hook(
+    h: &mut Heap<Ga10xGsp>,
+    ctx: *const c_void,
+    hook: unsafe fn(*const c_void, *mut c_void) -> Result<(), i32>,
+) {
+    let g = h.get();
+    g.pcie_gen_ctx = ctx;
+    g.pcie_gen_hook = Some(hook);
+}
+
+/// Clears any installed pre-launch PCIe link-speed override callback so `Ga10xGsp` never
+/// retains a caller context pointer after [`boot`] returns.
+pub(crate) fn clear_pcie_gen_hook(h: &mut Heap<Ga10xGsp>) {
+    let g = h.get();
+    g.pcie_gen_ctx = ptr::null();
+    g.pcie_gen_hook = None;
 }
 
 /// Boots GSP-RM using the zeroed state from [`alloc_state`]. On failure the caller
@@ -11670,15 +11780,15 @@ mod tests {
                 );
                 assert_eq!(last_tail, (prefix > 0).then_some(prefix as u32));
                 // Stopping at Batch 1 (prefix=64) would leave later==1 and only 1 head read after
-                // tail=64 (from finish_drain_for_owed); Batch 2 peeking at index 64 adds 2 head
-                // reads (has_pending_msgq + peek_status->rx_available) and a 2nd deferred wake.
+                // tail=64 (from finish_drain_for_owed); Batch 2 peeking at index 64 adds 1 head
+                // read (has_pending_msgq; peek_status reuses that count) and a 2nd deferred wake.
                 assert_eq!(
                     later,
                     if prefix == 0 { 1 } else { 2 },
                     "Batch 2 hit BehindPost (prefix={prefix})"
                 );
                 assert_eq!(
-                    head_reads_after_tail, 3,
+                    head_reads_after_tail, 2,
                     "peeked at blocked post at index {prefix}"
                 );
                 assert!(gsp.has_pending_msgq(), "post left queued behind OOM");

@@ -34,7 +34,7 @@ rm -f "${NV_RS_RUNIT_HOOK}"
 rm -f /usr/local/sbin/nvidia-rs-boot.sh
 rm -f /etc/udev/rules.d/72-nvidia-rs.rules
 if [[ -d "$DEST_DIR" && ! -L "$DEST_DIR" ]]; then
-    for module in nvidia_rs nvidia_rs_modeset nvidia_rs_drm nvidia_rs_peermem nvidia_rs_modeset_bridge; do
+    for module in nvidia_rs nvidia_rs_dma_retention nvidia_rs_modeset nvidia_rs_drm nvidia_rs_peermem nvidia_rs_modeset_bridge; do
         rm -f -- "$DEST_DIR/$module.ko"
     done
     rmdir --ignore-fail-on-non-empty -- "$DEST_DIR"

@@ -26,6 +26,78 @@ REPORTS = (
 )
 
 
+class TestAdaTrialModules(unittest.TestCase):
+    def test_the_helper_is_prepared_checked_and_loaded_like_the_core(self):
+        source = SCRIPT.read_text()
+        copy = source.index('cp -f "$REPO/kernel-open/nvidia_rs.ko" "$REPO/kernel-open/nvidia_rs_dma_retention.ko" "$PREP/"')
+        self.assertLess(source.index('rm -f "$PREP/nvidia_rs.ko" "$PREP/nvidia_rs_dma_retention.ko"'), copy)
+        self.assertIn('sums=$(module_sums) || die', source)
+        steps = [source.index(text) for text in (
+            'cp "$PREP/nvidia_rs.ko" "$PREP/nvidia_rs_dma_retention.ko" "$stage/"',
+            'sha_ok "$HELPER_KO" "$(cfg HELPER_SHA256)" || die',
+            "Type YES to start",
+            'step insmod_helper "$B_INSMOD" insmod "$HELPER_KO"',
+            'finish "insmod nvidia_rs_dma_retention failed',
+            'step insmod "$B_INSMOD" insmod "$KO"')]
+        self.assertEqual(steps, sorted(steps))
+        self.assertRegex(source, r'(?m)^CONFLICTING_MODULES=".* nvidia_rs_dma_retention"$')
+
+    def bash(self, functions, command, **env):
+        """Runs COMMAND with those functions of the script."""
+        source = SCRIPT.read_text()
+        code = [re.search(rf"(?ms)^{name}\(\) \{{(?:[^\n]*\}}$|.*?^\}})", source).group() for name in functions]
+        return subprocess.run(["bash", "-c", "\n".join(["set -u", *code, command])], env=dict(os.environ, **env),
+                              capture_output=True, text=True, check=False, timeout=SUBPROCESS_TIMEOUT)
+
+    def test_the_worst_case_counts_every_step(self):
+        source = SCRIPT.read_text()
+        budgets = dict(re.findall(r"\b(B_\w+|PERF_RUNS)=(\d+)", re.search(r"(?m)^B_INSMOD=.*$", source).group()))
+        run = source[source.index("step insmod_helper "):]
+        common, forms = run.split('if [ "$TRIAL_FORM" != 580 ]; then', 1)
+        profile, rest = forms.split('finish "$TRIAL_REL: nvidia-smi steps ran', 1)
+        native, rest = rest.split('finish "all steps ran', 1)
+        vulkan = rest[rest.index("vulkan_stage() {"):rest.index("report() {")]
+
+        def seconds(text, repeats):
+            """What the steps in the text may take, each with the 70 s for its gate."""
+            steps = re.findall(r'(?m)^ *(?:NS_EXTRA_LD=\S+ )?step "?(\w+?)(?:\$\w+)?"? "\$(B_\w+)"', text)
+            self.assertEqual(len(steps), len(re.findall(r"(?m)^ *(?:NS_EXTRA_LD=\S+ )?step ", text)))
+            return sum((int(budgets[budget]) + 70) * repeats.get(name, 1) for name, budget in steps)
+
+        for form, text in (("580", native), ("615", profile)):
+            for skip_perf in (0, 1):
+                for with_vulkan in (0, 1):
+                    with self.subTest(form=form, skip_perf=skip_perf, vulkan=with_vulkan):
+                        want = 300 + 240 + 59 + seconds(common + text, {"perf": 0 if skip_perf else int(budgets["PERF_RUNS"])})
+                        if with_vulkan and form == "580":
+                            want += seconds(vulkan, {"modprobe_": 2})
+                        result = self.bash(["worst_case_minutes"], "vulkan_deps() { echo a; echo b; }\nworst_case_minutes",
+                                           TRIAL_FORM=form, SKIP_PERF=str(skip_perf), VULKAN=str(with_vulkan), PREP="", **budgets)
+                        self.assertEqual((result.stdout, result.stderr), (f"{want // 60}\n", ""))
+
+    def test_a_checksum_counts_only_when_sha256sum_succeeded(self):
+        digest = "ab" * 32
+        good = f"echo {digest}  file"
+        with tempfile.TemporaryDirectory() as prep:
+            for name in ("nvidia_rs", "nvidia_rs_dma_retention", "nvidia_rs_modeset", "nvidia_rs_drm"):
+                Path(prep, f"{name}.ko").touch()
+            for hashing, expected, ok in ((good, digest, True), (good, "cd" * 32, False), (good, "", False),
+                                          ("return 1", "", False), (f"{good}; return 1", digest, False),
+                                          ("echo", "", False), ("echo abc  file", "abc", False)):
+                with self.subTest(hashing=hashing, expected=expected):
+                    stub = f"sha256sum() {{ {hashing}; }}\n"
+                    result = self.bash(["sha_of", "sha_ok"], f'{stub}sha_ok "$PREP/nvidia_rs.ko" "{expected}"', PREP=prep)
+                    self.assertEqual((result.returncode == 0, result.stdout), (ok, ""), result.stderr)
+            # prepare writes no config unless every module has its checksum
+            only = f'sha256sum() {{ case $1 in *"$BAD"*) {good}; return 1 ;; esac; {good}; }}\nmodule_sums'
+            env = {"PREP": prep, "VULKAN": "1", "VULKAN_MODULES": "nvidia_rs_modeset nvidia_rs_drm"}
+            result = self.bash(["sha_of", "module_sums"], only, BAD="none", **env)
+            self.assertEqual((result.returncode, result.stdout.splitlines()), (0, [
+                f"{key}={digest}" for key in ("KO_SHA256", "HELPER_SHA256", "SHA256_nvidia_rs_modeset", "SHA256_nvidia_rs_drm")]))
+            for bad in ("nvidia_rs.ko", "dma_retention", "modeset", "drm"):
+                self.assertNotEqual(self.bash(["sha_of", "module_sums"], only, BAD=bad, **env).returncode, 0, bad)
+
+
 class TestAdaTrialGate(unittest.TestCase):
     def setUp(self):
         isolate_git_env(self)

@@ -109,9 +109,9 @@ class ArchArchiveTests(unittest.TestCase):
             timeout=SUBPROCESS_TIMEOUT,
         ).splitlines()
         prefix = f"usr/lib/modules/{ABI}/extramodules/"
-        self.assertEqual(
-            {line for line in listing if line.endswith(".ko.zst")},
-            {prefix + mod + ".ko.zst" for mod in self.modules},
+        self.assertCountEqual(
+            [line for line in listing if line.endswith((".ko", ".ko.zst"))],
+            [prefix + mod + ".ko.zst" for mod in self.modules],
         )
         metadata = subprocess.check_output(
             ["tar", "--zstd", "-xOf", str(self.output / ASSET), "kernel-release.txt"],
@@ -119,11 +119,30 @@ class ArchArchiveTests(unittest.TestCase):
             timeout=SUBPROCESS_TIMEOUT,
         )
         self.assertEqual(metadata, f"linux_package_version=7.3.6.arch1-2\nkernel_release={ABI}\n")
+        modules_root = "usr/lib/modules/"
+        kernel_trees = {
+            entry.removeprefix(modules_root).split("/", 1)[0]
+            for entry in listing
+            if entry.startswith(modules_root) and entry != modules_root
+        }
+        self.assertEqual(kernel_trees, {ABI})
         self.assertIn("LICENSE", listing)
         self.assertIn("NOTICE.txt", listing)
         for license_file in sorted((ROOT / "licenses").glob("*.txt")):
             self.assertIn(f"licenses/{license_file.name}", listing)
         self.assertEqual(sorted(p.name for p in self.output.iterdir()), [ASSET, ASSET + ".sha256"])
+        for module in self.modules:
+            member = prefix + module + ".ko.zst"
+            with self.subTest(member=member):
+                compressed = subprocess.check_output(
+                    ["tar", "--zstd", "-xOf", str(self.output / ASSET), member],
+                    timeout=SUBPROCESS_TIMEOUT,
+                )
+                self.assertTrue(compressed, f"empty compressed module: {member}")
+                payload = subprocess.check_output(
+                    ["zstd", "-dc"], input=compressed, timeout=SUBPROCESS_TIMEOUT,
+                )
+                self.assertTrue(payload, f"empty decompressed module: {member}")
 
     def test_mismatched_packages_fail_before_build(self):
         result = self.run_builder(WRONG_KERNEL="7.3.6.arch1-3")
@@ -155,14 +174,17 @@ class ArchArchiveTests(unittest.TestCase):
         )
         self.assertFalse((self.root / "artifacts").exists())
 
-    def test_existing_archive_is_preserved(self):
-        self.output.mkdir()
-        existing = self.output / ASSET
-        existing.write_bytes(b"existing")
-        result = self.run_builder()
-        self.assertNotEqual(result.returncode, 0)
-        self.assertEqual(existing.read_bytes(), b"existing")
-        self.assertFalse(self.log.exists())
+    def test_existing_archive_or_checksum_is_preserved(self):
+        for filename in (ASSET, ASSET + ".sha256"):
+            with self.subTest(filename=filename), tempfile.TemporaryDirectory(dir=self.root) as tmp:
+                output = Path(tmp)
+                existing = output / filename
+                existing.write_bytes(b"existing")
+                result = self.run_builder(output=output)
+                self.assertNotEqual(result.returncode, 0)
+                self.assertEqual(existing.read_bytes(), b"existing")
+                self.assertEqual(list(output.iterdir()), [existing])
+                self.assertFalse(self.log.exists())
 
 
 if __name__ == "__main__":

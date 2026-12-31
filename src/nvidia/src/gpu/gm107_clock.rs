@@ -1,4 +1,4 @@
-//! Live memory clock readback for Maxwell (`GM107`–`GM206`), GP102, GP104, GP106 and GP107.
+//! Live memory clock readback for Maxwell (`GM107`–`GM206`) and GP102–GP108.
 //!
 //! In stock 580.178.04 `nv-kernel.o_binary`, `_nv005865rm+0x1387` (`0xb401f7`,
 //! chip-tag bitmask `0x1f00_0000` = `0x18..=0x1c`) wires all five Maxwell chips
@@ -6,7 +6,7 @@
 //! lookup `_nv020507rm` (`0x132000`/`0x132004`, `0x132020`/`0x132024`).
 //! `_nv012829rm` computes the clock from these registers.
 //!
-//! GP102, GP104, GP106 and GP107 share that crystal/reference/memory PLL block:
+//! GP102, GP104, GP106, GP107 and GP108 share that crystal/reference/memory PLL block:
 //! [O] on a P106-090 (`10de:1c09`, VBIOS `86.06.5B.00.0A`) under stock
 //! 580.196.07 the same registers decode to `nvidia-smi`'s idle P8 `405 MHz` and
 //! P0 `4006 MHz` memory reads, on a Tesla P40 (`10de:1b38`, VBIOS
@@ -32,8 +32,10 @@
 //! route-0 refusal is pinned only as a labelled-synthetic guard test. One of the
 //! three captured rows decodes to `2 504 988 kHz` while nvidia-smi reported
 //! 3504 MHz; its words are published untouched and that mismatch stays unresolved.
-//! The remaining GP10x chip (`GP108`) stays on the architecture seed until
-//! sampled.
+//! GP108 joins on the strength of an MSI GeForce GT 1030 DDR4 (`10de:1d01`,
+//! `BOOT_0 = 0x1380_00a1`) sampled bare metal under stock 580.178.04 (vectors in
+//! the tests below): both idle P8 (`405 000 kHz`) and CUDA-load P0 (`1 050 000 kHz`)
+//! run on the fractional reference route (`0x1373f4 = 0x11`, 27 MHz crystal).
 
 use super::legacy_hal::chip::ChipId;
 
@@ -51,6 +53,7 @@ pub const fn uses_pll_mclk_readback(chip: ChipId) -> bool {
             | ChipId::Gp104
             | ChipId::Gp106
             | ChipId::Gp107
+            | ChipId::Gp108
     )
 }
 
@@ -907,7 +910,7 @@ mod tests {
     }
 
     #[test]
-    fn pll_readback_covers_gm10x_and_gp102_to_gp107() {
+    fn pll_readback_covers_gm10x_and_gp102_to_gp108() {
         for chip in [
             ChipId::Gm107,
             ChipId::Gm108,
@@ -918,12 +921,71 @@ mod tests {
             ChipId::Gp104,
             ChipId::Gp106,
             ChipId::Gp107,
+            ChipId::Gp108,
         ] {
             assert!(uses_pll_mclk_readback(chip), "{chip:?}");
         }
-        for chip in [ChipId::Gp100, ChipId::Gp108] {
-            assert!(!uses_pll_mclk_readback(chip), "{chip:?}");
-        }
+        assert!(!uses_pll_mclk_readback(ChipId::Gp100));
+    }
+
+    #[test]
+    fn gt_1030_ddr4_gp108_bare_metal_vectors() {
+        // [O] MSI GeForce GT 1030 DDR4 (10de:1d01, BOOT_0 = 0x1380_00a1), stock 580.178.04.
+        let idle_p8 = [
+            (CRYSTAL_STRAP, 0x0040_0080),
+            (MEMORY_SOURCE, 0x0000_0011),
+            (REFERENCE_SOURCE, 0x0000_0000),
+            (REFERENCE_PLL_CONTROL, 0x2003_0001),
+            (REFERENCE_PLL_COEFF, 0x0004_3b01),
+            (REFERENCE_PLL_MODE, 0x0000_0300),
+            (REFERENCE_PLL_FRACTION, 0x1000_000f),
+        ];
+        assert_eq!(
+            state(&idle_p8),
+            Some(MemoryClockState {
+                route: MemoryClockRoute::ReferencePll,
+                crystal_strap: 0x0040_0080,
+                memory_source: 0x0000_0011,
+                reference_source: 0x0000_0000,
+                reference_pll_control: 0x2003_0001,
+                reference_pll_coeff: 0x0004_3b01,
+                reference_pll_mode: 0x0000_0300,
+                reference_pll_fraction: Some(0x1000_000f),
+                memory_pll_control: None,
+                memory_pll_coeff: None,
+                crystal_khz: 27_000,
+                reference_khz: 405_000,
+                mclk_khz: 405_000,
+            })
+        );
+
+        let load_p0 = [
+            (CRYSTAL_STRAP, 0x0040_0080),
+            (MEMORY_SOURCE, 0x0000_0011),
+            (REFERENCE_SOURCE, 0x0000_0000),
+            (REFERENCE_PLL_CONTROL, 0x2003_0001),
+            (REFERENCE_PLL_COEFF, 0x0001_2601),
+            (REFERENCE_PLL_MODE, 0x0000_0300),
+            (REFERENCE_PLL_FRACTION, 0x0c72_0003),
+        ];
+        assert_eq!(
+            state(&load_p0),
+            Some(MemoryClockState {
+                route: MemoryClockRoute::ReferencePll,
+                crystal_strap: 0x0040_0080,
+                memory_source: 0x0000_0011,
+                reference_source: 0x0000_0000,
+                reference_pll_control: 0x2003_0001,
+                reference_pll_coeff: 0x0001_2601,
+                reference_pll_mode: 0x0000_0300,
+                reference_pll_fraction: Some(0x0c72_0003),
+                memory_pll_control: None,
+                memory_pll_coeff: None,
+                crystal_khz: 27_000,
+                reference_khz: 1_050_000,
+                mclk_khz: 1_050_000,
+            })
+        );
     }
 
     #[test]

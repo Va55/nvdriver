@@ -24,7 +24,13 @@ typedef uint8_t u8;
 #define div64_u64(n, d) ((n) / (d))
 #include "nvkms_mode_reply.h"
 struct nv_rs_nvkms_mode_timing { u32 pixel_clock_khz, htotal, vtotal, flags, refresh_mhz; };
-#define nv_rs_nvkms_mode_validate(mt, w, h, clock) ((mt)->htotal && (mt)->pixel_clock_khz <= (clock) ? 0 : -1)
+static int nv_rs_nvkms_mode_validate(const struct nv_rs_nvkms_mode_timing *mt,
+                                    u32 w, u32 h, u32 clock) {
+    (void)w;
+    (void)h;
+    assert(mt->htotal && mt->vtotal); /* The caller must reject zero totals first. */
+    return mt->pixel_clock_khz <= clock ? 0 : -1;
+}
 struct ranges { u32 source, count; struct { u32 high, low; } range[8]; };
 struct params { u8 verbose[4]; u32 stereo, overrides, ignore_edid; struct ranges h, v; u32 dsc, bpp, rest[2]; };
 '''
@@ -40,6 +46,10 @@ int main(void) {
     p.v.count = 1; p.v.range[0].low = p.v.range[0].high = 60000;
     const char *reason = NULL;
     assert(nv_rs_modeset_check_mode_validation((u8 *)&p, syncs, &m, pclk_hz, m.refresh_mhz, false, NULL));
+    m.refresh_mhz = 60599;
+    assert(nv_rs_modeset_check_mode_validation((u8 *)&p, syncs, &m, pclk_hz, m.refresh_mhz, false, NULL));
+    m.refresh_mhz = 60600; /* exactly at the exclusive 101% upper bound */
+    assert(!nv_rs_modeset_check_mode_validation((u8 *)&p, syncs, &m, pclk_hz, m.refresh_mhz, false, NULL));
     m.refresh_mhz = 59400; /* exactly at the exclusive 99% lower bound */
     assert(!nv_rs_modeset_check_mode_validation((u8 *)&p, syncs, &m, pclk_hz, m.refresh_mhz, false, NULL));
     m.refresh_mhz = 59401;
@@ -50,7 +60,12 @@ int main(void) {
     assert(nv_rs_modeset_check_mode_validation((u8 *)&p, syncs, &m, pclk_hz, m.refresh_mhz, false, NULL));
     m.refresh_mhz = 30000;
     assert(!nv_rs_modeset_check_mode_validation((u8 *)&p, syncs, &m, pclk_hz, m.refresh_mhz, false, NULL));
-    p.overrides |= 1u << 3; /* bypass V as well */
+    p.overrides = 1u << 3; /* bypass V only */
+    assert(!nv_rs_modeset_check_mode_validation((u8 *)&p, syncs, &m, pclk_hz, m.refresh_mhz, false, NULL)); /* H still fails */
+    p.h.range[0].low = p.h.range[0].high = 31500;
+    assert(nv_rs_modeset_check_mode_validation((u8 *)&p, syncs, &m, pclk_hz, m.refresh_mhz, false, NULL)); /* V is bypassed */
+    p.h.range[0].low = p.h.range[0].high = 50000;
+    p.overrides |= 1u << 2; /* bypass both */
     assert(nv_rs_modeset_check_mode_validation((u8 *)&p, syncs, &m, pclk_hz, m.refresh_mhz, false, NULL));
     assert(nv_rs_modeset_check_mode_validation((u8 *)&p, syncs, &m, pclk_hz, m.refresh_mhz, true, &reason));
     assert(reason == NULL);
@@ -61,6 +76,9 @@ int main(void) {
     m.htotal = 0;
     assert(!nv_rs_modeset_check_mode_validation((u8 *)&p, syncs, &m, pclk_hz, m.refresh_mhz, false, &reason));
     assert(reason == NULL);
+    m.htotal = 800;
+    m.vtotal = 0;
+    assert(!nv_rs_modeset_check_mode_validation((u8 *)&p, syncs, &m, pclk_hz, m.refresh_mhz, false, NULL));
 }
 '''
 

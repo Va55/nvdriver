@@ -49,6 +49,16 @@ def train_update(model, optimizer, batches, loss_sum, *, sync_each=False, autoca
     return losses
 
 
+def timing_metrics(elapsed, tokens, steps):
+    if elapsed is None or not math.isfinite(elapsed) or elapsed <= 0:
+        return None, None
+    rate = tokens / elapsed
+    duration = elapsed * 1000 / steps
+    if not math.isfinite(rate) or not math.isfinite(duration):
+        return None, None
+    return round(rate, 2), round(duration, 3)
+
+
 def benchmark(torch, dist, args, device, rank, world_size, sync_each):
     torch.manual_seed(42)
     model = torch.nn.TransformerEncoderLayer(
@@ -109,13 +119,15 @@ def benchmark(torch, dist, args, device, rank, world_size, sync_each):
         peak_bytes = memory.item()
 
     tokens = world_size * args.batch * args.sequence * args.accumulate * args.steps
+    rate, duration = timing_metrics(elapsed, tokens, args.steps)
+    valid_loss = valid and math.isfinite(loss)
     return {
-        "passed": valid, "sync": "each" if sync_each else "update",
-        "optimizer_attempts": args.steps, "tokens_per_second": round(tokens / elapsed, 2),
+        "passed": valid_loss and rate is not None, "sync": "each" if sync_each else "update",
+        "optimizer_attempts": args.steps, "tokens_per_second": rate,
         "ddp_sync_backward_passes": (args.steps * (args.accumulate if sync_each else 1)
                                      if world_size > 1 else 0),
-        "ms_per_update": round(elapsed * 1000 / args.steps, 3),
-        "last_loss": loss if valid else None, "amp_overflow": amp_overflow,
+        "ms_per_update": duration,
+        "last_loss": loss if valid_loss else None, "amp_overflow": amp_overflow,
         "peak_cuda_bytes": peak_bytes if device.type == "cuda" else None,
     }
 

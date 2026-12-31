@@ -207,7 +207,7 @@ HARNESS_HEADER = r"""
 struct nv_rs_kms_connector_info {
     u32 dpy_id, physical_index, sor_index, possible_heads, type;
     u8 display_type, connected, internal;
-    u32 physical_location, or_type, or_protocol, or_location;
+    u32 physical_location, or_type, or_protocol, or_location, ddc_partners;
 };
 
 struct nv0073_specific_get_edid_v2_params {

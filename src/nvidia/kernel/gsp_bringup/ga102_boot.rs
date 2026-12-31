@@ -33,14 +33,14 @@ use nv_rs_core::{
             verify_frts_wpr2, GspFirmwareChipFamily, GspFwWprMeta, Tu102WprInputs,
         },
         gsp_hs_falcon::{
-            decode_usable_fb_size_gp102, execute_hs_falcon_ga102,
+            decode_usable_fb_size_gp102, execute_hs_falcon_ga102, flcn_off,
             handle_exec_generic_bootloader_ga102, handle_exec_hs_binary_ga102, is_debug_mode_ga100,
             is_riscv_active_ga102, pack_kind, parse_fwsec_from_vbios, patch_booter_signature,
             patch_fwsec_frts_image, patch_fwsec_sb_image, read_gsp_ucode_fuse_version_ga100,
             read_sec2_ucode_fuse_version_ga100, reset_falcon_ga102, reset_into_riscv_ga102,
             BooterHeader, BooterPatchMeta, FalconRegs, GenericBlDesc, GspBootPack,
             GspLoadExecGenericBootloaderParams, GspLoadExecHsBinaryParams, HsFalconExecError,
-            HsFalconExecParams, HsFalconOutcome, RiscvBootDesc, flcn_off,
+            HsFalconExecParams, HsFalconOutcome, RiscvBootDesc,
         },
         gsp_image::{self, GspFirmware, GspFwRelease},
         gsp_msgq::{
@@ -48,8 +48,8 @@ use nv_rs_core::{
             write_gsp_rm_init_args_620, write_libos_init_args_v3, write_libos_init_args_v3_620,
             GspStaticInfo, GspSystemInfoParams, SysmemGspQueue, GSP_CMDQ_BYTES, GSP_CMDQ_OFFSET,
             GSP_OOM_REPORT_BYTES, GSP_QUEUE_ELEM_SIZE_MAX_620, GSP_SHARED_QUEUE_BYTES,
-            GSP_SHARED_QUEUE_BYTES_620, GSP_SHARED_QUEUE_PAGES_620, GSP_STATQ_BYTES,
-            GSP_STATQ_BYTES_620, GSP_STATQ_OFFSET, GSP_STATIC_INFO_BYTES, LIBOS3_LOGINIT_BYTES,
+            GSP_SHARED_QUEUE_BYTES_620, GSP_SHARED_QUEUE_PAGES_620, GSP_STATIC_INFO_BYTES,
+            GSP_STATQ_BYTES, GSP_STATQ_BYTES_620, GSP_STATQ_OFFSET, LIBOS3_LOGINIT_BYTES,
             LIBOS3_SMALL_LOG_BYTES, LIBOS_LOG_BUFFER_BYTES, MSG_580_PAYLOAD_OFFSET,
             MSG_620_NVDM_PAYLOAD_OFFSET, MSG_620_RPC_PAYLOAD_OFFSET, RM_STATE_MONITOR_BYTES,
         },
@@ -70,10 +70,10 @@ use nv_rs_core::{
 };
 
 use super::{
-    gsp_abi, nv_rs_bringup_note, nv_rs_clock_store_alloc, nv_rs_clock_store_free,
-    nv_rs_disable_ecc, nv_rs_dyn_bar1_p2p, nv_rs_firmware_release, nv_rs_os_busy_us,
-    nv_rs_pci_gpu_id, nv_rs_pci_read32, nv_rs_pci_write32, nv_rs_unlock_ada_tensor,
-    nv_rs_unpriv_profiling, nv_rs_ada_tensor_unlock_log, nv_rs_rmapi_set_tensor_fp32_rate,
+    gsp_abi, nv_rs_ada_tensor_unlock_log, nv_rs_bringup_note, nv_rs_clock_store_alloc,
+    nv_rs_clock_store_free, nv_rs_disable_ecc, nv_rs_dyn_bar1_p2p, nv_rs_firmware_release,
+    nv_rs_os_busy_us, nv_rs_pci_gpu_id, nv_rs_pci_read32, nv_rs_pci_write32,
+    nv_rs_rmapi_set_tensor_fp32_rate, nv_rs_unlock_ada_tensor, nv_rs_unpriv_profiling,
     GSP_BOOT_POLL_ITERS, GSP_DEFAULT_FB_SIZE, GSP_MAX_RPC_PAYLOAD, GSP_RPC_POLL_ITERS,
     GSP_WPR_META_DMA_BYTES, NOTE_GSP_FW_STATUS, NOTE_GSP_SEQ_CMDS, NOTE_GSP_STAGE,
 };
@@ -96,6 +96,9 @@ static mut GSP_BOOT_FW_LEN: usize = 0;
 #[allow(dead_code)]
 pub fn set_gsp_boot_fw_override(path: &[u8]) {
     let n = path.len().min(255);
+    // SAFETY: `GSP_BOOT_FW_BUF` (256 bytes) and `GSP_BOOT_FW_LEN` are written only during
+    // single-threaded module-parameter initialization before GPU probe reads them; `n <= 255`
+    // keeps `dst.add(i)` (`i < n`) and the NUL terminator at `dst.add(n)` in bounds.
     unsafe {
         let dst = ptr::addr_of_mut!(GSP_BOOT_FW_BUF).cast::<u8>();
         let mut i = 0usize;
@@ -171,6 +174,7 @@ unsafe extern "C" {
 
 #[inline]
 fn log_dma_addr(pci: *mut c_void, stage: u32, addr: u64) {
+    // SAFETY: `pci` is either a live `nv_rs_pci` lease or null (guarded inside `nv_rs_gsp_log`).
     unsafe { nv_rs_gsp_log(pci, stage, (addr >> 32) as u32, addr as u32) };
 }
 
@@ -226,6 +230,8 @@ pub(crate) struct LoadedFirmware {
 impl LoadedFirmware {
     unsafe fn request_name(pci: *mut c_void, name: &[u8]) -> Result<Self, i32> {
         let Requested { handle, data, size } =
+            // SAFETY: Caller guarantees `pci` is a live `nv_rs_pci` lease and `name` is a
+            // NUL-terminated firmware path.
             unsafe { firmware_pack::request_cstr(pci, name.as_ptr()) }
                 .map_err(RequestError::errno)?;
         Ok(Self { handle, data, size })
@@ -279,8 +285,11 @@ impl LoadedFirmware {
             let _ver_guard = crate::rmapi_node::VersionLockGuard::acquire();
             nv_rs_core::rmapi::client::copy_configured_driver_version(&mut ver_buf)
         };
-        Self::request_gsp_with(abi, family, &ver_buf[..ver_len], |name| unsafe {
-            Self::request_name(pci, name)
+        Self::request_gsp_with(abi, family, &ver_buf[..ver_len], |name| {
+            // SAFETY: Caller guarantees `pci` is a live `nv_rs_pci` lease; `request_gsp_with`
+            // passes NUL-terminated filenames from `firmware_filename_cstr_for_release` /
+            // `ucodes_filename_cstr_for_release`.
+            unsafe { Self::request_name(pci, name) }
         })
     }
 
@@ -288,6 +297,9 @@ impl LoadedFirmware {
         pci: *mut c_void,
         family: GspFirmwareChipFamily,
     ) -> Result<Self, i32> {
+        // SAFETY: `GSP_BOOT_FW_LEN` and `GSP_BOOT_FW_BUF` are immutable after module-param
+        // init with `ov_len <= 255` and NUL termination at `ov_len`; caller guarantees `pci`
+        // is a live `nv_rs_pci` lease and all `boot_pack_candidates` are NUL-terminated.
         unsafe {
             let ov_len = *ptr::addr_of!(GSP_BOOT_FW_LEN);
             if ov_len > 0 {
@@ -309,12 +321,16 @@ impl LoadedFirmware {
     }
 
     pub(crate) fn bytes(&self) -> &[u8] {
+        // SAFETY: `self.data` is valid and immutable for `self.size` bytes while `self.handle`
+        // holds the Linux `request_firmware` allocation alive.
         unsafe { core::slice::from_raw_parts(self.data.as_ptr(), self.size) }
     }
 }
 
 impl Drop for LoadedFirmware {
     fn drop(&mut self) {
+        // SAFETY: `self.handle` is a live Linux `request_firmware` handle owned exclusively by
+        // `self` and released once here.
         unsafe { nv_rs_firmware_release(self.handle.as_ptr()) };
     }
 }
@@ -329,6 +345,9 @@ impl Radix3Owned {
     pub(crate) fn allocate(pci: *mut c_void, fwimage: &[u8]) -> Result<Self, i32> {
         let mut lvl0_dma = 0u64;
         let mut handle = ptr::null_mut();
+        // SAFETY: `pci` is the caller's live `nv_rs_pci` lease (checked non-null and refcounted
+        // in C), `fwimage` is valid for `fwimage.len()` readable bytes, and `lvl0_dma`/`handle`
+        // are valid stack out-pointers.
         let err = unsafe {
             nv_rs_gsp_radix3_alloc(
                 pci,
@@ -348,6 +367,8 @@ impl Radix3Owned {
         if !self.handle.is_null() {
             let h = self.handle;
             self.handle = ptr::null_mut();
+            // SAFETY: `h` is a live handle allocated by `nv_rs_gsp_radix3_alloc`; clearing
+            // `self.handle` transfers ownership to the C retention list exactly once.
             unsafe { nv_rs_gsp_radix3_abandon_pci(h) };
         }
     }
@@ -358,6 +379,8 @@ impl Drop for Radix3Owned {
         if !self.handle.is_null() {
             let h = self.handle;
             self.handle = ptr::null_mut();
+            // SAFETY: `h` is a live handle allocated by `nv_rs_gsp_radix3_alloc` and not
+            // previously abandoned; clearing `self.handle` ensures it is freed once.
             unsafe { nv_rs_gsp_radix3_free(h) };
         }
     }
@@ -400,6 +423,8 @@ impl SharedQueueOwned {
             GspAbiVersion::R580 => (GSP_STATQ_BYTES as u32, GSP_SHARED_QUEUE_BYTES),
         };
         let mut q = Self::empty();
+        // SAFETY: `pci` is the caller's live `nv_rs_pci` lease (checked non-null and refcounted
+        // in C), and every `out_*` pointer targets a distinct field of stack-owned `q`.
         let err = unsafe {
             nv_rs_gsp_queue_alloc(
                 pci,
@@ -420,11 +445,15 @@ impl SharedQueueOwned {
     }
 
     pub(crate) fn as_mut_slice(&mut self) -> &mut [u8] {
+        // SAFETY: Every caller obtains `SharedQueueOwned` from `allocate` (non-null coherent DMA
+        // mapping of `self.total_bytes` bytes) or `from_test_slice` (non-null test buffer), and
+        // `&mut self` guarantees exclusive Rust-side access for the borrow duration.
         unsafe { core::slice::from_raw_parts_mut(self.vmap, self.total_bytes) }
     }
 
     pub(crate) fn sync_write(&self) {
         if !self.handle.is_null() {
+            // SAFETY: `self.handle` is a live queue handle allocated by `nv_rs_gsp_queue_alloc`.
             unsafe { nv_rs_gsp_queue_sync_write(self.handle) };
         }
     }
@@ -435,6 +464,8 @@ impl SharedQueueOwned {
             self.handle = ptr::null_mut();
             self.vmap = ptr::null_mut();
             self.total_bytes = 0;
+            // SAFETY: `h` is a live handle allocated by `nv_rs_gsp_queue_alloc`; clearing
+            // `handle`/`vmap`/`total_bytes` first ensures the coherent mapping is freed once.
             unsafe { nv_rs_gsp_queue_free(h) };
         }
     }
@@ -445,6 +476,8 @@ impl SharedQueueOwned {
             self.handle = ptr::null_mut();
             self.vmap = ptr::null_mut();
             self.total_bytes = 0;
+            // SAFETY: `h` is a live handle allocated by `nv_rs_gsp_queue_alloc`; clearing
+            // `handle`/`vmap`/`total_bytes` transfers ownership to the C retention list once.
             unsafe { nv_rs_gsp_queue_abandon_pci(h) };
         }
     }
@@ -463,17 +496,23 @@ struct HeapBuf {
 
 impl HeapBuf {
     fn allocate(len: usize) -> Result<Self, i32> {
+        // SAFETY: `nv_rs_clock_store_alloc` returns either null or a zeroed `kvzalloc` buffer of
+        // `len` bytes when called in process context; null is converted to `Err(-12)` below.
         let raw = unsafe { nv_rs_clock_store_alloc(len) }.cast::<u8>();
         NonNull::new(raw).map(|ptr| Self { ptr, len }).ok_or(-12)
     }
 
     fn as_mut_slice(&mut self) -> &mut [u8] {
+        // SAFETY: `self.ptr` points to a live `self.len`-byte zeroed allocation from
+        // `nv_rs_clock_store_alloc` uniquely owned by `&mut self`.
         unsafe { core::slice::from_raw_parts_mut(self.ptr.as_ptr(), self.len) }
     }
 }
 
 impl Drop for HeapBuf {
     fn drop(&mut self) {
+        // SAFETY: `self.ptr` was allocated by `nv_rs_clock_store_alloc` in `allocate` and is
+        // freed once here in process context.
         let _ = unsafe { nv_rs_clock_store_free(self.ptr.as_ptr().cast()) };
     }
 }
@@ -498,6 +537,8 @@ impl DmaBuffer {
     }
 
     fn write_all(&self, dma: &mut LinuxDma, data: &[u8]) -> Result<(), i32> {
+        // SAFETY: `self.backing` is a freshly staged CPU-owned DMA buffer not yet handed to
+        // Falcon/GSP execution, and `nv_rs_dma_write` bounds-checks `data.len()` under `ctx->lock`.
         unsafe { dma.write_backing(&self.backing, 0, data).map_err(|e| e.0)? };
         dma.flush_backing(&self.backing).map_err(|e| e.0)
     }
@@ -536,6 +577,7 @@ impl RegisterIo for BootBar0Host<'_> {
 
 impl SequencerHost for BootBar0Host<'_> {
     fn delay_us(&mut self, us: u32) {
+        // SAFETY: `nv_rs_os_busy_us` invokes Linux `udelay(us)` with a scalar delay count.
         unsafe { nv_rs_os_busy_us(us) };
     }
     fn store_reg(&mut self, index: u32, value: u32) -> Result<(), NvStatus> {
@@ -552,7 +594,10 @@ impl SequencerHost for BootBar0Host<'_> {
             op,
             self.libos_args_dma,
             self.boot_app_version,
-            |us| unsafe { nv_rs_os_busy_us(us) },
+            |us| {
+                // SAFETY: `nv_rs_os_busy_us` invokes Linux `udelay(us)` with a scalar delay count.
+                unsafe { nv_rs_os_busy_us(us) }
+            },
         )
         .map_err(HsFalconExecError::status)
     }
@@ -603,6 +648,8 @@ impl RegisterIo for GspPciHost {
             return Err(NvStatus(0x40));
         }
         let mut val = 0u32;
+        // SAFETY: `self.pci` is non-null and points to the caller's live `nv_rs_pci` lease;
+        // `&mut val` is a valid stack out-pointer.
         let rc = unsafe { nv_rs_pci_read32(self.pci, u64::from(offset), &mut val) };
         if rc == 0 {
             Ok(val)
@@ -615,6 +662,7 @@ impl RegisterIo for GspPciHost {
         if self.pci.is_null() {
             return Err(NvStatus(0x40));
         }
+        // SAFETY: `self.pci` is non-null and points to the caller's live `nv_rs_pci` lease.
         let rc = unsafe { nv_rs_pci_write32(self.pci, u64::from(offset), value) };
         if rc == 0 {
             Ok(())
@@ -626,6 +674,7 @@ impl RegisterIo for GspPciHost {
 
 impl SequencerHost for GspPciHost {
     fn delay_us(&mut self, us: u32) {
+        // SAFETY: `nv_rs_os_busy_us` invokes Linux `udelay(us)` with a scalar delay count.
         unsafe { nv_rs_os_busy_us(us) };
     }
 
@@ -643,8 +692,9 @@ impl SequencerHost for GspPciHost {
         let libos_args = self.libos_args_dma;
         let app_ver = self.boot_app_version;
         let mut raw_io = GspPciHost::new(pci);
-        execute_gsp_sequencer_core_op(&mut raw_io, op, libos_args, app_ver, |us| unsafe {
-            nv_rs_os_busy_us(us)
+        execute_gsp_sequencer_core_op(&mut raw_io, op, libos_args, app_ver, |us| {
+            // SAFETY: `nv_rs_os_busy_us` invokes Linux `udelay(us)` with a scalar delay count.
+            unsafe { nv_rs_os_busy_us(us) }
         })
         .map_err(HsFalconExecError::status)
     }
@@ -653,6 +703,7 @@ impl SequencerHost for GspPciHost {
 impl GspCallHost for GspPciHost {
     fn log_gsp(&self, stage: u32, a: u32, b: u32) {
         if !self.pci.is_null() {
+            // SAFETY: `self.pci` is checked non-null and points to the caller's live `nv_rs_pci` lease.
             unsafe { nv_rs_gsp_log(self.pci, stage, a, b) };
         }
     }
@@ -666,6 +717,9 @@ impl GspCallHost for GspPciHost {
                     return Err(NvStatus::INVALID_ARGUMENT);
                 }
                 let bl_img =
+                    // SAFETY: `bl_img_ptr` and `bl_img_len` were captured by `GspPciHost::with_ws`
+                    // from `ws.bl_img[..ws.bl_img_len]`, which remains alive and unmodified in the
+                    // caller's `HeapGa102Workspace` for the duration of this synchronous RPC.
                     unsafe { core::slice::from_raw_parts(self.bl_img_ptr, self.bl_img_len) };
                 let pci = self.pci;
                 let libos_args = self.libos_args_dma;
@@ -678,7 +732,10 @@ impl GspCallHost for GspPciHost {
                     bl_img,
                     libos_args,
                     app_ver,
-                    |us| unsafe { nv_rs_os_busy_us(us) },
+                    |us| {
+                        // SAFETY: `nv_rs_os_busy_us` invokes Linux `udelay(us)` with a scalar delay count.
+                        unsafe { nv_rs_os_busy_us(us) }
+                    },
                 )
                 .map_err(HsFalconExecError::status)
             }
@@ -688,13 +745,10 @@ impl GspCallHost for GspPciHost {
                 let libos_args = self.libos_args_dma;
                 let app_ver = self.boot_app_version;
                 let mut raw_io = GspPciHost::new(pci);
-                handle_exec_hs_binary_ga102(
-                    &mut raw_io,
-                    &hs_params,
-                    libos_args,
-                    app_ver,
-                    |us| unsafe { nv_rs_os_busy_us(us) },
-                )
+                handle_exec_hs_binary_ga102(&mut raw_io, &hs_params, libos_args, app_ver, |us| {
+                    // SAFETY: `nv_rs_os_busy_us` invokes Linux `udelay(us)` with a scalar delay count.
+                    unsafe { nv_rs_os_busy_us(us) }
+                })
                 .map_err(HsFalconExecError::status)
             }
             _ => Ok(()),
@@ -940,8 +994,10 @@ pub(crate) fn verify_gsp_sec2_stopped(
     io: &mut impl RegisterIo,
     mut delay_us: impl FnMut(u32),
 ) -> bool {
-    let sec2_reset_ok = reset_falcon_ga102(io, FalconRegs::GA102_SEC2, 200_000, &mut delay_us).is_ok();
-    let gsp_reset_ok = reset_falcon_ga102(io, FalconRegs::GA102_GSP, 200_000, &mut delay_us).is_ok();
+    let sec2_reset_ok =
+        reset_falcon_ga102(io, FalconRegs::GA102_SEC2, 200_000, &mut delay_us).is_ok();
+    let gsp_reset_ok =
+        reset_falcon_ga102(io, FalconRegs::GA102_GSP, 200_000, &mut delay_us).is_ok();
     if !sec2_reset_ok || !gsp_reset_ok {
         return false;
     }
@@ -965,7 +1021,9 @@ pub(crate) fn clear_sysmem_flush_regs(io: &mut impl RegisterIo) -> bool {
     let hi_ok = io.write32(REG_PFB_NISO_FLUSH_SYSMEM_ADDR_HI, 0).is_ok();
     lo_ok
         && hi_ok
-        && io.read32(REG_PFB_NISO_FLUSH_SYSMEM_ADDR).is_ok_and(|v| v == 0)
+        && io
+            .read32(REG_PFB_NISO_FLUSH_SYSMEM_ADDR)
+            .is_ok_and(|v| v == 0)
         && io
             .read32(REG_PFB_NISO_FLUSH_SYSMEM_ADDR_HI)
             .is_ok_and(|v| v == 0)
@@ -1105,8 +1163,9 @@ impl Ga102BootSession {
         }
         let mut host = GspPciHost::new(self.pci);
         let gsp_pre_reset_ok =
-            reset_falcon_ga102(&mut host, FalconRegs::GA102_GSP, 200_000, |us| unsafe {
-                nv_rs_os_busy_us(us);
+            reset_falcon_ga102(&mut host, FalconRegs::GA102_GSP, 200_000, |us| {
+                // SAFETY: `nv_rs_os_busy_us` invokes Linux `udelay(us)` with a scalar delay count.
+                unsafe { nv_rs_os_busy_us(us) };
             })
             .is_ok();
         let mut booter_unload_ok = true;
@@ -1118,13 +1177,9 @@ impl Ga102BootSession {
                 if wpr2_hi == u32::MAX {
                     booter_unload_ok = false;
                 } else if (wpr2_hi >> 4) != 0 {
-                    let sb_ok = run_fwsec_sb_ga102(
-                        self.pci,
-                        dma,
-                        &mut host,
-                        &mut self.fwsec_dma_retained,
-                    )
-                    .is_ok();
+                    let sb_ok =
+                        run_fwsec_sb_ga102(self.pci, dma, &mut host, &mut self.fwsec_dma_retained)
+                            .is_ok();
                     if self.fwsec_dma_retained {
                         self.unquiesced_hs_exec = true;
                     }
@@ -1132,23 +1187,34 @@ impl Ga102BootSession {
                         &mut host,
                         FalconRegs::GA102_SEC2,
                         &ul_params,
-                        |us| unsafe { nv_rs_os_busy_us(us) },
+                        |us| {
+                            // SAFETY: `nv_rs_os_busy_us` invokes Linux `udelay(us)` with a scalar delay count.
+                            unsafe { nv_rs_os_busy_us(us) }
+                        },
                     );
                     if !hs_falcon_exec_is_quiesced(&ul_res) {
                         self.unquiesced_hs_exec = true;
                     }
                     match ul_res {
-                        Ok(o) => unsafe { nv_rs_gsp_log(self.pci, 91, o.mailbox0, o.mailbox1) },
-                        Err(er) => unsafe {
-                            nv_rs_gsp_log(self.pci, 91, 0x8000_0000 | er.status().0, 0);
-                        },
+                        Ok(o) => {
+                            // SAFETY: `self.pci` was checked non-null at entry and holds the live `nv_rs_pci` lease.
+                            unsafe { nv_rs_gsp_log(self.pci, 91, o.mailbox0, o.mailbox1) }
+                        }
+                        Err(er) => {
+                            // SAFETY: `self.pci` was checked non-null at entry and holds the live `nv_rs_pci` lease.
+                            unsafe {
+                                nv_rs_gsp_log(self.pci, 91, 0x8000_0000 | er.status().0, 0);
+                            }
+                        }
                     }
                     booter_unload_ok = booter_unload_confirmed(sb_ok, &ul_res, &mut host);
                 }
             }
         }
-        let final_stopped =
-            verify_gsp_sec2_stopped(&mut host, |us| unsafe { nv_rs_os_busy_us(us) });
+        let final_stopped = verify_gsp_sec2_stopped(&mut host, |us| {
+            // SAFETY: `nv_rs_os_busy_us` invokes Linux `udelay(us)` with a scalar delay count.
+            unsafe { nv_rs_os_busy_us(us) }
+        });
         !self.unquiesced_hs_exec
             && !self.fwsec_dma_retained
             && unload_rpc_ok
@@ -1216,9 +1282,10 @@ pub(crate) fn sysmem_rpc_call_tracked<H: GspCallHost>(
             tx_payload,
             0,
             GSP_QUEUE_ELEM_SIZE_MAX_620 - MSG_ELEM_HDR_620_NO_ENC - RPC_HEADER_BYTES,
-            |off, len| unsafe {
+            |off, len| {
                 if !q_handle.is_null() {
-                    nv_rs_gsp_queue_sync_write_range(q_handle, off, len);
+                    // SAFETY: `q_handle` is checked non-null and kept alive by `shared` for this call.
+                    unsafe { nv_rs_gsp_queue_sync_write_range(q_handle, off, len) };
                 }
             },
         )?,
@@ -1230,9 +1297,10 @@ pub(crate) fn sysmem_rpc_call_tracked<H: GspCallHost>(
             0,
             RPC_MAX_LENGTH,
             || host.write32(NV_PGSP_QUEUE_HEAD_0, 0),
-            || unsafe {
+            || {
                 if !q_handle.is_null() {
-                    nv_rs_gsp_queue_sync_write(q_handle);
+                    // SAFETY: `q_handle` is checked non-null and kept alive by `shared` for this call.
+                    unsafe { nv_rs_gsp_queue_sync_write(q_handle) };
                 }
             },
         )?,
@@ -1241,19 +1309,22 @@ pub(crate) fn sysmem_rpc_call_tracked<H: GspCallHost>(
     let cap = expected_rx_len.min(rx_out.len());
     let mut asm = ContinuationAssembler::new(function, start_seq, cap);
     let polls = max_polls.max(1);
-    let sync_r = || unsafe {
+    let sync_r = || {
         if !q_handle.is_null() {
-            nv_rs_gsp_queue_sync_read(q_handle);
+            // SAFETY: `q_handle` is checked non-null and kept alive by `shared` for this call.
+            unsafe { nv_rs_gsp_queue_sync_read(q_handle) };
         }
     };
-    let sync_r_range = |off: usize, len: usize| unsafe {
+    let sync_r_range = |off: usize, len: usize| {
         if !q_handle.is_null() {
-            nv_rs_gsp_queue_sync_read_range(q_handle, off, len);
+            // SAFETY: `q_handle` is checked non-null and kept alive by `shared` for this call.
+            unsafe { nv_rs_gsp_queue_sync_read_range(q_handle, off, len) };
         }
     };
-    let sync_w_page = |off: usize| unsafe {
+    let sync_w_page = |off: usize| {
         if !q_handle.is_null() {
-            nv_rs_gsp_queue_sync_page(q_handle, off);
+            // SAFETY: `q_handle` is checked non-null and kept alive by `shared` for this call.
+            unsafe { nv_rs_gsp_queue_sync_page(q_handle, off) };
         }
     };
 
@@ -1415,7 +1486,12 @@ pub(crate) fn sysmem_rpc_call_tracked<H: GspCallHost>(
             }
         }
     }
-    queue.record_stale_request(function, start_seq, asm.expected_seq(), asm.received_primary());
+    queue.record_stale_request(
+        function,
+        start_seq,
+        asm.expected_seq(),
+        asm.received_primary(),
+    );
     host.log_gsp(89, 0x6500_0000 | function, start_seq);
     Err((NvStatus(0x65), true))
 }
@@ -1435,11 +1511,15 @@ pub(crate) fn dump_libos_log_tail(
         return;
     }
     let slice = &mut scratch[..read_len];
+    // SAFETY: `buf.backing` is a live coherent DMA ring-log allocation owned by the active
+    // session; `nv_rs_dma_read` issues `dma_rmb()` and bounds-checks `slice.len()` under
+    // `ctx->lock` for this post-failure diagnostic snapshot.
     if unsafe { dma.read_backing(&buf.backing, 0, slice) }.is_err() {
         return;
     }
     let cap = ((slice.len() >> 3) - 1) as u64;
     let put = idx::u64(slice, 0);
+    // SAFETY: `pci` is either a live `nv_rs_pci` lease or null (guarded inside `nv_rs_gsp_log`).
     unsafe { nv_rs_gsp_log(pci, tag, 0xffff_0000 | (tag & 0xffff), put as u32) };
     let mut cur = put;
     let floor = put.saturating_sub(cap);
@@ -1466,6 +1546,7 @@ pub(crate) fn dump_libos_log_tail(
         } else {
             0
         };
+        // SAFETY: `pci` is either a live `nv_rs_pci` lease or null (guarded inside `nv_rs_gsp_log`).
         unsafe {
             nv_rs_gsp_log(pci, tag, (meta >> 32) as u32, meta as u32);
             nv_rs_gsp_log(
@@ -1595,9 +1676,7 @@ fn prepare_booter_dma_into(
 /// Returns whether a completed/errored `execute_hs_falcon_ga102` call already guarantees
 /// the falcon is quiesced and safe for immediate DMA unmap.
 #[inline]
-pub(crate) fn hs_falcon_exec_is_quiesced(
-    res: &Result<HsFalconOutcome, HsFalconExecError>,
-) -> bool {
+pub(crate) fn hs_falcon_exec_is_quiesced(res: &Result<HsFalconOutcome, HsFalconExecError>) -> bool {
     match res {
         Ok(_) => true,
         Err(err) => err.is_quiesced(),
@@ -1618,8 +1697,9 @@ fn release_fwsec_dma_after_exec(
     // On unquiesced failure/timeout, reset the GSP Falcon and verify its DMA engine is idle
     // before unmapping/releasing the staging buffer. If reset or idle verification fails,
     // leave the mapping intact and return `false` so teardown retires and quarantines DMA.
-    let reset_ok = reset_falcon_ga102(regs, FalconRegs::GA102_GSP, 200_000, |us| unsafe {
-        nv_rs_os_busy_us(us);
+    let reset_ok = reset_falcon_ga102(regs, FalconRegs::GA102_GSP, 200_000, |us| {
+        // SAFETY: `nv_rs_os_busy_us` invokes Linux `udelay(us)` with a scalar delay count.
+        unsafe { nv_rs_os_busy_us(us) };
     })
     .is_ok();
     let dma_idle = regs
@@ -1648,12 +1728,15 @@ pub(crate) fn ensure_wpr2_frts_ga102(
         .read32(riscv_reg::NV_PFB_PRI_MMU_WPR2_ADDR_HI)
         .map_err(status_errno)?;
     if (wpr2_hi >> 4) != 0 {
+        // SAFETY: `pci` is either a live `nv_rs_pci` lease or null (guarded inside `nv_rs_gsp_log`).
         unsafe { nv_rs_gsp_log(pci, 50, wpr2_hi, 0) };
         verify_frts_wpr2(regs, frts_offset, true).map_err(status_errno)?;
         return Ok(());
     }
     let mut vbios_buf = HeapBuf::allocate(VBIOS_MAX_BYTES)?;
     let mut vbios_len = 0usize;
+    // SAFETY: `pci` is the caller's live `nv_rs_pci` lease (checked in C), `vbios_buf` is
+    // writable for `VBIOS_MAX_BYTES`, and `&mut vbios_len` is a valid stack out-pointer.
     let rc = unsafe {
         nv_rs_gsp_read_vbios(
             pci,
@@ -1663,17 +1746,21 @@ pub(crate) fn ensure_wpr2_frts_ga102(
         )
     };
     if rc != 0 || vbios_len < 512 {
+        // SAFETY: `pci` is either a live `nv_rs_pci` lease or null (guarded inside `nv_rs_gsp_log`).
         unsafe { nv_rs_gsp_log(pci, 51, rc as u32, vbios_len as u32) };
         return Err(if rc != 0 { rc } else { -5 });
     }
     let vbios = &vbios_buf.as_mut_slice()[..vbios_len];
+    // SAFETY: `pci` is either a live `nv_rs_pci` lease or null (guarded inside `nv_rs_gsp_log`).
     unsafe { nv_rs_gsp_log(pci, 51, vbios_len as u32, idx::u32(vbios, 0)) };
     let desc = match parse_fwsec_from_vbios(vbios) {
         Ok(d) => {
+            // SAFETY: `pci` is either a live `nv_rs_pci` lease or null (guarded inside `nv_rs_gsp_log`).
             unsafe { nv_rs_gsp_log(pci, 53, d.image_offset as u32, d.image_size as u32) };
             d
         }
         Err(st) => {
+            // SAFETY: `pci` is either a live `nv_rs_pci` lease or null (guarded inside `nv_rs_gsp_log`).
             unsafe { nv_rs_gsp_log(pci, 53, 0x8000_0000 | st.0, vbios_len as u32) };
             return Err(status_errno(st));
         }
@@ -1694,6 +1781,7 @@ pub(crate) fn ensure_wpr2_frts_ga102(
         frts_offset,
         frts_size,
     ) {
+        // SAFETY: `pci` is either a live `nv_rs_pci` lease or null (guarded inside `nv_rs_gsp_log`).
         unsafe {
             nv_rs_gsp_log(
                 pci,
@@ -1704,6 +1792,7 @@ pub(crate) fn ensure_wpr2_frts_ga102(
         };
         return Err(status_errno(st));
     }
+    // SAFETY: `pci` is either a live `nv_rs_pci` lease or null (guarded inside `nv_rs_gsp_log`).
     unsafe { nv_rs_gsp_log(pci, 54, fuse_ver, u32::from(desc.sig_versions)) };
 
     let fwsec_dma = DmaBuffer::allocate(dma, desc.image_size as u64)?;
@@ -1729,8 +1818,9 @@ pub(crate) fn ensure_wpr2_frts_ga102(
         mailbox1_in: 0,
         max_poll_iters: 200_000,
     };
-    let out = execute_hs_falcon_ga102(regs, FalconRegs::GA102_GSP, &exec, |us| unsafe {
-        nv_rs_os_busy_us(us);
+    let out = execute_hs_falcon_ga102(regs, FalconRegs::GA102_GSP, &exec, |us| {
+        // SAFETY: `nv_rs_os_busy_us` invokes Linux `udelay(us)` with a scalar delay count.
+        unsafe { nv_rs_os_busy_us(us) };
     });
     let quiesced = hs_falcon_exec_is_quiesced(&out);
     if !release_fwsec_dma_after_exec(regs, dma, fwsec_dma, quiesced) {
@@ -1738,6 +1828,7 @@ pub(crate) fn ensure_wpr2_frts_ga102(
     }
     let out = out.map_err(|e| status_errno(e.status()))?;
     let scratch_e = regs.read32(0x0000_1438).unwrap_or(0);
+    // SAFETY: `pci` is either a live `nv_rs_pci` lease or null (guarded inside `nv_rs_gsp_log`).
     unsafe { nv_rs_gsp_log(pci, 52, out.mailbox0, scratch_e) };
     if (scratch_e >> 16) != 0 {
         return Err(-5);
@@ -1749,6 +1840,7 @@ pub(crate) fn ensure_wpr2_frts_ga102(
     let whi = regs
         .read32(riscv_reg::NV_PFB_PRI_MMU_WPR2_ADDR_HI)
         .unwrap_or(0);
+    // SAFETY: `pci` is either a live `nv_rs_pci` lease or null (guarded inside `nv_rs_gsp_log`).
     unsafe { nv_rs_gsp_log(pci, 55, wlo, whi) };
     Ok(())
 }
@@ -1763,6 +1855,8 @@ pub(crate) fn run_fwsec_sb_ga102(
 ) -> Result<(), i32> {
     let mut vbios_buf = HeapBuf::allocate(VBIOS_MAX_BYTES)?;
     let mut vbios_len = 0usize;
+    // SAFETY: `pci` is the caller's live `nv_rs_pci` lease (checked in C), `vbios_buf` is
+    // writable for `VBIOS_MAX_BYTES`, and `&mut vbios_len` is a valid stack out-pointer.
     let rc = unsafe {
         nv_rs_gsp_read_vbios(
             pci,
@@ -1811,20 +1905,24 @@ pub(crate) fn run_fwsec_sb_ga102(
     };
     let pre_s234 = regs.read32(0x0011_8234).unwrap_or(0);
     let pre_s1454 = regs.read32(0x0000_1454).unwrap_or(0);
+    // SAFETY: `pci` is either a live `nv_rs_pci` lease or null (guarded inside `nv_rs_gsp_log`).
     unsafe { nv_rs_gsp_log(pci, 48, pre_s234, pre_s1454) };
-    let _ = reset_falcon_ga102(regs, FalconRegs::GA102_GSP, 200_000, |us| unsafe {
-        nv_rs_os_busy_us(us);
+    let _ = reset_falcon_ga102(regs, FalconRegs::GA102_GSP, 200_000, |us| {
+        // SAFETY: `nv_rs_os_busy_us` invokes Linux `udelay(us)` with a scalar delay count.
+        unsafe { nv_rs_os_busy_us(us) };
     });
     let pre_gsp_dbg = regs.read32(0x0011_0094).unwrap_or(0);
     let pre_gsp_exci = regs.read32(0x0011_00d0).unwrap_or(0);
     let pre_gsp_sctl = regs.read32(0x0011_0240).unwrap_or(0);
     let pre_gsp_b190 = regs.read32(0x0011_1190).unwrap_or(0);
+    // SAFETY: `pci` is either a live `nv_rs_pci` lease or null (guarded inside `nv_rs_gsp_log`).
     unsafe {
         nv_rs_gsp_log(pci, 73, pre_gsp_exci, pre_gsp_dbg);
         nv_rs_gsp_log(pci, 74, pre_gsp_sctl, pre_gsp_b190);
     }
-    let out = execute_hs_falcon_ga102(regs, FalconRegs::GA102_GSP, &exec, |us| unsafe {
-        nv_rs_os_busy_us(us);
+    let out = execute_hs_falcon_ga102(regs, FalconRegs::GA102_GSP, &exec, |us| {
+        // SAFETY: `nv_rs_os_busy_us` invokes Linux `udelay(us)` with a scalar delay count.
+        unsafe { nv_rs_os_busy_us(us) };
     });
     let quiesced = hs_falcon_exec_is_quiesced(&out);
     if !release_fwsec_dma_after_exec(regs, dma, fwsec_dma, quiesced) {
@@ -1836,6 +1934,7 @@ pub(crate) fn run_fwsec_sb_ga102(
     let s1454 = regs.read32(0x0000_1454).unwrap_or(0);
     let gsp_cpuctl = regs.read32(0x0011_0100).unwrap_or(0);
     let gsp_sctl = regs.read32(0x0011_0240).unwrap_or(0);
+    // SAFETY: `pci` is either a live `nv_rs_pci` lease or null (guarded inside `nv_rs_gsp_log`).
     unsafe {
         nv_rs_gsp_log(
             pci,
@@ -1962,8 +2061,11 @@ pub(crate) fn run_gsp_init_620_live(
         session.fw_release,
         &state.pci_info,
         notify_op_addr,
+        // SAFETY: `nv_rs_dyn_bar1_p2p` reads an immutable 0444 module parameter boolean.
         unsafe { nv_rs_dyn_bar1_p2p() },
+        // SAFETY: `nv_rs_unpriv_profiling` reads an immutable 0444 module parameter boolean.
         unsafe { nv_rs_unpriv_profiling() },
+        // SAFETY: `nv_rs_disable_ecc` reads an immutable 0444 module parameter boolean.
         unsafe { nv_rs_disable_ecc() },
     );
     let q_handle = session.shared.handle;
@@ -1982,23 +2084,27 @@ pub(crate) fn run_gsp_init_620_live(
         libos_args_dma,
         boot_app_version,
         GSP_BOOT_POLL_ITERS,
-        || unsafe {
+        || {
             if !q_handle.is_null() {
-                nv_rs_gsp_queue_sync_write(q_handle);
+                // SAFETY: `q_handle` is checked non-null and kept alive by `session.shared`.
+                unsafe { nv_rs_gsp_queue_sync_write(q_handle) };
             }
         },
-        || unsafe {
+        || {
             if !q_handle.is_null() {
-                nv_rs_gsp_queue_sync_read(q_handle);
+                // SAFETY: `q_handle` is checked non-null and kept alive by `session.shared`.
+                unsafe { nv_rs_gsp_queue_sync_read(q_handle) };
             }
         },
-        |off| unsafe {
+        |off| {
             if !q_handle.is_null() {
-                nv_rs_gsp_queue_sync_page(q_handle, off);
+                // SAFETY: `q_handle` is checked non-null and kept alive by `session.shared`.
+                unsafe { nv_rs_gsp_queue_sync_page(q_handle, off) };
             }
         },
     )?;
     let uuid_w0 = idx::u32(&session.static_info.gpu_uuid, 0);
+    // SAFETY: `pci` is either a live `nv_rs_pci` lease or null (guarded inside both C helpers).
     unsafe {
         nv_rs_gsp_log(pci, 80, 0, uuid_w0);
         nv_rs_bringup_note(pci, NOTE_GSP_SEQ_CMDS, seq_cmds);
@@ -2040,11 +2146,13 @@ fn run_gsp_init_620_with_host<H: GspCallHost>(
     }
     if !linked {
         if !pci.is_null() {
+            // SAFETY: `pci` is checked non-null and holds the caller's live `nv_rs_pci` lease.
             unsafe { nv_rs_gsp_log(pci, 70, 0xffff_fffe, 0) };
         }
         return Err(-110);
     }
     if !pci.is_null() {
+        // SAFETY: `pci` is checked non-null and holds the caller's live `nv_rs_pci` lease.
         unsafe { nv_rs_gsp_log(pci, 71, queue.statq_count, 620) };
     }
 
@@ -2087,6 +2195,7 @@ fn run_gsp_init_620_with_host<H: GspCallHost>(
                 if hdr.is_response() && cid == gmcapi_cmd::GSP_INIT && hdr.sequence == init_seq {
                     if hdr.param != 0 {
                         if !pci.is_null() {
+                            // SAFETY: `pci` is checked non-null and holds the caller's live `nv_rs_pci` lease.
                             unsafe { nv_rs_gsp_log(pci, 73, hdr.param, seq_cmds) };
                         }
                         return Err(status_errno(NvStatus(hdr.param)));
@@ -2118,7 +2227,10 @@ fn run_gsp_init_620_with_host<H: GspCallHost>(
                         bl_img,
                         libos_args_dma,
                         boot_app_version,
-                        |us| unsafe { nv_rs_os_busy_us(us) },
+                        |us| {
+                            // SAFETY: `nv_rs_os_busy_us` invokes Linux `udelay(us)` with a scalar delay count.
+                            unsafe { nv_rs_os_busy_us(us) }
+                        },
                     )
                     .map_err(|e| status_errno(e.status()))?;
                     seq_cmds = seq_cmds.saturating_add(1);
@@ -2129,11 +2241,15 @@ fn run_gsp_init_620_with_host<H: GspCallHost>(
                         &hs_params,
                         libos_args_dma,
                         boot_app_version,
-                        |us| unsafe { nv_rs_os_busy_us(us) },
+                        |us| {
+                            // SAFETY: `nv_rs_os_busy_us` invokes Linux `udelay(us)` with a scalar delay count.
+                            unsafe { nv_rs_os_busy_us(us) }
+                        },
                     )
                     .map_err(|e| status_errno(e.status()))?;
                     seq_cmds = seq_cmds.saturating_add(1);
                 } else if !pci.is_null() {
+                    // SAFETY: `pci` is checked non-null and holds the caller's live `nv_rs_pci` lease.
                     unsafe { nv_rs_gsp_log(pci, 72, hdr.command, hdr.size) };
                 }
             }
@@ -2165,6 +2281,7 @@ fn run_gsp_init_620_with_host<H: GspCallHost>(
     let rx_head = host.read32(NV_PGSP_MSGQ_HEAD_0).unwrap_or(u32::MAX);
     let cmd_tail = host.read32(NV_PGSP_CMDQ_TAIL_0).unwrap_or(u32::MAX);
     if !pci.is_null() {
+        // SAFETY: `pci` is checked non-null and holds the caller's live `nv_rs_pci` lease.
         unsafe { nv_rs_gsp_log(pci, 70, rx_head, cmd_tail) };
     }
     Err(-110)
@@ -2181,19 +2298,24 @@ fn wait_gsp_init_done_live(
     let q_handle = shared.handle;
     let mut linked = false;
     for _ in 0..GSP_BOOT_POLL_ITERS {
+        // SAFETY: `q_handle` is either a live queue handle kept alive by `shared` or null (guarded in C).
         unsafe { nv_rs_gsp_queue_sync_read(q_handle) };
         match queue.try_link_statq(shared.as_mut_slice()) {
             Ok(true) => {
                 linked = true;
                 break;
             }
-            Ok(false) => unsafe { nv_rs_os_busy_us(10) },
+            Ok(false) => {
+                // SAFETY: `nv_rs_os_busy_us` invokes Linux `udelay(10)` with a scalar delay count.
+                unsafe { nv_rs_os_busy_us(10) }
+            }
             Err(e) => return Err(status_errno(e)),
         }
     }
     if !linked {
         return Err(-110);
     }
+    // SAFETY: `pci` is either a live `nv_rs_pci` lease or null (guarded inside `nv_rs_gsp_log`).
     unsafe { nv_rs_gsp_log(pci, 71, queue.statq_count, 580) };
 
     let mut seq_cmds = 0u32;
@@ -2202,8 +2324,14 @@ fn wait_gsp_init_done_live(
             .recv_one_580(
                 shared.as_mut_slice(),
                 scratch,
-                || unsafe { nv_rs_gsp_queue_sync_read(q_handle) },
-                |off| unsafe { nv_rs_gsp_queue_sync_page(q_handle, off) },
+                || {
+                    // SAFETY: `q_handle` is kept alive by `shared` (or null, guarded in C).
+                    unsafe { nv_rs_gsp_queue_sync_read(q_handle) }
+                },
+                |off| {
+                    // SAFETY: `q_handle` is kept alive by `shared` (or null, guarded in C).
+                    unsafe { nv_rs_gsp_queue_sync_page(q_handle, off) }
+                },
             )
             .map_err(status_errno)?;
         match recv {
@@ -2216,6 +2344,7 @@ fn wait_gsp_init_done_live(
                     .map_err(status_errno)?;
                     seq_cmds = seq_cmds.saturating_add(ran);
                 } else if rpc.function == event::GSP_INIT_DONE {
+                    // SAFETY: `pci` is either a live `nv_rs_pci` lease or null (guarded inside `nv_rs_gsp_log`).
                     unsafe { nv_rs_gsp_log(pci, 73, rpc.rpc_result, seq_cmds) };
                     if rpc.rpc_result != 0 {
                         return Err(status_errno(NvStatus(rpc.rpc_result)));
@@ -2223,7 +2352,10 @@ fn wait_gsp_init_done_live(
                     return Ok(seq_cmds);
                 }
             }
-            None => unsafe { nv_rs_os_busy_us(10) },
+            None => {
+                // SAFETY: `nv_rs_os_busy_us` invokes Linux `udelay(10)` with a scalar delay count.
+                unsafe { nv_rs_os_busy_us(10) }
+            }
         }
     }
     Err(-110)
@@ -2328,6 +2460,7 @@ fn maybe_unlock_ada_tensor(guard: &mut LockedGpuRegisters, gpu_id: u32) {
     };
     let probe = probe_tensor_speed_select(guard);
     let mut final_rate = probe.rate;
+    // SAFETY: `nv_rs_unlock_ada_tensor` reads an immutable 0444 module parameter boolean.
     if unsafe { nv_rs_unlock_ada_tensor() } {
         match try_unlock_tensor_fp32_acc(guard) {
             AdaUnlockStatus::Unlocked {
@@ -2336,30 +2469,41 @@ fn maybe_unlock_ada_tensor(guard: &mut LockedGpuRegisters, gpu_id: u32) {
                 ..
             } => {
                 final_rate = TensorFp32Rate::Full;
+                // SAFETY: `nv_rs_ada_tensor_unlock_log` is a scalar-only `pr_info` helper.
                 unsafe {
                     nv_rs_ada_tensor_unlock_log(gpu_id, 1, probe.plm, ss0_after, ss1_after);
                 }
             }
             AdaUnlockStatus::AlreadyUnlocked => {
                 final_rate = TensorFp32Rate::Full;
+                // SAFETY: `nv_rs_ada_tensor_unlock_log` is a scalar-only `pr_info` helper.
                 unsafe {
                     nv_rs_ada_tensor_unlock_log(gpu_id, 2, probe.plm, probe.ss0, probe.ss1);
                 }
             }
-            AdaUnlockStatus::PlmLocked { plm } => unsafe {
-                nv_rs_ada_tensor_unlock_log(gpu_id, 3, plm, probe.ss0, probe.ss1);
-            },
-            AdaUnlockStatus::UnsupportedArch { arch } => unsafe {
-                nv_rs_ada_tensor_unlock_log(gpu_id, 4, arch, 0, 0);
-            },
+            AdaUnlockStatus::PlmLocked { plm } => {
+                // SAFETY: `nv_rs_ada_tensor_unlock_log` is a scalar-only `pr_info` helper.
+                unsafe {
+                    nv_rs_ada_tensor_unlock_log(gpu_id, 3, plm, probe.ss0, probe.ss1);
+                }
+            }
+            AdaUnlockStatus::UnsupportedArch { arch } => {
+                // SAFETY: `nv_rs_ada_tensor_unlock_log` is a scalar-only `pr_info` helper.
+                unsafe {
+                    nv_rs_ada_tensor_unlock_log(gpu_id, 4, arch, 0, 0);
+                }
+            }
             AdaUnlockStatus::BusError => {
                 final_rate = TensorFp32Rate::Unknown;
+                // SAFETY: `nv_rs_ada_tensor_unlock_log` is a scalar-only `pr_info` helper.
                 unsafe {
                     nv_rs_ada_tensor_unlock_log(gpu_id, 5, 0, 0, 0);
                 }
             }
         }
     }
+    // SAFETY: `nv_rs_rmapi_set_tensor_fp32_rate` takes scalar arguments and acquires
+    // `nv_rs_rmapi_gpu_dev_lock` internally before updating the node's atomic rate field.
     unsafe {
         nv_rs_rmapi_set_tensor_fp32_rate(gpu_id, final_rate as u8);
     }
@@ -2411,7 +2555,9 @@ fn stage_wpr_and_init_rpcs(
 
     let gsp_fw_heap_size = match session.abi {
         GspAbiVersion::R620 => compute_r620_fw_heap_size_ga10x(fb_size),
-        GspAbiVersion::R580 => calculate_wpr_heap_size(fb_size, 0, 88, 256, u32::MAX, 0x0160_0000, 0),
+        GspAbiVersion::R580 => {
+            calculate_wpr_heap_size(fb_size, 0, 88, 256, u32::MAX, 0x0160_0000, 0)
+        }
     };
 
     let (crash_report_addr, crash_report_size) =
@@ -2651,14 +2797,20 @@ fn stage_wpr_and_init_rpcs(
                 &state.tx_payload[..sys_len],
                 0,
                 || Ok(()),
-                || unsafe { nv_rs_gsp_queue_sync_write(q_handle) },
+                || {
+                    // SAFETY: `q_handle` is kept alive by `session.shared` (or null, guarded in C).
+                    unsafe { nv_rs_gsp_queue_sync_write(q_handle) }
+                },
             )
             .map_err(status_errno)?;
 
         let reg_cfg = GspUnlockRegistryConfig {
             enable_resizable_bar: true,
+            // SAFETY: `nv_rs_dyn_bar1_p2p` reads an immutable 0444 module parameter boolean.
             enable_dyn_bar1_p2p: unsafe { nv_rs_dyn_bar1_p2p() },
+            // SAFETY: `nv_rs_unpriv_profiling` reads an immutable 0444 module parameter boolean.
             unpriv_profiling: unsafe { nv_rs_unpriv_profiling() },
+            // SAFETY: `nv_rs_disable_ecc` reads an immutable 0444 module parameter boolean.
             disable_ecc: unsafe { nv_rs_disable_ecc() },
         };
         let reg_len =
@@ -2673,12 +2825,16 @@ fn stage_wpr_and_init_rpcs(
                 &state.tx_payload[..reg_len],
                 0,
                 || Ok(()),
-                || unsafe { nv_rs_gsp_queue_sync_write(q_handle) },
+                || {
+                    // SAFETY: `q_handle` is kept alive by `session.shared` (or null, guarded in C).
+                    unsafe { nv_rs_gsp_queue_sync_write(q_handle) }
+                },
             )
             .map_err(status_errno)?;
         session.shared.sync_write();
     }
 
+    // SAFETY: `pci` is either a live `nv_rs_pci` lease or null (guarded inside both C helpers).
     unsafe {
         nv_rs_bringup_note(pci, NOTE_GSP_STAGE, 2);
         nv_rs_gsp_log(pci, 20, fb_mb, (state.wpr_meta.frts_offset >> 20) as u32);
@@ -2712,30 +2868,39 @@ fn stage_execute_and_wait_gsp(
         .unwrap_or(0)
         >> 4;
     let frts_lo_4k = (state.wpr_meta.frts_offset >> 12) as u32;
+    // SAFETY: `pci` is either a live `nv_rs_pci` lease or null (guarded inside `nv_rs_gsp_log`).
     unsafe { nv_rs_gsp_log(pci, 57, pre_wlo, pre_whi) };
     if pre_whi != 0 && pre_wlo < frts_lo_4k {
         if let Some(ul_params) = session.booter_unload_params {
             session.firmware_dma_exposed = true;
-            let _ = reset_falcon_ga102(guard, FalconRegs::GA102_GSP, 200_000, |us| unsafe {
-                nv_rs_os_busy_us(us);
+            let _ = reset_falcon_ga102(guard, FalconRegs::GA102_GSP, 200_000, |us| {
+                // SAFETY: `nv_rs_os_busy_us` invokes Linux `udelay(us)` with a scalar delay count.
+                unsafe { nv_rs_os_busy_us(us) };
             });
             let _ = run_fwsec_sb_ga102(pci, dma, guard, &mut session.fwsec_dma_retained);
             if session.fwsec_dma_retained {
                 session.unquiesced_hs_exec = true;
             }
-            let _ = reset_falcon_ga102(guard, FalconRegs::GA102_SEC2, 200_000, |us| unsafe {
-                nv_rs_os_busy_us(us);
+            let _ = reset_falcon_ga102(guard, FalconRegs::GA102_SEC2, 200_000, |us| {
+                // SAFETY: `nv_rs_os_busy_us` invokes Linux `udelay(us)` with a scalar delay count.
+                unsafe { nv_rs_os_busy_us(us) };
             });
-            let ul_res =
-                execute_hs_falcon_ga102(guard, FalconRegs::GA102_SEC2, &ul_params, |us| unsafe {
-                    nv_rs_os_busy_us(us);
-                });
+            let ul_res = execute_hs_falcon_ga102(guard, FalconRegs::GA102_SEC2, &ul_params, |us| {
+                // SAFETY: `nv_rs_os_busy_us` invokes Linux `udelay(us)` with a scalar delay count.
+                unsafe { nv_rs_os_busy_us(us) };
+            });
             if !hs_falcon_exec_is_quiesced(&ul_res) {
                 session.unquiesced_hs_exec = true;
             }
             match ul_res {
-                Ok(o) => unsafe { nv_rs_gsp_log(pci, 58, o.mailbox0, o.mailbox1) },
-                Err(e) => unsafe { nv_rs_gsp_log(pci, 58, 0x8000_0000 | e.status().0, 0) },
+                Ok(o) => {
+                    // SAFETY: `pci` is either a live `nv_rs_pci` lease or null (guarded inside `nv_rs_gsp_log`).
+                    unsafe { nv_rs_gsp_log(pci, 58, o.mailbox0, o.mailbox1) }
+                }
+                Err(e) => {
+                    // SAFETY: `pci` is either a live `nv_rs_pci` lease or null (guarded inside `nv_rs_gsp_log`).
+                    unsafe { nv_rs_gsp_log(pci, 58, 0x8000_0000 | e.status().0, 0) }
+                }
             }
         }
     }
@@ -2754,35 +2919,39 @@ fn stage_execute_and_wait_gsp(
     }
     frts_res?;
 
-    reset_into_riscv_ga102(guard, FalconRegs::GA102_GSP, 200_000, |us| unsafe {
-        nv_rs_os_busy_us(us);
+    reset_into_riscv_ga102(guard, FalconRegs::GA102_GSP, 200_000, |us| {
+        // SAFETY: `nv_rs_os_busy_us` invokes Linux `udelay(us)` with a scalar delay count.
+        unsafe { nv_rs_os_busy_us(us) };
     })
     .map_err(status_errno)?;
     let libos_addr = session.libos_args_dma.as_ref().ok_or(-12)?.mapping.address;
     program_libos_boot_args_addr(guard, libos_addr).map_err(status_errno)?;
 
     let bl_params = *state.booter_load_params.as_ref().ok_or(-22)?;
-    let bl_res = execute_hs_falcon_ga102(guard, FalconRegs::GA102_SEC2, &bl_params, |us| unsafe {
-        nv_rs_os_busy_us(us)
+    let bl_res = execute_hs_falcon_ga102(guard, FalconRegs::GA102_SEC2, &bl_params, |us| {
+        // SAFETY: `nv_rs_os_busy_us` invokes Linux `udelay(us)` with a scalar delay count.
+        unsafe { nv_rs_os_busy_us(us) }
     });
     if !hs_falcon_exec_is_quiesced(&bl_res) {
         session.unquiesced_hs_exec = true;
     }
     let mut bl_out = bl_res.map_err(|e| status_errno(e.status()))?;
+    // SAFETY: `pci` is either a live `nv_rs_pci` lease or null (guarded inside `nv_rs_gsp_log`).
     unsafe { nv_rs_gsp_log(pci, 60, bl_out.mailbox0, bl_out.mailbox1) };
     if bl_out.mailbox0 == 0x29 {
         if let Some(ul_params) = session.booter_unload_params {
-            let _ = reset_falcon_ga102(guard, FalconRegs::GA102_GSP, 200_000, |us| unsafe {
-                nv_rs_os_busy_us(us);
+            let _ = reset_falcon_ga102(guard, FalconRegs::GA102_GSP, 200_000, |us| {
+                // SAFETY: `nv_rs_os_busy_us` invokes Linux `udelay(us)` with a scalar delay count.
+                unsafe { nv_rs_os_busy_us(us) };
             });
             let _ = run_fwsec_sb_ga102(pci, dma, guard, &mut session.fwsec_dma_retained);
             if session.fwsec_dma_retained {
                 session.unquiesced_hs_exec = true;
             }
-            let ul_res =
-                execute_hs_falcon_ga102(guard, FalconRegs::GA102_SEC2, &ul_params, |us| unsafe {
-                    nv_rs_os_busy_us(us)
-                });
+            let ul_res = execute_hs_falcon_ga102(guard, FalconRegs::GA102_SEC2, &ul_params, |us| {
+                // SAFETY: `nv_rs_os_busy_us` invokes Linux `udelay(us)` with a scalar delay count.
+                unsafe { nv_rs_os_busy_us(us) }
+            });
             if !hs_falcon_exec_is_quiesced(&ul_res) {
                 session.unquiesced_hs_exec = true;
             }
@@ -2800,17 +2969,17 @@ fn stage_execute_and_wait_gsp(
                         session.unquiesced_hs_exec = true;
                     }
                     retry_frts?;
-                    reset_into_riscv_ga102(guard, FalconRegs::GA102_GSP, 200_000, |us| unsafe {
-                        nv_rs_os_busy_us(us);
+                    reset_into_riscv_ga102(guard, FalconRegs::GA102_GSP, 200_000, |us| {
+                        // SAFETY: `nv_rs_os_busy_us` invokes Linux `udelay(us)` with a scalar delay count.
+                        unsafe { nv_rs_os_busy_us(us) };
                     })
                     .map_err(status_errno)?;
                     program_libos_boot_args_addr(guard, libos_addr).map_err(status_errno)?;
-                    let retry_bl = execute_hs_falcon_ga102(
-                        guard,
-                        FalconRegs::GA102_SEC2,
-                        &bl_params,
-                        |us| unsafe { nv_rs_os_busy_us(us) },
-                    );
+                    let retry_bl =
+                        execute_hs_falcon_ga102(guard, FalconRegs::GA102_SEC2, &bl_params, |us| {
+                            // SAFETY: `nv_rs_os_busy_us` invokes Linux `udelay(us)` with a scalar delay count.
+                            unsafe { nv_rs_os_busy_us(us) }
+                        });
                     if !hs_falcon_exec_is_quiesced(&retry_bl) {
                         session.unquiesced_hs_exec = true;
                     }
@@ -2828,6 +2997,7 @@ fn stage_execute_and_wait_gsp(
         .map_err(status_errno)?;
     let riscv_active = is_riscv_active_ga102(guard, FalconRegs::GA102_GSP).unwrap_or(false);
     let br_ret = guard.read32(0x0011_165c).unwrap_or(0);
+    // SAFETY: `pci` is either a live `nv_rs_pci` lease or null (guarded inside `nv_rs_gsp_log`).
     unsafe { nv_rs_gsp_log(pci, 61, u32::from(riscv_active), br_ret) };
 
     let mut host = BootBar0Host {
@@ -2876,6 +3046,7 @@ fn stage_execute_and_wait_gsp(
                         {
                             session.has_static_info = true;
                         }
+                        // SAFETY: `pci` is either a live `nv_rs_pci` lease or null (guarded in C).
                         unsafe {
                             nv_rs_bringup_note(pci, NOTE_GSP_SEQ_CMDS, seq_cmds);
                             nv_rs_bringup_note(pci, NOTE_GSP_STAGE, 3);
@@ -2895,13 +3066,34 @@ fn stage_execute_and_wait_gsp(
 
     if let Err(e) = init_res {
         if let Some(ref b) = session.loginit_dma {
-            dump_libos_log_tail(pci, dma, b, LIBOS_LOG_BUFFER_BYTES, &mut state.rx_payload, 102);
+            dump_libos_log_tail(
+                pci,
+                dma,
+                b,
+                LIBOS_LOG_BUFFER_BYTES,
+                &mut state.rx_payload,
+                102,
+            );
         }
         if let Some(ref b) = session.logrm_dma {
-            dump_libos_log_tail(pci, dma, b, LIBOS_LOG_BUFFER_BYTES, &mut state.rx_payload, 103);
+            dump_libos_log_tail(
+                pci,
+                dma,
+                b,
+                LIBOS_LOG_BUFFER_BYTES,
+                &mut state.rx_payload,
+                103,
+            );
         }
         if let Some(ref b) = session.logkrnl_dma {
-            dump_libos_log_tail(pci, dma, b, LIBOS_LOG_BUFFER_BYTES, &mut state.rx_payload, 105);
+            dump_libos_log_tail(
+                pci,
+                dma,
+                b,
+                LIBOS_LOG_BUFFER_BYTES,
+                &mut state.rx_payload,
+                105,
+            );
         }
         return Err(e);
     }
@@ -2944,7 +3136,10 @@ fn run_ga102_boot_sequence(
             b.write_all(dma, signature)?;
         }
 
+        // SAFETY: Called in sleepable diagnostic-boot process context with no spinlocks or
+        // RCU read-side locks held; `guard` is dropped on this task before returning.
         let mut guard = unsafe { lease.lock_register_io() }?;
+        // SAFETY: `pci` is the live `nv_rs_pci` lease token owned by `lease`.
         if unsafe { crate::pci::boot_dma_invalidated_for(pci, suspend_gen) } {
             return Err(-5);
         }
@@ -2976,6 +3171,7 @@ fn run_ga102_boot_sequence(
                 .map_err(status_errno)?;
         let sec2_fuse_unload = read_sec2_ucode_fuse_version_ga100(&mut guard, meta_unload.ucode_id)
             .map_err(status_errno)?;
+        // SAFETY: `pci` is the live `nv_rs_pci` lease token owned by `lease`.
         unsafe {
             nv_rs_gsp_log(
                 pci,
@@ -3243,20 +3439,26 @@ pub(crate) fn boot_ga102_r620_diagnostic(
         return Err(-95);
     }
     let pci = lease.pci_token();
+    // SAFETY: `pci` is the live `nv_rs_pci` lease token owned by `lease`.
     let gpu_id = unsafe { nv_rs_pci_gpu_id(pci) };
+    // SAFETY: `pci` is the live `nv_rs_pci` lease token owned by `lease`.
     let suspend_gen = unsafe { crate::pci::nv_rs_pci_suspend_dma_gen(pci) };
 
     let (loaded_fw, loaded_uc, resolved_abi, fw_release) =
+        // SAFETY: `pci` is the live `nv_rs_pci` lease token owned by `lease`.
         match unsafe { LoadedFirmware::request_gsp(pci, fw_family) } {
             Ok(v) => {
+                // SAFETY: `pci` is the live `nv_rs_pci` lease token owned by `lease`.
                 unsafe { nv_rs_bringup_note(pci, NOTE_GSP_FW_STATUS, v.0.size as u32) };
                 v
             }
             Err(err) => {
+                // SAFETY: `pci` is the live `nv_rs_pci` lease token owned by `lease`.
                 unsafe { nv_rs_bringup_note(pci, NOTE_GSP_FW_STATUS, err as u32) };
                 return Err(err);
             }
         };
+    // SAFETY: `pci` is the live `nv_rs_pci` lease token owned by `lease`.
     let loaded_pack = unsafe { LoadedFirmware::request_boot_pack(pci, fw_family) }?;
     let pack = GspBootPack::parse(loaded_pack.bytes()).map_err(status_errno)?;
 
@@ -3282,6 +3484,8 @@ pub(crate) fn boot_ga102_r620_diagnostic(
     let shared = SharedQueueOwned::allocate(pci, resolved_abi)?;
 
     let mut ws = HeapGa102Workspace::allocate()?;
+    // SAFETY: `pci` is the live `nv_rs_pci` lease token owned by `lease` and
+    // `&mut ws.as_mut().pci_info` is a valid writable `#[repr(C)]` `GspPciInfo` out-struct.
     if unsafe { nv_rs_gsp_pci_info(pci, &mut ws.as_mut().pci_info) } != 0 {
         return Err(-5);
     }
@@ -3297,10 +3501,14 @@ pub(crate) fn boot_ga102_r620_diagnostic(
     )?;
 
     let mut dma = acquire_dma_with_fallback(|bits| {
+        // SAFETY: `pci` is a live driver-owned `nv_rs_pci` lease kept alive by `lease` across
+        // this diagnostic boot until `dma.close_in_place()` or `retire_ga102_dma` completes.
         unsafe { LinuxDma::from_owned_pci(pci, bits) }.map_err(|e| e.0)
     })?;
     let mut bus_master = crate::pci::BootBusMaster::default();
     let boot_res: Result<(), i32> = (|| {
+        // SAFETY: `pci` is the live driver-owned `nv_rs_pci` lease and bus mastering is admitted
+        // for this diagnostic boot sequence on this GPU.
         unsafe { bus_master.enable(pci) }?;
         run_ga102_boot_sequence(
             lease,
@@ -3322,6 +3530,7 @@ pub(crate) fn boot_ga102_r620_diagnostic(
     if succeeded {
         let fb_topology = probe_gsp_fb_topology(session.as_mut(), ws.as_mut());
         if let Some(topo) = fb_topology {
+            // SAFETY: `pci` is the live `nv_rs_pci` lease token owned by `lease`.
             unsafe {
                 nv_rs_gsp_log(pci, 84, topo.bus_width, topo.fbp_count);
                 nv_rs_gsp_log(pci, 85, topo.ltc_count, topo.l2_size);
@@ -3329,6 +3538,7 @@ pub(crate) fn boot_ga102_r620_diagnostic(
         }
     }
 
+    // SAFETY: `pci` is the live `nv_rs_pci` lease token owned by `lease`.
     let invalidated = unsafe { crate::pci::boot_dma_invalidated_for(pci, suspend_gen) };
     let dma_exposed =
         session.as_mut().firmware_dma_exposed || session.as_mut().sysmem_flush_programmed;
@@ -3338,6 +3548,7 @@ pub(crate) fn boot_ga102_r620_diagnostic(
         succeeded,
         invalidated,
     );
+    // SAFETY: `pci` is the live driver-owned `nv_rs_pci` lease matching `bus_master.enable`.
     let disabled = unsafe { bus_master.confirm_disabled_for_gen(pci, suspend_gen) };
     let mastering_disabled =
         disabled.is_ok() || (!dma_exposed && disabled == Err(crate::pci::ESTALE));
@@ -3349,6 +3560,7 @@ pub(crate) fn boot_ga102_r620_diagnostic(
     } else {
         false
     };
+    // SAFETY: `pci` is the live `nv_rs_pci` lease token owned by `lease`.
     let post_invalidated = unsafe { crate::pci::boot_dma_invalidated_for(pci, suspend_gen) };
     if can_release_diagnostic_dma(
         dma_exposed,
@@ -3467,11 +3679,17 @@ mod tests {
         let total = MSG_ELEM_HDR_620_NO_ENC + gmc_len;
         idx::put_u32(&mut frame, 0x00, MCTP_MAGIC);
         idx::put_u32(&mut frame, 0x04, total as u32);
-        idx::put_u32(&mut frame, 0x08, mctp_create_transport_header(1, 1, 0, 0, 0));
+        idx::put_u32(
+            &mut frame,
+            0x08,
+            mctp_create_transport_header(1, 1, 0, 0, 0),
+        );
         idx::put_u32(&mut frame, 0x0c, mctp_create_nvdm_header(NVDM_TYPE_GMCAPI));
         idx::put_u32(&mut frame, 0x10, gmc_len as u32);
-        hdr.encode(&mut frame[MSG_ELEM_HDR_620_NO_ENC..MSG_ELEM_HDR_620_NO_ENC + GMCAPI_HEADER_BYTES])
-            .unwrap();
+        hdr.encode(
+            &mut frame[MSG_ELEM_HDR_620_NO_ENC..MSG_ELEM_HDR_620_NO_ENC + GMCAPI_HEADER_BYTES],
+        )
+        .unwrap();
         frame[MSG_ELEM_HDR_620_NO_ENC + GMCAPI_HEADER_BYTES..total].copy_from_slice(payload);
         let slot = (*statq_head % 127) as usize;
         let dst = GSP_STATQ_OFFSET + MSGQ_ENTRY_OFF + slot * MSG_PAGE_BYTES;
@@ -3511,10 +3729,7 @@ mod tests {
         // 24 GiB GA102: 166 + ceil(24*96 KiB = 2304 KiB -> 3 MiB) = 169 MiB
         assert_eq!(compute_r620_fw_heap_size_ga10x(24u64 << 30), 169u64 << 20);
         // Huge FB clamps at 220 MiB
-        assert_eq!(
-            compute_r620_fw_heap_size_ga10x(1024u64 << 30),
-            220u64 << 20
-        );
+        assert_eq!(compute_r620_fw_heap_size_ga10x(1024u64 << 30), 220u64 << 20);
     }
 
     #[test]
@@ -3583,10 +3798,34 @@ mod tests {
         cur_p.rpc_result = 0;
         let mut cur_c = RpcHeader::request(func::CONTINUATION_RECORD, 16, 4, 0);
         cur_c.rpc_result = 0;
-        push_sysmem_statq_packet_620(&mut shared_buf, &mut host, &mut statq_head, &late_p, &[0xaa; 32]);
-        push_sysmem_statq_packet_620(&mut shared_buf, &mut host, &mut statq_head, &late_c, &[0xbb; 32]);
-        push_sysmem_statq_packet_620(&mut shared_buf, &mut host, &mut statq_head, &cur_p, &[0x11; 16]);
-        push_sysmem_statq_packet_620(&mut shared_buf, &mut host, &mut statq_head, &cur_c, &[0x22; 16]);
+        push_sysmem_statq_packet_620(
+            &mut shared_buf,
+            &mut host,
+            &mut statq_head,
+            &late_p,
+            &[0xaa; 32],
+        );
+        push_sysmem_statq_packet_620(
+            &mut shared_buf,
+            &mut host,
+            &mut statq_head,
+            &late_c,
+            &[0xbb; 32],
+        );
+        push_sysmem_statq_packet_620(
+            &mut shared_buf,
+            &mut host,
+            &mut statq_head,
+            &cur_p,
+            &[0x11; 16],
+        );
+        push_sysmem_statq_packet_620(
+            &mut shared_buf,
+            &mut host,
+            &mut statq_head,
+            &cur_c,
+            &[0x22; 16],
+        );
 
         let mut shared = SharedQueueOwned::from_test_slice(&mut shared_buf);
         let ok_res = sysmem_rpc_call_tracked(
@@ -3613,8 +3852,20 @@ mod tests {
         cur_p2.rpc_result = 0;
         let mut bad_c = RpcHeader::request(func::CONTINUATION_RECORD, 16, 6, 0);
         bad_c.rpc_result = 0;
-        push_sysmem_statq_packet_620(&mut shared_buf, &mut host, &mut statq_head, &cur_p2, &[0x33; 16]);
-        push_sysmem_statq_packet_620(&mut shared_buf, &mut host, &mut statq_head, &bad_c, &[0x44; 16]);
+        push_sysmem_statq_packet_620(
+            &mut shared_buf,
+            &mut host,
+            &mut statq_head,
+            &cur_p2,
+            &[0x33; 16],
+        );
+        push_sysmem_statq_packet_620(
+            &mut shared_buf,
+            &mut host,
+            &mut statq_head,
+            &bad_c,
+            &[0x44; 16],
+        );
 
         let mut shared = SharedQueueOwned::from_test_slice(&mut shared_buf);
         let bad_res = sysmem_rpc_call_tracked(
@@ -3636,7 +3887,13 @@ mod tests {
         host.set_reg(NV_PGSP_CMDQ_TAIL_0, queue.tx_write_ptr);
         let mut stray_c = RpcHeader::request(func::CONTINUATION_RECORD, 16, 5, 0);
         stray_c.rpc_result = 0;
-        push_sysmem_statq_packet_620(&mut shared_buf, &mut host, &mut statq_head, &stray_c, &[0x55; 16]);
+        push_sysmem_statq_packet_620(
+            &mut shared_buf,
+            &mut host,
+            &mut statq_head,
+            &stray_c,
+            &[0x55; 16],
+        );
         let mut shared = SharedQueueOwned::from_test_slice(&mut shared_buf);
         let stray_res = sysmem_rpc_call_tracked(
             GspAbiVersion::R620,
@@ -3760,14 +4017,19 @@ mod tests {
         idx::put_u32(&mut reply1, base + 48, 3072); // l2_size (0x1b, KiB)
         idx::put_u32(&mut reply1, base + 56, 6); // ltc_count (0x22)
         idx::put_u32(&mut reply1, base + 64, 0x3f); // ltc_mask (0x2b)
-        let mut hdr1 = RpcHeader::request(func::GSP_RM_CONTROL, reply1.len() as u32, queue.tx_seq, 0);
+        let mut hdr1 =
+            RpcHeader::request(func::GSP_RM_CONTROL, reply1.len() as u32, queue.tx_seq, 0);
         hdr1.rpc_result = 0;
 
         let mut reply2 = std::vec![0u8; base + v2_bytes];
         idx::put_u32(&mut reply2, base, 1);
         idx::put_u32(&mut reply2, base + 8, 0x1000); // bank_swizzle_alignment
-        let mut hdr2 =
-            RpcHeader::request(func::GSP_RM_CONTROL, reply2.len() as u32, queue.tx_seq + 1, 0);
+        let mut hdr2 = RpcHeader::request(
+            func::GSP_RM_CONTROL,
+            reply2.len() as u32,
+            queue.tx_seq + 1,
+            0,
+        );
         hdr2.rpc_result = 0;
 
         push_sysmem_statq_packet_620(&mut shared_buf, &mut host, &mut statq_head, &hdr1, &reply1);
@@ -3799,7 +4061,10 @@ mod tests {
         // NV2080_CTRL_FB_INFO_INDEX_* of ctrl2080fb.h.
         let mut request = std::vec![0u8; 4 + 8 * 8];
         idx::put_u32(&mut request, 0, 8);
-        for (i, index) in [0x19u32, 0x0b, 0x0d, 0x14, 0x1a, 0x1b, 0x22, 0x2b].into_iter().enumerate() {
+        for (i, index) in [0x19u32, 0x0b, 0x0d, 0x14, 0x1a, 0x1b, 0x22, 0x2b]
+            .into_iter()
+            .enumerate()
+        {
             idx::put_u32(&mut request, 4 + i * 8, index);
         }
         assert!(shared_buf.windows(request.len()).any(|w| w == &request[..]));
@@ -3853,10 +4118,7 @@ mod tests {
         host.set_reg(0, u32::MAX);
         host.set_reg(REG_PFB_NISO_FLUSH_SYSMEM_ADDR, 0x1234_5678);
         assert!(!clear_sysmem_flush_regs(&mut host));
-        assert_eq!(
-            host.read32(REG_PFB_NISO_FLUSH_SYSMEM_ADDR),
-            Ok(0x1234_5678)
-        );
+        assert_eq!(host.read32(REG_PFB_NISO_FLUSH_SYSMEM_ADDR), Ok(0x1234_5678));
     }
 
     #[test]

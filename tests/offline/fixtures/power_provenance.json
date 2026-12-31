@@ -1,0 +1,106 @@
+{
+  "schema_version": 1,
+  "archive_evidence_tier": "archived_replacement_hardware",
+  "archive_clock": "guest kernel log time, local to each capture",
+  "archive_source": "gv100/pmu/pwr_device/copy_out",
+  "rail_layouts": {
+    "quadro": {
+      "monitor_mask": "0x4ff",
+      "device_mask": "0x87ff",
+      "uncounted_diagnostic_channels": [8, 9, 15],
+      "ina3221_input_shunt_ufxp8_8_mohm": [1280, 1280, 1280],
+      "extra_rails": {"10": ["0x01", "0xfb"]}
+    },
+    "tesla": {
+      "monitor_mask": "0xff",
+      "device_mask": "0x83ff",
+      "uncounted_diagnostic_channels": [8, 9, 15],
+      "ina3221_input_shunt_ufxp8_8_mohm": [1280, 1280, 1280],
+      "extra_rails": {}
+    }
+  },
+  "common_rails": {
+    "0": ["0x02", "0xf5"],
+    "1": ["0x02", "0xf6"],
+    "2": ["0x01", "0xf7"],
+    "3": ["0x01", "0xff"],
+    "4": ["0x01", "0xfc"],
+    "5": ["0x01", "0xfa"],
+    "6": ["0x02", "0xfb"],
+    "7": ["0x02", "0xf1"]
+  },
+  "captures": {
+    "quadro-default": {"layout": "quadro", "bdf": "0000:04:00.0", "guest_bdf": "0000:01:00.0", "pmu_power": 0, "groups": 3},
+    "quadro-pmu1": {"layout": "quadro", "bdf": "0000:04:00.0", "guest_bdf": "0000:01:00.0", "pmu_power": 1, "groups": 3},
+    "tesla-default": {"layout": "tesla", "bdf": "0000:0c:00.0", "guest_bdf": "0000:01:00.0", "pmu_power": 0, "groups": 3},
+    "tesla-pmu1": {"layout": "tesla", "bdf": "0000:0c:00.0", "guest_bdf": "0000:01:00.0", "pmu_power": 1, "groups": 3},
+    "quadro-xref": {"layout": "quadro", "bdf": "0000:06:00.0", "guest_bdf": "0000:01:00.0", "pmu_power": 0, "groups": 3}
+  },
+  "archived_legacy_hwmon": {
+    "capture": "tesla-default",
+    "clock": "elapsed userspace probe time, nanoseconds converted from reported tenths of milliseconds",
+    "unit": "uW",
+    "samples": [
+      {"phase": "cold_before_open", "observed_at_ns": 7100000, "power1_input": "ENOENT", "power1_average": "ENODATA", "power1_cap": "ENODATA"},
+      {"phase": "idle_p0_initial", "observed_at_ns": 4917300000, "power1_input": "ENOENT", "power1_average": 41629000, "power1_cap": 250000000},
+      {"phase": "load_2", "observed_at_ns": 8981700000, "power1_input": "ENOENT", "power1_average": 88535000, "power1_cap": 250000000},
+      {"phase": "post_copy_250ms", "observed_at_ns": 10953800000, "power1_input": "ENOENT", "power1_average": 41537000, "power1_cap": 250000000}
+    ]
+  },
+  "archived_governor": {
+    "bdf": "0000:04:00.0",
+    "guest_bdf": "0000:01:00.0",
+    "clock": "elapsed probe time, nanoseconds converted from reported centiseconds",
+    "evidence_tier": "archived_replacement_hardware",
+    "sources": {
+      "requested_cap_mw": "nvidia-smi/-pl",
+      "reported_configured_cap_uw": "hwmon/power1_cap",
+      "board_power_mw": "nvmlDeviceGetPowerUsage",
+      "clock_mhz": "nvmlDeviceGetClockInfo",
+      "reason_bits": "nvmlDeviceGetCurrentClocksThrottleReasons"
+    },
+    "requested_cap_mw": 240000,
+    "samples": [
+      {"phase": "idle", "observed_at_ns": 55320000000, "board_power_mw": 33074, "reported_configured_cap_uw": 240000000, "clock_mhz": 300, "reason_bits": 0},
+      {"phase": "load", "observed_at_ns": 97360000000, "board_power_mw": 239347, "reported_configured_cap_uw": 240000000, "clock_mhz": 1185, "reason_bits": 4},
+      {"phase": "recovery", "observed_at_ns": 100360000000, "board_power_mw": 62084, "reported_configured_cap_uw": 240000000, "clock_mhz": 1290, "reason_bits": 0}
+    ]
+  },
+  "synthetic": {
+    "clock": "test monotonic nanoseconds",
+    "evidence_tier": "synthetic",
+    "bdf": "0000:01:00.0",
+    "runtime_id": 1,
+    "tgp_policy_id": 8,
+    "average_segments": [[300000000, 800000000, 121000], [800000000, 1300000000, 211000]],
+    "sources": {
+      "instantaneous": {"source": "rm/0x2080a613/totalGpuPowermW", "unit": "uW"},
+      "average": {"source": "rusd/avgPowerUsage/averageGpuPower", "unit": "uW"},
+      "requested_cap": {"source": "rm/0x2080e61e/accepted_input", "unit": "uW"},
+      "effective_limit": {"source": "rm/0x2080a61f/tgp_arbitrated_output", "unit": "uW"},
+      "throttle": {"source": "performance/throttle_reason", "unit": "reason"}
+    },
+    "readings": {
+      "input-load": {"field": "instantaneous", "at_ns": 1400000000, "expires_at_ns": 3400000000, "raw_mw": 211300},
+      "input-below-limit": {"field": "instantaneous", "at_ns": 2100000000, "expires_at_ns": 4100000000, "raw_mw": 172750},
+      "input-zero": {"field": "instantaneous", "source": "synthetic/separately_validated_power", "at_ns": 1400000000, "expires_at_ns": 3400000000, "raw_mw": 0},
+      "windowed-average": {"field": "average", "at_ns": 1300000000, "expires_at_ns": 3300000000, "raw_mw": 166000, "window_ns": [300000000, 1300000000]},
+      "average-window-unknown": {"field": "average", "at_ns": 1300000000, "expires_at_ns": 3300000000, "raw_mw": 166000},
+      "average-not-supported": {"field": "average", "at_ns": null, "raw_mw": 166000, "errno": "ENODATA"},
+      "request": {"field": "requested_cap", "at_ns": 400000000, "raw_mw": 225000, "policy_id": 8},
+      "cap": {"field": "effective_limit", "at_ns": 500000000, "expires_at_ns": 2500000000, "raw_mw": 190000, "policy_id": 8},
+      "wrong-policy": {"field": "effective_limit", "at_ns": 1450000000, "expires_at_ns": 3450000000, "raw_mw": 165000, "policy_id": 3},
+      "power-throttle": {"field": "throttle", "at_ns": 2150000000, "expires_at_ns": 4150000000, "reason": "power"}
+    },
+    "replays": [
+      {"name": "real statistics differ", "observed_at_ns": 1500000000, "inputs": ["input-load", "windowed-average", "request", "cap"], "expected": {"instantaneous": ["valid", 211300000], "average": ["valid", 166000000], "requested_cap": ["valid", 225000000], "effective_limit": ["valid", 190000000], "throttle": ["unavailable", null]}},
+      {"name": "missing average section", "observed_at_ns": 1500000000, "inputs": ["input-load", "average-not-supported"], "expected": {"instantaneous": ["valid", 211300000], "average": ["unavailable", null], "requested_cap": ["unavailable", null], "effective_limit": ["unavailable", null], "throttle": ["unavailable", null]}},
+      {"name": "unknown window", "observed_at_ns": 1500000000, "inputs": ["input-load", "average-window-unknown"], "expected": {"instantaneous": ["valid", 211300000], "average": ["unavailable", null], "requested_cap": ["unavailable", null], "effective_limit": ["unavailable", null], "throttle": ["unavailable", null]}},
+      {"name": "fresh explicit throttle below cap", "observed_at_ns": 2499999999, "inputs": ["input-below-limit", "request", "cap", "power-throttle"], "expected": {"instantaneous": ["valid", 172750000], "average": ["unavailable", null], "requested_cap": ["valid", 225000000], "effective_limit": ["valid", 190000000], "throttle": ["valid", "power"]}},
+      {"name": "cap expires at its own boundary", "observed_at_ns": 2500000000, "inputs": ["input-below-limit", "request", "cap", "power-throttle"], "expected": {"instantaneous": ["valid", 172750000], "average": ["unavailable", null], "requested_cap": ["valid", 225000000], "effective_limit": ["stale", null], "throttle": ["valid", "power"]}},
+      {"name": "copying a stale cap leaves it stale", "observed_at_ns": 2590000000, "inputs": ["input-below-limit", "request", "cap"], "expected": {"instantaneous": ["valid", 172750000], "average": ["unavailable", null], "requested_cap": ["valid", 225000000], "effective_limit": ["stale", null], "throttle": ["unavailable", null]}},
+      {"name": "reply for a different policy", "observed_at_ns": 1500000000, "inputs": ["input-load", "request", "wrong-policy"], "expected": {"instantaneous": ["valid", 211300000], "average": ["unavailable", null], "requested_cap": ["valid", 225000000], "effective_limit": ["unavailable", null], "throttle": ["unavailable", null]}},
+      {"name": "zero from a source with separate validity", "observed_at_ns": 1500000000, "inputs": ["input-zero"], "expected": {"instantaneous": ["valid", 0], "average": ["unavailable", null], "requested_cap": ["unavailable", null], "effective_limit": ["unavailable", null], "throttle": ["unavailable", null]}}
+    ]
+  }
+}

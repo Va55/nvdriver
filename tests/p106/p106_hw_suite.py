@@ -43,7 +43,8 @@ NATIVE_PTX = HERE / "native_hello.sm61.ptx"
 PARITY_SUITE_SRC = ROOT / "tools/cuda_parity_suite.c"
 PARITY_SUITE_BIN = ROOT / "target/hardware-hello/cuda-parity-suite"
 PROBE_MANIFEST = ROOT / "src/tools/nv-rs-rmapi-probe/Cargo.toml"
-PROBE_BIN = ROOT / "target/debug/nv-rs-rmapi-probe"
+PROBE_TARGET_DIR = ROOT / "target"
+PROBE_BIN = PROBE_TARGET_DIR / "debug/nv-rs-rmapi-probe"
 REPORT_ROOT = ROOT / "target/p106-hw"
 
 # Linux taint flags (kernel.h). OOT/UNSIGNED are expected while nvidia modules
@@ -543,7 +544,13 @@ def cmd_offline(args) -> int:
 
     ptx = {"path": str(NATIVE_PTX), "ok": False}
     ptx_text = inv.read_text(NATIVE_PTX) or ""
-    ptx["ok"] = bool(ptx_text) and ".target sm_61" in ptx_text and ".entry native_hello" in ptx_text
+    # Keep this PTX check local so this command works without p106_cuda_bench.py.
+    directives = re.sub(r"//[^\n]*|/\*[\s\S]*?\*/", " ", ptx_text)
+    targets = re.findall(r"(?m)^[ \t]*\.target[ \t]+([^,\s]+)", directives)
+    ptx["ok"] = targets == ["sm_61"] and bool(re.search(
+        r"(?m)^[ \t]*(?:\.visible[ \t]+)?\.entry[ \t]+native_hello\s*\([^()]*\)\s*\{",
+        directives,
+    ))
     ptx["sha256"] = sha256_file(NATIVE_PTX)
     report["native_ptx"] = ptx
     ok &= ptx["ok"]
@@ -551,10 +558,29 @@ def cmd_offline(args) -> int:
 
     probe = {"manifest": str(PROBE_MANIFEST), "ok": None}
     if PROBE_MANIFEST.is_file():
-        build = run_cmd(["cargo", "build", "-p", "nv-rs-rmapi-probe"], timeout=args.probe_timeout)
+        build = run_cmd(
+            ["cargo", "build", "-p", "nv-rs-rmapi-probe", "--target-dir", str(PROBE_TARGET_DIR),
+             "--message-format=json-render-diagnostics"],
+            timeout=args.probe_timeout,
+        )
+        reported_probe = False
+        if build["rc"] == 0:
+            for line in build["stdout"].splitlines():
+                if not line.startswith("{"):
+                    continue
+                message = json.loads(line)
+                if message.get("reason") == "compiler-artifact" and message.get("executable"):
+                    if Path(message["executable"]).resolve() == PROBE_BIN.resolve():
+                        reported_probe = True
+                        break
         probe.update({"rc": build["rc"], "timed_out": build["timed_out"],
                       "stderr": build["stderr"][-2000:], "binary": str(PROBE_BIN),
-                      "ok": build["rc"] == 0 and PROBE_BIN.is_file()})
+                      "ok": reported_probe and PROBE_BIN.is_file()})
+        if build["rc"] == 0 and not probe["ok"]:
+            probe["status"] = (
+                f"Cargo did not produce {PROBE_BIN}; use the default host target "
+                "(check CARGO_BUILD_TARGET and build.target)."
+            )
         if probe["ok"] is False:
             ok = False
         if build.get("interrupted"):

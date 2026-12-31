@@ -147,14 +147,17 @@ def linear_baseline(source):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("base_ref", help="Commit with the original linear fallback")
-    allowed = os.sched_getaffinity(0) if hasattr(os, "sched_getaffinity") else None
-    parser.add_argument("--cpu", type=int, default=min(allowed) if allowed else None)
+    parser.add_argument("--cpu", type=int)
     parser.add_argument("--no-affinity", action="store_true")
     args = parser.parse_args()
     if args.no_affinity:
         args.cpu = None
-    if args.cpu is not None and (allowed is None or args.cpu not in allowed):
-        parser.error("--cpu must be within the current process affinity mask")
+    else:
+        allowed = os.sched_getaffinity(0) if hasattr(os, "sched_getaffinity") else None
+        if args.cpu is None:
+            args.cpu = min(allowed) if allowed else None
+        elif allowed is None or args.cpu not in allowed:
+            parser.error("--cpu must be within the current process affinity mask")
     base = subprocess.check_output(
         ["git", "rev-parse", args.base_ref], cwd=ROOT, text=True, timeout=GIT_TIMEOUT
     ).strip()

@@ -20,6 +20,7 @@
 //!    full-rate (`AlreadyUnlocked`, zero writes), verifies `PLM_WRITE_LEVEL0_ENABLE` (bit 4),
 //!    and only then writes `SS0 = 0x8888_8888`, `SS1 = 0x0000_0008` and verifies readback.
 //! 3. Never touches unsupported generations (Volta, Hopper, Blackwell, etc.) or PLM-locked cards.
+use crate::gpu::bar0_poll::{is_pri_error_word, is_pri_fault_word};
 use crate::gpu::registers::RegisterIo;
 
 /// `NV_PMC_BOOT_42` (`0x0000_0a00`) architecture identifiers (`(boot42 >> 24) & 0x3f`).
@@ -127,16 +128,6 @@ pub enum AdaUnlockStatus {
     BusError,
 }
 
-#[inline]
-const fn is_pri_fault(v: u32) -> bool {
-    (v & 0xfff0_0000) == 0xbad0_0000
-}
-
-#[inline]
-const fn is_bad_read(v: u32) -> bool {
-    v == u32::MAX || is_pri_fault(v)
-}
-
 /// Returns `true` when `boot42` identifies Ada Lovelace (`AD102`–`AD107`, arch `0x19`).
 #[inline]
 pub const fn is_ada_lovelace(boot42: u32) -> bool {
@@ -178,7 +169,7 @@ pub fn probe_tensor_speed_select<R: RegisterIo>(regs: &mut R) -> SpeedSelectProb
     let Ok(boot42) = regs.read32(PMC_BOOT_42) else {
         return out;
     };
-    if is_bad_read(boot42) {
+    if is_pri_fault_word(boot42) {
         return out;
     }
     let arch = (boot42 >> 24) & 0x3f;
@@ -195,12 +186,12 @@ pub fn probe_tensor_speed_select<R: RegisterIo>(regs: &mut R) -> SpeedSelectProb
     };
     // Note: `0xffff_ffff` is the real-silicon Level-0-unlocked `FEAT_OVR_PLM` value
     // (PCI device-gone all-ones was already caught by `boot42`), so only reject PRI faults.
-    if is_pri_fault(plm) || is_bad_read(ss0) || is_bad_read(ss1) {
+    if is_pri_error_word(plm) || is_pri_fault_word(ss0) || is_pri_fault_word(ss1) {
         return out;
     }
     let readout = match layout.readout {
         Some(off) => match regs.read32(off) {
-            Ok(v) if !is_bad_read(v) => Some(v),
+            Ok(v) if !is_pri_fault_word(v) => Some(v),
             _ => return out,
         },
         None => None,
@@ -228,7 +219,7 @@ pub fn try_unlock_tensor_fp32_acc<R: RegisterIo>(regs: &mut R) -> AdaUnlockStatu
     let Ok(boot42) = regs.read32(PMC_BOOT_42) else {
         return AdaUnlockStatus::BusError;
     };
-    if is_bad_read(boot42) {
+    if is_pri_fault_word(boot42) {
         return AdaUnlockStatus::BusError;
     }
     let arch = (boot42 >> 24) & 0x3f;
@@ -245,12 +236,12 @@ pub fn try_unlock_tensor_fp32_acc<R: RegisterIo>(regs: &mut R) -> AdaUnlockStatu
     };
     // `0xffff_ffff` is a valid Level-0-unlocked `FEAT_OVR_PLM` value (all-ones bus loss
     // is already rejected via `boot42`), so only reject PRI fault codes for `plm`.
-    if is_pri_fault(plm) || is_bad_read(ss0_before) || is_bad_read(ss1_before) {
+    if is_pri_error_word(plm) || is_pri_fault_word(ss0_before) || is_pri_fault_word(ss1_before) {
         return AdaUnlockStatus::BusError;
     }
     let readout_before = match layout.readout {
         Some(off) => match regs.read32(off) {
-            Ok(v) if !is_bad_read(v) => Some(v),
+            Ok(v) if !is_pri_fault_word(v) => Some(v),
             _ => return AdaUnlockStatus::BusError,
         },
         None => None,
@@ -275,7 +266,7 @@ pub fn try_unlock_tensor_fp32_acc<R: RegisterIo>(regs: &mut R) -> AdaUnlockStatu
     let (Ok(ss0_after), Ok(ss1_after)) = (regs.read32(layout.ss0), regs.read32(layout.ss1)) else {
         return AdaUnlockStatus::BusError;
     };
-    if is_bad_read(ss0_after) || is_bad_read(ss1_after) {
+    if is_pri_fault_word(ss0_after) || is_pri_fault_word(ss1_after) {
         return AdaUnlockStatus::BusError;
     }
     if ss0_after != SS0_FULL_RATE || ss1_after != SS1_FULL_RATE {

@@ -1713,6 +1713,8 @@ mod tests {
         crate::profile::set_thread_override(Some(Some(&crate::profile::v620_73_04::PROFILE)));
         assert_eq!(fmc_fw_heap_size(16 << 30, &gb202), 178 << 20);
         assert_eq!(fmc_fw_heap_size(2 << 40, &gb202), 368 << 20);
+        crate::profile::set_thread_override(Some(Some(&crate::profile::v620_85_02::PROFILE)));
+        assert_eq!(fmc_fw_heap_size(16 << 30, &gb202), 178 << 20);
         crate::profile::set_thread_override(None);
 
         assert_eq!(gsp_classes_for_profile(&tu102).unwrap().compute, 0xc5c0);

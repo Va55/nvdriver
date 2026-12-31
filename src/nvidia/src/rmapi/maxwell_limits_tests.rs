@@ -65,7 +65,7 @@ fn limits(ids: &[u32]) -> std::vec::Vec<u8> {
     for (i, &id) in ids.iter().enumerate() {
         put(&mut params, 4 + i * 0x148, id);
     }
-    assert_eq!(limits_status(1_019_500, &mut params), status::OK);
+    assert_eq!(limits_status((1, 1_019_500), &mut params), status::OK);
     params
 }
 
@@ -80,12 +80,20 @@ fn entry(params: &[u8], i: usize) -> [u32; 6] {
 #[test]
 fn the_two_limits_of_the_rated_clock_are_set_and_the_others_are_not() {
     let params = limits(&[0x2a, 0x3d, 0x36, 0x43, 0xff]);
-    // Stock: virtual P-state 2; and 2039000 kHz of GPC2CLK (0x1000), here GPCCLK.
+    // Stock: virtual P-state 2; and 2039000 kHz of GPC2CLK (0x1000), here GPCCLK, the domain of
+    // `0x20809064` without the clock tables.
     assert_eq!(entry(&params, 0), [3, 2, 2, 0, 2, 1]);
     assert_eq!(entry(&params, 1), [2, 1_019_500, 1, 1, 1_019_500, 1]);
     for i in 2..5 {
         assert_eq!(entry(&params, i), [0, 0, 0, 0, u32::MAX, 0]);
     }
+    // With them: stock's words.
+    let mut params = std::vec![0; 83972];
+    put(&mut params, 0, 1);
+    put(&mut params, 4, 0x3d);
+    assert_eq!(limits_status((0x1000, 2_039_000), &mut params), status::OK);
+    let stock = [2, 2_039_000, 0x1000, 0x1000, 2_039_000, 1];
+    assert_eq!(entry(&params, 0), stock);
 }
 
 #[test]
@@ -135,11 +143,11 @@ fn a_bad_limit_count_writes_nothing() {
         put(&mut params, 0, count);
         put(&mut params, 4, 0x3d);
         let want = params.clone();
-        assert_eq!(limits_status(1_019_500, &mut params), status);
+        assert_eq!(limits_status((1, 1_019_500), &mut params), status);
         assert!(params == want);
     }
     assert_eq!(
-        limits_status(1_019_500, &mut [0; 83971]),
+        limits_status((1, 1_019_500), &mut [0; 83971]),
         status::INVALID_PARAM_STRUCT
     );
 }

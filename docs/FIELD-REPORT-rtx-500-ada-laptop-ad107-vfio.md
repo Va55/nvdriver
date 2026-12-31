@@ -103,11 +103,11 @@ ga10x: booter-unload: result, WPR2 lo, hi 0 1ffffe00 0 0
 ### Known issues `[O]`
 - **First power sample.** The first `nvidia-smi` power reading after each module load is 590.01 W; the next ones read about 12 W. Stock reports the same first sample on AD107GLM (NVIDIA/open-gpu-kernel-modules#1237), so this is not nvdriver-specific.
 - **Power limit**: `nvidia-smi --query-gpu=power.limit` reads `[N/A]`, while `enforced.power.limit` reads 35 W and `power.max_limit` 45 W. In `nvidia-smi -q` the GPU Power Readings block is complete (limit 35 W, range 5–45 W), but the GPU Memory and Module Power Readings blocks, limits included, read N/A. Not compared with stock on this card.
-- **Vulkan**: the stock 580.196.07 Vulkan ICD fails with `VK_ERROR_INCOMPATIBLE_DRIVER`.
+- **Vulkan**: the stock 580.196.07 Vulkan ICD fails with `VK_ERROR_INCOMPATIBLE_DRIVER`. **Follow-up:** `libEGL.so.1` was missing. With it installed, Vulkan works and matches stock on `2294243b` ([#1425 comment](https://github.com/nvdriver/nvdriver/issues/1425#issuecomment-7729084159)).
 - **CUDA fault kernels**: a kernel that executes `trap` or `brkpt`, or makes a misaligned global load, hangs in `cuCtxSynchronize` on `master`; with PR #1542 they return 719, 719 and 716 as on TU117. Out-of-range shared stores and illegal addresses return 700 on `master` (`GSP-RM: RC triggered ... 1f deadbe0000` for the latter).
 - **Setup**: missing `/dev/nvidiactl` / `/dev/nvidia0` look like a wedged GSP-RM to `tools/dev_reload.sh` (see Setup).
 
 ### Limitations
 - VFIO only, one guest, one card. No stock-driver baseline, so no parity numbers against stock and no performance comparison.
-- No display, modeset or graphics tests: the dGPU has no display outputs on this laptop, and Vulkan does not start.
+- No display, modeset or graphics tests: the dGPU has no display outputs on this laptop, and Vulkan did not start in this run (see the follow-up under Known issues).
 - Not tested: bare metal on the laptop, suspend/resume, containers. (CUDA as a non-root user works: the probe runs as uid 1000.)

@@ -35,6 +35,15 @@ pub const FORCE_P2P_ATOMICS_BIT: u32 = 0x200;
 /// `NV0000_CTRL_SYSTEM_GET_P2P_CAPS_ATOMICS_SUPPORTED` (bit 4).
 pub const P2P_CAPS_ATOMICS_SUPPORTED: u32 = 1 << 4;
 
+/// PCIe read/write capability status (NV0000_P2P_CAPS_STATUS_*).
+#[derive(Clone, Copy, PartialEq, Eq)]
+#[repr(u8)]
+pub enum PcieP2pStatus {
+    Allowed = 0,
+    RootPortErratum = 3,
+    Unsupported = 5,
+}
+
 pub const CMD_BUILD_VERSION: u32 = 0x101;
 pub const CMD_SYSTEM_CPU_INFO: u32 = 0x102;
 pub const CMD_P2P_GET_CAPS_V2: u32 = 0x127;
@@ -795,10 +804,13 @@ pub trait SystemView {
     fn lacks_p2p_mailbox(&self, _gpu_id: u32) -> bool {
         false
     }
-    /// Whether raw-BAR PCIe P2P is permitted between `gpu_a` and `gpu_b` (`force_p2p` enabled
-    /// and neither peer sits behind a translating IOMMU).
-    fn pcie_p2p_allowed(&self, _gpu_a: u32, _gpu_b: u32) -> bool {
-        (self.force_p2p() & FORCE_P2P_DEFAULT) != 0
+    /// Read/write availability of raw-BAR PCIe P2P between the two GPUs.
+    fn pcie_p2p_status(&self, _gpu_a: u32, _gpu_b: u32) -> PcieP2pStatus {
+        if (self.force_p2p() & FORCE_P2P_DEFAULT) != 0 {
+            PcieP2pStatus::Allowed
+        } else {
+            PcieP2pStatus::Unsupported
+        }
     }
     /// Whether `gpu_a` and `gpu_b` have active NVLink links in both directions.
     fn has_reciprocal_nvlink(&self, gpu_a: u32, gpu_b: u32) -> bool {
@@ -1122,7 +1134,7 @@ pub fn p2p_get_caps_v2<S: SystemView>(system: &S, params: &mut [u8]) -> NvStatus
         crate::le::idx::copy(&mut params[0x90..0x9c], &SINGLE_STATUS);
     } else {
         let mut all_nvlink = true;
-        let mut all_p2p_allowed = true;
+        let mut pcie_status = PcieP2pStatus::Allowed;
         for a in 0..raw_count {
             let id_a = get(params, 4 * a);
             for b in 0..raw_count {
@@ -1131,8 +1143,11 @@ pub fn p2p_get_caps_v2<S: SystemView>(system: &S, params: &mut [u8]) -> NvStatus
                     let nvl = system.has_reciprocal_nvlink(id_a, id_b);
                     if !nvl {
                         all_nvlink = false;
-                        if !system.pcie_p2p_allowed(id_a, id_b) {
-                            all_p2p_allowed = false;
+                        let pair_status = system.pcie_p2p_status(id_a, id_b);
+                        if pcie_status == PcieP2pStatus::Allowed
+                            || pair_status == PcieP2pStatus::RootPortErratum
+                        {
+                            pcie_status = pair_status;
                         }
                     }
                 }
@@ -1146,7 +1161,7 @@ pub fn p2p_get_caps_v2<S: SystemView>(system: &S, params: &mut [u8]) -> NvStatus
             put(params, 0x8c, 0x30); // p2pOptimalWriteCEs
             const NVLINK_STATUS: [u8; 12] = [0, 0, 0, 0, 0, 5, 0, 5, 5, 0, 0, 0];
             crate::le::idx::copy(&mut params[0x90..0x9c], &NVLINK_STATUS);
-        } else if all_p2p_allowed {
+        } else if pcie_status == PcieP2pStatus::Allowed {
             // Exact `_nv000117rm` PCIe BAR1 P2P path (`p2p_type == 1`):
             // READ (0x1) | WRITE (0x2) | PCI (0x4) | BAR1 (0x40) = 0x47; no LOOPBACK (0x20).
             // Opt-in `force_p2p=0x211` also sets ATOMICS_SUPPORTED (0x10 -> 0x57).
@@ -1161,12 +1176,12 @@ pub fn p2p_get_caps_v2<S: SystemView>(system: &S, params: &mut [u8]) -> NvStatus
             const PEER_STATUS: [u8; 12] = [0, 0, 5, 5, 0, 5, 0, 5, 5, 0, 0, 0];
             crate::le::idx::copy(&mut params[0x90..0x9c], &PEER_STATUS);
         } else {
-            // PCIe P2P disabled (`force_p2p=0`) or blocked by a translating IOMMU where
-            // raw physical BAR0/BAR1 peer DMA would fault: report P2P unsupported so CUDA
-            // cleanly falls back to host-staged transfers.
+            // Report the reason in read/write status, as _nv000117rm does.
             put(params, 0x84, 0);
             const NO_P2P_STATUS: [u8; 12] = [5; 12];
             crate::le::idx::copy(&mut params[0x90..0x9c], &NO_P2P_STATUS);
+            params[0x90] = pcie_status as u8;
+            params[0x91] = pcie_status as u8;
         }
     }
     status::OK
@@ -1645,7 +1660,7 @@ pub fn p2p_caps_matrix(system: &dyn SystemView, params: &mut [u8]) -> NvStatus {
                     put(params, 72 + 4 * idx, 0x1b);
                     put(params, 328 + 4 * idx, ce_mask); // p2pOptimalReadCEs
                     put(params, 584 + 4 * idx, ce_mask); // p2pOptimalWriteCEs
-                } else if system.pcie_p2p_allowed(id_a, id_b) {
+                } else if system.pcie_p2p_status(id_a, id_b) == PcieP2pStatus::Allowed {
                     let peer_caps = 0x47
                         | if (system.force_p2p() & FORCE_P2P_ATOMICS_BIT) != 0 {
                             P2P_CAPS_ATOMICS_SUPPORTED

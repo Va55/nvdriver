@@ -4,9 +4,13 @@
 
 #include <linux/types.h>
 
-/* Records whether the last teardown/reset of `gpu_id` proved the GPU stopped writing to
- * parked modeset DMA buffers. False if the verdict table is full. */
-bool nv_rs_modeset_dma_note_gpu_quiescence(u32 gpu_id, bool quiesced);
+struct pci_dev;
+
+void nv_rs_modeset_dma_note_gpu_probe(struct pci_dev *pdev, u32 gpu_id, u64 session_id);
+void nv_rs_modeset_dma_note_gpu_remove(u32 gpu_id, u64 session_id);
+/* Records teardown/reset quiescence for `(gpu_id, session_id)` (`session_id == 0 && quiesced`
+ * marks all prior sessions quiesced after an unbound FLR). False if the verdict table is full. */
+bool nv_rs_modeset_dma_note_gpu_quiescence(u32 gpu_id, u64 session_id, bool quiesced);
 
 /* Persists the display FE instance-memory pointer (0x610010/0x610014, SD-98) across
  * nvidia_rs_modeset unload/reload while nvidia_rs stays loaded; cleared on GPU remove,

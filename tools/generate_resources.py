@@ -71,7 +71,7 @@ def main(argv=None) -> None:
         )
     out += [
         '];',
-        "pub fn lookup(class: u32) -> Option<&'static ResourceDescriptor> { RESOURCES.iter().find(|r|r.class==class) }",
+        "pub fn lookup(class: u32) -> Option<&'static ResourceDescriptor> { crate::rmapi::resource_lookup::first_by_class(class) }",
         '/// Implicit allocation size, including the recovered optional-pointer policy.',
         'pub fn parameter_size(class: u32, pointer_nonnull: bool) -> Result<u32,NvStatus> { let desc=lookup(class).ok_or(NvStatus::INVALID_CLASS)?; if desc.required && !pointer_nonnull {return Err(NvStatus::INVALID_ARGUMENT);} Ok(if desc.required || pointer_nonnull {desc.parameter_size} else {0}) }',
         '#[cfg(test)] mod tests {use super::*;',

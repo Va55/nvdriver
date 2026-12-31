@@ -5,6 +5,7 @@
 //! `uvm_hal_volta_ce_memcopy`, `uvm_hal_volta_ce_semaphore_release`), `clc3b5.h`,
 //! `clc36f.h`, `clb06f.h`, and `cla06fsubch.h` bit-for-bit.
 
+use super::bar0_poll::is_pri_fault_word;
 use crate::fifo::init::clear_pending_pbdma_interrupts;
 
 /// Fixed hardware subchannel for Copy Engine (`NVA06F_SUBCHANNEL_COPY_ENGINE`, `cla06fsubch.h:30`).
@@ -1287,11 +1288,6 @@ pub trait ScrubCeHw {
     }
 }
 
-#[inline]
-const fn is_invalid_pri_word(v: u32) -> bool {
-    v == u32::MAX || (v >> 20) == 0xbad
-}
-
 /// Journals `runlist` in `pending_sched_restore_masks_mut()` BEFORE disabling it in
 /// `REG_PFIFO_SCHED_DISABLE` (`0x2630`), performs a checked write, and verifies via
 /// readback that the disable bit latched cleanly. Returns `Some(orig_disabled)` on a
@@ -1300,7 +1296,7 @@ const fn is_invalid_pri_word(v: u32) -> bool {
 pub fn pause_runlist_sched_disable<H: ScrubCeHw>(hw: &mut H, runlist: u32) -> Option<bool> {
     let rl_bit = 1u32 << (runlist & 31);
     let sched = hw.rd32(REG_PFIFO_SCHED_DISABLE);
-    if is_invalid_pri_word(sched) {
+    if is_pri_fault_word(sched) {
         return None;
     }
     let hbm_owned = hw.hbm_owns_sched_disable(runlist);
@@ -1325,7 +1321,7 @@ pub fn pause_runlist_sched_disable<H: ScrubCeHw>(hw: &mut H, runlist: u32) -> Op
         return None;
     }
     let disabled_sched = hw.rd32(REG_PFIFO_SCHED_DISABLE);
-    if is_invalid_pri_word(disabled_sched) || (disabled_sched & rl_bit) == 0 {
+    if is_pri_fault_word(disabled_sched) || (disabled_sched & rl_bit) == 0 {
         return None;
     }
     Some(orig_disabled)
@@ -1341,7 +1337,7 @@ pub fn restore_or_release_sched_bit<H: ScrubCeHw>(
 ) -> bool {
     let rl_bit = 1u32 << (runlist & 31);
     let cur_sched = hw.rd32(REG_PFIFO_SCHED_DISABLE);
-    if is_invalid_pri_word(cur_sched) {
+    if is_pri_fault_word(cur_sched) {
         return false;
     }
     let restored = if hw.keep_sched_disabled(runlist) {
@@ -1356,7 +1352,7 @@ pub fn restore_or_release_sched_bit<H: ScrubCeHw>(
         };
         if hw.wr32_checked(REG_PFIFO_SCHED_DISABLE, want_sched) {
             let after_sched = hw.rd32(REG_PFIFO_SCHED_DISABLE);
-            !is_invalid_pri_word(after_sched) && ((after_sched & rl_bit) != 0) == orig_disabled
+            !is_pri_fault_word(after_sched) && ((after_sched & rl_bit) != 0) == orig_disabled
         } else {
             false
         }
@@ -1463,7 +1459,7 @@ pub fn reset_ce_and_clear_faults<H: ScrubCeHw>(
     poll_iters: u32,
 ) -> bool {
     let pmc = hw.rd32(REG_PMC_ENABLE);
-    if is_invalid_pri_word(pmc) {
+    if is_pri_fault_word(pmc) {
         return false;
     }
     let rl_bit = 1u32 << (runlist & 31);

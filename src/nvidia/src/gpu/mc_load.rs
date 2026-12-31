@@ -62,7 +62,7 @@ pub fn enable_gm107_copy_engines(io: &mut impl Io) -> Result<(), NvStatus> {
         io.write32(PMC_ENABLE, enabled | mask)?;
         let readback = io.read32(PMC_ENABLE)?;
         io.delay_us(SETTLE_US)?;
-        if !valid_pmc_enable(readback) || readback & mask == 0 {
+        if super::bar0_poll::is_pri_fault_word(readback) || readback & mask == 0 {
             return Err(PMC_ACCESS_FAILED);
         }
     }
@@ -71,15 +71,11 @@ pub fn enable_gm107_copy_engines(io: &mut impl Io) -> Result<(), NvStatus> {
 
 fn read_pmc_enable(io: &mut impl Io) -> Result<u32, NvStatus> {
     let value = io.read32(PMC_ENABLE)?;
-    if valid_pmc_enable(value) {
+    if !super::bar0_poll::is_pri_fault_word(value) {
         Ok(value)
     } else {
         Err(PMC_ACCESS_FAILED)
     }
-}
-
-fn valid_pmc_enable(value: u32) -> bool {
-    value != u32::MAX && value >> 20 != 0xbad
 }
 
 #[cfg(test)]

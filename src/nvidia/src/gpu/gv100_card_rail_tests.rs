@@ -1,6 +1,7 @@
 extern crate std;
 use super::*;
 use crate::gpu::pmu_clk_groups::tests as clocks;
+use crate::gpu::pmu_volt::target_volt_uv_for_ndiv;
 use std::vec::Vec;
 
 // Made-up tables in the shape of a GV100 VBIOS: a guard, clock limits, and a sum of quadratics over the speed
@@ -278,5 +279,84 @@ fn card_rail_uses_last_valid_bit_c_v2_token() {
     for trailing in [[b'C', 1, 0x10, 0, 0x20, 0], [b'C', 2, 0x17, 0, 0x20, 0]] {
         set_dir(&mut rom, c2_tok, trailing);
         assert_eq!(card_of(&rom, Some(1949)), Some(good));
+    }
+}
+
+/// The clocks and rails in mV of the table that was made from VBIOS images of real cards: 1290, 1380, 1425, 1485
+/// and 1530 MHz. Where the table's rail is above the fixed line, the curve is that rail less the margin. At
+/// 1290 MHz every card has the fixed line.
+#[test]
+fn the_rail_of_a_request_is_the_higher_of_the_line_and_the_curve() {
+    const NDIV: [u16; 5] = [172, 184, 190, 198, 204];
+    // Name, the curve in uV at those clocks, and the rail of the table. 0: above 1,050 mV.
+    for (name, curve, rail) in [
+        (
+            "Quadro GV100, 1935",
+            [731_250, 762_500, 793_750, 831_250, 856_250],
+            [750_000, 806_250, 837_500, 875_000, 900_000],
+        ),
+        (
+            "Quadro GV100, 1885",
+            [750_000, 781_250, 793_750, 831_250, 856_250],
+            [750_000, 825_000, 837_500, 875_000, 900_000],
+        ),
+        (
+            "V100 PCIe, 1959",
+            [750_000, 781_250, 800_000, 837_500, 862_500],
+            [750_000, 825_000, 843_750, 881_250, 906_250],
+        ),
+        (
+            "slowest die",
+            [850_000, 906_250, 937_500, 1_000_000, 1_012_500],
+            [750_000, 950_000, 981_250, 1_043_750, 0],
+        ),
+    ] {
+        let mut card = CardRail::BLANK;
+        // Each clock from the first voltage step that the list names for it.
+        card.set_reach(|uv| {
+            let reached = NDIV.iter().zip(curve).filter(|&(_, at)| uv >= at);
+            reached.map(|(&ndiv, _)| ndiv as u8).max().unwrap_or(0)
+        });
+        for (ndiv, expected) in NDIV.into_iter().zip(rail) {
+            let line = target_volt_uv_for_ndiv(ndiv);
+            let got = line.max(CardRail::floor_uv(Some(&card), ndiv));
+            assert_eq!(
+                if got > MAX_SAFE_VOLT_UV { 0 } else { got },
+                expected,
+                "{name} {ndiv}"
+            );
+        }
+    }
+}
+
+#[test]
+fn only_a_clock_above_1290_mhz_needs_the_curve() {
+    let card = card(1949);
+    let floors = |card| [74, 172, 190, 204].map(|ndiv| CardRail::floor_uv(card, ndiv));
+    assert_eq!(floors(Some(&card)), [0, 0, 912_500, u32::MAX]);
+    assert_eq!(floors(None), [0; 4]);
+    let cap = |ndiv, uv| CardRail::cap(Some(&card), ndiv, uv);
+    assert_eq!(cap(190, 912_500), 190);
+    assert!(cap(190, 912_499) < 190);
+    assert_eq!((cap(204, 0), cap(172, 0), cap(100, 0)), (172, 172, 100));
+}
+
+#[test]
+fn only_the_value_of_the_pmu_in_the_vbios_range_counts() {
+    let real = |speed| {
+        let rom = rom();
+        let vb = Vbios::new(&rom, 0, rom.len() as u32, 0).unwrap();
+        let mut card = CardRail::BLANK;
+        card.read(&vb, |_| speed)
+    };
+    for (speed, expected) in [
+        (None, false),
+        (Some(0), false),
+        (Some(1699), false),
+        (Some(1700), true),
+        (Some(2200), true),
+        (Some(2201), false),
+    ] {
+        assert_eq!(real(speed), Some(expected), "{speed:?}");
     }
 }

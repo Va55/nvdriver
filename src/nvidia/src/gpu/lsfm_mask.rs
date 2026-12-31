@@ -1,5 +1,5 @@
-//! The Falcon mask of the light-secure Falcon manager (OBJLSFM+198) on a
-//! GV100, and the OBJACR bytes its producers read.
+//! The Falcon mask of the light-secure Falcon manager (OBJLSFM+198) on
+//! GV100 and GP104, and the OBJACR bytes its producers read.
 //!
 //! One bit per light-secure Falcon id. A set bit means the manager does not
 //! handle that Falcon: `_nv043190rm(gpu, lsfm, id)` returns it, and a Falcon
@@ -119,23 +119,52 @@ pub const GV100_CHIP: Chip = Chip {
     selector_9e8: 0x23,
 };
 
+/// What `_nv030179rm` and `_nv030823rm` store for GP104 BOOT0 `0x1340_00a1`.
+pub const GP104_CHIP: Chip = Chip {
+    architecture_d00: 0x130,
+    implementation_d04: 4,
+    selector_9e8: 0x1f,
+};
+
 /// Jtag+108 as object creation `_nv006537rm` stores it for chip HAL 0x23.
 pub const GV100_JTAG_108: bool = true;
+/// Jtag+108 as object creation `_nv006537rm` stores it for GP104 chip HAL 0x1f
+/// (`(0xfc00_0000 >> 31) & 1 == 1`; `OBJJTAG+0x100` binds `_nv039060rm`).
+pub const GP104_JTAG_108: bool = true;
 /// OBJPMU+435 as the property initializer `_nv005852rm` stores it.
 pub const GV100_PMU_435: bool = false;
+/// OBJPMU+435 as `_nv005852rm` stores it for GP104 chip HAL 0x1f (`OBJPMU+0x330`
+/// binds `_nv052502rm` setting `+0x43c`, `+0x340` returns `0x56`, `+0x3d8` binds
+/// `_nv052308rm` reading [`DEBUG_REGISTER`]).
+pub const GP104_PMU_435: bool = false;
 /// OBJPMU+d8c: zero after the creator, the property initializer and the
 /// start of the constructor. No store to it was found in the PMU class
 /// (search of the decompiled functions; inferred, not executed).
 pub const GV100_PMU_D8C: u32 = 0;
+/// OBJPMU+d8c on GP104 (same zeroed state as [`GV100_PMU_D8C`]).
+pub const GP104_PMU_D8C: u32 = 0;
 /// OBJSEC2+513: the function at OBJSEC2+200 (`_nv055614rm`) stores zero
 /// unless OBJSEC2+512 is set, which the property initializer `_nv005840rm`
 /// clears.
 pub const GV100_SEC2_513: bool = false;
+/// OBJSEC2+513 on GP104 (`_nv005840rm` clears `+0x512` for chip HAL 0x1f).
+pub const GP104_SEC2_513: bool = false;
 /// Descriptors of the stored signature records the NVDEC and PMU record
 /// getters select for every value of register 0x21644 (addresses in the
 /// analysis database; keys of the firmware container).
 pub const GV100_NVDEC_SIGNATURE: u32 = 0x114_7610;
 pub const GV100_PMU_SIGNATURE: u32 = 0x114_b138;
+/// Stored LS signature record descriptors for GP104 (`OBJBSP+0x2e8` and
+/// `OBJPMU+0x378` `_nv052124rm`; 192 bytes each in `gp104-runtime.fw`).
+pub const GP104_NVDEC_SIGNATURE: u32 = 0x114_75e0;
+pub const GP104_PMU_SIGNATURE: u32 = 0x114_b120;
+/// `OBJBSP+0x248` on GP104 chip HAL 0x1f binds `_nv018383rm`, which always
+/// returns `true` (same as GV100; unlike post-Turing/non-`0x8072f` `_nv046974rm`).
+pub const GP104_BSP_248_ELIGIBLE: bool = true;
+/// Register and field mask read by GP104 `OBJACR+0x108` (`_nv016734rm`, bound
+/// by `_nv005947rm` for chip HAL 0x1f) to populate `OBJACR+0x383`.
+pub const GP104_ACR_108_REGISTER: u32 = 0x10_e5f8;
+pub const GP104_ACR_108_MASK: u32 = 0x00f0_0000;
 
 /// `_nv031281rm` for the features these routines ask about.
 fn feature(feature: u32) -> Option<(u32, u32)> {
@@ -281,6 +310,18 @@ pub const GV100_ACR: Acr = Acr {
     byte_392: false,
 };
 
+/// OBJACR as its creation leaves it on GP104 (chip HAL 0x1f): zeroed storage,
+/// then `_nv005809rm` (bit 31 of `0xc000_0000` set), which clears +380..+381,
+/// +388, +391 and +392 while leaving +37b and +37c zero.
+pub const GP104_ACR: Acr = Acr {
+    byte_37b: false,
+    byte_37c: false,
+    byte_381: false,
+    byte_388: false,
+    byte_391: false,
+    byte_392: false,
+};
+
 /// OBJLSFM PreInitLocked, `_nv043239rm`. `acr` is the GPU+2318 object.
 pub fn pre_init_locked<S: RegisterIo + Diagnostics>(
     services: &mut S,
@@ -395,6 +436,38 @@ pub fn acr_pre_init_locked(acr: &mut Acr, pmu: Option<&Pmu>) -> Result<bool, Err
         acr.byte_37b = true;
     }
     Ok(!acr.byte_37b)
+}
+
+/// GP104 `OBJACR+0x108` (`_nv016734rm`, bound by `_nv005947rm` for chip HAL
+/// 0x1f): reads [`GP104_ACR_108_REGISTER`] (`0x10_e5f8`) and returns whether
+/// bits `23:20` ([`GP104_ACR_108_MASK`]) are non-zero. Stock stores that bit in
+/// `OBJACR+0x383`; this model has no such `Acr` field and only returns it.
+pub fn gp104_acr_slot_108<S: RegisterIo>(services: &mut S) -> Result<bool, NvStatus> {
+    Ok(services.read32(GP104_ACR_108_REGISTER)? & GP104_ACR_108_MASK != 0)
+}
+
+/// GP104 `OBJACR PreInitLocked` (`_nv016961rm`) as far as `OBJACR+0x37b` is
+/// modelled: runs `OBJACR+0x108` (`_nv016734rm`, [`gp104_acr_slot_108`])
+/// before `OBJACR+0x100` (`_nv016960rm`, [`acr_pre_init_locked`]).
+///
+/// On GP104, `OBJACR+0x118` binds `_nv016737rm`, which queries `OBJFUSE+0x150`
+/// (`_nv028946rm`, fuse `0xff00_003b` at `0x2_1c04`) as a display-presence gate
+/// (returning any non-OK fuse status before `+0x100`, or when display is present
+/// reading DPU BAR0 `0x627100` and conditionally setting `OBJACR+0x384` without
+/// modifying any `Acr` field modelled here; on headless boards display is fused
+/// off and `+0x118` returns `NV_OK`). It is omitted here to avoid display/DPU
+/// BAR0 `0x627100` and fuse `0x2_1c04` reads in this pure `RegisterIo` model
+/// (stock divergence SD-5144).
+/// Returns `(continue_to_130, byte_383)`, where `byte_383` is the bit from
+/// [`gp104_acr_slot_108`] for the caller to use. It is not written to `acr`.
+pub fn acr_pre_init_locked_gp104<S: RegisterIo>(
+    services: &mut S,
+    acr: &mut Acr,
+    pmu: Option<&Pmu>,
+) -> Result<(bool, bool), Error> {
+    let byte_383 = gp104_acr_slot_108(services)?;
+    let continue_to_130 = acr_pre_init_locked(acr, pmu)?;
+    Ok((continue_to_130, byte_383))
 }
 
 /// The start of the PMU class constructor body `_nv051986rm` (called by the

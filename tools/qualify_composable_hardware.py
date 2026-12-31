@@ -18,6 +18,8 @@ from compare_performance_evidence import STRUCTURED, compare, verify_artifacts
 
 HEX = re.compile(r"[0-9a-f]{64}\Z")
 COMMIT = re.compile(r"[0-9a-f]{40}\Z")
+# Match the hardware first-open producer's --pci input.
+BDF = re.compile(r"[0-9a-f]{4}:[0-9a-f]{2}:[0-9a-f]{2}\.[0-7]")
 
 
 def checked_report(root, ref):
@@ -26,13 +28,23 @@ def checked_report(root, ref):
         raise ValueError("expected a relative report path")
     if not isinstance(digest, str) or not HEX.fullmatch(digest):
         raise ValueError("report SHA256 required")
-    path = (root / name).resolve(strict=True)
+    try:
+        path = (root / name).resolve(strict=True)
+    except (RuntimeError, OSError) as exc:
+        # Before Python 3.13, pathlib reports symlink loops as RuntimeError; 3.13+ raises OSError (ELOOP).
+        raise ValueError(f"{name}: {exc}") from exc
     if not path.is_relative_to(root) or not path.is_file():
         raise ValueError("report outside evidence directory")
-    raw = path.read_bytes()
+    try:
+        raw = path.read_bytes()
+    except OSError as exc:
+        raise ValueError(f"{name}: cannot read report: {exc}") from exc
     if hashlib.sha256(raw).hexdigest() != digest:
         raise ValueError(f"{name}: digest mismatch")
-    obj = load_evidence(raw)
+    try:
+        obj = load_evidence(raw)
+    except ValueError as exc:
+        raise ValueError(f"{name}: invalid JSON: {exc}") from exc
     if not isinstance(obj, dict):
         raise ValueError(f"{name}: expected object")
     return obj
@@ -81,10 +93,11 @@ def qualify(matrix, directory):
                 validate_build(receipt, root, commit, module, first.get("kernel"))
                 build_checked += 1
             # A diagnostic run that expected ENOTSUP can legitimately have passed=true.
+            first_open_errno = first.get("first_open_errno", 0)
             if (first.get("evidence_category") != "replacement hardware execution"
                 or first.get("passed") is not True
                 or first.get("first_open") != "succeeded"
-                or first.get("first_open_errno", 0) != 0
+                or type(first_open_errno) is not int or first_open_errno != 0
                 or first.get("driver_after_load") != "nvidia_rs"
                 or first.get("effective_runtime_engines") is not True):
                 reasons.append("successful replacement-driver first open not observed")
@@ -98,11 +111,13 @@ def qualify(matrix, directory):
                 reasons.append("first-open source revision binding missing or mismatched")
             if row.get("parity_candidate_commit") != commit or row.get("parity_module_sha256") != module:
                 reasons.append("parity revision/module binding missing or mismatched")
+            pci = first.get("pci")
             if (any(parity.get(k) is not True for k in ("passed", "clean_unload", "cleanup_ok", "healthy_after", "no_new_oops"))
                 or parity.get("diffs") != []
                 or not isinstance(parity.get("rust_result"), dict)
                 or parity["rust_result"].get("passed") is not True
-                or not first.get("pci") or parity.get("rust_bdf") != first["pci"]):
+                or not isinstance(pci, str) or not BDF.fullmatch(pci)
+                or parity.get("rust_bdf") != pci):
                 reasons.append("parity/lifecycle/identity gate failed")
             comparison = compare(perf)
             verify_artifacts(perf, root)
@@ -113,7 +128,7 @@ def qualify(matrix, directory):
                 reasons.extend(comparison["blockers"])
             environment = comparison["environment"]
             if (environment.get("chip") != f"0x{arch << 4 | impl:03x}"
-                or environment.get("gpu_id") != first.get("pci")
+                or environment.get("gpu_id") != pci
                 or environment.get("kernel") != first.get("kernel")
                 or comparison["driver_versions"][1] != commit):
                 reasons.append("performance chip/device/kernel/revision mismatch")
@@ -147,6 +162,8 @@ def qualify(matrix, directory):
     content_blockers = []
     if not declared:
         content_blockers.append("declared matrix checks did not pass")
+    if len(passed_families) < 2:
+        content_blockers.append(f"at least 2 passing architectures required; got {len(passed_families)}")
     if not contents:
         content_blockers.append("structured performance contents not checked for every architecture")
     if not builds:

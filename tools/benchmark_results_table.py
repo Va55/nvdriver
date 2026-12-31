@@ -68,6 +68,11 @@ def versions_differ(a, b):
     return left != right
 
 
+def partial_samples(entry):
+    count = sum("value" in trial for trial in entry["trials"])
+    return f"partial {count}/{entry['requested']}"
+
+
 def render(root, bundles=None):
     lines = ["# Community driver benchmark results", "",
              "Each row is one capture. Values are medians. An em dash indicates a missing measurement.",
@@ -92,10 +97,18 @@ def render(root, bundles=None):
                 label = " ".join(str(driver[key]) for key in ("module", "nvrm_version") if driver[key])
                 cells = [bench.escape_md(driver["device_name"] or "unknown"),
                          architecture(driver), bench.escape_md(label or "unknown")]
+                failed = bench.failed_worker_metrics(run["worker_errors"])
                 for name in HEADLINES.values():
-                    entry = run["metrics"].get(name, {})
-                    stats = entry.get("stats")
-                    cells.append(bench.human_value(stats["median"], entry["unit"]) if stats else "—")
+                    entry = run["metrics"].get(name)
+                    if not entry or not entry["stats"]:
+                        cells.append("—")
+                        continue
+                    value = bench.human_value(entry["stats"]["median"], entry["unit"])
+                    if entry["status"] == "partial":
+                        value += f" ({partial_samples(entry)})"
+                    if name in failed:
+                        value += " (worker failed)"
+                    cells.append(value)
                 cells.extend(str(counts[key]) if tag == "B" else "—"
                              for key in ("better", "worse", "within noise"))
                 cells.append(f"[{tag}]({quote(path.as_posix())})" + (" †" if tag == "B" and mismatch else ""))
@@ -126,8 +139,7 @@ def unavailable_reason(entry, run, case):
         stop = run.get("stop")
         return f"missing measurement after run stopped: {bench.describe(stop)}" if stop else "missing measurement"
     if entry["status"] == "partial":
-        count = sum("value" in trial for trial in entry["trials"])
-        return f"partial {count}/{entry['requested']} samples"
+        return f"{partial_samples(entry)} samples"
     if entry["status"] == "skipped":
         return " / ".join(sorted({trial_reason(trial["error"], run, case) for trial in entry["trials"]}))
     return None

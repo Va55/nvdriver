@@ -53,7 +53,11 @@ def normalize_label(label, mapping):
     return pattern.sub(lambda m: replacements[m.group(0)], label)
 
 
-def compare_records(original, rust):
+def compare_records(original, rust, *, original_path="Original capture", rust_path="Rust capture"):
+    if not isinstance(original, dict):
+        raise SystemExit(f"{original_path}: expected a JSON object")
+    if not isinstance(rust, dict):
+        raise SystemExit(f"{rust_path}: expected a JSON object")
     orig_records = original.get("records")
     rust_records = rust.get("records")
     if not isinstance(orig_records, list) or not isinstance(rust_records, list):
@@ -155,6 +159,15 @@ def compare_records(original, rust):
     return cases
 
 
+def read_unambiguous_capture(path, data):
+    from evidence_json import loads
+
+    try:
+        return loads(data.decode("utf-8"))
+    except ValueError as error:
+        raise SystemExit(f"{path}: {error}") from None
+
+
 def main(argv=None):
     p = argparse.ArgumentParser()
     p.add_argument("--original", type=Path, default=R / "reports/software-controls-replay-original.json")
@@ -162,9 +175,9 @@ def main(argv=None):
     p.add_argument("--out", type=Path, default=R / "reports/software-controls-live-comparison.json")
     a = p.parse_args(argv)
     captures = {path: path.read_bytes() for path in dict.fromkeys((a.original, a.rust))}
-    original = json.loads(captures[a.original].decode("utf-8"))
-    rust = json.loads(captures[a.rust].decode("utf-8"))
-    cases = compare_records(original, rust)
+    original = read_unambiguous_capture(a.original, captures[a.original])
+    rust = read_unambiguous_capture(a.rust, captures[a.rust])
+    cases = compare_records(original, rust, original_path=a.original, rust_path=a.rust)
     report = {
         "passed": all(c["passed"] for c in cases),
         "scope": "Actual loaded Rust software-only controls vs original responses. Not CUDA or physical GPU parity.",

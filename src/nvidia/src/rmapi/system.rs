@@ -6,10 +6,11 @@ use crate::gpu::chip_arch::ArchFamily;
 use crate::gpu::vbios_devinit::{PblEntries, INFOROM_PBL_MAX_ENTRIES};
 use crate::inventory::{CardInventory, InventoryCard};
 use crate::rmapi::client::{
-    AttachedGpu, HostCpuInfo, IdFlags, ProbedGpu, SystemView, INVALID_ID, MAX_GPUS,
+    AttachedGpu, HostCpuInfo, IdFlags, PcieP2pStatus, ProbedGpu, SystemView, FORCE_P2P_DEFAULT,
+    INVALID_ID, MAX_GPUS,
 };
 use crate::rmapi::clock_log::ClockLog;
-use crate::rmapi::gpu::{GpuFacts, SystemProps};
+use crate::rmapi::gpu::{GpuFacts, PciePort, SystemProps};
 use crate::rmapi::power_log::PowerLog;
 use crate::rmapi::server::Caller;
 use crate::rmapi::status;
@@ -67,6 +68,8 @@ pub struct GpuTable {
     /// Per-GPU flag set when the device sits behind a translating IOMMU (non-identity domain),
     /// where raw physical BAR0/BAR1 PCIe P2P DMA would trigger IOMMU faults.
     translating_iommu: [bool; MAX_GPUS],
+    /// Probe-time root port for each GPU, indexed by slot.
+    root_ports: [PciePort; MAX_GPUS],
     /// Board id per slot (`pGpu->boardId`): the GPU id until [`Self::set_board_id`].
     board_ids: [u32; MAX_GPUS],
     /// Monotonic non-zero GPU instance generation assigned on each [`add`], so deferred
@@ -114,6 +117,7 @@ impl GpuTable {
             short_names: [[0; 64]; MAX_GPUS],
             rusd_poll_dirty: [false; MAX_GPUS],
             translating_iommu: [false; MAX_GPUS],
+            root_ports: [PciePort::ABSENT; MAX_GPUS],
             board_ids: [0; MAX_GPUS],
             instance_gens: [0; MAX_GPUS],
             next_instance_gen: 1,
@@ -124,7 +128,7 @@ impl GpuTable {
             init_status: [None; MAX_GPUS],
             util_logs: [const { UtilLog::EMPTY }; MAX_GPUS],
             imex_channels: 0,
-            force_p2p: crate::rmapi::client::FORCE_P2P_DEFAULT,
+            force_p2p: FORCE_P2P_DEFAULT,
             props: SystemProps::new(),
         }
     }
@@ -147,6 +151,7 @@ impl GpuTable {
         }
         self.rusd_poll_dirty[slot] = false;
         self.translating_iommu[slot] = false;
+        self.root_ports[slot] = PciePort::ABSENT;
         let instance_gen = if self.next_instance_gen == 0 {
             1
         } else {
@@ -257,6 +262,11 @@ impl GpuTable {
             self.translating_iommu[slot] = flag;
         }
     }
+    pub fn set_pcie_root_port(&mut self, gpu_id: u32, port: PciePort) {
+        if let Some(slot) = self.slot_of_gpu(gpu_id) {
+            self.root_ports[slot] = port;
+        }
+    }
     /// Returns the non-zero instance generation of the live GPU `gpu_id`, if present.
     pub fn instance_gen(&self, gpu_id: u32) -> Option<u32> {
         let slot = self
@@ -290,21 +300,14 @@ impl GpuTable {
         }
         Some(handle)
     }
-    fn translating_iommu_flag(&self, gpu_id: u32) -> Option<bool> {
-        self.slot_of_gpu(gpu_id)
-            .map(|slot| self.translating_iommu[slot])
-    }
     pub fn has_translating_iommu(&self, gpu_id: u32) -> bool {
-        self.translating_iommu_flag(gpu_id).unwrap_or(false)
+        self.slot_of_gpu(gpu_id)
+            .is_some_and(|slot| self.translating_iommu[slot])
     }
-    /// Returns `true` when raw physical BAR0/BAR1 PCIe P2P is permitted between `gpu_a` and
-    /// `gpu_b` (`force_p2p` enabled, both GPUs registered, both chips have the mailbox it
-    /// goes through, and neither GPU sits behind a translating IOMMU).
+
+    /// Whether raw physical BAR0/BAR1 PCIe P2P is permitted for this pair.
     pub fn pcie_p2p_allowed_pair(&self, gpu_a: u32, gpu_b: u32) -> bool {
-        (self.force_p2p & crate::rmapi::client::FORCE_P2P_DEFAULT) != 0
-            && self.translating_iommu_flag(gpu_a) == Some(false)
-            && self.translating_iommu_flag(gpu_b) == Some(false)
-            && !(self.lacks_p2p_mailbox(gpu_a) || self.lacks_p2p_mailbox(gpu_b))
+        self.pcie_p2p_status(gpu_a, gpu_b) == PcieP2pStatus::Allowed
     }
 }
 
@@ -902,8 +905,24 @@ impl SystemView for GpuTable {
             .and_then(|gpu| gpu.facts.as_ref()?.maxwell_pascal_chip())
             .is_some_and(|chip| !chip.id.has_p2p_mailbox())
     }
-    fn pcie_p2p_allowed(&self, gpu_a: u32, gpu_b: u32) -> bool {
-        self.pcie_p2p_allowed_pair(gpu_a, gpu_b)
+    fn pcie_p2p_status(&self, gpu_a: u32, gpu_b: u32) -> PcieP2pStatus {
+        let Some((a, b)) = self.slot_of_gpu(gpu_a).zip(self.slot_of_gpu(gpu_b)) else {
+            return PcieP2pStatus::Unsupported;
+        };
+        if self.root_ports[a].blocks_cross_root_p2p(self.root_ports[b]) {
+            return PcieP2pStatus::RootPortErratum;
+        }
+        // Stock divergence SD-5181: product, switch allowlist and passthrough gates remain unlocked.
+        if (self.force_p2p & FORCE_P2P_DEFAULT) == 0
+            || self.translating_iommu[a]
+            || self.translating_iommu[b]
+            || self.lacks_p2p_mailbox(gpu_a)
+            || self.lacks_p2p_mailbox(gpu_b)
+        {
+            PcieP2pStatus::Unsupported
+        } else {
+            PcieP2pStatus::Allowed
+        }
     }
     fn has_egm_peer_ids(&self, gpu_id: u32) -> bool {
         self.gpus

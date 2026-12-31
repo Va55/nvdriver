@@ -20,12 +20,11 @@ NODE_MUTEX = re.compile(
     r"\b(?:mutex_lock_interruptible\s*\(\s*&nv_rs_rmapi_lock\s*\)"
     r"|nv_rs_rmapi_lock_acquire_interruptible\s*\(\s*\))"
 )
-NODE_UNLOCK = re.compile(r"\bmutex_unlock\s*\(\s*&nv_rs_rmapi_lock\s*\)")
 CALLER_HOLDS_NODE = ("uvm_bind_channel_resources", "uvm_hw_set_page_directory")
 NATIVE_CALL = re.compile(
     r"\b(?:uvm_hw_(?!set_page_directory\b)\w+|(?:setup|teardown)_p2p_mailbox_pair)\s*\("
 )
-NODE_UNLOCK = re.compile(r"\bmutex_unlock\s*\(\s*&nv_rs_rmapi_lock\s*\)\s*;")
+NODE_UNLOCK = re.compile(r"\bnv_rs_rmapi_node_unlock\s*\(\s*\)\s*;")
 UNPIN_TOKEN = r"\bnv_rs_rmapi_os_unlock_user_pages\s*\(\s*pp\s*\.\s*token\s*\)\s*;"
 SIGNATURE = re.compile(
     r'\bpub\s+unsafe\s+extern\s+"C"\s+fn\s+nv_rs_uvm_iface_(\w+)\s*'
@@ -1268,15 +1267,45 @@ class TestNodeLockOrder(unittest.TestCase):
     def test_release_holds_node_mutex(self):
         body = c_body(self.rmapi, "nv_rs_rmapi_release")
         events = re.findall(
-            r"\b(?:(mutex_lock|mutex_unlock)\s*\(\s*&nv_rs_rmapi_lock\s*\)"
-            r"|nv_rs_rmapi_lock_(acquire)\s*\(\s*\))"
-            r"|\bnv_rs_rmapi_(close|gpu_release)\s*\(",
-            body,
+            r"\bnv_rs_rmapi_(lock_acquire|close|gpu_release|node_unlock)\s*\(", body
         )
-        self.assertEqual(
-            [("mutex_lock" if acq else lock) or call for lock, acq, call in events],
-            ["mutex_lock", "close", "gpu_release", "mutex_unlock"],
+        self.assertEqual(events, ["lock_acquire", "close", "gpu_release", "node_unlock"])
+
+    def test_node_unlock_publishes_committed_vram_before_releasing_mutex(self):
+        body = c_body(self.rmapi, "nv_rs_rmapi_node_unlock")
+        raw = r"\bmutex_unlock\s*\(\s*&nv_rs_rmapi_lock\s*\)"
+        unlock = re.search(raw, body)
+        commit = re.search(r"\bnv_rs_rmapi_commit_client_vram\s*\(\s*\)", body)
+        self.assertIsNotNone(unlock)
+        self.assertIsNotNone(commit)
+        self.assertLess(commit.start(), unlock.start())
+        self.assertEqual(len(re.findall(raw, self.rmapi)), 1)
+
+    def test_procfs_client_vram_uses_only_the_snapshot_read_path(self):
+        show = c_body(self.rmapi, "nv_rs_proc_gpu_client_vram_show")
+        events = re.findall(
+            r"\b(spin_lock_irqsave|nv_rs_gpu_owner_read_client_vram|"
+            r"spin_unlock_irqrestore|nv_rs_proc_gpu_memory_emit)\s*\(", show
         )
+        self.assertEqual(events, [
+            "spin_lock_irqsave", "nv_rs_gpu_owner_read_client_vram",
+            "spin_unlock_irqrestore", "nv_rs_proc_gpu_memory_emit",
+        ])
+        owner = (ROOT / "kernel-open/nvidia/gpu_owner.c").read_text(encoding="utf-8")
+        read = c_body(owner, "nv_rs_gpu_owner_read_client_vram")
+        rust = (ROOT / "src/nvidia/kernel/rmapi_node.rs").read_text(encoding="utf-8")
+        ffi = dict(rust_functions(rust))["nv_rs_rmapi_read_client_vram"]
+        self.assertIn("nv_rs_rmapi_read_client_vram(", read)
+        self.assertIn("client_vram::read(", ffi)
+        forbidden = (
+            r"\b(?:mutex_(?:try)?lock\w*|\w*rmapi_(?:node_)?lock\w*|"
+            r"\w*NodeLockGuard|\w*bar1\w*(?:retry|unmap)\w*|"
+            r"\w*retry\w*bar1\w*|nv_rs_rmapi_memory_report)\b"
+        )
+        for body in (show, c_body(self.rmapi, "nv_rs_proc_gpu_memory_emit"), read,
+                     c_body(owner, "nv_rs_gpu_owner_saved_runtime_ready"),
+                     c_body(owner, "nv_rs_gpu_owner_finish_read"), ffi):
+            self.assertNotRegex(without_comments(body), forbidden)
 
     def test_hwmon_removal_leaves_registration_lock_before_draining(self):
         source = (ROOT / "kernel-open/nvidia/hwmon_adapter.c").read_text(encoding="utf-8")

@@ -998,6 +998,11 @@ pub fn control_info(cmd: u32) -> Option<&'static ControlMethod> {
     control_info_in(abi::current(), cmd)
 }
 
+/// Whether the method exports `RMCTRL_FLAGS_COPYOUT_ON_ERROR`. Unknown commands have no flags.
+pub fn control_copies_out_on_error(cmd: u32) -> bool {
+    control_info(cmd).is_some_and(|method| method.flags & RMCTRL_COPYOUT_ON_ERROR != 0)
+}
+
 /// [`control_info`] in the tables of `abi`. The synthetic entries are commands the original
 /// answers outside its export tables (the deprecated-command converters); `0x3d0f` is in
 /// the 615.71.09 table itself.

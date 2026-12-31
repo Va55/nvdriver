@@ -2,17 +2,20 @@
 //!
 //! Stock gets a clock's voltage from the VBIOS V/F curve: a chain of VFE equations (PERF table `0x20`) that
 //! the GPC program of the Clock Programming table names. The curve depends on the voltage, the temperature
-//! and a speed fuse of the die. The PMU evaluates it in stock; here the CPU does, with integers. Nothing
-//! uses the result for a clock or a voltage yet.
+//! and a speed fuse of the die. The PMU evaluates it in stock; here the CPU does, with integers. For a clock
+//! above 1290 MHz the result is the lowest rail ([`CardRail::floor_uv`], stock divergence SD-5031).
 //!
 //! [O] An equation is clamped to its own range, then its `next` equation is added. These rules
 //! reproduce 14 curve points that stock reported on two Tesla V100 PCIe (#534), with one fitted fuse value for each
 //! card. Anything else in the tables gives `None`.
 
 use super::{parse_clk_prog_master_ratio, vfe, Vbios, Vfe};
-use crate::gpu::gv100_p0_boost::TEMP_HOT_ENTER_C;
+use crate::gpu::gv100_p0_boost::{AUTO_OPEN_LOOP_MAX_GPC_NDIV, TEMP_HOT_ENTER_C};
 use crate::gpu::pmu_clk_groups::ClkTables;
 use crate::gpu::pmu_volt::{MAX_SAFE_VOLT_UV, MIN_SAFE_VOLT_UV, VOLT_STEP_UV};
+
+/// Added to the curve: stock lowers the clock in hardware when the rail droops, and a fixed clock can't.
+pub const MARGIN_UV: u32 = 43_750;
 
 const POINTS: usize = ((MAX_SAFE_VOLT_UV - MIN_SAFE_VOLT_UV) / VOLT_STEP_UV) as usize + 1;
 const MAX_DEPTH: u32 = 8;
@@ -39,9 +42,10 @@ impl CardRail {
     };
 
     /// Reads the curve of one card. `fuse` gives the PMU's value of a fuse variable. `None`: do not use `self`.
+    /// `Some(true)`: the curve uses that value as it is, not the VBIOS default or an end of the VBIOS range.
     /// In place, because the kernel object can't copy more than 64 bytes without `memcpy`.
     #[inline(never)]
-    pub fn read(&mut self, vb: &Vbios<'_>, fuse: impl FnMut(usize) -> Option<u32>) -> Option<()> {
+    pub fn read(&mut self, vb: &Vbios<'_>, fuse: impl FnMut(usize) -> Option<u32>) -> Option<bool> {
         let (bit, base, expansion) = (vb.directory.offset as u32, vb.base, vb.expansion);
         let program = ClkTables::parse(vb.rom, bit, base, expansion)?.gpc_program();
         let program = parse_clk_prog_master_ratio(vb.rom, bit, base, expansion, program)?;
@@ -51,6 +55,7 @@ impl CardRail {
             vfe: vfe(vb)?,
             fuse,
             speed: None,
+            real: false,
             temp_c: 0,
             uv: 0,
             work: 0,
@@ -71,7 +76,15 @@ impl CardRail {
             *ndiv = ((2 * mhz.max(0) + 1) / 15).min(255) as u8;
         }
         self.speed = (curve.speed?.1 / ONE) as u16;
-        Some(())
+        Some(curve.real)
+    }
+
+    /// A made-up curve: the NDIV that it reaches at each voltage.
+    #[cfg(test)]
+    pub(crate) fn set_reach(&mut self, reach: impl Fn(u32) -> u8) {
+        for (step, ndiv) in self.reach.iter_mut().enumerate() {
+            *ndiv = reach(MIN_SAFE_VOLT_UV + step as u32 * VOLT_STEP_UV);
+        }
     }
 
     /// The curve's voltage for `ndiv`: the first step that reaches it, as stock takes it.
@@ -79,6 +92,32 @@ impl CardRail {
         let reached = |&reach: &u8| u16::from(reach) >= ndiv;
         let step = self.reach.iter().position(reached)?;
         Some(MIN_SAFE_VOLT_UV + step as u32 * VOLT_STEP_UV)
+    }
+
+    /// The lowest rail in uV that `card` may have at `ndiv`. 0: the curve adds nothing, also for every clock up
+    /// to the automatic one. `u32::MAX`: no rail up to 1,050 mV is enough.
+    pub fn floor_uv(card: Option<&Self>, ndiv: u16) -> u32 {
+        let Some(card) = card.filter(|_| ndiv > AUTO_OPEN_LOOP_MAX_GPC_NDIV) else {
+            return 0;
+        };
+        card.curve_uv(ndiv)
+            .map(|uv| uv + MARGIN_UV)
+            .filter(|&uv| uv <= MAX_SAFE_VOLT_UV)
+            .unwrap_or(u32::MAX)
+    }
+
+    /// The highest clock up to `ndiv` that `rail_uv` carries by the curve. It does not go below the automatic one.
+    pub fn cap(card: Option<&Self>, mut ndiv: u16, rail_uv: u32) -> u16 {
+        while Self::floor_uv(card, ndiv) > rail_uv {
+            ndiv -= 1;
+        }
+        ndiv
+    }
+}
+
+impl Default for CardRail {
+    fn default() -> Self {
+        Self::BLANK
     }
 }
 
@@ -109,6 +148,8 @@ struct Curve<'v, 'a, F> {
     fuse: F,
     /// The fuse variable that the curve uses, and its value.
     speed: Option<(usize, i64)>,
+    /// `speed` is the PMU's value, unchanged.
+    real: bool,
     temp_c: i64,
     uv: i64,
     /// Equations and variables that this point may still use.
@@ -157,7 +198,8 @@ impl<F: FnMut(usize) -> Option<u32>> Curve<'_, '_, F> {
         if self.vb.b(at + 12)? != 0 || self.vb.u32(at + 21)? != 0 {
             return None;
         }
-        let value = match (self.fuse)(index).filter(|&value| value != 0) {
+        let pmu = (self.fuse)(index).filter(|&value| value != 0);
+        let value = match pmu {
             Some(value) => i64::from(value),
             // The scale has 12 fraction bits.
             None => {
@@ -165,7 +207,9 @@ impl<F: FnMut(usize) -> Option<u32>> Curve<'_, '_, F> {
                 (default * i64::from(self.vb.u32(at + 17)? & 0xff_ffff)) >> 12
             }
         };
-        let value = self.within(at + 1, value * ONE)?;
+        let raw = value * ONE;
+        let value = self.within(at + 1, raw)?;
+        self.real = pmu.is_some() && value == raw;
         self.speed = Some((index, value));
         Some(value)
     }

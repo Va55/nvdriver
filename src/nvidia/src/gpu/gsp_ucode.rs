@@ -34,7 +34,7 @@ pub struct GspBootUcode {
     pub version: u32,
 }
 
-/// The GSP-FMC of GB202..GB207, as `tools/extract_gsp_boot_ucode.py --chip gb202` writes it.
+/// The GSP-FMC of GB202..GB207 (R580), as `tools/extract_gsp_boot_ucode.py --chip gb202` writes it.
 pub const FMC_GB202_FIRMWARE: &str = "nvidia/gb202/gsp/fmc-580.bin";
 /// The RSA-3K GSP-FMC of GB20B/GB20C (DGX Spark GB10).
 pub const FMC_GB20B_FIRMWARE: &str = "nvidia/gb20b/gsp/fmc-580.bin";

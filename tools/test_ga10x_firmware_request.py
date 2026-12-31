@@ -685,8 +685,9 @@ mod attach {
         pci: *mut c_void, regs: Regs, dma: LinuxDma, dma_open: bool, bus_master: BootBusMaster,
         fw_family: GspFirmwareChipFamily, sysmem_flush: FlushPage, sysmem_flush_programmed: bool,
         gmc: bool, launch_reached: bool, suspend_gen: u64,
-        parked: fw::Parked, park_buf: Option<Box<[u8]>>,
+        parked: fw::Parked, park_buf: Option<Box<[u8]>>, owed_ctrl: OwedReply,
     }
+    @OWED_REPLY@
     fn alloc_zeroed(bytes: usize) -> *mut u8 {
         assert_eq!(bytes, core::mem::size_of::<Ga10xGsp>());
         Heap::<Ga10xGsp>::allocate().cast()
@@ -730,6 +731,7 @@ mod attach {
         let mut allocation = alloc_state().unwrap();
         assert_eq!(allocation.get().parked, fw::Parked::Free);
         assert!(allocation.get().park_buf.is_none());
+        assert!(matches!(allocation.get().owed_ctrl, OwedReply::None));
         drop(allocation);
         super::STATE.with(|cell| assert_eq!(cell.borrow().live_heaps, 0));
     }
@@ -1120,6 +1122,7 @@ def make_harness(source: str, image: str, core: str, pci: str, le: str, firmware
                 if re.search(rf"fn {name}\(", source)]
     replacements = {
         "@PARKED@": extract_item(core, r"^pub enum Parked\b"),
+        "@OWED_REPLY@": extract_item(source, r"^enum OwedReply\b"),
         "@ALLOC_STATE@": extract_item(source, r"^pub\(crate\) fn alloc_state\("),
         "@BOOT_FAILURE@": extract_item(source, r"^pub\(crate\) struct BootFailure\b"),
         "@BOOT_ENTRY@": extract_item(source, r"^pub\(crate\) fn boot\("),

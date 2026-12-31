@@ -133,7 +133,14 @@ pub(crate) fn spin_then_sleep_pause(spins: &mut u32) {
 #[cfg(not(nv_rs_edu_guest))]
 pub(crate) fn fast_post_nonstall(gpu: u32, mask: u32) -> u32 {
     // SAFETY: `nv_rs_rmapi_fast_post_nonstall` is provided by the C shim and safe to call from IRQ context.
-    unsafe { nv_rs_rmapi_fast_post_nonstall(gpu, mask) }
+    let remaining = unsafe { nv_rs_rmapi_fast_post_nonstall(gpu, mask) };
+    // Pair with the registering thread's fence before its second semaphore load.
+    core::sync::atomic::fence(core::sync::atomic::Ordering::SeqCst);
+    if crate::gsp_route::fast_semsurf_has_waiters() {
+        mask
+    } else {
+        remaining
+    }
 }
 
 #[cfg(nv_rs_edu_guest)]
@@ -1431,14 +1438,12 @@ impl Events {
     /// `client` when `h_event == 0`) without blocking. If a matching callback is currently
     /// executing on another thread, returns `Some(seq)` so the caller can pin the slot and join
     /// that execution via [`Self::wait_kernel_cb_exec`] strictly outside `nv_rs_rmapi_node_lock`.
-    #[allow(dead_code)]
     pub(crate) fn cancel_queued_kernel_cb(&self, client: u32, h_event: u32) -> Option<u32> {
         self.kcb.cancel_queued(client, h_event)
     }
 
     /// Waits until the callback execution observed at `seq` by [`Self::cancel_queued_kernel_cb`]
     /// has returned. Caller must NOT hold `nv_rs_rmapi_node_lock`.
-    #[allow(dead_code)]
     pub(crate) fn wait_kernel_cb_exec(&self, seq: u32) {
         self.kcb.wait_exec(seq);
     }
@@ -1446,6 +1451,7 @@ impl Events {
     /// Cancels all queued `0x78`/`0x7e` callbacks for `(client, h_event)` (or all callbacks for
     /// `client` when `h_event == 0`) and waits until any currently executing matching callback
     /// returns so the caller can safely free callback state.
+    #[cfg(test)]
     pub(crate) fn cancel_kernel_cb(&self, client: u32, h_event: u32) {
         self.kcb.cancel(client, h_event);
     }
@@ -1526,9 +1532,7 @@ pub(crate) fn dispatch_one_modeset(pm: PendingModeset) {
         crate::modeset_ffi::dispatch_irq(kind, pm.gpu_id, head_or_dpy, unplug_mask, Some(vblank_edges));
         true
     });
-    if let Some(g) = crate::ga10x::get(pm.gpu_id) {
-        g.events().dispatch_kernel_cbs();
-    }
+    crate::ga10x::dispatch_pending_kcb_for_gpu(pm.gpu_id);
     if SEMSURF_KCB.has_pending() {
         SEMSURF_KCB.dispatch();
     }
@@ -3181,11 +3185,14 @@ impl Gv100 {
     }
 
     /// Enabled stall interrupts still pending (`NV_PMC_INTR(0)` & `NV_PMC_INTR_EN(0)`); 0 if a read fails.
-    fn stall_left(&self) -> u32 {
+    fn stall_left(&self, status: Option<u32>) -> u32 {
         let pci = self.pci.load(Ordering::Relaxed);
-        let raw = rd(pci, 0x100);
+        let raw = status.unwrap_or_else(|| rd(pci, 0x100));
+        if raw == 0 || is_pri_fault_word(raw) {
+            return 0;
+        }
         let en = rd(pci, 0x140);
-        if is_pri_fault_word(raw) || is_pri_fault_word(en) {
+        if is_pri_fault_word(en) {
             0
         } else {
             raw & en
@@ -3328,14 +3335,22 @@ unsafe extern "C" fn chain_top(ctx: *mut c_void, vector: u32) -> u32 {
         let Some(inner) = e.inner else {
             return gv100_top(ctx, vector);
         };
-        let look = || (inner.top)(e.inner_ctx, vector);
-        let mut a = look();
+        let look = || {
+            if e.inner_is_live_irq {
+                crate::rmapi_engine::live_irq_top_status(e.inner_ctx)
+            } else {
+                ((inner.top)(e.inner_ctx, vector), None)
+            }
+        };
+        let (mut a, mut status) = look();
         let (ours, _) = e.top_outcome();
         let pci = e.pci.load(Ordering::Relaxed);
-        let mut left = if a == WAKE_THREAD { 0 } else { e.stall_left() };
+        // Re-arm delivers an MSI for any stall arriving after this status sample.
+        // A nonzero sample can include enabled stall sources outside the inner mask.
+        let mut left = if a == WAKE_THREAD { 0 } else { e.stall_left(status) };
         if left != 0 {
-            a = look();
-            left = if a == WAKE_THREAD { 0 } else { left & e.stall_left() };
+            (a, status) = look();
+            left = if a == WAKE_THREAD { 0 } else { left & e.stall_left(status) };
         }
         if left != 0 {
             wr(pci, 0x180, left);
@@ -3344,7 +3359,7 @@ unsafe extern "C" fn chain_top(ctx: *mut c_void, vector: u32) -> u32 {
             if clear != 0 {
                 wr(pci, 0x160, clear);
             }
-            a = look();
+            a = look().0;
         }
         let pending = e.pending.load(Ordering::Acquire) != 0;
         if a == WAKE_THREAD {

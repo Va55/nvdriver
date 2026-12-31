@@ -5,6 +5,8 @@ bool nv_rs_pci_get(struct nv_rs_pci*p){if(!p||p->refs<=0)return false;p->refs++;
 void nv_rs_pci_put(struct nv_rs_pci*p){p->refs--;assert(p->refs>=1);}
 struct device*nv_rs_pci_device(struct nv_rs_pci*p){return &p->pdev.dev;}
 bool nv_rs_pci_is_removed(struct nv_rs_pci*p){return !p||p->removed;}
+static bool aer_mmio_blocked;
+bool nv_rs_pci_is_aer_mmio_blocked(struct nv_rs_pci*p){return p && aer_mmio_blocked;}
 static struct nv_rs_irq *expected_retired;
 static struct nv_rs_irq *temporary_owner;
 struct ctx {int mask_error,post_sync_mask_error,unmask_error,top_result,masks,unmasks,temporary_arms,tops,threads,fail_mask_on_call;bool remove_on_mask,remove_on_post_sync_mask,remove_on_unmask,remove_on_fail_mask_call,latch_all_bank_on_unmask;unsigned int active_mask,stuck_mask,effective_en;};
@@ -659,5 +661,19 @@ int main(void){unsigned tests=0;struct nv_rs_pci pci={.refs=1};struct ctx c={.to
  tests++;
 
  reset();
- return tests == 48 ? 0 : 1;
+ /* The frozen link joins Linux handlers without claiming GPU masking.
+  * Normal quiescence after reset must retry the deferred mask. */
+ assert(!nv_rs_irq_prepare(&pci, 7, 4, &ops, &c, &irq));
+ assert(!nv_rs_irq_arm(irq));
+ masks = c.masks;
+ aer_mmio_blocked = true;
+ assert(nv_rs_irq_quiesce(irq) == -EAGAIN);
+ assert(!irq->armed && !irq->lines_enabled && irq->mask_required);
+ assert(c.masks == masks && disables == 2 && syncs >= 2);
+ aer_mmio_blocked = false;
+ assert(!nv_rs_irq_quiesce(irq) && !irq->mask_required && c.masks > masks);
+ assert(!nv_rs_irq_close(irq));
+ tests++;
+ reset();
+ return tests == 49 ? 0 : 1;
 }

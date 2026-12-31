@@ -12,10 +12,11 @@
 //! two and write the SWDX PES mask (`0x41_81d0`). The golden-context side already exists
 //! as [`gr_golden::create_golden_diag_gp10x`](super::gr_golden::create_golden_diag_gp10x);
 //! [`Topology::regions`] produces the geometry it takes.
+use super::gp100_gr_init::{read, wait_quiet};
 use super::gr_golden::{
-    crstr_share, encode_crstr_tile_map, is_pri_error, pascal_tile_map, GoldenRegions, Io,
-    PascalTopology, GENERIC, GPC_STRIDE, GPC_UNICAST_BASE, MAX_POLLS, PPC_IN_GPC_BASE, PPC_STRIDE,
-    TIMEOUT, TPC_IN_GPC_BASE, TPC_STRIDE,
+    crstr_share, encode_crstr_tile_map, pascal_tile_map, GoldenRegions, Io, PascalTopology,
+    GENERIC, GPC_STRIDE, GPC_UNICAST_BASE, PPC_IN_GPC_BASE, PPC_STRIDE, TPC_IN_GPC_BASE,
+    TPC_STRIDE,
 };
 use super::pascal_sm_order::{MAX_GPCS, MAX_TPCS_PER_GPC};
 use crate::le::idx;
@@ -63,14 +64,6 @@ impl Topology {
 
 const fn gpc_register(gpc: u32, offset: u32) -> u32 {
     GPC_UNICAST_BASE + gpc * GPC_STRIDE + offset
-}
-
-fn read<I: Io>(io: &mut I, register: u32) -> Result<u32, NvStatus> {
-    let value = io.read32(register);
-    if is_pri_error(value) {
-        return Err(TIMEOUT);
-    }
-    Ok(value)
 }
 
 fn set_bits<I: Io>(io: &mut I, register: u32, bits: u32) -> Result<(), NvStatus> {
@@ -152,18 +145,6 @@ fn init_gpc_mmu<I: Io>(io: &mut I) -> Result<(), NvStatus> {
         io.write32(gpc, value);
     }
     Ok(())
-}
-
-/// Waits for `NV_PGRAPH_ACTIVITY` to clear. The golden path's `wait_gr_idle` returns at once
-/// here, since no context is resident yet.
-fn wait_quiet<I: Io>(io: &mut I) -> Result<(), NvStatus> {
-    for _ in 0..MAX_POLLS {
-        if read(io, super::gr_golden::GR_ACTIVITY_PENDING)? & 1 == 0 {
-            return Ok(());
-        }
-        io.delay_us(1);
-    }
-    Err(TIMEOUT)
 }
 
 /// `gf100_gr_init_vsc_stream_master`, `gf100_gr_init_zcull`, `gm200_gr_init_num_active_ltcs`,

@@ -322,6 +322,33 @@ fn validate_entry<'a>(
     Ok(record)
 }
 
+/// Firmware selected by the GP104 OBJMSENC HAL for a non-light-secure
+/// encoder. The two physical instances share these immutable records.
+#[derive(Clone, Copy)]
+pub struct Gp104Nvenc<'a> {
+    pub image: Record<'a>,
+    pub segments: Record<'a>,
+}
+
+impl<'a> Gp104Nvenc<'a> {
+    /// _nv046393rm dispatches to OBJMSENC+0x218 and +0x230. On GP104 those
+    /// getters (_nv046336rm and _nv046326rm) return the direct descriptors;
+    /// OBJMSENC+0x248 returns a null auxiliary descriptor.
+    pub fn non_light_secure(pack: Pack<'a>, instance: u32) -> Option<Self> {
+        if instance > 1 {
+            return None;
+        }
+        let image = pack.descriptor(0x114_aca0)?;
+        let segments = pack.descriptor(0x114_add8)?;
+        if (image.bundle, image.tag, image.header.decoded_size) != (0, 0, 110_336)
+            || (segments.bundle, segments.tag, segments.header.decoded_size) != (0, 0, 236)
+        {
+            return None;
+        }
+        Some(Self { image, segments })
+    }
+}
+
 #[cfg(test)]
 pub(crate) mod tests {
     extern crate std;
@@ -377,6 +404,55 @@ pub(crate) mod tests {
         assert!(pack.descriptor(0x1234).is_none());
         assert!(pack.tagged(0x11430c8, 0x24).is_none());
         assert!(pack.record(2).is_none());
+    }
+
+    #[test]
+    fn gp104_nvenc_non_light_secure_validates_instance_and_descriptors() {
+        let good = build(&[
+            (0x114_aca0, 0, 0, 110_336, 0xb, &[1, 2, 3]),
+            (0x114_add8, 0, 0, 236, 0xb, &[4, 5, 6]),
+        ]);
+        let pack = Pack::parse(&good).unwrap();
+        for inst in [0, 1] {
+            let fw = Gp104Nvenc::non_light_secure(pack, inst).unwrap();
+            assert_eq!(
+                (fw.image.descriptor, fw.segments.descriptor),
+                (0x114_aca0, 0x114_add8)
+            );
+        }
+        assert!(Gp104Nvenc::non_light_secure(pack, 2).is_none());
+        // Missing either descriptor or wrong size/bundle/tag on either descriptor -> None.
+        let cases: &[&[Row<'_>]] = &[
+            &[(0x114_aca0, 0, 0, 110_336, 0xb, &[1])],
+            &[(0x114_add8, 0, 0, 236, 0xb, &[4])],
+            &[
+                (0x114_aca0, 0, 0, 110_332, 0xb, &[1]),
+                (0x114_add8, 0, 0, 236, 0xb, &[4]),
+            ],
+            &[
+                (0x114_aca0, 1, 0, 110_336, 0xb, &[1]),
+                (0x114_add8, 0, 0, 236, 0xb, &[4]),
+            ],
+            &[
+                (0x114_aca0, 0, 1, 110_336, 0xb, &[1]),
+                (0x114_add8, 0, 0, 236, 0xb, &[4]),
+            ],
+            &[
+                (0x114_aca0, 0, 0, 110_336, 0xb, &[1]),
+                (0x114_add8, 0, 0, 232, 0xb, &[4]),
+            ],
+            &[
+                (0x114_aca0, 0, 0, 110_336, 0xb, &[1]),
+                (0x114_add8, 1, 0, 236, 0xb, &[4]),
+            ],
+            &[
+                (0x114_aca0, 0, 0, 110_336, 0xb, &[1]),
+                (0x114_add8, 0, 1, 236, 0xb, &[4]),
+            ],
+        ];
+        for rows in cases {
+            assert!(Gp104Nvenc::non_light_secure(Pack::parse(&build(rows)).unwrap(), 0).is_none());
+        }
     }
 
     #[test]

@@ -126,6 +126,8 @@ sh tools/validate_all.sh --offline
 
 The module options (clocks, HBM tuning, P2P, NVENC, hwmon, GSP-RM version) are in
 [docs/MODULE_PARAMETERS.md](docs/MODULE_PARAMETERS.md).
+Use [`tools/nvdriver_status.py`](docs/MODULE_PARAMETERS.md#read-only-telemetry-cli-toolsnvdriver_statuspy)
+for read-only JSON discovery and telemetry, including [PCI binding status](docs/DRIVER_PROFILES.md#pci-binding-status-in-sysfs).
 
 ### 4. Desktop
 

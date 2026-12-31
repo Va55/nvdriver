@@ -18,6 +18,9 @@ from check_drm_ioctl_abi import extract_rs_drm_uapi_section, rs_drm_table_suffix
 from test_drm_master_lifecycle import DRM_SOURCE, cc_cmd, extract_function, run_probe  # noqa: E402
 
 FUNCTIONS = (
+    "static inline bool nv_rs_drm_modeset_ready(",
+    "static inline int nv_rs_drm_enter_modeset_err(",
+    "static inline int nv_rs_drm_enter_modeset(",
     "static int nv_rs_create_sync_file_fd(",
     "static int nv_rs_ioctl_semsurf_export_to_syncobj_point(",
     "static int nv_rs_ioctl_syncobj_get_syncfd(",
@@ -67,7 +70,14 @@ struct dma_fence_chain { int unused; };
 struct file { int unused; };
 struct sync_file { struct file *file; };
 struct nv_rs_drm_device { struct drm_device drm; void *kms_dev; };
-struct nv_rs_gem_object { struct drm_gem_object base; int kind; };
+enum nv_rs_gem_kind {
+	NV_RS_GEM_NVKMS           = 0,
+	NV_RS_GEM_DMABUF          = 1,
+	NV_RS_GEM_USERMEMORY      = 2,
+	NV_RS_GEM_FENCE_CTX       = 3,
+	NV_RS_GEM_PRIME_FENCE_CTX = 4,
+};
+struct nv_rs_gem_object { struct drm_gem_object base; enum nv_rs_gem_kind kind; };
 
 #define IS_ERR(p) ((uintptr_t)(p) >= (uintptr_t)-4095)
 #define PTR_ERR(p) ((int)(intptr_t)(p))
@@ -93,7 +103,7 @@ static struct {
 
 /* What the handlers did. */
 static struct {
-	int entered, chains, validated, fences, points, fds_open, installed;
+	int entered, ctx_lookups, syncobj_lookups, chains, validated, fences, points, fds_open, installed;
 	u8 kms, found;
 	u32 type, timeout_ms;
 	u64 wait_value, point, find_point;
@@ -112,6 +122,7 @@ static void drm_dev_exit(int idx) { assert(idx == 5); seen.entered--; }
 static struct drm_gem_object *drm_gem_object_lookup(struct drm_file *f, u32 handle)
 {
 	assert(f == &filp && handle == CTX_HANDLE);
+	seen.ctx_lookups++;
 	if (in.no_ctx)
 		return NULL;
 	ctx.base.refs++;
@@ -122,6 +133,7 @@ static void drm_gem_object_put(struct drm_gem_object *o) { assert(o == &ctx.base
 static struct drm_syncobj *drm_syncobj_find(struct drm_file *f, u32 handle)
 {
 	assert(f == &filp && handle == SYNCOBJ_HANDLE);
+	seen.syncobj_lookups++;
 	if (in.no_syncobj)
 		return NULL;
 	syncobj.refs++;
@@ -242,34 +254,54 @@ static int export(u64 point)
 
 static void test_export(void)
 {
-	static const struct { bool no_ctx, no_syncobj, modeset_off, no_kms; int kind; u32 type; } args[] = {
-		{ .kind = 3, .type = 3 },
-		{ .kind = 0, .type = 0 },
-		{ .kind = 4, .type = 4 },
-		{ .no_ctx = true, .type = NV_GEM_OBJECT_UNKNOWN },
-		{ .no_syncobj = true, .kind = 3, .type = 3 },
-		{ .no_ctx = true, .no_syncobj = true, .type = NV_GEM_OBJECT_UNKNOWN },
-		{ .modeset_off = true, .kind = 3, .type = 3 },
-		{ .no_kms = true, .kind = 3, .type = 3 },
+	static const struct { bool no_ctx, no_syncobj; enum nv_rs_gem_kind kind; u32 type; int want_syncobj_lookups; } args[] = {
+		{ .kind = NV_RS_GEM_FENCE_CTX, .type = 3, .want_syncobj_lookups = 1 },
+		{ .kind = NV_RS_GEM_NVKMS, .type = 0, .want_syncobj_lookups = 0 },
+		{ .kind = NV_RS_GEM_PRIME_FENCE_CTX, .type = 4, .want_syncobj_lookups = 0 },
+		{ .no_ctx = true, .type = NV_GEM_OBJECT_UNKNOWN, .want_syncobj_lookups = 0 },
+		{ .no_syncobj = true, .kind = NV_RS_GEM_FENCE_CTX, .type = 3, .want_syncobj_lookups = 1 },
+		{ .no_ctx = true, .no_syncobj = true, .type = NV_GEM_OBJECT_UNKNOWN, .want_syncobj_lookups = 0 },
 	};
 
 	reset();
 	in.gone = true;
-	assert(export(7) == -ENODEV && seen.validated == 0);
+	assert(export(7) == -ENODEV && seen.ctx_lookups == 0 && seen.syncobj_lookups == 0 && seen.validated == 0);
 
+	/* Stock 620.73.04 nvidia-drm-fence.c:1846: disabled modeset / missing kms_dev
+	 * returns -EOPNOTSUPP immediately, with zero GEM and syncobj lookups. */
+	for (int mode = 0; mode < 2; mode++) {
+		reset();
+		modeset = mode != 0;
+		if (mode == 1)
+			dev.kms_dev = NULL;
+		in.validate = -ERANGE;
+		assert(export(7) == -EOPNOTSUPP);
+		assert(seen.ctx_lookups == 0 && seen.syncobj_lookups == 0 && seen.validated == 0);
+		assert(seen.fences == 0 && seen.points == 0);
+	}
+
+	/* Stock 620.73.04 nvidia-drm-fence.c:1853-1878: missing or wrong-kind context
+	 * rejects before drm_syncobj_find() (zero syncobj lookups). */
 	for (size_t i = 0; i < sizeof(args) / sizeof(args[0]); i++) {
 		reset();
 		in.no_ctx = args[i].no_ctx;
 		in.no_syncobj = args[i].no_syncobj;
 		in.validate = -ERANGE;
-		modeset = !args[i].modeset_off;
-		if (args[i].no_kms)
-			dev.kms_dev = NULL;
 		ctx.kind = args[i].kind;
 		assert(export(7) == -ERANGE && seen.validated == 1);
-		assert(seen.kms == !(args[i].modeset_off || args[i].no_kms));
-		assert(seen.type == args[i].type && seen.found == !args[i].no_syncobj);
+		assert(seen.ctx_lookups == 1 && seen.syncobj_lookups == args[i].want_syncobj_lookups);
+		assert(seen.kms == 1 && seen.type == args[i].type);
+		assert(seen.found == (args[i].want_syncobj_lookups && !args[i].no_syncobj));
 		assert(seen.fences == 0 && seen.points == 0);
+
+		if (args[i].want_syncobj_lookups == 0) {
+			/* Even if the validator returned 0, invalid context must not take a syncobj ref. */
+			reset();
+			in.no_ctx = args[i].no_ctx;
+			ctx.kind = args[i].kind;
+			assert(export(7) == -EINVAL && seen.ctx_lookups == 1 && seen.syncobj_lookups == 0);
+			assert(seen.fences == 0 && seen.points == 0);
+		}
 	}
 
 	reset();
@@ -302,17 +334,29 @@ static void test_get_syncfd(void)
 {
 	reset();
 	in.gone = true;
-	assert(get_syncfd() == -ENODEV && seen.validated == 0);
+	assert(get_syncfd() == -ENODEV && seen.syncobj_lookups == 0 && seen.validated == 0);
 
-	for (int i = 0; i < 3; i++) {
+	/* Stock 620.73.04 nvidia-drm-fence.c:1948: disabled modeset / missing kms_dev
+	 * returns -EOPNOTSUPP before drm_syncobj_find(). */
+	for (int mode = 0; mode < 2; mode++) {
+		for (int missing = 0; missing <= 1; missing++) {
+			reset();
+			modeset = mode != 0;
+			if (mode == 1)
+				dev.kms_dev = NULL;
+			in.no_syncobj = missing != 0;
+			in.validate = -ERANGE;
+			assert(get_syncfd() == -EOPNOTSUPP);
+			assert(seen.syncobj_lookups == 0 && seen.validated == 0 && seen.find_point == 0);
+		}
+	}
+
+	for (int missing = 0; missing <= 1; missing++) {
 		reset();
-		in.no_syncobj = i == 0;
-		modeset = i != 1;
-		if (i == 2)
-			dev.kms_dev = NULL;
+		in.no_syncobj = missing != 0;
 		in.validate = -ERANGE;
-		assert(get_syncfd() == -ERANGE && seen.validated == 1);
-		assert(seen.kms == (i == 0) && seen.found == (i != 0) && seen.find_point == 0);
+		assert(get_syncfd() == -ERANGE && seen.syncobj_lookups == 1 && seen.validated == 1);
+		assert(seen.kms == 1 && seen.found == (missing == 0) && seen.find_point == 0);
 	}
 
 	reset();

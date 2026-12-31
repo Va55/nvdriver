@@ -13,6 +13,11 @@ const GENERIC: NvStatus = NvStatus(0xffff);
 pub trait RegisterIo {
     fn read32(&mut self, offset: u32) -> Result<u32, NvStatus>;
     fn write32(&mut self, offset: u32, value: u32) -> Result<(), NvStatus>;
+    /// Masks an asserted replayable fault notification owned by this IRQ and schedules its service.
+    /// With no sampled status, the IRQ backend checks for a notification that arrived during the pass.
+    fn defer_replayable_fault_irq(&mut self, _hub_status: Option<u32>) -> Result<bool, NvStatus> {
+        Ok(false)
+    }
     /// Makes a command-queue update visible to the device before the producer
     /// head register is rung. Hosts backed by non-coherent DMA must override
     /// this; register-only mocks use the no-op default.

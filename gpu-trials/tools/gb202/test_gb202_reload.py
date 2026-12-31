@@ -20,6 +20,7 @@ from pathlib import Path
 from unittest import mock
 
 HERE = Path(__file__).resolve().parent
+ROOT = HERE.parents[2]
 sys.path.insert(0, str(HERE))
 import vram_pattern as vp  # noqa: E402
 
@@ -466,6 +467,7 @@ STUB_TOOL = '''#!/bin/sh
 echo "$(basename "$0") $*" >> "$STUB_LOG"
 case "$(basename "$0")" in
   rmmod) [ -n "$STUB_RMMOD_SLEEP" ] && sleep "$STUB_RMMOD_SLEEP"
+         [ "$(grep -c '^rmmod' "$STUB_LOG")" != "$STUB_RMMOD_FAILS" ] || exit 1  # only the one with that number
          unbound=$(cat "$STUB_DRV/unbind" 2>/dev/null)
          [ -n "$unbound" ] && rm -f "$STUB_DRV/$unbound"
          if [ "$1" = nvidia_rs ] && [ -z "$unbound" ]; then
@@ -473,12 +475,27 @@ case "$(basename "$0")" in
              exit 1
          fi
          [ "$1" = nvidia_rs ] && [ "${STUB_RMMOD_RC:-0}" = 0 ] && [ -f "$STUB_DRV/bind" ] && : > "$STUB_DRV/bind"
+         [ "$1" = nvidia_rs ] && [ "${STUB_RMMOD_RC:-0}" = 0 ] && rm -f "$STUB_RETENTION/holders/nvidia_rs" \
+             && echo 0 > "$STUB_RETENTION/refcnt"
          exit ${STUB_RMMOD_RC:-0} ;;
   insmod) [ -n "$STUB_INSMOD_SRC" ] && echo "$STUB_INSMOD_SRC" > "$STUB_SRCFILE"
           [ -n "$STUB_INSMOD_NOTE" ] && cp "$STUB_INSMOD_NOTE" "$STUB_NOTEFILE"
           [ "${STUB_INSMOD_RC:-0}" = 0 ] && [ "${STUB_AUTOBIND:-1}" = 1 ] && : > "$STUB_DRV/0000:01:00.0"
+          [ "${STUB_INSMOD_RC:-0}" = 0 ] && : > "$STUB_RETENTION/holders/nvidia_rs" && echo 1 > "$STUB_RETENTION/refcnt"
           exit ${STUB_INSMOD_RC:-0} ;;
 esac
+'''
+
+# Python for the script. What the unbind or the rmmod before query STUB_CLAIM_AT of the claim did to the module that
+# holds it is done here (STUB_CLAIM, a shell command in the module's directory); the answer is dma_retention.py's.
+STUB_PY = f'''#!/bin/sh
+case "$1" in
+  */dma_retention.py)
+      echo "claim? $(shift 2; echo "$*")" >> "$STUB_LOG"
+      [ "$(grep -c '^claim?' "$STUB_LOG")" != "$STUB_CLAIM_AT" ] || (cd "$STUB_RETENTION" && eval "$STUB_CLAIM") ;;
+esac
+{sys.executable} "$@" || exit
+case "$1" in */dma_retention.py) exit "${{STUB_CLAIM_RC:-0}}" ;; esac
 '''
 
 
@@ -486,6 +503,9 @@ esac
 class ShellTests(unittest.TestCase):
     def setUp(self):
         self.tmp = Path(tempfile.mkdtemp(prefix="rl-test-"))
+        self.setUpTree()
+
+    def setUpTree(self):
         sysfs = self.tmp / "sys"
         params = sysfs / "module/nvidia_rs/parameters"
         params.mkdir(parents=True)
@@ -500,6 +520,10 @@ class ShellTests(unittest.TestCase):
         self.drv = drv
         (params.parent / "refcnt").write_text("1\n")
         (params.parent / "holders").mkdir()
+        self.retention = sysfs / "module/nvidia_rs_dma_retention"
+        (self.retention / "holders").mkdir(parents=True)
+        (self.retention / "refcnt").write_text("1\n")
+        (self.retention / "holders/nvidia_rs").write_text("")
         dev = self.tmp / "dev"
         dev.mkdir()
         for n in ("nvidia-rs-rmapi-ctl", "nvidia-rs-rmapi-gpu0"):
@@ -509,6 +533,8 @@ class ShellTests(unittest.TestCase):
         for n in ("insmod", "rmmod"):
             (bin_ / n).write_text(STUB_TOOL, newline="\n")
             (bin_ / n).chmod(0o755)
+        (bin_ / "python").write_text(STUB_PY)
+        (bin_ / "python").chmod(0o755)
         (self.tmp / "helper.py").write_text(STUB_HELPER)
         self.log = self.tmp / "calls.log"
         self.log.write_text("")
@@ -525,6 +551,8 @@ class ShellTests(unittest.TestCase):
         self.pcidev.mkdir()
         (self.pcidev / "enable").write_text("")
         (self.tmp / "uptime").write_text("123.45 99.0\n")
+        # The modules of the test host do not matter.
+        (self.tmp / "modules").write_text("nvidia_rs 1 1 - Live 0x0\nnvidia_rs_dma_retention 1 1 nvidia_rs, Live 0x0\n")
 
     def tool(self, name, body):
         path = self.tmp / "bin" / name
@@ -554,14 +582,15 @@ class ShellTests(unittest.TestCase):
         env.update({
             "RELOAD_SYS": p(self.tmp / "sys"), "RELOAD_DEV": p(self.tmp / "dev"),
             "RELOAD_INSMOD": p(self.tmp / "bin/insmod"), "RELOAD_RMMOD": p(self.tmp / "bin/rmmod"),
-            "RELOAD_HELPER": p(self.tmp / "helper.py"), "RELOAD_PY": p(sys.executable),
+            "RELOAD_HELPER": p(self.tmp / "helper.py"), "RELOAD_PY": p(self.tmp / "bin/python"),
             "RELOAD_LAUNCH": "0", "RELOAD_TMP": p(self.tmp / "work"), "RELOAD_KO": "/fake/nvidia_rs.ko",
             "RELOAD_MODINFO": p(self.tmp / "bin/modinfo"), "RELOAD_DMESG": p(self.tmp / "bin/dmesg"),
             "RELOAD_READELF": p(self.tmp / "bin/readelf"), "STUB_NOTEFILE": str(self.notefile),
             "RELOAD_UPTIME": p(self.tmp / "uptime"), "RELOAD_PCIDEV": p(self.pcidev),
+            "RELOAD_MODULES": p(self.tmp / "modules"),
             "REAL_HELPER_DIR": str(HERE), "STUB_LOG": str(self.log), "STUB_DMESG": str(self.dmesg),
             "STUB_HZ_LINE": HZ_LINE, "STUB_SRCFILE": str(self.tmp / "sys/module/nvidia_rs/srcversion"),
-            "STUB_DRV": p(self.drv),
+            "STUB_DRV": p(self.drv), "STUB_RETENTION": p(self.retention), "RELOAD_REPO": p(ROOT),
         })
         env.update(env_extra)
         t0 = time.monotonic()
@@ -595,6 +624,122 @@ class ShellTests(unittest.TestCase):
             self.assertEqual((out["steps"][unbind], out["steps"][rmmod]), (0, 0), text)
             self.assertLess(text.index(f"RELOAD_LOG step {unbind} rc=0"), text.index(f"RELOAD_LOG step {rmmod} rc=0"))
         self.assertNotIn("Resource temporarily unavailable", text)
+
+    def test_the_helper_that_nvidia_rs_imports_from_stays_loaded(self):
+        (self.tmp / "modules").write_text(self.DISPLAY)
+        out, text, _ = self.run_script()
+        self.assertIs(out["passed"], True, text)
+        self.assertEqual(self.reload_calls(), self.RELOADS)
+
+    # The steps that ask in a clean run: the start, then after each unbind and each rmmod.
+    CLAIM_STEPS = ("claim", "unbind_rmmod", "rmmod", "unbind", "unbind_big", "rmmod_big")
+    # As /proc/modules lists them: the newest first, and the helper cannot go while nvidia_rs is in.
+    DISPLAY = ("nvidia_rs_drm 1 0 - Live 0x0\nnvidia_rs_modeset 1 1 nvidia_rs_drm, Live 0x0\n"
+               "nvidia_rs 1 1 nvidia_rs_modeset, Live 0x0\nnvidia_rs_dma_retention 1 1 nvidia_rs, Live 0x0\n")
+    DISPLAY_STEPS = ("claim", "unbind_rmmod", *["rmmod"] * 3, "unbind", "unbind_big", *["rmmod_big"] * 3)
+    RELOAD = ("claim? nvidia_rs", "rmmod nvidia_rs_drm", "claim? nvidia_rs", "rmmod nvidia_rs_modeset", "claim? nvidia_rs",
+              "rmmod nvidia_rs", "claim? ", "insmod /fake/nvidia_rs.ko pci_target=0000:01:00.0 runtime_engines=1 gsp_abi=580 "
+              "driver_version=580.178.04")
+    RELOADS = ["claim? nvidia_rs", *RELOAD, "claim? nvidia_rs", *RELOAD]
+    # What touches the GPU, puts a module in or takes one out.
+    GPU_OPS = ("fill", "scan", "big", "pramin", "insmod", "rmmod")
+
+    def reload_calls(self):
+        return [line for line in self.log.read_text().splitlines() if line.startswith(("rmmod", "claim?", "insmod"))]
+
+    def stopped_at(self, query, steps=CLAIM_STEPS, modules=None, **env):
+        """Runs the script with STUB_CLAIM before that query, and checks that nothing touches the GPU after it."""
+        shutil.rmtree(self.tmp)
+        self.setUpTree()
+        if modules:
+            (self.tmp / "modules").write_text(modules)
+        step = steps[query - 1]
+        out, text, _ = self.run_script(STUB_CLAIM_AT=str(query), **env)
+        lines = self.log.read_text().splitlines()
+        asked = [i for i, line in enumerate(lines) if line.startswith("claim?")]
+        self.assertEqual(len(asked), query, text)
+        self.assertEqual([line for line in lines[asked[-1]:] if line.split()[0] in self.GPU_OPS], [], text)
+        # What (c) wrote is still there at the unbind of (e), and the rmmod after it clears `bind`.
+        self.assertEqual((self.pcidev / "enable").read_text(), "0\n" if step in ("unbind_big", "rmmod_big") else "")
+        bound = step == "unbind_big" or step == "rmmod_big" and lines[asked[-1] - 1] != "rmmod nvidia_rs"
+        self.assertEqual((self.drv / "bind").read_text().strip(), "0000:01:00.0" if bound else "")
+        self.assertIs(out["passed"], False)
+        self.assertEqual(out["failed_step"], step, text)
+        later = list(out["steps"].values())[list(out["steps"]).index(out["failed_step"]) + 1:]
+        self.assertEqual((out["steps"][out["failed_step"]], set(later)), (99, {255}), text)
+        self.assertNotIn("rmmod nvidia_rs_dma_retention", lines)
+        return text
+
+    def test_a_claim_is_asked_for_after_each_unbind_and_each_rmmod(self):
+        out, text, _ = self.run_script()
+        self.assertIs(out["passed"], True, text)
+        ops = [line for line in self.log.read_text().splitlines() if line.split()[0] in ("claim?", "rmmod", "insmod", "pramin")]
+        self.assertEqual([" ".join(op.split()[:2]) if op.startswith("claim?") else op.split()[0] for op in ops],
+                         ["claim? nvidia_rs", *("claim? nvidia_rs", "rmmod", "claim?", "insmod"),
+                          *("claim? nvidia_rs", "pramin"), *("claim? nvidia_rs", "rmmod", "claim?", "insmod")])
+
+    def test_a_claim_or_an_unknown_state_stops_everything_that_touches_the_gpu(self):
+        # nvidia_rs has one reference itself until the rmmod.
+        cases = [(query, f"echo {1 if 'rmmod' == step[:5] else 2} > refcnt", "is retained")
+                 for query, step in enumerate(self.CLAIM_STEPS, 1)]
+        for query in (1, 2):
+            cases += [(query, "echo junk > refcnt", "is unknown"), (query, "rm -r ../nvidia_rs_dma_retention", "is not loaded")]
+        for query, claim, said in cases:
+            with self.subTest(step=self.CLAIM_STEPS[query - 1], said=said):
+                text = self.stopped_at(query, STUB_CLAIM=claim)
+                self.assertIn(f"nvidia_rs_dma_retention {said}: DMA of 0000:01:00.0 may still run", text)
+
+    def display_rmmod_with_a_claim(self, query):
+        """The query comes after the rmmod of a display module, which went or failed."""
+        end = [i for i, call in enumerate(self.RELOADS) if call.startswith("claim?")][query - 1]
+        rmmod = [call for call in self.RELOADS[:end] if call.startswith("rmmod")]
+        for claim, said in (("echo 2 > refcnt", "is retained"), ("echo junk > refcnt", "is unknown")):
+            for fails in ("", str(len(rmmod))):
+                with self.subTest(rmmod=rmmod[-1], fails=fails, said=said):
+                    text = self.stopped_at(query, self.DISPLAY_STEPS, self.DISPLAY, STUB_CLAIM=claim, STUB_RMMOD_FAILS=fails)
+                    self.assertIn(f"nvidia_rs_dma_retention {said}: DMA", text)
+                    self.assertEqual(self.reload_calls(), self.RELOADS[:end + 1])
+
+    def test_a_claim_after_the_first_rmmod_of_drm_stops_the_next(self):
+        self.display_rmmod_with_a_claim(3)
+
+    def test_a_claim_after_the_first_rmmod_of_modeset_stops_the_next(self):
+        self.display_rmmod_with_a_claim(4)
+
+    def test_a_claim_after_the_second_rmmod_of_drm_stops_the_next(self):
+        self.display_rmmod_with_a_claim(8)
+
+    def test_a_claim_after_the_second_rmmod_of_modeset_stops_the_next(self):
+        self.display_rmmod_with_a_claim(9)
+
+    def test_a_display_module_that_stays_without_a_claim_only_fails_the_unload(self):
+        (self.tmp / "modules").write_text(self.DISPLAY)
+        out, text, _ = self.run_script(STUB_RMMOD_FAILS="2")
+        self.assertEqual((out["failed_step"], out["steps"]["rmmod"], out["steps"]["insmod"]), ("rmmod", 1, 255), text)
+        self.assertEqual(self.reload_calls()[:6], self.RELOADS[:6])
+        self.assertEqual((out["steps"]["bind_rmmod"], out["steps"]["scan_unbind"]), (0, 0))  # bound back, and (c) runs
+
+    def test_a_failed_query_is_no_answer(self):
+        self.assertIn("nvidia_rs_dma_retention is unknown", self.stopped_at(1, STUB_CLAIM=":", STUB_CLAIM_RC="1"))
+
+    def test_a_claim_when_the_unload_fails_stops_the_bind_back(self):
+        text = self.stopped_at(3, STUB_RMMOD_RC="1", STUB_CLAIM="echo 2 > refcnt")
+        self.assertIn("nvidia_rs still pinned after the unbind", text)
+
+    def test_a_claim_behind_a_failed_unbind_is_seen(self):
+        (self.drv / "unbind").unlink()
+        (self.drv / "unbind").mkdir()
+        out, text, _ = self.run_script(STUB_CLAIM_AT="2", STUB_CLAIM="echo 2 > refcnt")
+        self.assertEqual((out["steps"]["unbind_rmmod"], out["steps"]["fill_unbind"]), (99, 255), text)
+
+    def test_an_unreadable_module_list_removes_nothing(self):
+        (self.tmp / "modules").unlink()
+        out, text, _ = self.run_script()
+        self.assertEqual((out["passed"], out["failed_step"]), (False, "rmmod"))
+        self.assertIn("cannot read the loaded modules", text)
+        self.assertNotIn("rmmod", self.calls())
+        # Still loaded and without a claim: the GPU is bound back.
+        self.assertEqual((out["steps"]["bind_rmmod"], out["steps"]["scan_unbind"]), (0, 0))
 
     def test_refcount_and_holders_are_logged_before_each_rmmod(self):
         (self.tmp / "sys/module/nvidia_rs/holders/nvidia_rs_drm").write_text("")
@@ -644,7 +789,7 @@ class ShellTests(unittest.TestCase):
     def test_foreign_write_targets_the_heap_base_between_unbind_and_rescan(self):
         out, text, _ = self.run_script()
         self.assertIs(out["passed"], True, text)
-        lines = self.log.read_text().splitlines()
+        lines = [line for line in self.log.read_text().splitlines() if not line.startswith("claim?")]
         want = f"pramin {self.pcidev.as_posix()}/resource0 0x200000 {8 * 256 + 64} 8"
         self.assertIn(want, lines)
         at = lines.index(want)
@@ -682,7 +827,7 @@ class ShellTests(unittest.TestCase):
         out, _, _ = self.run_script(RELOAD_BIG_PCT="85")
         self.assertEqual(out["steps"]["big"], 0)
         lines = self.log.read_text().splitlines()
-        self.assertEqual([ln.split()[0] for ln in lines[-3:]], ["rmmod", "insmod", "big"])
+        self.assertEqual([ln.split()[0] for ln in lines[-4:]], ["rmmod", "claim?", "insmod", "big"])
         self.assertEqual(lines[-1], "big 85 123.45")
 
     def test_build_id_is_checked_at_start_after_insmod_and_after_bind(self):
@@ -694,15 +839,15 @@ class ShellTests(unittest.TestCase):
             self.assertIn(f"RELOAD_LOG loaded {when} srcversion=5C0FFEE build_id={BUILD_ID}", text)
         self.assertEqual(out["build_ids"], {k: BUILD_ID for k in ID_KEYS})
 
-    def test_a_different_rust_build_with_the_same_srcversion_fails(self):
+    def test_a_different_rust_build_with_the_same_srcversion_stops_before_any_step(self):
         # The scrub10 and scrub11 .ko: one srcversion, two sha256s.
         self.notefile.write_bytes(note(b"GNU\0", 3, bytes.fromhex(OTHER_ID)))
-        out, text, _ = self.run_script(STUB_INSMOD_NOTE=str(self.write_note(BUILD_ID)))
+        out, text, _ = self.run_script()
         self.assertIs(out["passed"], False, text)
         self.assertEqual(out["failed_step"], "build_id")
         self.assertIn("start_build_id", out["build_id_reason"])
         self.assertIn(f"RELOAD_LOG loaded start srcversion=5C0FFEE build_id={OTHER_ID}", text)
-        self.assertIn(f"RELOAD_LOG loaded after_insmod srcversion=5C0FFEE build_id={BUILD_ID}", text)
+        self.assertEqual(self.calls(), [])
 
     def test_insmod_of_another_build_fails(self):
         out, text, _ = self.run_script(STUB_INSMOD_NOTE=str(self.write_note(OTHER_ID)))
@@ -743,6 +888,8 @@ class ShellTests(unittest.TestCase):
         stale.write_text('import sys\nsys.stderr.write("    vram_pattern.py fill N MIB\\n")\nsys.exit(64)\n')
         (repo / "target").mkdir()
         shutil.copy(self.tmp / "helper.py", repo / "target/vram_pattern.py")
+        (repo / "tools").mkdir()
+        shutil.copy(ROOT / "tools/dma_retention.py", repo / "tools")
         out, text, _ = self.run_script(RELOAD_HELPER="", RELOAD_REPO=repo.as_posix())
         self.assertIs(out["passed"], True, text)
         self.assertIn(f"helper={(repo / 'target/vram_pattern.py').as_posix()} ", text)
@@ -843,7 +990,8 @@ class ShellTests(unittest.TestCase):
         path = bin_.as_posix() + os.pathsep + os.environ.get("PATH", "")
         work_sys = (self.tmp / "work/sys").as_posix()
         out, text, _ = self.run_script(RELOAD_SYS="", FAKE_SYS=(self.tmp / "sys").as_posix(), PATH=path,
-                                       STUB_DRV=work_sys + "/bus/pci/drivers/nvidia_rs")
+                                       STUB_DRV=work_sys + "/bus/pci/drivers/nvidia_rs",
+                                       STUB_RETENTION=work_sys + "/module/nvidia_rs_dma_retention")
         self.assertIs(out["passed"], True, text)
         log = self.log.read_text()
         self.assertIn(f"mount -t sysfs sysfs {work_sys}", log)

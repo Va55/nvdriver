@@ -26,10 +26,11 @@ source and use `-o` to set the staged filename `native-hello`.
 
 Use the 5.15.0-204 guest kernel, base VM filesystem, QEMU/SeaBIOS, stock
 580.178.04 modules and userspace, and CUDA 11.8 libraries at the paths in
-`build_matched_guest.sh`. On the Rust side, stage the forced-IBT-audited module
-as `target/p4-acceptance/guest/modules/nvidia_rs.ko` and create
-`target/p4-acceptance/guest/rust-module.sha256` with `sha256sum` from the repo
-root.
+`build_matched_guest.sh`. On the Rust side, stage the forced-IBT-audited modules
+`nvidia_rs.ko` and `nvidia_rs_dma_retention.ko` of one build in
+`target/p4-acceptance/guest/modules` and create
+`target/p4-acceptance/guest/rust-module.sha256` with `sha256sum` of both from
+the repo root.
 
 The end-to-end build and launch commands below require the companion guest init
 (`tests/p4/matched_guest_init.sh`, PR `#3293`) and launcher

@@ -38,6 +38,18 @@ pub fn is_image_signature(word: u32) -> bool {
 pub(super) fn is_header_signature(signature: u32) -> bool {
     [0x52494350, 0x5344504e, 0x53494752].contains(&signature)
 }
+/// `NV_PCI_DATA_EXT_REV_10` / `_11`: the `NPDE` layouts stock 580 applies. Any other revision leaves the image
+/// length and the last-image bit of the PCI data structure in force.
+pub(super) const fn npde_revision_supported(revision: u32) -> bool {
+    matches!(revision, 0x100 | 0x101)
+}
+pub(super) fn pcir_header_end(header: u32, length: u16) -> Option<u32> {
+    // The indicator at +0x15 is the last field consumed.
+    if length < 0x16 {
+        return None;
+    }
+    header.checked_add(u32::from(length))
+}
 fn put(record: &mut [u8; 0x58], offset: usize, value: u32) {
     crate::le::idx::put_u32(record, offset, value);
 }
@@ -54,7 +66,7 @@ pub(super) fn npde(
         .ok_or(SafetyError::Bounds)?
         & !0xf;
     if dword(data, extension)? != 0x4544504e
-        || ![0x100, 0x101].contains(&word(data, extension + 4)?)
+        || !npde_revision_supported(word(data, extension + 4)?.into())
     {
         return Ok((blocks, last, 0));
     }
@@ -218,7 +230,7 @@ pub struct ExpansionRomWalk {
 
 /// Returns `true` when `npde_ext` does not hold an active NPDE (`"NPDE"`, rev
 /// `0x100`/`0x101`) or its declared 16-bit structure length fits within `bound`.
-fn npde_declared_len_fits(data: &[u8], npde_ext: u32, bound: u32) -> bool {
+pub(super) fn npde_declared_len_fits(data: &[u8], npde_ext: u32, bound: u32) -> bool {
     let Ok(sig) = dword(data, npde_ext) else {
         return false;
     };
@@ -228,7 +240,7 @@ fn npde_declared_len_fits(data: &[u8], npde_ext: u32, bound: u32) -> bool {
     let Ok(rev) = word(data, npde_ext + 4) else {
         return false;
     };
-    if ![0x100, 0x101].contains(&rev) {
+    if !npde_revision_supported(rev.into()) {
         return true;
     }
     let Ok(length) = word(data, npde_ext + 6) else {
@@ -306,12 +318,7 @@ pub fn walk_expansion_rom(data: &[u8], honor_npde: bool) -> ExpansionRomWalk {
             let Ok(pcir_len_u16) = word(data, len_off) else {
                 break;
             };
-            // Strict ACPI validation requires the declared PCIR structure length to
-            // cover every field consumed below (up through the indicator byte at +0x15).
-            if pcir_len_u16 < 0x16 {
-                break;
-            }
-            let Some(end) = header.checked_add(u32::from(pcir_len_u16)) else {
+            let Some(end) = pcir_header_end(header, pcir_len_u16) else {
                 break;
             };
             end

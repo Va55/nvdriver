@@ -1046,11 +1046,17 @@ impl ReplayableFaultRing {
         Ok((replay_issued, cancelled, first_cancelled))
     }
 
-    /// The last [`Self::disable`] failed, also the one that undoes a failed start. The ring is not in
+    /// A hardware disable failed or was deferred. The ring is not in
     /// use, but the hardware may still write to its memory, which must stay until a `disable` succeeds.
     /// Until then the ring does not start again.
     pub const fn off_unconfirmed(&self) -> bool {
         self.off_unconfirmed
+    }
+
+    /// Stops software servicing while PCI access is blocked. Keep the allocation until
+    /// hardware disable succeeds or DMA is permanently contained.
+    pub fn defer_disable(&mut self) {
+        self.off_unconfirmed |= core::mem::take(&mut self.enabled);
     }
 
     /// The device was removed and can do no DMA any more, so nobody writes to the ring.

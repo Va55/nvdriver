@@ -23,6 +23,7 @@ from typing import Any, Callable
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import install_preflight as preflight  # noqa: E402
+import nvdriver_status as telemetry
 
 SCHEMA_VERSION = 1
 MAX_PARAM_BYTES = 1024
@@ -107,6 +108,15 @@ _PRESERVED_KEYS = frozenset({
     "scope",
 })
 _DEFAULT_REPO_ROOT = Path(__file__).resolve().parents[1]
+_TELEMETRY_LABELS = {
+    "current_link_speed": "PCIe link speed",
+    "current_link_width": "PCIe link width",
+    "vram_client_used": "Client VRAM used",
+    "vram_usable": "Usable VRAM",
+    "vram_reserved": "Reserved VRAM",
+    "vram_largest_free": "Largest free VRAM extent",
+    "hbm2": "HBM2 temperature",
+}
 
 
 def _isolated_git_env(
@@ -728,6 +738,7 @@ def collect_report(
     redact: bool = True,
     hostname: str | None = None,
     run_cmd: Callable[..., subprocess.CompletedProcess[str]] = subprocess.run,
+    telemetry_bdfs: tuple[str, ...] = (),
 ) -> dict[str, Any]:
     uname = platform.uname()
     release = kernel_release if kernel_release is not None else os.environ.get("KERNEL_UNAME", uname.release)
@@ -769,6 +780,17 @@ def collect_report(
     if redact:
         report = _redact_obj(report, hostname=host_tokens, users=_user_names())
         report["redacted"] = True
+    if telemetry_bdfs:
+        # The reader supplies validated BDFs, numbers and fixed sample metadata.
+        # Preserve identifiers such as source and unit even if they match a host name.
+        report["telemetry"] = [
+            {"bdf": bdf, "samples": {
+                **telemetry.observe_vram(bdf, sys_root),
+                "hbm2": telemetry.observe_hbm2(bdf, sys_root),
+                **telemetry.observe_pcie_link(bdf, sys_root),
+            }}
+            for bdf in dict.fromkeys(telemetry_bdfs)
+        ]
     return report
 
 
@@ -912,6 +934,17 @@ def format_markdown(report: dict[str, Any]) -> str:
         summary_fence,
     ])
 
+    if "telemetry" in report:
+        lines.extend([
+            "", "### Telemetry", "",
+            "| PCI device | Reading | Value | State |",
+            "| --- | --- | --- | --- |",
+        ])
+        for device in report["telemetry"]:
+            for name, sample in device["samples"].items():
+                value = "—" if sample["value"] is None else f"{sample['value']} {sample['unit']}"
+                lines.append(f"| `{device['bdf']}` | {_TELEMETRY_LABELS[name]} | {value} | {sample['state']} |")
+
     dmesg = report["dmesg"]
     if dmesg["status"] not in ("skipped", "disabled"):
         lines.extend(["", "### Kernel log excerpt (dmesg)", ""])
@@ -954,8 +987,12 @@ def main(argv: list[str] | None = None) -> int:
         help=f"Maximum filtered dmesg lines to include (default: {DEFAULT_DMESG_LINES})",
     )
     parser.add_argument("--no-redact", action="store_true", help="Disable default privacy redaction")
+    parser.add_argument("--telemetry", metavar="BDF", action="append", default=[],
+                        help="include one read of PCIe GV100 telemetry for this BDF (repeatable)")
     parser.add_argument("--json", action="store_true", help="Emit JSON instead of Markdown")
     args = parser.parse_args(argv)
+    if any(not telemetry.BDF.fullmatch(bdf) for bdf in args.telemetry):
+        parser.error("--telemetry requires a full lowercase PCI BDF")
 
     report = collect_report(
         repo_root=args.repo_root,
@@ -964,6 +1001,7 @@ def main(argv: list[str] | None = None) -> int:
         include_dmesg=args.include_dmesg,
         dmesg_lines=args.dmesg_lines,
         redact=not args.no_redact,
+        telemetry_bdfs=tuple(args.telemetry),
     )
     if args.json:
         print(json.dumps(report, indent=2))

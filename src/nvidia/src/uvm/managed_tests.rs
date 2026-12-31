@@ -116,6 +116,59 @@ fn page_mask_operations() {
 }
 
 #[test]
+fn page_mask_next_coalesced_run_bridges_only_allowed_gaps() {
+    let mut mask = PageMask::empty();
+    for b in 0..16 {
+        for p in 0..16 {
+            mask.set(b * 32 + p);
+        }
+    }
+    let full = PageMask::of_region(BlockRegion::new(0, PAGES_PER_BLOCK));
+    let bridge = full.and_not(&mask);
+    assert_eq!(
+        mask.next_coalesced_run(0, &bridge),
+        Some(BlockRegion::new(0, 496))
+    );
+
+    let mut blocked = bridge;
+    blocked.clear(20);
+    let r1 = mask.next_coalesced_run(0, &blocked).unwrap();
+    assert_eq!(r1, BlockRegion::new(0, 16));
+    let r2 = mask
+        .next_coalesced_run(usize::from(r1.outer), &blocked)
+        .unwrap();
+    assert_eq!(r2, BlockRegion::new(32, 496));
+    assert_eq!(
+        mask.next_coalesced_run(usize::from(r2.outer), &blocked),
+        None
+    );
+
+    // Boundary pages 0 and 511.
+    let mut ends = PageMask::empty();
+    ends.set(0);
+    ends.set(511);
+    let ends_bridge = full.and_not(&ends);
+    assert_eq!(
+        ends.next_coalesced_run(0, &ends_bridge),
+        Some(BlockRegion::new(0, 512))
+    );
+
+    // Empty bridge matches next_contiguous_run exactly.
+    let empty = PageMask::empty();
+    let (mut pos, mut c, mut n) = (0usize, Vec::new(), Vec::new());
+    while let Some(r) = mask.next_coalesced_run(pos, &empty) {
+        c.push(r);
+        pos = usize::from(r.outer);
+    }
+    pos = 0;
+    while let Some(r) = mask.next_contiguous_run(pos) {
+        n.push(r);
+        pos = usize::from(r.outer);
+    }
+    assert_eq!(c, n);
+}
+
+#[test]
 fn access_type_mask_highest_and_lowest() {
     let m = access_bit(AccessType::Read) | access_bit(AccessType::AtomicWeak);
     assert_eq!(access_mask_highest(m), Some(AccessType::AtomicWeak));
@@ -1682,6 +1735,192 @@ fn s5_pool_empty_falls_back_to_sysmem_remote_map_and_refill_kick() {
     let plan2 = plan_make_resident_gpu(&blk, &live, &live, &owned, &ctx, &mut masks);
     assert_eq!(plan2.outcome(), PlanOutcome::Planned);
     assert!(!plan2.steps().contains(&PlanStep::KickVramPoolRefill));
+}
+
+#[test]
+fn s5_migration_plan_ce_populate_pages_counts_only_ce_populate_steps() {
+    let g = geometry(0x7f00_0000_0000, 2 * MIB);
+    let blk = g.block(0).unwrap();
+    let live = blk.window_mask();
+    let ctx = GpuMigrateContext {
+        uvm_ch_valid: true,
+        pool_has_chunk: true,
+        target_slot: SlotState::Empty,
+        target_mapped: false,
+        is_fault_service: false,
+        can_sys_2m: true,
+    };
+    let mut masks = PlanMasks::empty();
+
+    // Empty plan reports zero CE populate pages.
+    assert_eq!(
+        MigrationPlan::empty(PlanOutcome::NoOp).ce_populate_pages(),
+        0
+    );
+
+    // 1. Already GPU-resident (needs VID map only, zero CE populate): 0 despite 512 mapped pages.
+    let mut gpu_only = BlockResidency::empty();
+    gpu_only.vram_chunk = Some(VramChunk::new(0, 1, 0x1000_0000));
+    gpu_only.gpu_resident = live;
+    assert_eq!(gpu_only.check_invariants(), Ok(()));
+    let plan = plan_make_resident_gpu(&blk, &live, &live, &gpu_only, &ctx, &mut masks);
+    assert_eq!(plan.outcome(), PlanOutcome::Planned);
+    assert_eq!(masks.gpu_map_vid.weight(), PAGES_PER_BLOCK as u32);
+    assert_eq!(plan.ce_populate_pages(), 0);
+
+    // 2. Partial target: 128 already in VRAM, 64 on CPU (CE copied), 32 nowhere (CE zeroed).
+    let mut mixed = BlockResidency::empty();
+    mixed.vram_chunk = Some(VramChunk::new(0, 2, 0x1020_0000));
+    mixed.has_cpu_chunk = true;
+    mixed.gpu_resident = PageMask::of_region(BlockRegion::new(0, 128));
+    mixed.cpu_resident = PageMask::of_region(BlockRegion::new(128, 192));
+    assert_eq!(mixed.check_invariants(), Ok(()));
+    let target = PageMask::of_region(BlockRegion::new(0, 224));
+    let plan = plan_make_resident_gpu(&blk, &live, &target, &mixed, &ctx, &mut masks);
+    assert_eq!(plan.outcome(), PlanOutcome::Planned);
+    assert_eq!(masks.gpu_map_vid.weight(), 224);
+    assert_eq!(masks.copy_pages.weight(), 64);
+    assert_eq!(masks.zero_pages.weight(), 32);
+    assert_eq!(plan.ce_populate_pages(), 96);
+
+    // 3. Full block zeroed by CE from nowhere.
+    let empty_state = BlockResidency::empty();
+    let plan = plan_make_resident_gpu(&blk, &live, &live, &empty_state, &ctx, &mut masks);
+    assert_eq!(plan.outcome(), PlanOutcome::Planned);
+    assert_eq!(masks.zero_pages.weight(), PAGES_PER_BLOCK as u32);
+    assert_eq!(masks.copy_pages.weight(), 0);
+    assert_eq!(plan.ce_populate_pages(), PAGES_PER_BLOCK as u32);
+
+    // 4. Full block copied by CE from CPU to VRAM.
+    let mut cpu_only = BlockResidency::empty();
+    cpu_only.has_cpu_chunk = true;
+    cpu_only.cpu_chunk_order9 = true;
+    cpu_only.cpu_resident = live;
+    assert_eq!(cpu_only.check_invariants(), Ok(()));
+    let plan = plan_make_resident_gpu(&blk, &live, &live, &cpu_only, &ctx, &mut masks);
+    assert_eq!(plan.outcome(), PlanOutcome::Planned);
+    assert_eq!(masks.zero_pages.weight(), 0);
+    assert_eq!(masks.copy_pages.weight(), PAGES_PER_BLOCK as u32);
+    assert_eq!(plan.ce_populate_pages(), PAGES_PER_BLOCK as u32);
+
+    // 5. Full block split between CPU-resident (copied) and nowhere (zeroed).
+    let mut split = BlockResidency::empty();
+    split.has_cpu_chunk = true;
+    split.cpu_chunk_order9 = true;
+    split.cpu_resident = PageMask::of_region(BlockRegion::new(0, 200));
+    assert_eq!(split.check_invariants(), Ok(()));
+    let plan = plan_make_resident_gpu(&blk, &live, &live, &split, &ctx, &mut masks);
+    assert_eq!(plan.outcome(), PlanOutcome::Planned);
+    assert_eq!(masks.copy_pages.weight(), 200);
+    assert_eq!(masks.zero_pages.weight(), 312);
+    assert_eq!(plan.ce_populate_pages(), PAGES_PER_BLOCK as u32);
+
+    // 6. Pool-empty fallback: `masks.zero_pages` is populated for CPU zeroing (no CE populate),
+    //    so `ce_populate_pages()` MUST return 0.
+    let pool_empty_ctx = GpuMigrateContext {
+        pool_has_chunk: false,
+        ..ctx
+    };
+    let plan = plan_make_resident_gpu(
+        &blk,
+        &live,
+        &live,
+        &empty_state,
+        &pool_empty_ctx,
+        &mut masks,
+    );
+    assert_eq!(plan.outcome(), PlanOutcome::PoolEmptySysmemFallback);
+    assert_eq!(masks.zero_pages.weight(), PAGES_PER_BLOCK as u32);
+    assert_eq!(plan.ce_populate_pages(), 0);
+
+    // 7. CPU migration: `masks.copy_pages` (VRAM -> sysmem) and `masks.zero_pages` (CPU zeroing)
+    //    are both populated, without `CePopulateAndWait` -> `ce_populate_pages()` MUST return 0.
+    let mut partial_gpu = BlockResidency::empty();
+    partial_gpu.vram_chunk = Some(VramChunk::new(0, 3, 0x1040_0000));
+    partial_gpu.gpu_resident = PageMask::of_region(BlockRegion::new(0, 128));
+    partial_gpu.gpu_mapped_vid = partial_gpu.gpu_resident;
+    assert_eq!(partial_gpu.check_invariants(), Ok(()));
+    let cpu_ctx = CpuMigrateContext {
+        uvm_ch_valid: true,
+        map_cpu: true,
+        account: true,
+    };
+    let plan = plan_make_resident_cpu(&blk, &live, &live, &partial_gpu, &cpu_ctx, &mut masks);
+    assert_eq!(plan.outcome(), PlanOutcome::Planned);
+    assert_eq!(masks.copy_pages.weight(), 128);
+    assert_eq!(masks.zero_pages.weight(), 384);
+    assert_eq!(plan.ce_populate_pages(), 0);
+
+    // 8. Eviction to CPU (released): CE copies VRAM -> sysmem -> `ce_populate_pages()` MUST return 0.
+    let evict_ctx = EvictContext {
+        uvm_ch_valid: true,
+        recycle: false,
+        cross_owner: false,
+    };
+    let plan = plan_evict_block_to_cpu(&blk, &live, &partial_gpu, &evict_ctx, &mut masks);
+    assert_eq!(plan.outcome(), PlanOutcome::Planned);
+    assert_eq!(masks.copy_pages.weight(), 128);
+    assert_eq!(plan.ce_populate_pages(), 0);
+
+    // 9. Cross-owner eviction with recycle: emits a full-chunk CE scrub step, which is explicitly
+    //    excluded from `ce_populate_pages()`.
+    let cross_owner_evict_ctx = EvictContext {
+        uvm_ch_valid: true,
+        recycle: true,
+        cross_owner: true,
+    };
+    let plan = plan_evict_block_to_cpu(
+        &blk,
+        &live,
+        &partial_gpu,
+        &cross_owner_evict_ctx,
+        &mut masks,
+    );
+    assert_eq!(plan.outcome(), PlanOutcome::Planned);
+    assert!(plan.steps().iter().any(|s| matches!(
+        s,
+        PlanStep::RecycleOrReleaseVramChunk {
+            scrub_full_chunk: true,
+            ..
+        }
+    )));
+    assert_eq!(plan.ce_populate_pages(), 0);
+
+    // 10. Plan reuse via `plan_make_resident_gpu_into`: stale `CePopulateAndWait` slots left past
+    //     `self.len` after a shorter no-op plan must be ignored.
+    let mut reused = MigrationPlan::empty(PlanOutcome::NoOp);
+    plan_make_resident_gpu_into(
+        &blk,
+        &live,
+        &live,
+        &empty_state,
+        &ctx,
+        &mut masks,
+        &mut reused,
+    );
+    assert_eq!(reused.outcome(), PlanOutcome::Planned);
+    assert_eq!(reused.ce_populate_pages(), PAGES_PER_BLOCK as u32);
+
+    let mut already_mapped = gpu_only;
+    already_mapped.gpu_mapped_vid = live;
+    assert_eq!(already_mapped.check_invariants(), Ok(()));
+    let noop_ctx = GpuMigrateContext {
+        target_slot: SlotState::Pte2M(0),
+        target_mapped: true,
+        ..ctx
+    };
+    plan_make_resident_gpu_into(
+        &blk,
+        &live,
+        &live,
+        &already_mapped,
+        &noop_ctx,
+        &mut masks,
+        &mut reused,
+    );
+    assert_eq!(reused.outcome(), PlanOutcome::NoOp);
+    assert_eq!(reused.len(), 0);
+    assert_eq!(reused.ce_populate_pages(), 0);
 }
 
 #[test]
@@ -5439,5 +5678,207 @@ fn uvm_pmm_pool_reallocation_gets_the_same_chunks_back() {
     assert_eq!(
         drained,
         (0..VRAM_POOL_HIGH_WATER).map(chunk).collect::<Vec<_>>()
+    );
+}
+
+#[test]
+fn uvm_pmm_pool_preserves_clean_zero_bit_across_min_heap_ops() {
+    let mut pool = UvmPmmPool::new(64);
+    let entries = [
+        (5u32, true),
+        (2, false),
+        (9, true),
+        (1, true),
+        (4, false),
+        (3, true),
+        (8, false),
+        (0, false),
+        (7, true),
+        (6, false),
+    ];
+    for &(id, clean) in &entries {
+        let c = VramChunk::new(0, id + 1, (u64::from(id) + 1) * VA_BLOCK_SIZE);
+        if clean {
+            assert_eq!(pool.push_refilled_clean(c, true), Ok(()));
+        } else {
+            assert_eq!(pool.push_refilled(c), Ok(()));
+        }
+    }
+    for expected_id in 0..entries.len() as u32 {
+        let expected_clean = entries.iter().find(|(id, _)| *id == expected_id).unwrap().1;
+        let (chunk, is_zero) = pool.pop_chunk_with_zero().expect("chunk present");
+        assert_eq!(chunk.slab_id, expected_id + 1);
+        assert_eq!(
+            is_zero, expected_clean,
+            "slab {} clean bit mismatch",
+            chunk.slab_id
+        );
+    }
+    assert_eq!(pool.pop_chunk_with_zero(), None);
+}
+
+#[test]
+fn clean_vram_chunk_skips_zeroing_and_clears_used_pages() {
+    let block = Block {
+        start: 0x2000_0000,
+        end: 0x201f_ffff,
+    };
+    let live = PageMask::of_region(BlockRegion {
+        first: 0,
+        outer: 512,
+    });
+    let chunk = VramChunk::new(0, 42, 0x4000_0000);
+    let ctx = GpuMigrateContext {
+        uvm_ch_valid: true,
+        pool_has_chunk: true,
+        target_slot: SlotState::Empty,
+        target_mapped: false,
+        is_fault_service: true,
+        can_sys_2m: false,
+    };
+    let mut masks = PlanMasks::empty();
+    let mut state = BlockResidency::empty();
+    state.apply_vram_chunk_clean(chunk, true);
+    assert_eq!(state.check_invariants(), Ok(()));
+    assert!(state.vram_zero_pages.is_full());
+
+    // 1. All-nowhere pages 0..16 on clean chunk skip CePopulateAndWait but still emit UpdateResidencyGpu.
+    let first_16 = PageMask::of_region(BlockRegion {
+        first: 0,
+        outer: 16,
+    });
+    let plan = plan_make_resident_gpu(&block, &live, &first_16, &state, &ctx, &mut masks);
+    assert_eq!(plan.outcome(), PlanOutcome::Planned);
+    assert!(
+        !plan
+            .steps()
+            .iter()
+            .any(|s| matches!(s, PlanStep::CePopulateAndWait { .. })),
+        "clean chunk must skip CE zeroing: {:?}",
+        plan.steps()
+    );
+    assert!(plan
+        .steps()
+        .iter()
+        .any(|s| matches!(s, PlanStep::UpdateResidencyGpu)));
+    assert!(plan
+        .steps()
+        .iter()
+        .any(|s| matches!(s, PlanStep::MapGpuVid { .. })));
+    assert!(plan
+        .steps()
+        .iter()
+        .any(|s| matches!(s, PlanStep::InvalidateAndReplay { .. })));
+
+    state.apply_residency_gpu(&first_16, 0, 0);
+    assert!(!state.vram_zero_pages.intersects(&first_16));
+    state.apply_map_gpu_vid(&first_16);
+    assert_eq!(state.check_invariants(), Ok(()));
+    assert!(!state.vram_zero_pages.intersects(&first_16));
+    let rest = PageMask::of_region(BlockRegion {
+        first: 16,
+        outer: 512,
+    });
+    assert!(rest.is_subset_of(&state.vram_zero_pages));
+
+    // 2. Pages 16..32 CPU-resident and 32..512 nowhere on remaining clean chunk: copy 16, zero 0.
+    let cpu_16 = PageMask::of_region(BlockRegion {
+        first: 16,
+        outer: 32,
+    });
+    state.apply_cpu_chunk(false);
+    state.apply_residency_cpu(&cpu_16, None, 0);
+    let plan2 = plan_make_resident_gpu(&block, &live, &rest, &state, &ctx, &mut masks);
+    assert_eq!(plan2.outcome(), PlanOutcome::Planned);
+    assert!(plan2.steps().iter().any(|s| matches!(
+        s,
+        PlanStep::CePopulateAndWait {
+            zero_count: 0,
+            copy_count: 16,
+            ..
+        }
+    )));
+    assert!(plan2
+        .steps()
+        .iter()
+        .any(|s| matches!(s, PlanStep::UpdateResidencyGpu)));
+    assert!(plan2.steps().iter().any(|s| matches!(
+        s,
+        PlanStep::MapGpuVid {
+            pte_size: PteSize::Pte2M,
+            ..
+        }
+    )));
+
+    // 3. Dirty chunk zeroes all 512 pages.
+    let mut dirty = BlockResidency::empty();
+    dirty.apply_vram_chunk_clean(chunk, false);
+    assert!(dirty.vram_zero_pages.is_empty());
+    let plan3 = plan_make_resident_gpu(&block, &live, &live, &dirty, &ctx, &mut masks);
+    assert!(plan3.steps().iter().any(|s| matches!(
+        s,
+        PlanStep::CePopulateAndWait {
+            zero_count: 512,
+            copy_count: 0,
+            ..
+        }
+    )));
+
+    // 4. All teardown/detach paths and direct clear/map helpers clear vram_zero_pages.
+    let mut mapped_only = BlockResidency::empty();
+    mapped_only.apply_vram_chunk_clean(chunk, true);
+    mapped_only.apply_map_gpu_vid(&first_16);
+    assert!(!mapped_only.vram_zero_pages.intersects(&first_16));
+    assert!(rest.is_subset_of(&mapped_only.vram_zero_pages));
+
+    let mut direct_clear = BlockResidency::empty();
+    direct_clear.apply_vram_chunk_clean(chunk, true);
+    direct_clear.clear_vram_zero(&first_16);
+    assert!(!direct_clear.vram_zero_pages.intersects(&first_16));
+    assert!(rest.is_subset_of(&direct_clear.vram_zero_pages));
+
+    let mut taken = BlockResidency::empty();
+    taken.apply_vram_chunk_clean(chunk, true);
+    assert_eq!(taken.take_vram_chunk(), Some(chunk));
+    assert!(taken.vram_zero_pages.is_empty());
+
+    let mut detached = BlockResidency::empty();
+    detached.apply_vram_chunk_clean(chunk, true);
+    detached.apply_detach_vram_chunk();
+    assert!(detached.vram_zero_pages.is_empty());
+
+    let mut stopped = BlockResidency::empty();
+    stopped.apply_vram_chunk_clean(chunk, true);
+    stopped.mark_lost_on_session_stop(true);
+    assert!(stopped.vram_zero_pages.is_empty());
+
+    let mut torn = BlockResidency::empty();
+    torn.apply_vram_chunk_clean(chunk, true);
+    torn.apply_teardown_complete(false, true);
+    assert!(torn.vram_zero_pages.is_empty());
+
+    // 5. check_invariants catches invalid vram_zero_pages states.
+    let mut no_chunk = BlockResidency::empty();
+    no_chunk.vram_zero_pages.set(0);
+    assert_eq!(
+        no_chunk.check_invariants(),
+        Err(ResidencyInvariantError::InvalidVramZeroPages)
+    );
+
+    let mut res_overlap = BlockResidency::empty();
+    res_overlap.apply_vram_chunk_clean(chunk, true);
+    res_overlap.gpu_resident.set(3);
+    assert_eq!(
+        res_overlap.check_invariants(),
+        Err(ResidencyInvariantError::InvalidVramZeroPages)
+    );
+
+    let mut map_overlap = BlockResidency::empty();
+    map_overlap.apply_vram_chunk_clean(chunk, true);
+    map_overlap.gpu_resident.set(7);
+    map_overlap.gpu_mapped_vid.set(7);
+    assert_eq!(
+        map_overlap.check_invariants(),
+        Err(ResidencyInvariantError::InvalidVramZeroPages)
     );
 }

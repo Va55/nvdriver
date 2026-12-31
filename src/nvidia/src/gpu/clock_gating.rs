@@ -1,28 +1,32 @@
-//! GV100 clock-gating table loads. The Graphics PreInitLocked body
+//! GV100 and GP104 clock-gating table loads. The Graphics PreInitLocked body
 //! _nv033667rm calls _nv033505rm, which writes two families of per-engine
 //! register tables kept in the original object's data:
 //!
-//! - (register, value) pairs found through GPU+740 (_nv030423rm), written by
-//!   _nv030976rm and zeroed by _nv030310rm, governed by feature 7;
-//! - (register, first, second) triples found through GPU+748 (_nv030728rm),
-//!   written by the function at GPU+5c8 (_nv030977rm), governed by feature
-//!   0x13. Their registers are the dwords after those of the first family.
+//! - (register, value) pairs found through GPU+740 (GV100 `_nv030423rm`, GP104
+//!   `_nv030421rm`), written by `_nv030976rm` and zeroed by `_nv030310rm`,
+//!   governed by feature 7;
+//! - (register, first, second) triples found through GPU+748 (GV100
+//!   `_nv030728rm`, GP104 `_nv030726rm`), written by the function at GPU+5c8
+//!   (`_nv030977rm`), governed by feature 0x13. Their registers are the dwords
+//!   after those of the first family.
 //!
 //! The binary carries no names. The first family is called BLCG and the second
 //! SLCG here after the usual names of such register pairs; that naming is an
 //! inference.
 //!
-//! Also implemented: the Graphics functions at +d10 (_nv033245rm), +1478
-//! (_nv033738rm) and +1480 (_nv033764rm), and the GPU-object functions at
-//! +750 (_nv030519rm), +758 (_nv030891rm), +760 (_nv030902rm) and +768
-//! (_nv030894rm).
+//! Also implemented: the Graphics functions at +d10 (`_nv033245rm`), +1478
+//! (`_nv033738rm`) and +1480 (`_nv033764rm`), and the GPU-object functions at
+//! +750 (GV100 `_nv030519rm`, GP104 `_nv030518rm`), +758 (GV100 `_nv030891rm`,
+//! GP104 `_nv030890rm`), +760 (GV100 `_nv030902rm`, GP104 `_nv030901rm`) and
+//! +768 (`_nv030894rm`).
 //!
 //! GM200's HAL 0x1a table data is retained only in the `#[cfg(test)]`
 //! `clock_gating_gm200_tables` module and checked against the stock-loader
 //! vectors. It is intentionally not connected to these production loaders;
 //! a later change must wire a chip-gated selector through every load and
 //! teardown path before GM200 table execution is enabled.
-use super::clock_gating_tables::{BLCG, ENGINE_DESCRIPTORS, SLCG};
+use super::clock_gating_gp104_tables;
+use super::clock_gating_tables::{Table, BLCG, ENGINE_DESCRIPTORS, SLCG};
 use crate::gpu::registers::RegisterIo;
 use nv_rs_abi::NvStatus;
 
@@ -106,18 +110,78 @@ pub trait Services: RegisterIo {
     fn graphics_slot_1038(&mut self) -> Result<(), NvStatus>;
 }
 
+/// Chip HAL clock-gating table set selected by `_nv005982rm`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ChipTable {
+    /// GV100 (`chip HAL 0x23`): `_nv030423rm`/`_nv030728rm`/`_nv030519rm`/`_nv030891rm`/`_nv030902rm`.
+    Gv100,
+    /// GP104 (`chip HAL 0x1f`): `_nv030421rm`/`_nv030726rm`/`_nv030518rm`/`_nv030890rm`/`_nv030901rm`.
+    Gp104,
+}
+
+impl ChipTable {
+    const fn blcg_tables(self) -> &'static [Table<(u32, u32)>] {
+        match self {
+            Self::Gv100 => BLCG,
+            Self::Gp104 => clock_gating_gp104_tables::BLCG,
+        }
+    }
+
+    const fn slcg_tables(self) -> &'static [Table<(u32, u32, u32)>] {
+        match self {
+            Self::Gv100 => SLCG,
+            Self::Gp104 => clock_gating_gp104_tables::SLCG,
+        }
+    }
+
+    const fn engine_descriptors(self) -> &'static [(u32, u32)] {
+        match self {
+            Self::Gv100 => ENGINE_DESCRIPTORS,
+            Self::Gp104 => clock_gating_gp104_tables::ENGINE_DESCRIPTORS,
+        }
+    }
+
+    /// `GPU+0x758`: `_nv030891rm` (`table == 0x9a0000`) on GV100, `_nv030890rm` (`false`) on GP104.
+    const fn matches_slot_758(self, table: u32) -> bool {
+        match self {
+            Self::Gv100 => table == TABLE_9A0000,
+            Self::Gp104 => false,
+        }
+    }
+
+    /// `GPU+0x760`: `_nv030902rm` (`table == 0x240000`) on GV100, `_nv030901rm` (`false`) on GP104.
+    const fn matches_slot_760(self, table: u32) -> bool {
+        match self {
+            Self::Gv100 => table == TABLE_240000,
+            Self::Gp104 => false,
+        }
+    }
+}
+
+/// `GPU+0x740` with `_nv030556rm` for `chip`: the first listed BLCG table, or none.
+pub fn blcg_table_for(chip: ChipTable, table: u32) -> &'static [(u32, u32)] {
+    chip.blcg_tables()
+        .iter()
+        .find(|entry| entry.0 == table)
+        .map_or(&[], |entry| entry.1)
+}
+
 /// _nv030423rm with _nv030556rm: the first listed table, or none.
 pub fn blcg_table(table: u32) -> &'static [(u32, u32)] {
-    BLCG.iter()
+    blcg_table_for(ChipTable::Gv100, table)
+}
+
+/// `GPU+0x748` with `_nv030732rm` for `chip`: the first listed SLCG table, or none.
+pub fn slcg_table_for(chip: ChipTable, table: u32) -> &'static [(u32, u32, u32)] {
+    chip.slcg_tables()
+        .iter()
         .find(|entry| entry.0 == table)
         .map_or(&[], |entry| entry.1)
 }
 
 /// _nv030728rm with _nv030732rm: the first listed table, or none.
 pub fn slcg_table(table: u32) -> &'static [(u32, u32, u32)] {
-    SLCG.iter()
-        .find(|entry| entry.0 == table)
-        .map_or(&[], |entry| entry.1)
+    slcg_table_for(ChipTable::Gv100, table)
 }
 
 /// _nv030894rm.
@@ -125,22 +189,28 @@ pub const fn is_graphics_table(table: u32) -> bool {
     table.wrapping_sub(GRAPHICS_TABLES[0]) <= 3
 }
 
-/// _nv030519rm.
-pub fn engine_descriptor(table: u32) -> u32 {
-    ENGINE_DESCRIPTORS
+/// `GPU+0x750` for `chip` (`_nv030519rm` on GV100, `_nv030518rm` on GP104).
+pub fn engine_descriptor_for(chip: ChipTable, table: u32) -> u32 {
+    chip.engine_descriptors()
         .iter()
         .find(|entry| entry.0 == table)
         .map_or(UNLISTED_DESCRIPTOR, |entry| entry.1)
 }
 
-/// _nv030976rm(gpu, table).
+/// _nv030519rm.
+pub fn engine_descriptor(table: u32) -> u32 {
+    engine_descriptor_for(ChipTable::Gv100, table)
+}
+
+/// Chip-gated `_nv030976rm(gpu, table)` for `chip`.
 ///
 /// For table 0x400002 the original reads byte 280 of the GPU+22c8 object and,
 /// with that byte set, calls through the +11d8 object without testing either
 /// pointer. It faults when one is missing; this returns `INVALID_ARGUMENT` at
 /// that point instead.
-pub fn load_blcg<S: Services>(
+pub fn load_blcg_for<S: Services>(
     services: &mut S,
+    chip: ChipTable,
     inputs: Inputs,
     table: u32,
 ) -> Result<(), NvStatus> {
@@ -148,12 +218,12 @@ pub fn load_blcg<S: Services>(
     if child.is_some_and(|child| child.byte_183) {
         return Ok(());
     }
-    let entries = blcg_table(table);
+    let entries = blcg_table_for(chip, table);
     if entries.is_empty() {
         return Ok(());
     }
     if !is_graphics_table(table) {
-        let descriptor = engine_descriptor(table);
+        let descriptor = engine_descriptor_for(chip, table);
         let enabled = services.feature_state(FEATURE_BLCG, descriptor)? != 1;
         services.record_feature(FEATURE_BLCG, descriptor, enabled)?;
         for &(offset, value) in entries {
@@ -179,9 +249,22 @@ pub fn load_blcg<S: Services>(
     Ok(())
 }
 
-/// _nv030310rm(gpu, table): writes zero to every register of the table.
-pub fn clear_blcg<S: Services>(services: &mut S, table: u32) -> Result<(), NvStatus> {
-    let entries = blcg_table(table);
+/// _nv030976rm(gpu, table) on GV100.
+pub fn load_blcg<S: Services>(
+    services: &mut S,
+    inputs: Inputs,
+    table: u32,
+) -> Result<(), NvStatus> {
+    load_blcg_for(services, ChipTable::Gv100, inputs, table)
+}
+
+/// Chip-gated `_nv030310rm(gpu, table)`: writes zero to every register of `table`.
+pub fn clear_blcg_for<S: Services>(
+    services: &mut S,
+    chip: ChipTable,
+    table: u32,
+) -> Result<(), NvStatus> {
+    let entries = blcg_table_for(chip, table);
     if entries.is_empty() {
         return Ok(());
     }
@@ -198,9 +281,15 @@ pub fn clear_blcg<S: Services>(services: &mut S, table: u32) -> Result<(), NvSta
     Ok(())
 }
 
-/// The function at GPU+5c8, _nv030977rm(gpu, table).
-pub fn load_slcg<S: Services>(
+/// _nv030310rm(gpu, table): writes zero to every register of the table on GV100.
+pub fn clear_blcg<S: Services>(services: &mut S, table: u32) -> Result<(), NvStatus> {
+    clear_blcg_for(services, ChipTable::Gv100, table)
+}
+
+/// Chip-gated `GPU+0x5c8`, `_nv030977rm(gpu, table)` for `chip`.
+pub fn load_slcg_for<S: Services>(
     services: &mut S,
+    chip: ChipTable,
     inputs: Inputs,
     table: u32,
 ) -> Result<(), NvStatus> {
@@ -208,7 +297,7 @@ pub fn load_slcg<S: Services>(
     if child.is_some_and(|child| child.byte_184) {
         return Ok(());
     }
-    let entries = slcg_table(table);
+    let entries = slcg_table_for(chip, table);
     if entries.is_empty() {
         return Ok(());
     }
@@ -216,7 +305,7 @@ pub fn load_slcg<S: Services>(
     let descriptor = if graphics {
         GRAPHICS_DESCRIPTOR
     } else {
-        engine_descriptor(table)
+        engine_descriptor_for(chip, table)
     };
     let mut first = false;
     if services.feature_state(FEATURE_SLCG, descriptor)? != 1 {
@@ -226,10 +315,10 @@ pub fn load_slcg<S: Services>(
     let gated = inputs
         .gpu_22c8
         .is_some_and(|object| object.ptr_11c0 && object.byte_269);
-    if child.is_some_and(|child| child.byte_189) && table == TABLE_9A0000 {
+    if child.is_some_and(|child| child.byte_189) && chip.matches_slot_758(table) {
         first = false;
     }
-    let bracketed = table == TABLE_240000;
+    let bracketed = chip.matches_slot_760(table);
     if gated && services.nv042890()? && bracketed {
         services.nv042924()?;
     }
@@ -251,20 +340,28 @@ pub fn load_slcg<S: Services>(
     Ok(())
 }
 
-/// The Graphics function at +1478, _nv033738rm(gpu, graphics, load): the four
-/// Graphics tables are loaded, or zeroed when `load` is false. Returns the
-/// executed original status, which is always success.
-pub fn graphics_blcg<S: Services>(
+/// The function at GPU+5c8, _nv030977rm(gpu, table) on GV100.
+pub fn load_slcg<S: Services>(
     services: &mut S,
+    inputs: Inputs,
+    table: u32,
+) -> Result<(), NvStatus> {
+    load_slcg_for(services, ChipTable::Gv100, inputs, table)
+}
+
+/// Chip-gated Graphics function at `+0x1478`, `_nv033738rm(gpu, graphics, load)`.
+pub fn graphics_blcg_for<S: Services>(
+    services: &mut S,
+    chip: ChipTable,
     inputs: Inputs,
     graphics: GraphicsInputs,
     load: bool,
 ) -> Result<NvStatus, NvStatus> {
     let table = |services: &mut S, table| {
         if load {
-            load_blcg(services, inputs, table)
+            load_blcg_for(services, chip, inputs, table)
         } else {
-            clear_blcg(services, table)
+            clear_blcg_for(services, chip, table)
         }
     };
     table(services, GRAPHICS_TABLES[0])?;
@@ -280,23 +377,65 @@ pub fn graphics_blcg<S: Services>(
     Ok(NvStatus::OK)
 }
 
+/// The Graphics function at +1478, _nv033738rm(gpu, graphics, load): the four
+/// Graphics tables are loaded, or zeroed when `load` is false. Returns the
+/// executed original status, which is always success.
+pub fn graphics_blcg<S: Services>(
+    services: &mut S,
+    inputs: Inputs,
+    graphics: GraphicsInputs,
+    load: bool,
+) -> Result<NvStatus, NvStatus> {
+    graphics_blcg_for(services, ChipTable::Gv100, inputs, graphics, load)
+}
+
+/// Chip-gated Graphics function at `+0x1480`, `_nv033764rm(gpu, graphics)`.
+pub fn graphics_slcg_for<S: Services>(
+    services: &mut S,
+    chip: ChipTable,
+    inputs: Inputs,
+    graphics: GraphicsInputs,
+) -> Result<(), NvStatus> {
+    load_slcg_for(services, chip, inputs, GRAPHICS_TABLES[0])?;
+    if graphics.gr_160c {
+        load_slcg_for(services, chip, inputs, GRAPHICS_TABLES[1])?;
+    }
+    if services.graphics_slot_c78()? != 0 {
+        load_slcg_for(services, chip, inputs, GRAPHICS_TABLES[2])?;
+        if graphics.gr_160c {
+            load_slcg_for(services, chip, inputs, GRAPHICS_TABLES[3])?;
+        }
+    }
+    Ok(())
+}
+
 /// The Graphics function at +1480, _nv033764rm(gpu, graphics).
 pub fn graphics_slcg<S: Services>(
     services: &mut S,
     inputs: Inputs,
     graphics: GraphicsInputs,
 ) -> Result<(), NvStatus> {
-    load_slcg(services, inputs, GRAPHICS_TABLES[0])?;
-    if graphics.gr_160c {
-        load_slcg(services, inputs, GRAPHICS_TABLES[1])?;
+    graphics_slcg_for(services, ChipTable::Gv100, inputs, graphics)
+}
+
+/// Chip-gated `_nv033505rm(gpu, graphics)`.
+pub fn graphics_clock_gating_for<S: Services>(
+    services: &mut S,
+    chip: ChipTable,
+    inputs: Inputs,
+    graphics: GraphicsInputs,
+) -> Result<NvStatus, NvStatus> {
+    // _nv033245rm, the Graphics function at +d10.
+    if services.read32(PMC_ENABLE)? & PMC_ENABLE_GRAPHICS == 0 {
+        return Ok(NvStatus::OK);
     }
-    if services.graphics_slot_c78()? != 0 {
-        load_slcg(services, inputs, GRAPHICS_TABLES[2])?;
-        if graphics.gr_160c {
-            load_slcg(services, inputs, GRAPHICS_TABLES[3])?;
-        }
+    graphics_blcg_for(services, chip, inputs, graphics, true)?;
+    load_blcg_for(services, chip, inputs, TABLE_13B000)?;
+    if graphics.gr_1596 {
+        services.graphics_slot_1038()?;
     }
-    Ok(())
+    graphics_slcg_for(services, chip, inputs, graphics)?;
+    Ok(NvStatus::OK)
 }
 
 /// _nv033505rm(gpu, graphics). Returns the executed original status, which is
@@ -306,17 +445,7 @@ pub fn graphics_clock_gating<S: Services>(
     inputs: Inputs,
     graphics: GraphicsInputs,
 ) -> Result<NvStatus, NvStatus> {
-    // _nv033245rm, the Graphics function at +d10.
-    if services.read32(PMC_ENABLE)? & PMC_ENABLE_GRAPHICS == 0 {
-        return Ok(NvStatus::OK);
-    }
-    graphics_blcg(services, inputs, graphics, true)?;
-    load_blcg(services, inputs, TABLE_13B000)?;
-    if graphics.gr_1596 {
-        services.graphics_slot_1038()?;
-    }
-    graphics_slcg(services, inputs, graphics)?;
-    Ok(NvStatus::OK)
+    graphics_clock_gating_for(services, ChipTable::Gv100, inputs, graphics)
 }
 
 #[cfg(test)]
@@ -643,6 +772,333 @@ mod tests {
             model.trace,
             ["r:200:1fecdff1", "q:7:d334df00:0", "s:7:d334df00:1"]
         );
+    }
+
+    #[test]
+    fn gp104_tables_video_engines_and_slot_758_760_semantics() {
+        assert_eq!(clock_gating_gp104_tables::BLCG.len(), 18);
+        assert_eq!(clock_gating_gp104_tables::SLCG.len(), 21);
+        assert_eq!(clock_gating_gp104_tables::ENGINE_DESCRIPTORS.len(), 18);
+        let blcg_regs: usize = clock_gating_gp104_tables::BLCG
+            .iter()
+            .map(|(_, rows)| rows.len())
+            .sum();
+        let slcg_regs: usize = clock_gating_gp104_tables::SLCG
+            .iter()
+            .map(|(_, rows)| rows.len())
+            .sum();
+        assert_eq!((blcg_regs, slcg_regs), (77, 107));
+
+        // Stock GP104 _nv030518rm maps NVDEC0 and NVENC0..2; NVENC2 has no BLCG/SLCG rows on GP104.
+        assert_eq!(
+            engine_descriptor_for(ChipTable::Gp104, 0x8_4000),
+            0x8f99_e100
+        );
+        assert_eq!(
+            engine_descriptor_for(ChipTable::Gp104, 0x1c_8000),
+            0xe97b_6c00
+        );
+        assert_eq!(
+            engine_descriptor_for(ChipTable::Gp104, 0x1c_c000),
+            0xe97b_6c00
+        );
+        assert_eq!(
+            engine_descriptor_for(ChipTable::Gp104, 0x1d_0000),
+            0xe97b_6c00
+        );
+        assert_eq!(
+            engine_descriptor_for(ChipTable::Gp104, 0x24_0000),
+            UNLISTED_DESCRIPTOR
+        );
+        assert!(blcg_table_for(ChipTable::Gp104, 0x1d_0000).is_empty());
+        assert!(slcg_table_for(ChipTable::Gp104, 0x1d_0000).is_empty());
+
+        // GP104 NVENC0/NVENC1 BLCG differs from GV100 (0xc042 vs 0xc242); SLCG writes 6 GP104 regs.
+        assert_eq!(
+            blcg_table_for(ChipTable::Gp104, 0x1c_8000),
+            &[(0x1c_8f20, 0xc042)]
+        );
+        assert_eq!(
+            blcg_table_for(ChipTable::Gp104, 0x1c_c000),
+            &[(0x1c_cf20, 0xc042)]
+        );
+        assert_eq!(
+            blcg_table_for(ChipTable::Gp104, 0x8_4000),
+            &[(0x8_5320, 0x42)]
+        );
+        let mut model = Model::default();
+        load_blcg_for(&mut model, ChipTable::Gp104, PRESENT, 0x1c_8000).unwrap();
+        load_slcg_for(&mut model, ChipTable::Gp104, PRESENT, 0x1c_8000).unwrap();
+        clear_blcg_for(&mut model, ChipTable::Gp104, 0x1c_8000).unwrap();
+        assert_eq!(
+            model.trace,
+            [
+                "q:7:e97b6c00:0",
+                "s:7:e97b6c00:1",
+                "w:1c8f20:c042",
+                "q:13:e97b6c00:0",
+                "s:13:e97b6c00:1",
+                "w:1c8134:20008",
+                "w:1c8874:0",
+                "w:1c8f24:0",
+                "w:1c9200:ffffffff",
+                "w:1c9204:ffffffff",
+                "w:1c9208:ffffffff",
+                "w:1c8f20:0",
+            ]
+        );
+        let mut enc1 = Model::default();
+        load_blcg_for(&mut enc1, ChipTable::Gp104, PRESENT, 0x1c_c000).unwrap();
+        load_slcg_for(&mut enc1, ChipTable::Gp104, PRESENT, 0x1c_c000).unwrap();
+        clear_blcg_for(&mut enc1, ChipTable::Gp104, 0x1c_c000).unwrap();
+        assert_eq!(
+            enc1.trace,
+            [
+                "q:7:e97b6c00:0",
+                "s:7:e97b6c00:1",
+                "w:1ccf20:c042",
+                "q:13:e97b6c00:0",
+                "s:13:e97b6c00:1",
+                "w:1cc134:20008",
+                "w:1cc874:0",
+                "w:1ccf24:0",
+                "w:1cd200:ffffffff",
+                "w:1cd204:ffffffff",
+                "w:1cd208:ffffffff",
+                "w:1ccf20:0",
+            ]
+        );
+
+        // Disabled feature state (1) selects zero for BLCG and second column for SLCG.
+        let mut disabled = Model {
+            feature_7: 1,
+            feature_13: 1,
+            ..Model::default()
+        };
+        load_blcg_for(&mut disabled, ChipTable::Gp104, PRESENT, 0x8_4000).unwrap();
+        load_slcg_for(&mut disabled, ChipTable::Gp104, PRESENT, 0x8_4000).unwrap();
+        assert_eq!(
+            disabled.trace,
+            [
+                "q:7:8f99e100:1",
+                "s:7:8f99e100:0",
+                "w:85320:0",
+                "q:13:8f99e100:1",
+                "w:84134:3fffe",
+                "w:85324:2",
+                "w:85328:ffffffff",
+                "w:8532c:ffffffff",
+                "w:85330:ffffffff",
+                "w:84674:f",
+            ]
+        );
+
+        // GP104 binds _nv030890rm (false) at GPU+0x758 and _nv030901rm (false) at GPU+0x760:
+        // child.byte_189 never flips 0x9a0000, and TABLE_240000 never invokes p+/f118/p-.
+        assert!(!ChipTable::Gp104.matches_slot_758(TABLE_9A0000));
+        assert!(ChipTable::Gv100.matches_slot_758(TABLE_9A0000));
+        assert!(!ChipTable::Gp104.matches_slot_760(TABLE_240000));
+        assert!(ChipTable::Gv100.matches_slot_760(TABLE_240000));
+        let byte_189_inputs = Inputs {
+            gpu_22c8: Some(Object22c8 {
+                ptr_11c0: true,
+                byte_269: true,
+                byte_280: false,
+                child_11d8: Some(Child11d8 {
+                    byte_183: false,
+                    byte_184: false,
+                    byte_189: true,
+                    byte_18b: true,
+                }),
+            }),
+            gpu_6d41: false,
+        };
+        let mut gp104_9a = Model {
+            gate: [true, true],
+            ..Model::default()
+        };
+        load_slcg_for(
+            &mut gp104_9a,
+            ChipTable::Gp104,
+            byte_189_inputs,
+            TABLE_9A0000,
+        )
+        .unwrap();
+        assert_eq!(
+            gp104_9a.trace,
+            [
+                "q:13:174e2100:0",
+                "s:13:174e2100:1",
+                "p:1",
+                "w:9a0280:0",
+                "p:1"
+            ]
+        );
+        let mut gv100_9a = Model {
+            gate: [true, true],
+            ..Model::default()
+        };
+        load_slcg_for(
+            &mut gv100_9a,
+            ChipTable::Gv100,
+            byte_189_inputs,
+            TABLE_9A0000,
+        )
+        .unwrap();
+        assert_eq!(
+            gv100_9a.trace,
+            [
+                "q:13:174e2100:0",
+                "s:13:174e2100:1",
+                "p:1",
+                "w:9a0280:ffffffff",
+                "p:1"
+            ]
+        );
+        let mut gp104_24 = Model {
+            gate: [true, true],
+            ..Model::default()
+        };
+        load_slcg_for(
+            &mut gp104_24,
+            ChipTable::Gp104,
+            byte_189_inputs,
+            TABLE_240000,
+        )
+        .unwrap();
+        assert!(gp104_24.trace.is_empty());
+        let mut gv100_24 = Model {
+            gate: [true, true],
+            ..Model::default()
+        };
+        load_slcg_for(
+            &mut gv100_24,
+            ChipTable::Gv100,
+            byte_189_inputs,
+            TABLE_240000,
+        )
+        .unwrap();
+        assert_eq!(
+            gv100_24.trace,
+            [
+                "q:13:ed0b6500:0",
+                "s:13:ed0b6500:1",
+                "p:1",
+                "p+",
+                "f118:1",
+                "p:1",
+                "p-"
+            ]
+        );
+        let suppressed = Inputs {
+            gpu_22c8: Some(Object22c8 {
+                child_11d8: Some(Child11d8 {
+                    byte_183: true,
+                    byte_184: true,
+                    byte_189: false,
+                    byte_18b: false,
+                }),
+                ..PLAIN_OBJECT
+            }),
+            gpu_6d41: false,
+        };
+        let mut noop = Model::default();
+        load_blcg_for(&mut noop, ChipTable::Gp104, suppressed, 0x1c_8000).unwrap();
+        load_slcg_for(&mut noop, ChipTable::Gp104, suppressed, 0x1c_8000).unwrap();
+        assert!(noop.trace.is_empty());
+    }
+
+    #[test]
+    fn gp104_graphics_clock_gating_load_clear_and_reset_guard() {
+        let mut reset = Model {
+            reads: [0x1fec_cff1].into(),
+            c78: 1,
+            ..Model::default()
+        };
+        assert_eq!(
+            graphics_clock_gating_for(&mut reset, ChipTable::Gp104, PRESENT, BOTH),
+            Ok(NvStatus::OK)
+        );
+        assert_eq!(reset.trace, ["r:200:1feccff1"]);
+
+        let mut model = Model {
+            reads: [0x1fec_dff1].into(),
+            c78: 1,
+            ..Model::default()
+        };
+        let with_1038 = GraphicsInputs {
+            gr_160c: true,
+            gr_1596: true,
+        };
+        assert_eq!(
+            graphics_clock_gating_for(&mut model, ChipTable::Gp104, PRESENT, with_1038),
+            Ok(NvStatus::OK)
+        );
+        let gr_blcg_count: usize = GRAPHICS_TABLES
+            .iter()
+            .map(|&t| blcg_table_for(ChipTable::Gp104, t).len())
+            .sum();
+        let gr_slcg_count: usize = GRAPHICS_TABLES
+            .iter()
+            .map(|&t| slcg_table_for(ChipTable::Gp104, t).len())
+            .sum();
+        assert_eq!((gr_blcg_count, gr_slcg_count), (53, 52));
+        let has_prefix = |e: &&String, ch: u8| e.as_bytes().first() == Some(&ch);
+        assert_eq!(
+            model.trace.iter().filter(|e| has_prefix(e, b'g')).count(),
+            gr_blcg_count + gr_slcg_count
+        );
+        assert_eq!(
+            model.trace.iter().filter(|e| has_prefix(e, b'w')).count(),
+            4
+        );
+        assert!(model.trace.iter().any(|e| e.as_bytes() == b"x1038"));
+
+        // GP104 table 0x400002 rejects missing gpu_22c8 and fail_graphics stops before any write.
+        let mut missing_22c8 = Model::default();
+        assert_eq!(
+            load_blcg_for(
+                &mut missing_22c8,
+                ChipTable::Gp104,
+                Inputs {
+                    gpu_22c8: None,
+                    gpu_6d41: false
+                },
+                GRAPHICS_TABLES[2],
+            ),
+            Err(NvStatus::INVALID_ARGUMENT)
+        );
+        assert_eq!(
+            missing_22c8.trace,
+            ["q:7:d334df00:0", "s:7:d334df00:1", "k"]
+        );
+        let mut fail_gr = Model {
+            reads: [0x1fec_dff1].into(),
+            c78: 1,
+            fail_graphics: true,
+            ..Model::default()
+        };
+        assert_eq!(
+            graphics_clock_gating_for(&mut fail_gr, ChipTable::Gp104, PRESENT, BOTH),
+            Err(NvStatus::NOT_SUPPORTED)
+        );
+        assert_eq!(
+            fail_gr.trace,
+            ["r:200:1fecdff1", "q:7:d334df00:0", "s:7:d334df00:1"]
+        );
+
+        // graphics_blcg_for(..., load=false) zeroes all 53 GP104 GR BLCG registers.
+        let mut clear = Model {
+            c78: 1,
+            ..Model::default()
+        };
+        assert_eq!(
+            graphics_blcg_for(&mut clear, ChipTable::Gp104, PRESENT, BOTH, false),
+            Ok(NvStatus::OK)
+        );
+        let cleared: Vec<&String> = clear.trace.iter().filter(|e| has_prefix(e, b'g')).collect();
+        assert_eq!(cleared.len(), 53);
+        assert!(cleared.iter().all(|e| e.ends_with(":0")));
     }
 
     #[test]

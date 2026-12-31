@@ -164,6 +164,7 @@ FUNCTIONS = [
     "static void nv_rs_dmabuf_wait_idle(",
     "static bool nv_rs_dmabuf_pdev_listed(",
     "static void nv_rs_dmabuf_revoke_all(",
+    "void nv_rs_dmabuf_revoke_all_pdev(",
     "void nv_rs_dmabuf_revoke_dyn_bar1(",
     "void nv_rs_dmabuf_revoke_bar1_above(",
     "void nv_rs_dmabuf_drop_pdev_pins(",
@@ -293,6 +294,15 @@ int main(void)
     expect(&held_low, false);
     expect(&foreign, false);
     assert(unpinned == 6 && unplaced == 4);
+
+    /* Slot reset retires the engine while DMA is disabled. Permanently
+     * revoke the static exports that survived the reversible runtime stop. */
+    nv_rs_dmabuf_revoke_all_pdev(&gpu);
+    drop_pins();
+    expect(&raw_low, true);
+    expect(&pin_low, true);
+    expect(&held_low, true);
+    expect(&foreign, false);
     puts("ok");
     return 0;
 }

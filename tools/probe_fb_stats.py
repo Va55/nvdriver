@@ -96,18 +96,15 @@ def main() -> int:
             break
         except OSError:
             pass
-    ctl = os.open("/dev/nvidiactl", os.O_RDWR)
-    try:
-        return run_subdevice_probe(index, out, fb_queries, ctl=ctl)
-    finally:
-        print(json.dumps(out, indent=1))
+    return run_subdevice_probe(index, out, fb_queries, publish=True)
 
 
-def run_subdevice_probe(index, out, query, *, required_version=None, ctl=None):
+def run_subdevice_probe(index, out, query, *, required_version=None, ctl=None, required_bdf=None, publish=False):
     """Run query(ctl, client, sub, out) with a live client. None as index requires a single GPU.
 
     A version-pinned probe must see that exact version before registration,
     confirm the accepted version and check client cleanup before reporting success.
+    An optional PCI address check precedes opening the GPU's device node.
     """
     def release_client(ctl, client):
         try:
@@ -163,6 +160,8 @@ def run_subdevice_probe(index, out, query, *, required_version=None, ctl=None):
         domain, bus, slot = struct.unpack_from("<IHH", raw, 4)
         bdf = f"{domain:04x}:{bus:02x}:{slot:02x}.0"
         out["bdf"] = bdf
+        if required_bdf is not None and bdf != required_bdf:
+            raise RuntimeError("unexpected GPU PCI address")
         minor = device_minor(bdf)
         if minor is None:
             out["error"] = f"no Device Minor for {bdf} in /proc/driver/nvidia/gpus"
@@ -200,6 +199,8 @@ def run_subdevice_probe(index, out, query, *, required_version=None, ctl=None):
                 cleanup.callback(os.close, dev)
             if client:
                 release_client(ctl, client)
+        if publish:
+            print(json.dumps(out, indent=1))
 
 
 def fb_queries(ctl, client, sub, out):

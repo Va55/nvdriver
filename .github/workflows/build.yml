@@ -109,6 +109,8 @@ jobs:
           python-version: '3.12'
       - name: make check
         run: make check
+      - name: kernel unit tests
+        run: sh tools/test_kernel_unit.sh
 
   offline-python:
     name: offline python tests (py${{ matrix.python }})

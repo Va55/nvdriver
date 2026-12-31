@@ -620,8 +620,7 @@ pub fn receive_status(
         let magic = idx::u32(staging, 0);
         let mctp_header = idx::u32(staging, 8);
         let nvdm_header = idx::u32(staging, 12);
-        if mctp_header & 0xf != 1                                       // MCTP_HEADER_VERSION 3:0
-            || (nvdm_header >> 8) & 0xffff != MCTP_MSG_HEADER_VENDOR_ID_NV // MCTP_MSG_HEADER_VENDOR_ID 23:8
+        if !mctp_nvdm_header_valid(mctp_header, nvdm_header)
             || (magic != MCTP_MAGIC && magic != MCTP_MAGIC_SEEN)
         {
             status = Err(QueueError::InvalidData);
@@ -673,6 +672,48 @@ pub enum StatusPeek {
     Ready,
 }
 
+/// Classification of a status queue head element after reading at least its 16-byte MCTP/NVDM header.
+enum HeadStatus {
+    /// Declared `mctpPayloadSize` exceeds the published element count.
+    Incomplete,
+    /// Whole record already marked `MCTP_MAGIC_SEEN` with a valid MCTP/NVDM header (`n` elements).
+    Stale(u32),
+    /// Whole 1-element fresh record with a valid MCTP/NVDM header: its NVDM type.
+    Single(u8),
+    /// Multi-element fresh record, out-of-range size, or invalid header needing `receive_status`.
+    Fallback,
+}
+
+#[inline]
+fn mctp_nvdm_header_valid(mctp_header: u32, nvdm_header: u32) -> bool {
+    mctp_header & 0xf == 1 // MCTP_HEADER_VERSION 3:0
+        && (nvdm_header >> 8) & 0xffff == MCTP_MSG_HEADER_VENDOR_ID_NV // MCTP_MSG_HEADER_VENDOR_ID 23:8
+}
+
+/// Validates a head element header (`hdr.len() >= 16`) against the queue's published element count,
+/// refreshing `reg_rx_head` only when the declared element count exceeds the cached `q.rx_avail`.
+fn inspect_head(q: &mut Msgq, regs: &mut impl Regs, hdr: &[u8]) -> HeadStatus {
+    let payload = idx::u32(hdr, 4);
+    if !(ELEMENT_HDR_BYTES..=ELEMENT_SIZE_MAX).contains(&payload) {
+        return HeadStatus::Fallback;
+    }
+    let n = bytes_to_elements(payload);
+    if n > q.rx_avail && n > q.rx_available(regs) {
+        return HeadStatus::Incomplete;
+    }
+    // the reference's header checks, then its stale-record test
+    let (magic, mctp_header, nvdm_header) = (idx::u32(hdr, 0), idx::u32(hdr, 8), idx::u32(hdr, 12));
+    if mctp_nvdm_header_valid(mctp_header, nvdm_header) {
+        if magic == MCTP_MAGIC_SEEN {
+            return HeadStatus::Stale(n);
+        }
+        if n == 1 && magic == MCTP_MAGIC {
+            return HeadStatus::Single((nvdm_header >> 24) as u8);
+        }
+    }
+    HeadStatus::Fallback
+}
+
 /// Not part of the reference: whether the record at the head of the status queue can be handed to
 /// [`receive_status`] without that consuming elements it has not read. Reads the head element's MCTP header and
 /// compares the element count `mctpPayloadSize` declares with the published ones; moves no read pointer and writes
@@ -689,24 +730,11 @@ pub fn peek_status(
     if !mem.read_status(off, &mut hdr) {
         return Err(QueueError::Memory);
     }
-    let payload = idx::u32(&hdr, 4);
-    if !(ELEMENT_HDR_BYTES..=ELEMENT_SIZE_MAX).contains(&payload) {
-        return Ok(StatusPeek::Ready);
-    }
-    let n = bytes_to_elements(payload);
-    if n > q.rx_available(regs) {
-        return Ok(StatusPeek::Incomplete);
-    }
-    // the reference's header checks, then its stale-record test
-    let (magic, mctp_header, nvdm_header) =
-        (idx::u32(&hdr, 0), idx::u32(&hdr, 8), idx::u32(&hdr, 12));
-    if magic == MCTP_MAGIC_SEEN
-        && mctp_header & 0xf == 1
-        && (nvdm_header >> 8) & 0xffff == MCTP_MSG_HEADER_VENDOR_ID_NV
-    {
-        return Ok(StatusPeek::Stale(n));
-    }
-    Ok(StatusPeek::Ready)
+    Ok(match inspect_head(q, regs, &hdr) {
+        HeadStatus::Incomplete => StatusPeek::Incomplete,
+        HeadStatus::Stale(n) => StatusPeek::Stale(n),
+        HeadStatus::Single(_) | HeadStatus::Fallback => StatusPeek::Ready,
+    })
 }
 
 pub const MAX_STALE_STATUS_RECORDS: u32 = 16;
@@ -724,22 +752,37 @@ pub enum Received {
     Incomplete,
 }
 
-/// Checks the head with [`peek_status`] and retires at most one record. A partially published
-/// record remains queued, and the caller can cancel after retiring a stale record.
+/// Checks the head element and retires at most one record into `staging` (`ELEMENT_SIZE_MAX` bytes).
+/// A partially published record remains queued, and the caller can cancel after retiring a stale record.
+///
+/// Single-element valid records are read once and retired directly without re-reading `reg_rx_head`
+/// or the status element; multi-element, out-of-range, or invalid-header records delegate to
+/// [`receive_status`].
 pub fn receive_status_whole(
     q: &mut Msgq,
     regs: &mut impl Regs,
     mem: &mut impl QueueMem,
     staging: &mut [u8],
 ) -> Result<Received, QueueError> {
-    match peek_status(q, regs, mem)? {
-        StatusPeek::Empty => Ok(Received::Empty),
-        StatusPeek::Incomplete => Ok(Received::Incomplete),
-        StatusPeek::Stale(n) => {
+    let Some(off) = q.rx_read_buffer(regs, 0) else {
+        return Ok(Received::Empty);
+    };
+    if !mem.read_status(off, &mut staging[..ELEMENT_SIZE_MIN as usize]) {
+        return Err(QueueError::Memory);
+    }
+    match inspect_head(q, regs, staging) {
+        HeadStatus::Incomplete => Ok(Received::Incomplete),
+        HeadStatus::Stale(n) => {
             q.rx_mark_consumed(regs, n)?;
             Ok(Received::Stale)
         }
-        StatusPeek::Ready => receive_status(q, regs, mem, staging)
+        HeadStatus::Single(nvdm_type) => {
+            q.rx_retire(regs, 1, || {
+                let _ = mem.write_status_u32(off, MCTP_MAGIC_SEEN);
+            })?;
+            Ok(Received::Record(nvdm_type))
+        }
+        HeadStatus::Fallback => receive_status(q, regs, mem, staging)
             .map(|r| r.map_or(Received::Empty, Received::Record)),
     }
 }

@@ -1,0 +1,206 @@
+{
+  "artifact_sha256": "5269a23ffba19a17fe16f076463e7ad4151254659441d1711bee6c6221ff6f4b",
+  "functions": [
+    "_nv041266rm",
+    "_nv055437rm"
+  ],
+  "cases": 19,
+  "rows": [
+    {
+      "name": "ga10x_chain_npde",
+      "status": 0,
+      "base": 0,
+      "size": 188416,
+      "expansion_rom_offset": 24576,
+      "window_crossing": false,
+      "trace_count": 30,
+      "trace_digest": 5648901391700582153
+    },
+    {
+      "name": "npde_rev_ignored",
+      "status": 0,
+      "base": 0,
+      "size": 2048,
+      "expansion_rom_offset": 0,
+      "window_crossing": false,
+      "trace_count": 9,
+      "trace_digest": 13514829857943371517
+    },
+    {
+      "name": "short_npde_clears_last",
+      "status": 0,
+      "base": 0,
+      "size": 2048,
+      "expansion_rom_offset": 0,
+      "window_crossing": false,
+      "trace_count": 18,
+      "trace_digest": 7035049228100985377
+    },
+    {
+      "name": "short_npde_keeps_last",
+      "status": 0,
+      "base": 0,
+      "size": 2048,
+      "expansion_rom_offset": 0,
+      "window_crossing": false,
+      "trace_count": 11,
+      "trace_digest": 6832473753757174417
+    },
+    {
+      "name": "unaligned_pcir",
+      "status": 0,
+      "base": 0,
+      "size": 2048,
+      "expansion_rom_offset": 0,
+      "window_crossing": false,
+      "trace_count": 9,
+      "trace_digest": 580284465933022005
+    },
+    {
+      "name": "bad_pcir",
+      "status": 37,
+      "base": 0,
+      "size": 0,
+      "expansion_rom_offset": 0,
+      "window_crossing": false,
+      "trace_count": 3,
+      "trace_digest": 15935608672964932529
+    },
+    {
+      "name": "chain_off_window",
+      "status": 55,
+      "base": 0,
+      "size": 0,
+      "expansion_rom_offset": 0,
+      "window_crossing": false,
+      "trace_count": 15,
+      "trace_digest": 12230129386302976240
+    },
+    {
+      "name": "last_past_1mib",
+      "status": 37,
+      "base": 0,
+      "size": 0,
+      "expansion_rom_offset": 0,
+      "window_crossing": false,
+      "trace_count": 8,
+      "trace_digest": 15600563902328538697
+    },
+    {
+      "name": "last_zero_length",
+      "status": 0,
+      "base": 0,
+      "size": 0,
+      "expansion_rom_offset": 0,
+      "window_crossing": false,
+      "trace_count": 8,
+      "trace_digest": 15600563902328538697
+    },
+    {
+      "name": "no_signature",
+      "status": 37,
+      "base": 0,
+      "size": 0,
+      "expansion_rom_offset": 0,
+      "window_crossing": false,
+      "trace_count": 5,
+      "trace_digest": 1246974571623249785
+    },
+    {
+      "name": "ifr_v1",
+      "status": 0,
+      "base": 24064,
+      "size": 4096,
+      "expansion_rom_offset": 0,
+      "window_crossing": false,
+      "trace_count": 13,
+      "trace_digest": 13066478939233832737
+    },
+    {
+      "name": "ifr_v2",
+      "status": 0,
+      "base": 24064,
+      "size": 4096,
+      "expansion_rom_offset": 0,
+      "window_crossing": false,
+      "trace_count": 13,
+      "trace_digest": 13066478939233832737
+    },
+    {
+      "name": "ifr_v3",
+      "status": 0,
+      "base": 24576,
+      "size": 4096,
+      "expansion_rom_offset": 0,
+      "window_crossing": false,
+      "trace_count": 15,
+      "trace_digest": 1595265289612205149
+    },
+    {
+      "name": "ifr_v3_bad_rfrd",
+      "status": 37,
+      "base": 0,
+      "size": 0,
+      "expansion_rom_offset": 0,
+      "window_crossing": false,
+      "trace_count": 6,
+      "trace_digest": 18117353031206989321
+    },
+    {
+      "name": "ifr_v3_flash_status_off_window",
+      "status": 55,
+      "base": 0,
+      "size": 0,
+      "expansion_rom_offset": 0,
+      "window_crossing": false,
+      "trace_count": 5,
+      "trace_digest": 1294964909357196633
+    },
+    {
+      "name": "ifr_v0",
+      "status": 37,
+      "base": 0,
+      "size": 0,
+      "expansion_rom_offset": 0,
+      "window_crossing": false,
+      "trace_count": 4,
+      "trace_digest": 867615657165856873
+    },
+    {
+      "name": "ifr_v4",
+      "status": 37,
+      "base": 0,
+      "size": 0,
+      "expansion_rom_offset": 0,
+      "window_crossing": false,
+      "trace_count": 4,
+      "trace_digest": 867615657165856873
+    },
+    {
+      "name": "ifr_misaligned",
+      "status": 30,
+      "base": 0,
+      "size": 0,
+      "expansion_rom_offset": 0,
+      "window_crossing": false,
+      "trace_count": 5,
+      "trace_digest": 10440352647394308813
+    },
+    {
+      "name": "ifr_window_crossing",
+      "status": 0,
+      "base": 24064,
+      "size": 1044480,
+      "expansion_rom_offset": 0,
+      "window_crossing": true,
+      "trace_count": 13,
+      "trace_digest": 13066478939233832737
+    }
+  ],
+  "limits": [
+    "Actual _nv041266rm and its PROM reader _nv055437rm in isolated RAM; register reads (_nv049612rm, _nv030477rm), allocation, memset, free and logging intercepted",
+    "pKernelBif NULL: the ERoT grant HAL call is not exercised",
+    "A non-last zero-length image loops forever in the original and is not a case; the Rust walker refuses it (NonProgressing)",
+    "No physical GPU access"
+  ]
+}

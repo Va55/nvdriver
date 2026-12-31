@@ -120,6 +120,7 @@ static const struct { u32 mode, reply, size; } layout[] = {
     {0xc0, 0x120, 640}, {0xd0, 0x130, 656}, {0xd0, 0x130, 664},
 };
 
+static u8 requested_format = 1, requested_bpc = 10;
 static int validate(u32 abi, u32 dpy, bool format, bool bpc)
 {
     static u8 buf[664];
@@ -132,14 +133,19 @@ static int validate(u32 abi, u32 dpy, bool format, bool bpc)
     memset(buf, 0, sizeof(buf));
     memcpy(buf, handles, sizeof(handles));
     if (abi != NV_RS_KMS_CLIENT_580) {
-        buf[0xbc] = 1; buf[0xc0] = format; buf[0xc4] = 10; buf[0xc8] = bpc;
+        buf[0xbc] = requested_format; buf[0xc0] = format;
+        buf[0xc4] = requested_bpc; buf[0xc8] = bpc;
     }
     memcpy(buf + layout[abi].mode, &pclk, sizeof(pclk));
     memcpy(buf + layout[abi].mode + 12, timings, sizeof(timings));
+    memset(buf + layout[abi].reply, 0xa5, layout[abi].size - layout[abi].reply);
     file.abi = abi;
     asked = links = 0;
     rc = nv_rs_modeset_validate_mode(&file, &p);
     assert(!allocated && !kms.refs && !file.lock && !nv_rs_kms_lock);
+    if (rc == -EPERM)
+        for (u32 i = layout[abi].reply; i < layout[abi].size; i++)
+            assert(buf[i] == 0);
     return rc ? (int)rc : buf[layout[abi].reply];
 }
 
@@ -164,9 +170,16 @@ static void check_indexed_mode(u32 abi)
     for (int color = 0; color <= (abi != NV_RS_KMS_CLIENT_580); color++) {
         timings_ok = color;
         answer = color ? -EINVAL : 0;
+        if (color) {
+            buf[0xbc] = 1; /* YCbCr 4:2:2 */
+            buf[0xc0] = 1; /* formatSpecified */
+            asked = links = 0;
+        }
         memset(reply, 0xa5, 512);
         assert(nv_rs_modeset_validate_mode_index(&file, &p) == 0);
         assert(!reply[0] && !reply[1] && !memcmp(reply + 8, mode, sizeof(mode)));
+        if (color)
+            assert(asked == 1 && !links && asked_color[0] == 1 && asked_color[4] == 1);
     }
     timings_ok = true;
     buf[offset - 20] = 1;
@@ -179,6 +192,18 @@ int main(void)
 {
     struct nv_rs_kms_connector_info *ci = &file.dev.conns[1];
 
+    /* R580 VALIDATE_MODE requires 640 bytes; a 636-byte request publishes no reply. */
+    u8 short_580[640] = {0};
+    const u32 handles_580[] = {1, 1, 4};
+    const u32 reply_580 = layout[NV_RS_KMS_CLIENT_580].reply;
+    struct nv_rs_kms_ioctl_params short_params = {(uintptr_t)short_580, 636};
+    file.abi = NV_RS_KMS_CLIENT_580;
+    memcpy(short_580, handles_580, sizeof(handles_580));
+    memset(short_580 + reply_580, 0xa5, sizeof(short_580) - reply_580);
+    assert(nv_rs_modeset_validate_mode(&file, &short_params) == -EINVAL);
+    for (u32 i = reply_580; i < sizeof(short_580); i++)
+        assert(short_580[i] == 0xa5);
+
     ci->dpy_id = 4; ci->type = NV_RS_KMS_CONN_DP; ci->sor_index = 2;
     for (u32 abi = NV_RS_KMS_CLIENT_580; abi <= NV_RS_KMS_CLIENT_620; abi++) {
         check_indexed_mode(abi);
@@ -186,24 +211,32 @@ int main(void)
         assert(validate(abi, 4, false, false) == 1 && !asked && !links);
         if (abi == NV_RS_KMS_CLIENT_580)
             continue;
-        /* a format alone: no depth for the link to carry */
+        /* As in requested_output_bpc, RGB succeeds and YCbCr 4:2:2 fails
+         * even when the client names no depth. Neither needs a link check. */
+        requested_format = 0;
         answer = 0;
         assert(validate(abi, 4, true, false) == 1 && asked == 1 && !links);
-        assert(asked_color[0] == 1 && asked_color[4] == 1 && asked_color[8] == 10 && !asked_color[12]);
-        /* a color that the output cannot have */
+        assert(asked_color[0] == 0 && asked_color[4] == 1 && asked_color[8] == 10 && !asked_color[12]);
+        requested_format = 1;
         answer = -EINVAL;
+        assert(validate(abi, 4, true, false) == 0 && asked == 1 && !links);
+        assert(asked_color[0] == 1 && asked_color[4] == 1 && asked_color[8] == 10 && !asked_color[12]);
         assert(validate(abi, 4, true, true) == 0 && asked == 1 && !links);
         /* a depth it can have, when the link carries the mode with it */
         answer = 10;
         assert(validate(abi, 4, false, true) == 1 && links == 1 && link_10bpc);
+        assert(asked == 1 && !asked_color[4] && asked_color[8] == 10 && asked_color[12] == 1);
         link_rc = -EINVAL;
         assert(validate(abi, 4, false, true) == 0 && links == 1);
         link_rc = 0;
+        requested_bpc = 8;
         answer = 8;
         assert(validate(abi, 4, false, true) == 1 && links == 1 && !link_10bpc);
+        assert(asked == 1 && !asked_color[4] && asked_color[8] == 8 && asked_color[12] == 1);
         /* a link that ca_rgb8 holds at 8 bits */
         rgb8 = true;
         assert(validate(abi, 4, false, true) == 1);
+        requested_bpc = 10;
         answer = 10;
         assert(validate(abi, 4, false, true) == 0 && !links);
         rgb8 = false;

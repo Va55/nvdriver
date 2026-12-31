@@ -838,9 +838,11 @@ fn a_refused_start_restores_the_retained_memory_settings() {
     };
     let refusal = part("vram::legacy_runtime_capacity(", "return Err(errno);");
     assert!(refusal
-        .contains("            restore_retained_memory_baselines(lease, pci, &mut guard);\n"));
+        .contains("            restore_retained_refusal_baselines(lease, pci, &mut guard);\n"));
+    let refusal_restore = part("\nfn restore_retained_refusal_baselines(", "\n}\n");
+    assert!(refusal_restore.contains("restore_retained_memory_baselines("));
     let restore = part("\nfn restore_retained_memory_baselines(", "\n}\n");
-    for kind in ["gp100_hbm_baseline()", "load_retained_gddr5x_baseline(pci)"] {
+    for kind in ["gp100_hbm_baseline()", "lookup_retained_gddr5x_baseline("] {
         assert!(restore.contains(kind), "{kind}");
     }
 }

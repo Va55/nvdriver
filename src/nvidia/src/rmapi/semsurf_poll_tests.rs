@@ -514,6 +514,7 @@ impl World {
             id,
             memory_id: memory as u32 + 1,
             refcount: 1,
+            export_refs: 0,
             gpu: 0,
             sem_pin,
             max_pin: if wide { 0 } else { sem_pin },
@@ -986,6 +987,7 @@ fn a_close_frees_the_surfaces_that_a_gpu_teardown_left() {
         id: 1,
         memory_id: 1,
         refcount: 2,
+        export_refs: 0,
         gpu: GPU,
         sem_pin: pin,
         max_pin: 0,
@@ -1036,7 +1038,7 @@ fn a_close_frees_the_surfaces_that_a_gpu_teardown_left() {
         order: 0,
         threshold_pending: false,
     };
-    assert!(classes.add_semsurf_waiter(waiter).is_some());
+    assert!(classes.add_semsurf_waiter(waiter).is_ok());
 
     // client 2 is pinned: its entry keeps the surface, with the one reference it has
     classes.remove_gpu_except(GPU, |client| client == 2);

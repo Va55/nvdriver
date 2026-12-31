@@ -1196,6 +1196,9 @@ pub const fn is_permanent_unsupported_rm_status(status: u32) -> bool {
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub struct HwmonDiscovery {
     pub therm_ch_state: u8,
+    /// A complete reply withdrew a previously usable map. Keep retrying an empty
+    /// recheck with the shared discovery backoff.
+    pub therm_ch_withdrawn: bool,
     pub temp_max_state: u8,
     pub temp_crit_state: u8,
     /// `0x2080_852a`/`0x2080_852c` fallback for chips whose `0x2080_8546` is unsupported.

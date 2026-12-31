@@ -18,11 +18,23 @@ MOCK = r'''
 #include <stdlib.h>
 #include <string.h>
 typedef unsigned int u32;
+typedef struct { int locked; } spinlock_t;
+#define spin_lock_irqsave(l, f) do { assert((l)->locked == 0); (l)->locked = 1; (f) = 0; } while (0)
+#define spin_unlock_irqrestore(l, f) do { assert((l)->locked == 1); (l)->locked = 0; (void)(f); } while (0)
 enum drm_connector_status { connector_status_connected, connector_status_disconnected };
 struct nv_rs_kms_connector_info { u32 dpy_id, connected, sor_index, type; };
+struct nv_rs_conn_eld_state { bool valid; u32 dpy_id; };
 struct nv_rs_drm_device { void *kms_dev; };
 struct drm_connector { struct nv_rs_drm_device *dev; };
-struct nv_rs_drm_connector { struct drm_connector base; struct nv_rs_kms_connector_info info; };
+struct nv_rs_drm_connector {
+    struct drm_connector base;
+    spinlock_t route_lock;
+    struct nv_rs_kms_connector_info info;
+    u32 primary_dpy_id, partner_dpy_id;
+    struct nv_rs_kms_connector_info pending_info;
+    bool has_pending_route;
+    struct nv_rs_conn_eld_state pending_eld;
+};
 #define to_nv_conn(c) ((struct nv_rs_drm_connector *)(c))
 #define to_nv_drm_dev(d) (d)
 #define kcalloc(n, s, flags) calloc(n, s)

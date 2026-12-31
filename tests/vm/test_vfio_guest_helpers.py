@@ -824,6 +824,7 @@ class BuildQemuCmdTests(unittest.TestCase):
             work.mkdir()
             ko = root / "nvidia_rs.ko"
             ko.write_bytes(b"KO")
+            ko.with_name(vfio.RUST_HELPER_KO).write_bytes(b"HELPER")
             with mock.patch.object(vfio, "ROOT", root), mock.patch.object(vfio, "sh"), \
                     mock.patch.object(vfio, "_host_guest_kernel", return_value=None), \
                     mock.patch.object(vfio, "stage_busybox"), \
@@ -832,6 +833,8 @@ class BuildQemuCmdTests(unittest.TestCase):
                     mock.patch.object(vfio, "resolve_host_kmod_kind", lambda *a, **k: ("builtin", None)):
                 vfio.build_initramfs("true", "", "rust", work, work / "i.gz", work / "vmlinuz", rust_ko=ko)
             self.assertEqual((work / "vmlinuz").read_bytes(), expected_kernel)
+            self.assertEqual((work / "root/kmods/nvidia_rs.ko").read_bytes(), b"KO")
+            self.assertEqual((work / "root/kmods" / vfio.RUST_HELPER_KO).read_bytes(), b"HELPER")
 
     def test_stage_guest_kernel_copies_same_descriptor_across_atomic_replace(self) -> None:
         with tempfile.TemporaryDirectory() as td:
@@ -2970,7 +2973,8 @@ class MainEndToEndTests(unittest.TestCase):
                 (a / "vendor").write_text("0x10de\n")
                 (a / "class").write_text("0x040300\n")
         (repo / "kernel-open").mkdir(parents=True)
-        (repo / "kernel-open/nvidia_rs.ko").write_bytes(b"KO")
+        (repo / vfio.LIVE_RUST_MODULE).write_bytes(b"KO")
+        (repo / vfio.LIVE_RUST_HELPER).write_bytes(b"HELPER")
         if with_default_suite:
             for rel in vfio.DEFAULT_GUEST_ARTIFACTS:
                 p_art = repo / rel
@@ -3232,15 +3236,18 @@ class MainEndToEndTests(unittest.TestCase):
     def test_a_rust_module_rebuilt_after_staging_is_refused_before_any_lock_or_unbind(self) -> None:
         empty = Path(tempfile.mkdtemp())
         self.addCleanup(shutil.rmtree, empty, True)
-        live = {**vfio.ignored_inputs(empty), vfio.LIVE_RUST_MODULE: "0" * 64}  # not the staged b"KO"
-        err = io.StringIO()
-        with mock.patch.object(vfio, "ignored_inputs", lambda *a: live), contextlib.redirect_stderr(err):
-            rc, report, drivers, qemu_ran, steps = self._run()
-        self.assertNotEqual(rc, 0)
-        self.assertIn("is not the live", err.getvalue())
-        self.assertEqual((qemu_ran, steps), (False, []))
-        live[vfio.LIVE_RUST_MODULE] = hashlib.sha256(b"KO").hexdigest()  # the same module: the run goes on
-        with mock.patch.object(vfio, "ignored_inputs", lambda *a: live):
+        staged = {**vfio.ignored_inputs(empty), vfio.LIVE_RUST_MODULE: hashlib.sha256(b"KO").hexdigest(),
+                  vfio.LIVE_RUST_HELPER: hashlib.sha256(b"HELPER").hexdigest()}
+        for rebuilt in (vfio.LIVE_RUST_MODULE, vfio.LIVE_RUST_HELPER):
+            live = {**staged, rebuilt: "0" * 64}
+            err = io.StringIO()
+            with self.subTest(rebuilt=rebuilt), mock.patch.object(vfio, "ignored_inputs", lambda *a, live=live: live), \
+                    contextlib.redirect_stderr(err):
+                rc, report, drivers, qemu_ran, steps = self._run()
+                self.assertNotEqual(rc, 0)
+                self.assertIn(f"is not the live {rebuilt}", err.getvalue())
+                self.assertEqual((qemu_ran, steps), (False, []))
+        with mock.patch.object(vfio, "ignored_inputs", lambda *a: staged):  # the same modules: the run goes on
             rc, report, *_ = self._run()
         self.assertEqual((rc, report["passed"]), (0, True))
 
@@ -3401,6 +3408,7 @@ class MainEndToEndTests(unittest.TestCase):
         for tail in ("print('NV_RS_VFIO_RUN_END rc=0'); print('NV_RS_VFIO_RMMOD_OK'); sys.exit(3)",
                      "print('NV_RS_VFIO_RUN_END rc=1'); print('NV_RS_VFIO_RMMOD_OK')",
                      "print('NV_RS_VFIO_RUN_END rc=0')",  # no rmmod
+                     "print('NV_RS_VFIO_INSMOD_FAIL x'); print('NV_RS_VFIO_RUN_END rc=0'); print('NV_RS_VFIO_RMMOD_OK')",
                      "print('NV_RS_VFIO_RMMOD_OK')"):  # the guest never reported its run's end
             rc, report, _, _, _ = self._run(stub=self.STUB_HEAD + tail)
             self.assertEqual((report["state"], report["passed"]), ("failed", False), tail)
@@ -3558,7 +3566,8 @@ class MainEndToEndTests(unittest.TestCase):
         self.assertFalse(qemu_ran)
         self.assertEqual((steps, drivers), ([], {b: "nouveau" for b in self.BDFS}))  # nothing locked, unbound or started
         d = {"head": "h", "diff_sha256": "d", "untracked_sha256": "u"}
-        ko = {vfio.LIVE_RUST_MODULE: hashlib.sha256(b"KO").hexdigest()}  # the staged module is the live one
+        ko = {vfio.LIVE_RUST_MODULE: hashlib.sha256(b"KO").hexdigest(),  # the staged modules are the live ones
+              vfio.LIVE_RUST_HELPER: hashlib.sha256(b"HELPER").hexdigest()}
         seq = iter([{"x": "a", **ko}, {"x": "b", **ko}])  # recorded for the config, then read again after the guest exited
         with mock.patch.object(vfio, "ignored_inputs", lambda *a: next(seq)):
             rc, report, _, _, _ = self._run(trees=iter([d, d]))
@@ -5010,7 +5019,7 @@ class RunDirectoryDesignTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as td:
             root = Path(td)
             self.assertEqual(vfio.ignored_inputs(root), {vfio.USERSPACE_DIR: "absent", "target/hardware-hello": "absent",
-                                                         vfio.LIVE_RUST_MODULE: "absent"})
+                                                         vfio.LIVE_RUST_MODULE: "absent", vfio.LIVE_RUST_HELPER: "absent"})
             d = root / vfio.USERSPACE_DIR
             d.mkdir(parents=True)
             (d / "libx.so.1").write_bytes(b"1")
@@ -5033,11 +5042,13 @@ class RunDirectoryDesignTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as td:
             root = Path(td)
             (root / "kernel-open").mkdir()
-            (root / vfio.LIVE_RUST_MODULE).write_bytes(b"KO1")
-            a = vfio.ignored_inputs(root)[vfio.LIVE_RUST_MODULE]
-            self.assertEqual(a, hashlib.sha256(b"KO1").hexdigest())
-            (root / vfio.LIVE_RUST_MODULE).write_bytes(b"KO2")  # rebuilt while the guest runs
-            self.assertNotEqual(vfio.ignored_inputs(root)[vfio.LIVE_RUST_MODULE], a)
+            for rel in (vfio.LIVE_RUST_MODULE, vfio.LIVE_RUST_HELPER):
+                with self.subTest(rel=rel):
+                    (root / rel).write_bytes(b"KO1")
+                    a = vfio.ignored_inputs(root)[rel]
+                    self.assertEqual(a, hashlib.sha256(b"KO1").hexdigest())
+                    (root / rel).write_bytes(b"KO2")  # rebuilt while the guest runs
+                    self.assertNotEqual(vfio.ignored_inputs(root)[rel], a)
 
     def test_unknown_identities_are_never_equal(self) -> None:
         d = {"head": "h"}
@@ -5057,6 +5068,23 @@ class RunDirectoryDesignTests(unittest.TestCase):
             real.write_bytes(b"M")
             self.assertNotEqual(vfio.host_userspace_digests([td + "/libnvidia-*.so*"]), got)
 
+    def test_host_userspace_digests_cover_the_multiarch_directory_and_lib64(self) -> None:
+        """A Fedora host keeps the libraries the guest loads in /usr/lib64, a Debian host in the multiarch directory."""
+        for home, other in (("/usr/lib64", "/usr/lib/x86_64-linux-gnu"), ("/usr/lib/x86_64-linux-gnu", "/usr/lib64")):
+            with self.subTest(home=home), tempfile.TemporaryDirectory() as td:
+                libs = Path(td + home)
+                libs.mkdir(parents=True)
+                (libs / "libnvidia-ml.so.1").write_bytes(b"M")
+                (libs / "libcuda.so.1").write_bytes(b"C")
+                rooted = [td + g for g in vfio.HOST_USERSPACE_GLOBS]  # the default list, under a root of its own
+                got = vfio.host_userspace_digests(rooted)
+                self.assertEqual(got[f"{td}{home}/libnvidia-ml.so.1"], hashlib.sha256(b"M").hexdigest())
+                self.assertEqual(got[f"{td}{home}/libcuda.so.1"], hashlib.sha256(b"C").hexdigest())
+                self.assertEqual({got[f"{td}{other}/libnvidia-*.so*"], got[f"{td}{other}/libcuda*.so*"]}, {"absent"})
+                self.assertEqual(got[td + "/usr/bin/nvidia-smi"], "absent")
+                (libs / "libcuda.so.1").write_bytes(b"D")  # a library swapped between two runs is a different experiment
+                self.assertFalse(vfio.all_known_and_equal(got, vfio.host_userspace_digests(rooted)))
+
     def test_path_stat_records_size_and_mtime(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             f = Path(td) / "f"
@@ -5073,16 +5101,49 @@ class RunDirectoryDesignTests(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "nvidia_rs.ko"):
                 vfio.stage_rust_module(dst, src)
             (src / "nvidia_rs.ko").write_bytes(b"KO")
+            with self.assertRaisesRegex(ValueError, vfio.RUST_HELPER_KO):
+                vfio.stage_rust_module(dst, src)
+            (src / vfio.RUST_HELPER_KO).write_bytes(b"HELPER")
             rec = vfio.stage_rust_module(dst, src)
             self.assertEqual(rec["sha256"], hashlib.sha256(b"KO").hexdigest())
+            self.assertEqual(rec["helper_sha256"], hashlib.sha256(b"HELPER").hexdigest())
+            self.assertEqual((dst / vfio.RUST_HELPER_KO).read_bytes(), b"HELPER")
             self.assertEqual((dst / "nvidia_rs.ko").read_bytes(), b"KO")
             (src / "nvidia_rs.ko").unlink()
             (src / "nvidia_rs.ko").symlink_to("/etc/passwd")
             with self.assertRaisesRegex(ValueError, "without following links"):
                 vfio.stage_rust_module(dst, src)
         init = render_init(self, "rust")
-        self.assertRegex(init, r"(?m)^if insmod /kmods/nvidia_rs\.ko pci_target=")
+        self.assertRegex(init, r"(?m)^if insmod /kmods/nvidia_rs_dma_retention\.ko && insmod /kmods/nvidia_rs\.ko pci_target=")
         self.assertNotIn("insmod /repo/kernel-open", init)
+
+    def _run_init_block(self, command: str, fails: str = "") -> list[str]:
+        """What the `if <command> ...` block of the rust init runs when `command` fails for the module `fails`."""
+        block = re.search(rf"(?ms)^if {command} .*?^fi$", render_init(self, "rust"))
+        self.assertIsNotNone(block)
+        stubs = (f'{command}() {{ echo "{command} $(basename "$1" .ko)"; [ "$(basename "$1" .ko)" != "{fails}" ]; }}\n'
+                 'mark() { echo "$1"; }\ndmesg() { :; }\npoweroff() { echo poweroff; }\nGPU_BDFS=gpu\n')
+        # poweroff returns here: only a block that ends the script itself keeps "workload" from running.
+        r = subprocess.run(["sh", "-c", f"{stubs}{block[0]}\necho workload"], capture_output=True, text=True,
+                           timeout=30, check=False)
+        self.assertEqual(r.stderr, "")
+        return r.stdout.splitlines()
+
+    def test_a_failed_module_load_ends_the_guest_before_the_workload(self) -> None:
+        core, helper = "nvidia_rs", Path(vfio.RUST_HELPER_KO).stem
+        both = [f"insmod {helper}", f"insmod {core}"]
+        self.assertEqual(self._run_init_block("insmod"), [*both, "NV_RS_VFIO_INSMOD_OK gpu", "workload"])
+        for fails, tried in ((helper, both[:1]), (core, both)):
+            with self.subTest(fails=fails):
+                self.assertEqual(self._run_init_block("insmod", fails), [*tried, "NV_RS_VFIO_INSMOD_FAIL gpu", "poweroff"])
+
+    def test_unload_is_ok_only_when_the_core_and_then_the_helper_are_gone(self) -> None:
+        core, helper = "nvidia_rs", Path(vfio.RUST_HELPER_KO).stem
+        both = [f"rmmod {core}", f"rmmod {helper}"]
+        self.assertEqual(self._run_init_block("rmmod"), [*both, "NV_RS_VFIO_RMMOD_OK", "workload"])
+        for fails, tried in ((core, both[:1]), (helper, both)):
+            with self.subTest(fails=fails):
+                self.assertEqual(self._run_init_block("rmmod", fails), [*tried, "NV_RS_VFIO_RMMOD_FAIL", "workload"])
 
     def test_relative_out_dir_is_resolved_against_the_callers_directory(self) -> None:
         with tempfile.TemporaryDirectory() as td:

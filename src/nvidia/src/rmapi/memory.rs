@@ -2001,6 +2001,16 @@ pub fn first_fit(
 
 /// The scan with `PMA_ALLOCATE_REVERSE_ALLOC` (request flag FORCE_REVERSE_ALLOC): the
 /// highest such address.
+fn fit_dma_va_excluding_kernel_ctx(gap_lo: u64, gap_hi: u64, align: u64, span: u64) -> Option<u64> {
+    let mut cand = gap_lo.checked_add(align - 1)? & !(align - 1);
+    let mut end = cand.checked_add(span - 1)?;
+    if cand <= 0x0000_00ff_ffff_ffff && end >= 0x0000_00f0_0000_0000 {
+        cand = 0x0000_0100_0000_0000u64.checked_add(align - 1)? & !(align - 1);
+        end = cand.checked_add(span - 1)?;
+    }
+    (end <= gap_hi).then_some(cand)
+}
+
 pub fn last_fit(
     first: u64,
     last: u64,
@@ -2995,10 +3005,21 @@ impl System {
         pages: OsToken,
         size: u64,
     ) -> Result<DynVec<u64, A>, NvStatus> {
+        /// 16 MiB: the OS holds a lock for each part.
+        const PART: usize = 4096;
+        let count = size / 4096;
         let mut dma = DynVec::new();
-        for i in 0..size / 4096 {
-            if !dma.try_push(os.page_dma(gpu, pages, i)?) {
-                return Err(status::INSUFFICIENT_RESOURCES);
+        if !dma.reserve_total(count as usize) || !(0..count).all(|_| dma.try_push(0)) {
+            return Err(status::INSUFFICIENT_RESOURCES);
+        }
+        for (part, out) in dma.as_mut_slice().chunks_mut(PART).enumerate() {
+            let first = (part * PART) as u64;
+            // Alone: if the pages have no mapping, this makes it and charges its scatterlist, which a batch leaves out.
+            out[0] = os.page_dma(gpu, pages, first)?;
+            if os.page_dma_batch(gpu, pages, first, out).is_err() {
+                for (page, dma) in (first..).zip(out) {
+                    *dma = os.page_dma(gpu, pages, page)?;
+                }
             }
         }
         if !os.gtt_coherent(gpu, pages) {
@@ -3032,6 +3053,18 @@ impl System {
             shared: false,
             pte_kind,
         }
+    }
+}
+
+/// `memSetSysmemCacheAttrib`: the sysmem cache type is fixed at allocation from the
+/// coherency bits of `NV_MEMORY_ALLOCATION_PARAMS.attr[31:29]` (0 uncached, 1 cached,
+/// 2 write-combined). The NVOS33 mmap flags do not retroactively change it.
+/// `NV_MEMORY_CACHED` is 0, `UNCACHED` 1, `WRITECOMBINED` 2.
+pub fn sysmem_cache(coherency: u32) -> u32 {
+    match coherency {
+        0 => 1,
+        2 => 2,
+        _ => 0,
     }
 }
 
@@ -3073,12 +3106,7 @@ pub fn system_for_geom(
     params.set_physicality(if contiguous { 2 } else { 1 });
     params.offset = 0;
     params.limit = params.size - 1;
-    // memSetSysmemCacheAttrib: NV_MEMORY_CACHED is 0, UNCACHED 1, WRITECOMBINED 2.
-    let cache = match params.coherency() {
-        0 => 1,
-        2 => 2,
-        _ => 0,
-    };
+    let cache = sysmem_cache(params.coherency());
     let request = System {
         size: params.size,
         page,
@@ -3991,6 +4019,16 @@ pub trait OsMemory {
     /// Resolves (and lazily DMA-maps for `gpu`) the 4 KiB-aligned GPU-visible address of
     /// `page_index` inside a system-memory allocation (`nv_rs_rmapi_os_page_dma`).
     fn page_dma(&mut self, _gpu: u32, _pages: OsToken, _page_index: u64) -> Result<u64, NvStatus> {
+        Err(status::NOT_SUPPORTED)
+    }
+    /// [`Self::page_dma`] of the pages from `first` on in one call. It can fail where single calls do not.
+    fn page_dma_batch(
+        &mut self,
+        _gpu: u32,
+        _pages: OsToken,
+        _first: u64,
+        _out: &mut [u64],
+    ) -> Result<(), NvStatus> {
         Err(status::NOT_SUPPORTED)
     }
     /// Number of 4 KiB pages of a system-memory allocation, at most `max`; stores their `struct page *` at the
@@ -8709,15 +8747,7 @@ impl<A: RmAlloc> Table<A> {
             DYN_VA_LIMIT,
             &self.scratch.as_slice()[..merged_len],
             false,
-            |gap_lo, gap_hi| {
-                let cand = gap_lo.checked_add(align - 1)? & !(align - 1);
-                let end = cand.checked_add(span - 1)?;
-                if end <= gap_hi {
-                    Some(cand)
-                } else {
-                    None
-                }
-            },
+            |gap_lo, gap_hi| fit_dma_va_excluding_kernel_ctx(gap_lo, gap_hi, align, span),
         )?;
         let last = base + span - 1;
         let slot = self.insert_dma_mapping(DmaMapping {
@@ -8791,15 +8821,7 @@ impl<A: RmAlloc> Table<A> {
             DYN_VA_LIMIT,
             &self.scratch.as_slice()[..merged_len],
             false,
-            |gap_lo, gap_hi| {
-                let cand = gap_lo.checked_add(align - 1)? & !(align - 1);
-                let end = cand.checked_add(span - 1)?;
-                if end <= gap_hi {
-                    Some(cand)
-                } else {
-                    None
-                }
-            },
+            |gap_lo, gap_hi| fit_dma_va_excluding_kernel_ctx(gap_lo, gap_hi, align, span),
         )?;
         let last = base + span - 1;
         let slot = self.insert_dma_mapping(DmaMapping {

@@ -208,17 +208,29 @@ impl CeMapping {
                 let mask = if arch[1] == 6 { 0x05 } else { 0x07 };
                 Some(Self::from_present_mask(mask, 0))
             }
-            // Pascal: GP100/GP102/GP104/GP106 default to 2 shared GRCEs + 2 async CEs (0x0f);
-            // GP107/GP108 expose GRCE0 + async CE2 (0x05).
+            // Pascal: GP100/GP102/GP104/GP106 default to 2 shared GRCEs (sharing async
+            // LCE2/LCE3) + 2 async CEs (0x0f); GP107/GP108 expose GRCE0 (sharing LCE2) +
+            // async CE2 (0x05).
             0x130 => {
                 if arch[1] >= 7 {
-                    Some(Self::from_present_mask(0x05, 0x01))
+                    let mut m = Self::from_present_mask(0x05, 0x01);
+                    m.grce[0] = GRCE_SHARED | 2;
+                    Some(m)
                 } else {
-                    Some(Self::from_present_mask(0x0f, 0x03))
+                    let mut m = Self::from_present_mask(0x0f, 0x03);
+                    m.grce[0] = GRCE_SHARED | 2;
+                    m.grce[1] = GRCE_SHARED | 3;
+                    Some(m)
                 }
             }
-            // Tegra194 Xavier (GV11B, no NVLink): 2 shared GRCEs + 2 async CEs (0x0f).
-            0x150 => Some(Self::from_present_mask(0x0f, 0x03)),
+            // Tegra194 Xavier (GV11B, no NVLink): 2 shared GRCEs (sharing LCE2/LCE3) +
+            // 2 async CEs (0x0f).
+            0x150 => {
+                let mut m = Self::from_present_mask(0x0f, 0x03);
+                m.grce[0] = GRCE_SHARED | 2;
+                m.grce[1] = GRCE_SHARED | 3;
+                Some(m)
+            }
             _ => None,
         }
     }
@@ -377,6 +389,52 @@ impl CeMapping {
             g += 1;
         }
         false
+    }
+
+    /// Packs the 9 4-bit `pce2lce` targets and 2 5-bit `(GRCE_SHARED | target)` entries
+    /// into a single `u64` (with bit 63 set as presence tag) so descriptors such as
+    /// `UvmGpuDescriptor` carry the exact hardware PCE-to-LCE map without enlarging
+    /// stack frames or triggering LLVM `memcpy` libcalls.
+    pub const fn to_packed(&self) -> u64 {
+        let mut bits = 1u64 << 63;
+        let mut i = 0usize;
+        while i < PCE_COUNT {
+            bits |= ((self.pce2lce[i] & 0xf) as u64) << (i * 4);
+            i += 1;
+        }
+        let mut g = 0usize;
+        while g < GRCE_COUNT {
+            let val = ((self.grce[g] & 0xf) as u64)
+                | if (self.grce[g] & GRCE_SHARED) != 0 {
+                    0x10
+                } else {
+                    0
+                };
+            bits |= val << (36 + g * 5);
+            g += 1;
+        }
+        bits
+    }
+
+    /// Inverse of [`Self::to_packed`]; returns `None` when bit 63 is clear.
+    pub const fn from_packed(bits: u64) -> Option<Self> {
+        if (bits & (1u64 << 63)) == 0 {
+            return None;
+        }
+        let mut pce2lce = [0u32; PCE_COUNT];
+        let mut i = 0usize;
+        while i < PCE_COUNT {
+            pce2lce[i] = ((bits >> (i * 4)) & 0xf) as u32;
+            i += 1;
+        }
+        let mut grce = [0u32; GRCE_COUNT];
+        let mut g = 0usize;
+        while g < GRCE_COUNT {
+            let val = ((bits >> (36 + g * 5)) & 0x1f) as u32;
+            grce[g] = (val & 0xf) | if (val & 0x10) != 0 { GRCE_SHARED } else { 0 };
+            g += 1;
+        }
+        Some(Self { pce2lce, grce })
     }
 }
 

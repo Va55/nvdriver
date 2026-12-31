@@ -33,15 +33,10 @@ fn masked_write(
     guard.write(register, (previous & !mask) | (value & mask))
 }
 
-/// The PCIe/PRI bus-fault markers (`0xffffffff`, `0xbad0_0000..=0xbadf_ffff`).
-pub(crate) const fn pri_fault(value: u32) -> bool {
-    value == u32::MAX || value >> 20 == 0xbad
-}
-
 /// Read a register and reject the PCIe/PRI fault markers the original driver treats as an error.
 fn read_pri_status(guard: &mut LockedGpuRegisters, register: u32) -> Result<u32, i32> {
     let value = guard.read(register)?;
-    if pri_fault(value) {
+    if nv_rs_core::gpu::bar0_poll::is_pri_fault_word(value) {
         return Err(-5);
     }
     Ok(value)
@@ -79,15 +74,15 @@ pub(crate) fn reset_pmu(guard: &mut LockedGpuRegisters) -> Result<(), i32> {
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use nv_rs_core::gpu::bar0_poll::is_pri_fault_word;
 
     #[test]
     fn pri_fault_rejects_all_ones_and_every_bad_marker() {
         for value in [u32::MAX, 0xbad0_0000, 0xbad0_1234, 0xbadf_5040, 0xbadf_ffff] {
-            assert!(pri_fault(value), "{value:#x}");
+            assert!(is_pri_fault_word(value), "{value:#x}");
         }
         for value in [0, 0x1, 0x0bad_0000, 0xbad_0000, 0x7fff_ffff, 0xc000_0000] {
-            assert!(!pri_fault(value), "{value:#x}");
+            assert!(!is_pri_fault_word(value), "{value:#x}");
         }
     }
 }

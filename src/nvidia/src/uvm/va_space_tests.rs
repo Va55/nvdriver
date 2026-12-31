@@ -118,6 +118,10 @@ struct Mock {
     tables: usize,
     /// When true, `table` has no memory.
     no_table_memory: bool,
+    /// Optional per-channel token whose `stop_channel` returns `ChannelStop::Unconfirmed`.
+    unconfirmed_stop_channel: Option<u64>,
+    /// `(gpu_va_space, channel)` pairs handed to `keep_channel_on_va_space`.
+    kept_channels: Vec<(u64, u64)>,
     /// The `(GPU VA space, channel)` registrations `add_user_channel` entered in the fault
     /// handler's instance table (not logged), as the kernel's table keeps them: one entry per
     /// channel token, a second insert replacing the first, and a removal taking only the entry
@@ -422,6 +426,10 @@ impl Backend for Mock {
         }
         Ok(())
     }
+    fn keep_channel_on_va_space(&mut self, token: u64, channel: u64) -> Result<(), Unavailable> {
+        self.kept_channels.push((token, channel));
+        Ok(())
+    }
     fn unmap_external(
         &mut self,
         token: u64,
@@ -613,6 +621,9 @@ impl Backend for Mock {
         self.log.push(format!("stop_channel {channel:x}{suffix}"));
         if self.unavailable == Some("stop_channel") {
             return Err(Unavailable("stop_channel"));
+        }
+        if self.unconfirmed_stop_channel == Some(channel) {
+            return Ok(ChannelStop::Unconfirmed);
         }
         let Some(replies) = self.stop_replies else {
             return Ok(ChannelStop::Stopped);
@@ -5588,6 +5599,59 @@ fn blackwell2_uvm_va_matches_the_57_bit_mmu() {
     assert_eq!(ampere.va_bits, 49);
     assert_eq!(ampere.max_channel_va, 1 << 40);
     assert_eq!(ampere.page_sizes, 0x1000 | 0x1_0000 | 0x20_0000);
+}
+
+#[test]
+fn maxwell_uvm_properties_match_40_bit_mmu_v1() {
+    assert_eq!(GpuProperties::dma_bits_for_arch(0x110), 40);
+    assert_eq!(GpuProperties::dma_bits_for_arch(0x120), 40);
+
+    let gm10x = GpuProperties::for_arch(0, UUID_A, 0x110);
+    assert_eq!(gm10x.va_bits, 40);
+    assert_eq!(gm10x.max_channel_va, 1 << 40);
+    assert_eq!(gm10x.page_sizes, 0x1000 | 0x2_0000);
+    assert!(!gm10x.scoped_atomics_supported);
+    assert!(!gm10x.replayable_faults_supported);
+
+    let gm20x = GpuProperties::for_arch(0, UUID_A, 0x120);
+    assert_eq!(gm20x.va_bits, 40);
+    assert_eq!(gm20x.max_channel_va, 1 << 40);
+    assert_eq!(gm20x.page_sizes, 0x1000 | 0x1_0000);
+    assert!(!gm20x.scoped_atomics_supported);
+    assert!(!gm20x.replayable_faults_supported);
+
+    let (mut file, mut mock) = (
+        TestFile::open(),
+        Mock {
+            arch: 0x120,
+            ..Mock::default()
+        },
+    );
+    assert_eq!(call(&mut file, &mut mock, ioctl::UVM_INITIALIZE, &[]).0, 0);
+    assert_eq!(register_gpu(&mut file, &mut mock, &UUID_A).0, 0);
+    assert_eq!(register_va_space(&mut file, &mut mock, &UUID_A), 0);
+    let default = [attributes(&UUID_A, [0; 5])];
+    for (base, expected) in [
+        ((1u64 << 40) - 0x1000, 0u32),
+        (1u64 << 40, status::OUT_OF_RANGE.0),
+    ] {
+        assert_eq!(
+            range(
+                &mut file,
+                &mut mock,
+                ioctl::UVM_CREATE_EXTERNAL_RANGE,
+                base,
+                0x1000
+            ),
+            0,
+            "{base:x} create"
+        );
+        assert_eq!(
+            map(&mut file, &mut mock, base, 0x1000, &default, 1),
+            expected,
+            "{base:x} map"
+        );
+    }
 }
 
 /// 57-bit `can_address` on arch `0x1b0`: the lower half ends at `1 << 56`, and
@@ -12566,6 +12630,50 @@ fn environment_is_limited_to_the_implemented_hmm_steps() {
         );
         assert_eq!((result, block[0]), (0, expected));
     }
+}
+
+#[test]
+fn remove_gpu_va_space_keep_path_releases_confirmed_channel_and_retains_unconfirmed_token() {
+    let (mut file, mut mock) = ready();
+    assert_eq!(
+        register_channel(&mut file, &mut mock, &UUID_A, 0x60, 0, 0),
+        0
+    );
+    assert_eq!(
+        register_channel(&mut file, &mut mock, &UUID_A, 0x61, 0, 0),
+        0
+    );
+    mock.taken();
+    // Channel 0x60 stops cleanly; channel 0x61's stop is unconfirmed.
+    mock.unconfirmed_stop_channel = Some(0x9061);
+    assert_eq!(
+        call(
+            &mut file,
+            &mut mock,
+            ioctl::UVM_UNREGISTER_GPU_VASPACE,
+            &[(0, &UUID_A)],
+        )
+        .0,
+        0
+    );
+    let log = mock.taken();
+    assert!(
+        log.contains(&"keep_gpu_va_space 101".into()),
+        "VA space with an unconfirmed channel must be kept: {log:?}"
+    );
+    assert!(
+        log.contains(&"release_channel 9060".into()),
+        "confirmed-stopped sibling must release its RM token on the keep path: {log:?}"
+    );
+    assert!(
+        !log.contains(&"release_channel 9061".into()),
+        "unconfirmed-stop channel must not be unpinned on the keep path: {log:?}"
+    );
+    assert_eq!(
+        mock.kept_channels,
+        [(0x101, 0x9061)],
+        "unconfirmed-stop channel token must transfer to the kept VA space"
+    );
 }
 
 #[test]

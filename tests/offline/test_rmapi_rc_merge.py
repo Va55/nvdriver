@@ -185,6 +185,7 @@ struct work_struct { int unused; };
 #define wake_up_all(wq) ((void)0)
 #define wait_event(wq, done) assert(done)
 #define mutex_unlock(lock) ((void)0)
+#define nv_rs_rmapi_node_unlock() mutex_unlock(&nv_rs_rmapi_lock)
 static u32 aborted;
 static void pr_err(const char *format, ...) { (void)format; aborted++; }
 static u32 xids_without_context;

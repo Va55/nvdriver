@@ -9,6 +9,17 @@
 
 use crate::mmu::gv100_channel::channel_status_flags;
 
+/// The busy bit of `NV_PCCSR_CHANNEL` (`0x800004 + 8 * ChID`), up to Turing.
+pub fn ccsr_busy(status: u32) -> bool {
+    channel_status_flags(status) & 2 != 0
+}
+
+/// `NV_CHRAM_CHANNEL_BUSY` (hwref/ampere/ga100/dev_runlist.h). `ENG_BUSY` (bit 11) is clear while the channel waits for
+/// its turn: measured on GA103 with two CUDA programs, each kept `BUSY` set all the time and `ENG_BUSY` half of it.
+pub const fn chram_busy(status: u32) -> bool {
+    status >> 3 & 1 != 0
+}
+
 /// A program that sent no work for this long, with none unfinished, is idle.
 pub const IDLE_NS: u64 = 5_000_000_000;
 
@@ -32,13 +43,13 @@ impl Activity {
         }
     }
 
-    /// `put`: the channel's `GP_PUT`; `status`: its status register (`0x800004 + 8 * ChID`). `None`, not readable,
-    /// is neither idle nor seen in use: its memory stays where it is.
-    pub fn sample(&mut self, now_ns: u64, put: Option<u32>, status: Option<u32>) {
-        if status.is_some_and(|status| channel_status_flags(status) & 2 != 0) {
+    /// `put`: the channel's `GP_PUT`; `busy`: the busy bit of its status ([`ccsr_busy`], [`chram_busy`]). `None`, not
+    /// readable, is neither idle nor seen in use: its memory stays where it is.
+    pub fn sample(&mut self, now_ns: u64, put: Option<u32>, busy: Option<bool>) {
+        if busy == Some(true) {
             self.active_ns = now_ns;
         }
-        let (Some(put), Some(_)) = (put, status) else {
+        let (Some(put), Some(_)) = (put, busy) else {
             (self.idle, self.in_use) = (false, false);
             return;
         };
@@ -63,10 +74,30 @@ impl Activity {
 mod tests {
     use super::*;
 
-    const BUSY: Option<u32> = Some(0x1700_0003);
-    const QUIET: Option<u32> = Some(0x0000_0003);
+    const BUSY: Option<bool> = Some(true);
+    const QUIET: Option<bool> = Some(false);
 
-    fn idle_after(steps: &[(u64, Option<u32>, Option<u32>)]) -> bool {
+    /// Status words recorded on an RTX 2080 and an RTX 3080 Ti Laptop.
+    #[test]
+    fn a_channel_that_runs_or_waits_is_busy() {
+        for (word, busy) in [
+            (0x1700_0003, true), // runs
+            (0x1a00_0003, true), // waits for the engine
+            (0x0000_0003, false),
+        ] {
+            assert_eq!(ccsr_busy(word), busy, "{word:#x}");
+        }
+        for (word, busy) in [
+            (0x88a, true),  // runs
+            (0x64e, true),  // waits for its turn, ENG_BUSY clear
+            (0x0c6, false), // done, still loaded
+            (0x002, false), // enabled only
+        ] {
+            assert_eq!(chram_busy(word), busy, "{word:#x}");
+        }
+    }
+
+    fn idle_after(steps: &[(u64, Option<u32>, Option<bool>)]) -> bool {
         let mut channel = Activity::new(0);
         for &(at, put, status) in steps {
             channel.sample(at, put, status);
@@ -98,13 +129,13 @@ mod tests {
             (1, Some(7), BUSY),
             (9 * IDLE_NS, Some(7), BUSY)
         ]));
-        // The quiet time starts at its end; waiting for the engine (status 10) is busy too.
+        // The quiet time starts at its end.
         assert!(!idle_after(&[
-            (IDLE_NS, Some(7), Some(0x1a00_0003)),
+            (IDLE_NS, Some(7), BUSY),
             (2 * IDLE_NS - 1, Some(7), QUIET)
         ]));
         assert!(idle_after(&[
-            (IDLE_NS, Some(7), Some(0x1a00_0003)),
+            (IDLE_NS, Some(7), BUSY),
             (2 * IDLE_NS, Some(7), QUIET)
         ]));
     }

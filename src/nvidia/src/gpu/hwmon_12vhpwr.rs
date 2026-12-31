@@ -626,6 +626,10 @@ pub fn decode_i2c_buffer_read_finn(buf: &[u8], out: &mut [u8]) -> Option<usize> 
 }
 
 #[cfg(test)]
+#[path = "power_provenance_tests.rs"]
+mod power_provenance;
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use crate::rmapi::nvml_ctrl;

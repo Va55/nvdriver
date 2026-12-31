@@ -3645,7 +3645,7 @@ pub static RESOURCES: [ResourceDescriptor; 279] = [
     },
 ];
 pub fn lookup(class: u32) -> Option<&'static ResourceDescriptor> {
-    RESOURCES.iter().find(|r| r.class == class)
+    crate::rmapi::resource_lookup::first_by_class(class)
 }
 /// Implicit allocation size, including the recovered optional-pointer policy.
 pub fn parameter_size(class: u32, pointer_nonnull: bool) -> Result<u32, NvStatus> {

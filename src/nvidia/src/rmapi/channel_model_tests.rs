@@ -362,7 +362,7 @@ impl Engine for Gpu {
         }
         Self::status(failed)
     }
-    fn enable(&mut self, _: u32, id: u32) -> NvStatus {
+    fn enable(&mut self, _: u32, id: u32, _: Instance) -> NvStatus {
         // The members that run go on after a preempt of their group, also in a schedule: a freed
         // channel can retire there.
         let goes_on = self.undone & self.hw.on & bit(id) != 0;

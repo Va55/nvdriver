@@ -398,3 +398,24 @@ fn bad_inputs_are_refused_before_any_register_access() {
     assert!(super::super::validate_pascal_topology(&regions, &pascal).is_ok());
     assert!(validate(&regions, &pascal, &CONTEXT_BUFFERS).is_err());
 }
+
+#[test]
+fn cloned_context_header_has_unique_aligned_words() {
+    for (index, &(offset, _)) in CLONED_CONTEXT_HEADER.iter().enumerate() {
+        assert_eq!(offset & 3, 0);
+        assert!(CLONED_CONTEXT_HEADER[..index]
+            .iter()
+            .all(|&(previous, _)| previous != offset));
+    }
+    assert!(CLONED_CONTEXT_HEADER
+        .iter()
+        .any(|&(offset, value)| offset == 0x84 && value == 1));
+    assert!(CLONED_CONTEXT_HEADER
+        .iter()
+        .any(|&(offset, value)| offset == 0x1c && value == 1));
+    for offset in [0xa4, 0xa8, 0xf4, 0xf8] {
+        assert!(CLONED_CONTEXT_HEADER
+            .iter()
+            .any(|&(at, value)| at == offset && value == 0));
+    }
+}

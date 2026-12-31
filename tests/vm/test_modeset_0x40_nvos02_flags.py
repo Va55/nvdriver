@@ -378,6 +378,7 @@ static int nv_rs_modeset_query_rm_mem(u32 h_client, u32 h_mem,
     return 0;
 }
 
+static bool nv_rs_modeset_gpu_quarantined(u32 gpu_id) { (void)gpu_id; return false; }
 static int nv_rs_modeset_vram_bar1_info(u32 gpu_id, u64 vram_off, u64 size, u64 *out_phys) {
     (void)gpu_id;
     *out_phys = 0;

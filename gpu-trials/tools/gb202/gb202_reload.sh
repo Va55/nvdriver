@@ -24,6 +24,7 @@ MODINFO=${RELOAD_MODINFO:-modinfo}
 READELF=${RELOAD_READELF:-readelf}
 DMESG=${RELOAD_DMESG:-dmesg}
 UPTIME=${RELOAD_UPTIME:-/proc/uptime}
+MODULES=${RELOAD_MODULES:-/proc/modules}
 BIG_PCT=${RELOAD_BIG_PCT:-90}
 PY=${RELOAD_PY:-python3}
 TMP=${RELOAD_TMP:-/tmp/reload$$}
@@ -92,10 +93,12 @@ DRV=$SYS/bus/pci/drivers/nvidia_rs
 STEPS=""
 STOP=0
 LAST=0
+# The rc of a step that found a PCI claim, or could not rule one out (unclaimed).
+CLAIMED=99
 
 # step NAME SECS CMD...: run CMD in the background and poll for its rc. A task stuck in D state
 # cannot be killed, so timeout(1) would wait on it forever; this loop gives up and moves on. A
-# timeout (rc 124) stops every later step: AGENTS.md treats it as a stop signal.
+# timeout (rc 124) stops every later step: AGENTS.md treats it as a stop signal. So does rc CLAIMED.
 step() {
     name=$1
     secs=$2
@@ -118,7 +121,9 @@ step() {
         done
         if [ -s "$TMP/$name.rc" ]; then
             LAST=$(cat "$TMP/$name.rc")
-            [ "$LAST" = 124 ] && STOP=1
+            case $LAST in
+                124 | "$CLAIMED") STOP=1 ;;
+            esac
         else
             kill -KILL -- "-$pid" 2>/dev/null || kill -KILL "$pid" 2>/dev/null
             LAST=124
@@ -186,15 +191,49 @@ pin_state() {
     echo "refcnt=${r:-unknown} holders=${h:-none}"
 }
 
+# unclaimed [nvidia_rs]: nvidia_rs_dma_retention is loaded and holds no PCI claim, which it takes at an unbind when
+# the GPU's DMA was not confirmed stopped. The PRAMIN write does not ask it as nvidia_rs does, so nothing may touch
+# the GPU before this says so. nvidia_rs is named while it is loaded: it uses the module then.
+unclaimed() {
+    state=$("$PY" "$REPO/tools/dma_retention.py" "$SYS/module/nvidia_rs_dma_retention" "$@") || state=unknown
+    # dma_retention.py takes a module that is not loaded for one without a claim
+    [ -d "$SYS/module/nvidia_rs_dma_retention" ] || state="not loaded"
+    [ "$state" = free ] && return
+    echo "nvidia_rs_dma_retention is $state: DMA of $BDF may still run, nothing touches it again"
+    return "$CLAIMED"
+}
+
+# settle RC [nvidia_rs]: comes right after each unbind and each rmmod, with its status. A claim outweighs that status.
+settle() {
+    rc=$1
+    shift
+    unclaimed "$@" || return
+    return "$rc"
+}
+
+unbind_gpu() {
+    sysfs_write "$BDF" "$DRV/unbind"
+    settle $? nvidia_rs
+}
+
 # An opened GPU pins nvidia_rs (DMA ownership) until it is unbound, so the caller unbinds first.
+# nvidia_rs imports from nvidia_rs_dma_retention, which cannot go before it and stays loaded for the next insmod.
 unload() {
-    for m in $(awk '$1 ~ /^nvidia_rs_/ { print $1 }' /proc/modules 2>/dev/null); do
-        "$RMMOD" "$m" || return
+    if ! mods=$(awk '$1 ~ /^nvidia_rs_/ && $1 != "nvidia_rs_dma_retention" { print $1 }' "$MODULES"); then
+        echo "cannot read the loaded modules from $MODULES"
+        return 1
+    fi
+    for m in $mods; do
+        "$RMMOD" "$m"
+        settle $? nvidia_rs || return
     done
-    "$RMMOD" nvidia_rs && return
-    rc=$?
-    echo "nvidia_rs still pinned after the unbind: $(pin_state)"
-    return $rc
+    if "$RMMOD" nvidia_rs; then
+        settle 0
+    else
+        rc=$?
+        echo "nvidia_rs still pinned after the unbind: $(pin_state)"
+        settle $rc nvidia_rs
+    fi
 }
 
 sysfs_write() {
@@ -269,7 +308,7 @@ fi
 log "bdf=$BDF n=$N mib=$MIB ko=$KO helper=$HELPER sys=$SYS modparams=$MODPARAMS"
 KO_SHA=$(sha256sum "$KO" 2>/dev/null | cut -d' ' -f1)
 KO_SRC=$("$MODINFO" -F srcversion "$KO" 2>/dev/null)
-KO_ID=$("$READELF" -n "$KO" 2>/dev/null | sed -n 's/^ *Build ID: *\([0-9a-fA-F][0-9a-fA-F]*\) *$/\1/p' | head -n 1)
+KO_ID=$("$READELF" -n "$KO" 2>/dev/null | sed -n 's/^ *Build ID: *\([0-9a-fA-F][0-9a-fA-F]*\) *$/\1/p' | head -n 1 | tr A-F a-f)
 log "ko sha256=${KO_SHA:-unknown} srcversion=${KO_SRC:-unknown} build_id=${KO_ID:-none}"
 START_ID=""
 INSMOD_ID=""
@@ -289,6 +328,15 @@ if [ -z "$HELPER" ]; then
 elif [ -z "$KO_ID" ]; then
     log "no GNU build-id note in $KO (readelf -n): cannot tell which build is loaded"
     STOP=1
+elif [ "$START_ID" != "$KO_ID" ]; then
+    # The verdict would fail anyway, and the loaded nvidia_rs_dma_retention is only known to go with the loaded build.
+    log "the loaded nvidia_rs is not $KO"
+    STEPS=" build_id=1"
+    STOP=1
+elif ! CLAIM=$(unclaimed nvidia_rs); then
+    log "$CLAIM"
+    STEPS=" claim=$CLAIMED"
+    STOP=1
 fi
 
 # (a) Same load. Scrub-on-free must already make this clean. inload sweeps all free VRAM after
@@ -301,7 +349,7 @@ fi
 if step params 10 check_params; then
     if ! step fill_rmmod "$T_CUDA" cuda fill "$N" "$MIB"; then
         skip unbind_rmmod rmmod insmod bind_rmmod nodes_rmmod params_after scan_rmmod
-    elif ! step unbind_rmmod "$T_RMMOD" sysfs_write "$BDF" "$DRV/unbind"; then
+    elif ! step unbind_rmmod "$T_RMMOD" unbind_gpu; then
         skip rmmod insmod bind_rmmod nodes_rmmod params_after scan_rmmod
     else
         log "$(pin_state) step=rmmod"
@@ -325,7 +373,7 @@ if step params 10 check_params; then
                 heap_zero_log after_insmod
             fi
         else
-            # Still loaded with the GPU unbound: bind it back so (c) can run.
+            # Still loaded with the GPU unbound: bind it back so (c) can run (not after a claim: STOP is set).
             skip insmod
             if ! step bind_rmmod "$T_BIND" bind_unbound; then
                 LOADED=0
@@ -343,7 +391,7 @@ fi
 # (c) PCI unbind + bind of the GPU's function, module kept loaded. The rebound GPU has the same id.
 if [ "$LOADED" -eq 1 ] && step fill_unbind "$T_CUDA" cuda fill "$N" "$MIB"; then
     HZ_BEFORE=$(heap_zero_count)
-    if step unbind "$T_RMMOD" sysfs_write "$BDF" "$SYS/bus/pci/drivers/nvidia_rs/unbind"; then
+    if step unbind "$T_RMMOD" unbind_gpu; then
         # A failed write is a failed check, but the bind still runs.
         step foreign_write 60 foreign_write
         if ! step bind "$T_BIND" sysfs_write "$BDF" "$SYS/bus/pci/drivers/nvidia_rs/bind"; then
@@ -373,7 +421,7 @@ fi
 # result line has init_s (load to cuInit done) and alloc_ms; timeout=true means the alloc hit the
 # 2 s scrub wait. A measurement: only a failed step fails the check. Runs only when (b) reloaded
 # with the live params. The reload is (b)'s: unbind, rmmod, insmod, bind if needed.
-if [ "$RELOADED" -eq 1 ] && [ "$LOADED" -eq 1 ] && step unbind_big "$T_RMMOD" sysfs_write "$BDF" "$DRV/unbind"; then
+if [ "$RELOADED" -eq 1 ] && [ "$LOADED" -eq 1 ] && step unbind_big "$T_RMMOD" unbind_gpu; then
     log "$(pin_state) step=rmmod_big"
     if ! step rmmod_big "$T_RMMOD" unload; then
         skip insmod_big bind_big nodes_big big

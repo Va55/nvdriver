@@ -182,8 +182,12 @@ fn main() {
     for p in PROFILES {
         for a in 0..64u32 {
             for i in 0..16u32 {
-                let old = if a == 0x19 {
-                    p.class_db.iter().find(|r| r.chip_id == 0x190 | i).map(|r| r.classes)
+                // Historical local-route architectures: Ada Lovelace (0x190 | i)
+                // and Blackwell GeForce/RTX PRO (0x1b0 | i). Profile databases
+                // hold rows only for the chips LOCAL_CLASS_CHIPS admits, so the
+                // direct lookup equals the reviewed local route there.
+                let old = if a == 0x19 || a == 0x1b {
+                    p.class_db.iter().find(|r| r.chip_id == (a << 4) | i).map(|r| r.classes)
                 } else { None };
                 assert_eq!(local_class_db(p, a << 4, i), old);
                 baseline_cases += 1;

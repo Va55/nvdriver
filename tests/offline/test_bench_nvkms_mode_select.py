@@ -35,13 +35,13 @@ class ReviewRegressionTests(unittest.TestCase):
   proc.wait.assert_called_once_with(timeout=1)
  def test_oracle(self):
   row = b'0:NvkmsModeTiming { pixel_clock_khz: 17 }\n'
-  good = row * 32768
+  good = row * (32768 + len(mod.TIMED_CASES))
   mod.validate_oracle({'baseline': good, 'candidate': good})
-  for a,b in [(good,good+b'wrong'),(b'',b'')]:
+  for a,b in [(good,good+b'wrong'),(b'',b''),(row * 32768, row * 32768)]:
    with self.assertRaises(ValueError):mod.validate_oracle({'baseline':a,'candidate':b})
   for tail in (b'\n', row[:-3] + b'\n', row.rstrip(b'\n')):
    with self.subTest(tail=tail), self.assertRaises(ValueError):
-    incomplete = row * 32767 + tail
+    incomplete = good[:-len(row)] + tail
     mod.validate_oracle({'baseline': incomplete, 'candidate': incomplete})
 
  def test_current_fixture(self):
@@ -59,6 +59,22 @@ class ReviewRegressionTests(unittest.TestCase):
 
 
 class BenchmarkSourceTests(unittest.TestCase):
+    def test_empty_edid_fallback_is_compared(self):
+        selector = b"""
+#[derive(Debug, Default)]
+pub struct NvkmsModeTiming { pub pixel_clock_khz: u32 }
+pub fn validate_mode_index_from_edid(edid: &[u8], index: u32, _: &mut NvkmsModeTiming) -> i32 {
+    if edid.is_empty() && index == 4 { -7 } else { 0 }
+}
+"""
+        with tempfile.TemporaryDirectory() as work:
+            binary = mod.build_benchmark(Path(work) / 'candidate', selector, str([0] * 128))
+            result = subprocess.check_output([str(binary), 'verify'], timeout=mod.BENCH_TIMEOUT)
+        mod.validate_oracle({'baseline': result, 'candidate': result})
+        self.assertEqual(result.count(b'-7:'), 1)
+        with self.assertRaisesRegex(ValueError, 'differential oracle output mismatch'):
+            mod.validate_oracle({'baseline': result.replace(b'-7:', b'0:'), 'candidate': result})
+
     def test_revision_and_working_tree_use_their_own_helpers(self):
         for standalone in (False, True):
             with self.subTest(standalone=standalone), tempfile.TemporaryDirectory() as work:

@@ -1,7 +1,7 @@
 # Sourced by install.sh before it stops services or unloads drivers.
 stage_ad102_firmware() (
   set -euo pipefail
-  local pci=$1 sources=$2 firmware=$3 params=$4
+  local pci=$1 sources=$2 firmware=$3 params=$4 archives=${5:-/usr/share}
   local target='*' native=1 runtime=1 bringup=0 arg dev id ada=0
   local -a args
   strip_quotes() {
@@ -39,7 +39,7 @@ stage_ad102_firmware() (
 
   local dest="$firmware/nvidia/ad102/gsp" name obj stage publish=''
   local release=${KREL:-$(uname -r)}
-  local -a missing=() candidates=()
+  local -a missing=() candidates=() packed=()
   # request_firmware searches updates and release-specific directories first.
   # The driver also accepts the scrubber under the older sec2 directory.
   local custom_fw_path=${FIRMWARE_CLASS_PATH:-}
@@ -90,6 +90,8 @@ stage_ad102_firmware() (
     candidates=("$GSP_RM_OBJECT")
   else
     candidates=("$sources"/nvidia*580.178.04/{kernel-open/nvidia,nvidia}/nv-kernel.o_binary)
+    # RPM Fusion's akmod keeps the same package packed; it is unpacked below only when no directory has the object.
+    packed=("$archives"/nvidia-kmod-580.178.04/nvidia-kmod-580.178.04-*.tar.xz)
   fi
   local extractor=tools/extract_gsp_boot_ucode.py input out
   local -a reader=()
@@ -118,10 +120,36 @@ stage_ad102_firmware() (
     extractor=$stage/extract.py
     chmod 0711 "$stage"
   fi
+  local member=kernel-open/nvidia/nv-kernel.o_binary have=0 unpacked
+  for obj in "${candidates[@]}"; do
+    [[ -r "$obj" ]] && have=1
+  done
+  if (( ! have )); then
+    # Every archive that holds the member becomes a candidate of its own, so an unusable object in one
+    # (another architecture's, a damaged one) does not hide a usable one in the next.
+    for obj in "${packed[@]}"; do
+      [[ -r "$obj" ]] || continue
+      unpacked=$stage/packed.${#candidates[@]}
+      # Only the one member is written, by the same unprivileged reader that parses it on a root-run install.
+      if (( EUID == 0 )); then
+        install -d -m 0700 -o "$priv_id" -g "$priv_id" "$unpacked"
+      else
+        mkdir "$unpacked"
+      fi
+      # The member must come out as a regular file: a link would make the name mean a file the archive chose.
+      if "${reader[@]}" tar -xJf "$obj" -C "$unpacked" --no-same-owner "$member" 2>/dev/null &&
+         [[ -f "$unpacked/$member" && ! -L "$unpacked/$member" ]]; then
+        candidates+=("$unpacked/$member")
+      else
+        rm -rf -- "$unpacked"
+      fi
+    done
+  fi
   for obj in "${candidates[@]}"; do
     [[ -r "$obj" ]] || continue
     input=$obj
-    if (( EUID == 0 )); then
+    # An unpacked member already belongs to the reader; root opens no name that came out of an archive.
+    if (( EUID == 0 )) && [[ "$obj" != "$stage"/packed.* ]]; then
       input=$stage/nv-kernel.o_binary
       install -m 0400 -o "$priv_id" -g "$priv_id" "$obj" "$input"
     fi

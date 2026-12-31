@@ -37,6 +37,10 @@ pub enum State {
     /// The page could not be resolved (no valid VMA, `hmm_range_fault` failed): the GPU's next fault on it is handled
     /// as one outside any VA range (stock's `NV_ERR_INVALID_ADDRESS` from `uvm_hmm_va_block_find_create`).
     Failed,
+    /// A failed page already answered [`Serviced::NotManaged`] in the current fault-service pass: stays
+    /// [`Serviced::NotManaged`] for duplicate entries and `cancel_precise` re-fetches within the same pass until
+    /// [`DeferredPages::clear_cancelling`] runs at pass end, preventing `cancel_precise` from re-deferring it forever.
+    Cancelling,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -72,11 +76,13 @@ impl DeferredPages {
     /// The answer to a replayable fault on pageable page `key` (`write`: a write or atomic access):
     /// - a page the driver mapped: [`Serviced::Mapped`], and the entry goes (a further fault there, after an
     ///   invalidation, is deferred again);
-    /// - a page the driver failed on: [`Serviced::NotManaged`], and the entry goes;
+    /// - a page the driver failed on: [`Serviced::NotManaged`], and the entry becomes [`State::Cancelling`]: every
+    ///   later fault there in the same pass is also [`Serviced::NotManaged`], until [`DeferredPages::clear_cancelling`]
+    ///   drops it at pass end;
     /// - otherwise [`Serviced::Deferred`], the page queued (once; a write fault on a page queued for a read makes it a
     ///   write). With every entry taken, an answered one (mapped or failed, which no later fault may come for) makes
-    ///   room; with every entry still queued or resolving, the page is not queued now and its next fault, after the
-    ///   replay, tries again.
+    ///   room; a cancelling entry is not reused, it is only dropped by `clear_cancelling`. With every entry still
+    ///   queued, resolving or cancelling, the page is not queued now and its next fault, after the replay, tries again.
     pub fn on_fault(&mut self, key: PageKey, write: bool) -> Serviced {
         if let Some(i) = self.find(&key) {
             if let Some(e) = self.entries[i].as_mut() {
@@ -92,9 +98,10 @@ impl DeferredPages {
                         Serviced::Mapped
                     }
                     State::Failed => {
-                        self.entries[i] = None;
+                        e.state = State::Cancelling;
                         Serviced::NotManaged
                     }
+                    State::Cancelling => Serviced::NotManaged,
                     State::Queued | State::Resolving => {
                         e.write |= write;
                         Serviced::Deferred
@@ -177,6 +184,16 @@ impl DeferredPages {
             && self.entries[i].is_some_and(|e| e.state == State::Mapped)
         {
             self.entries[i] = None;
+        }
+    }
+
+    /// Clears every [`State::Cancelling`] entry at the end of a fault-service pass so a later pass treats a fresh
+    /// fault on that page as a new attempt.
+    pub fn clear_cancelling(&mut self) {
+        for e in self.entries.iter_mut() {
+            if e.is_some_and(|e| e.state == State::Cancelling) {
+                *e = None;
+            }
         }
     }
 

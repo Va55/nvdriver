@@ -542,8 +542,12 @@ def choose_device(backend, device, listing, weights):
     if override:
         candidates = [row for row in candidates if row[0] == override]
     else:
-        name = device["device_name"].casefold().removeprefix("nvidia ")
-        candidates = [row for row in candidates if name in row[1].casefold()]
+        def model(name):
+            return name.casefold().removeprefix("nvidia ")
+
+        name = model(device["device_name"])
+        exact = [row for row in candidates if model(row[1]) == name]
+        candidates = exact or [row for row in candidates if name in row[1].casefold()]
     if len(candidates) != 1:
         raise Skip("no unique Vulkan device matches the selected GPU. Check the driver's Vulkan ICD "
                    "or set LLAMA_VULKAN_DEVICE from llama-completion --list-devices")

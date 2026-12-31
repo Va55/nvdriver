@@ -134,9 +134,10 @@ fn init_programs_the_active_units() {
         (0x40_8850, 0x1230),
         (0x40_8958, 0x5670),
         (FIFO_ACCESS, 0x0001_0001),
-        // The last TPC of GPC 0 and GPC 5, the last PPC, and the last ROP.
-        (0x50_5e44, 0x00df_fffe),
-        (0x52_e64c, 0x105),
+        // The last TPC of GPC 0 and GPC 5 with the ESR report masks stock 580.178.04 leaves
+        // on a Tesla P100, the last PPC, and the last ROP.
+        (0x50_5e44, 0x00d3_eff2),
+        (0x52_e64c, 0x17f),
         (0x52_b238, 0xc000_0000),
         (0x41_3e08, u32::MAX),
         (0x40_0134, u32::MAX),

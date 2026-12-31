@@ -41,6 +41,7 @@ struct Persist {
     cleanup: u32,
     pmu_vbios: Option<Box<()>>,
     status_shape: Option<()>,
+    pcie_input_rails: bool,
     volt_groups_loaded: Option<bool>,
     volt_standard_loaded: bool,
     clk_groups_loaded: bool,
@@ -125,6 +126,7 @@ fn only_confirmed_or_unpublished_mappings_can_be_released() {
             cleanup: 0,
             pmu_vbios: Some(Box::new(())),
             status_shape: Some(()),
+            pcie_input_rails: true,
             volt_groups_loaded: Some(true),
             volt_standard_loaded: true,
             clk_groups_loaded: true,
@@ -154,6 +156,7 @@ fn only_confirmed_or_unpublished_mappings_can_be_released() {
         assert_eq!(outcome, expected, "cleanup outcome: {case}");
         assert_eq!(state.fan.is_none(), stopped, "fan session: {case}");
         if !detach {
+            assert!(!state.pcie_input_rails, "pcie_input_rails: {case}");
             assert_eq!(state.volt_groups_loaded, None, "volt_groups_loaded: {case}");
             assert!(!state.volt_standard_loaded, "volt_standard_loaded: {case}");
             assert!(!state.clk_groups_loaded, "clk_groups_loaded: {case}");

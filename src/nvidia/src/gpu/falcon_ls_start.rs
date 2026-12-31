@@ -458,14 +458,7 @@ fn slot_1c8<S: Io>(io: &mut S, falcon: &LsFalcon) -> Result<(), Error> {
         return Err(Error::Unsupported("Falcon+2a0 start"));
     }
     let base = falcon.falcon.base;
-    let control = io.read32(base.wrapping_add(flcn::CPUCTL))?;
-    let register = if control & flcn::CPUCTL_ALIAS_EN != 0 {
-        flcn::CPUCTL_ALIAS
-    } else {
-        flcn::CPUCTL
-    };
-    io.write32(base.wrapping_add(register), flcn::CPUCTL_STARTCPU)?;
-    Ok(())
+    Ok(super::falcon_cpu::start(io, base)?)
 }
 
 /// The DMEM writer Falcon+1e0 as `_nv028530rm` uses it (port 0, write).

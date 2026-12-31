@@ -172,6 +172,63 @@ impl Topology {
         }
     }
 }
+/// The partner copy engines that stock names for GR0 (`kfifoGetEnginePartnerList_GM107`): for
+/// each of its two runqueues, the copy engine on GR's runlist that has the PBDMA of that runqueue,
+/// after each copy engine took one PBDMA ([`normalize_copy_pbdmas`]). NV2080 engine types.
+/// `None`: a failed read, or a table without exactly this shape.
+#[inline(never)]
+pub fn gr_copy_partners(table: &mut Topology, io: &mut impl RegisterIo) -> Option<[u32; 2]> {
+    use crate::gpu::{clock_gating::GRAPHICS_DESCRIPTOR, gp104_framebuffer::CheckedRegisterIo};
+    let mut io = CheckedRegisterIo(io);
+    table
+        .read_into(&mut io, RuntimeVariant::PfMonolithic)
+        .ok()?;
+    let mut graphics = None;
+    for engine in table.engines() {
+        let engine = engine.ok()?;
+        // A second row for GR0 would leave open which of them has GR0's PBDMAs.
+        if engine.descriptor == GRAPHICS_DESCRIPTOR
+            && graphics.replace((engine.runlist, engine.pbdmas)).is_some()
+        {
+            return None;
+        }
+    }
+    let (runlist, lanes) = graphics.filter(|(_, lanes)| lanes.count == 2)?;
+    let mut taken = [0u64; 8];
+    let mut partners = [0u32; 2];
+    let mut seen = 0u64;
+    for engine in table.engines() {
+        let engine = engine.ok()?;
+        if engine.descriptor >> 8 != 0x793ceb {
+            // Stock would list any engine here. Only copy engines are known to share GR's runlist.
+            if engine.runlist == runlist && engine.descriptor != GRAPHICS_DESCRIPTOR {
+                return None;
+            }
+            continue;
+        }
+        // Two rows for one copy engine, on any runlist: which of them is right stays open.
+        let bit = 1u64.checked_shl(engine.rm_type)?;
+        if seen & bit != 0 {
+            return None;
+        }
+        seen |= bit;
+        let own = engine.pbdmas.ids.get(..usize::from(engine.pbdmas.count))?;
+        let free = take_free_pbdma(&mut taken, own);
+        if engine.runlist != runlist {
+            continue;
+        }
+        for (partner, lane) in partners.iter_mut().zip(lanes.ids) {
+            if free.map_or_else(|| own.contains(&lane), |id| id == lane) {
+                if *partner != 0 {
+                    return None;
+                }
+                *partner = engine.rm_type;
+            }
+        }
+    }
+    // One copy engine for both runqueues is not the shape of a GV100 table either.
+    (!partners.contains(&0) && partners[0] != partners[1]).then_some(partners)
+}
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Pbdmas {
     pub ids: [u32; 2],
@@ -474,6 +531,15 @@ impl EngineRecord {
         &self.name
     }
 }
+/// The first PBDMA of a copy engine that no engine before it took; it is taken now. IDs are below 512.
+fn take_free_pbdma(used: &mut [u64; 8], ids: &[u32]) -> Option<u32> {
+    let id = ids
+        .iter()
+        .copied()
+        .find(|&id| used[id as usize / 64] & (1u64 << (id % 64)) == 0)?;
+    used[id as usize / 64] |= 1u64 << (id % 64);
+    Some(id)
+}
 /// Original _nv027765rm selects the first not-yet-used PBDMA for each copy
 /// engine in table order. It changes ID0/count only, retaining fault-ID words
 /// exactly as the original; no host scheduler state or HW mapping is modified.
@@ -488,15 +554,9 @@ pub fn normalize_copy_pbdmas(records: &mut [EngineRecord]) -> Result<(), Error> 
         .iter_mut()
         .filter(|r| r.descriptor() >> 8 == 0x793ceb)
     {
-        if let Some(id) = row
-            .pbdmas()
-            .iter()
-            .copied()
-            .find(|&id| used[id as usize / 64] & (1u64 << (id % 64)) == 0)
-        {
+        if let Some(id) = take_free_pbdma(&mut used, row.pbdmas()) {
             row.words[16] = id;
             row.words[20] = 1;
-            used[id as usize / 64] |= 1u64 << (id % 64);
         }
     }
     Ok(())
@@ -826,6 +886,41 @@ mod tests {
                 count: 2
             }
         );
+    }
+    /// Each read of the table in turn fails, or gives an error word with a low byte that is a valid count.
+    #[test]
+    fn no_read_of_the_partner_table_can_fail_or_be_an_error_word() {
+        struct Bad(usize, Option<(usize, Result<u32, NvStatus>)>);
+        impl RegisterIo for Bad {
+            fn read32(&mut self, offset: u32) -> Result<u32, NvStatus> {
+                self.0 += 1;
+                if let Some((_, answer)) = self.1.filter(|&(bad, _)| bad == self.0) {
+                    return answer;
+                }
+                // GR, CE0 and CE1 of a GV100 in stock's offline run; PBDMA 0 and 1 serve runlist 0.
+                const TABLE: [u32; 9] = [
+                    0x8006183e, 0x80000003, 0x400205, 0xb4028c3e, 0x8000004f, 0x10407d, 0xb8030e3e,
+                    0x8000004f, 0x4104085,
+                ];
+                Ok(match offset {
+                    0x2004 => 0x20000e,
+                    0x2390..0x23d0 => 1 << ((offset - 0x2390) / 4).saturating_sub(1),
+                    _ => *TABLE.get((offset - 0x22700) as usize / 4).unwrap_or(&0),
+                })
+            }
+            fn write32(&mut self, _: u32, _: u32) -> Result<(), NvStatus> {
+                panic!("a write")
+            }
+        }
+        let mut table = Topology::EMPTY;
+        let mut good = Bad(0, None);
+        assert_eq!(gr_copy_partners(&mut table, &mut good), Some([9, 10]));
+        for bad in 1..=good.0 {
+            for answer in [Ok(0xbadf_000e), Err(NvStatus(0x51))] {
+                let partners = gr_copy_partners(&mut table, &mut Bad(0, Some((bad, answer))));
+                assert_eq!(partners, None, "read {bad} of {}: {answer:?}", good.0);
+            }
+        }
     }
     struct Io {
         topology: Topology,

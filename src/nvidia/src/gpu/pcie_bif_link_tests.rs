@@ -97,6 +97,7 @@ fn the_link_change_writes_what_the_original_writes_on_each_pascal() {
             &mut |_| panic!("the bridge has no target to restore"),
             None,
             None,
+            false,
             &mut |_| {},
         );
         let result: Vec<_> = result.split(' ').collect();

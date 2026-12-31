@@ -132,6 +132,23 @@ static void kms_cancel_vblank_waiters(struct nv_rs_kms_device *dev, struct nv_rs
 __attribute__((unused)) static void kms_teardown_gpu_display(u32 gpu_id) { (void)gpu_id; assert(!locks_held); }
 """
 
+RELEASE_MOCKS = r"""
+struct inode;
+struct file { void *private_data; };
+static bool file_freed;
+static void kfree(void *p)
+{
+    assert(!locks_held && p == &b && !file_freed);
+    file_freed = true;
+}
+static void list_del_init(struct list_head *n) { list_del(n); n->next = n->prev = n; }
+static void release_file_owner(struct nv_rs_modeset_file *f, u32 handle, bool all)
+{
+    assert(nv_rs_modeset_owner_lock.held && f == &b && f->lock.held && !handle && all);
+}
+#define nv_rs_modeset_release_owner_locked release_file_owner
+"""
+
 MAIN = r"""
 
 static struct nv_rs_kms_device *get(struct nv_rs_kms_device *dev) { return kms_dev_get(dev); }
@@ -203,6 +220,7 @@ int main(void)
     check_free(&a.devices[3]);
     check_free(&b.devices[2]);
     assert(a.devices[1].in_use && a.devices[1].kms_dev == &other && a.devices[1].handle == 0x2U);
+    assert(a.devices[1].has_ownership && a.devices[1].conns_valid);
     assert(other.refcount == 2U && !other.removing);
 
     /* The GPU is back under its old gpu_id. The old device and the one in creation stay refused. */
@@ -227,6 +245,12 @@ int main(void)
     assert(other.refcount == 2U && get(&other) == &other);
     kms_close_device(&other);
 
+    /* Closing b must not cancel waiters or drop references for its revoked slots. */
+    struct file removed_file = { .private_data = &b };
+    assert(nv_rs_modeset_release(NULL, &removed_file) == 0);
+    assert(file_freed && !removed_file.private_data && !locks_held);
+    assert(b.open_link.next == &b.open_link && a.open_link.next == &nv_rs_modeset_open_files);
+
     /* A device keeps its mark when later removals push its GPU out of the table. */
     kms_set_gpu_removing(OTHER_GPU, true);
     for (u32 i = 0; i < NV_RS_KMS_MAX_GPUS; i++)
@@ -245,7 +269,11 @@ class ModesetGpuRemovalTests(unittest.TestCase):
         source = MODESET_C.read_text(encoding="utf-8")
         max_gpus = re.search(r"(?m)^#define NV_RS_KMS_MAX_GPUS[ \t]+\d+", ABI_H.read_text(encoding="utf-8"))
         self.assertIsNotNone(max_gpus)
-        parts = [max_gpus.group(0), HEAD, *(extract(source, sig) for sig in FUNCTIONS), MAIN]
+        parts = [
+            max_gpus.group(0), HEAD, *(extract(source, sig) for sig in FUNCTIONS),
+            RELEASE_MOCKS, extract(source, "static int nv_rs_modeset_release("),
+            "#undef nv_rs_modeset_release_owner_locked", MAIN,
+        ]
         with tempfile.TemporaryDirectory() as tmp:
             exe = Path(tmp) / "gpu_removal"
             subprocess.run(

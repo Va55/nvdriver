@@ -45,6 +45,45 @@ samples.
 Use `run --only managed_untouched` to measure allocation and free latency
 separately for a 64 MiB managed range that neither the CPU nor GPU touches.
 
+### GPU access to pageable memory (HMM)
+
+Start with `run --only hmm_16_mib --quick`. The test requires pageable memory
+access without host page tables. It skips GPUs that lack this support or use
+host page tables (ATS). No CUDA toolkit or root access is required.
+
+For a before/after comparison, run the capture once on each driver build,
+changing the output filename on the second run. Keep the GPU, kernel, CUDA
+userspace, migration setting and competing workloads the same.
+
+```sh
+python3 tools/driver_bench.py run --only hmm_16_mib --reps 100 --timeout 120 --out before.json
+python3 tools/driver_bench.py compare before.json after.json
+```
+
+The other opt-in sizes are `hmm_1_mib`, `hmm_64_mib` and `hmm_256_mib`.
+Allow more time for large ranges on drivers with slow fault handling.
+Each size runs complete warmup trials for at least half a second to reduce the
+effect of GPU clock changes after idle. Each warmup and measured trial gets a
+fresh private anonymous mapping. Timings cover launch through context
+synchronization. The kernel reads each 32-bit word, adds `0x01010101` and
+writes it back. The three results in microseconds are
+
+* `first_touch_us` for the first GPU access to untouched pages
+* `retouch_us` for the same operation again without an intervening CPU access
+* `after_cpu_write_us` for the same operation after the CPU rewrites the range
+
+Metric names include the size, for example `hmm_16_mib_first_touch_us`. The CPU
+checks every byte after the first two passes together and again after the third.
+Mapping, CPU reads and writes, validation and teardown are outside the timings.
+An incorrect result invalidates all three samples for that trial.
+
+Compare first-touch median and p95 alongside retouch and CPU-write results.
+These are end-to-end latencies including GPU work and launch overhead. They
+cannot identify individual fault service times or prove page residency.
+`driver.hmm_migration` records the configured `uvm_hmm_migration` (nvdriver)
+or the inverse of `uvm_disable_sam_migration` (stock). Compare leaves different
+settings unranked. If both are `unknown`, confirm the settings separately.
+
 ### Match the GPU startup state
 
 On stock Linux drivers, the first open of an idle GPU can initialize it and

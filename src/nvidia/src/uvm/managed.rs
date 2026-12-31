@@ -203,6 +203,36 @@ impl PageMask {
         Some(BlockRegion::new(first, outer))
     }
 
+    /// Like [`Self::next_contiguous_run`], joining consecutive set runs whenever every intervening
+    /// zero page is set in `may_bridge` (stock divergence SD-4354, helper-only — no production caller yet).
+    ///
+    /// Caller obligation: `may_bridge` may contain ONLY live pages that are not mapped on the CPU
+    /// (i.e. inside `live_mask` and outside `cpu_mapped`), so coalescing alternating runs into one
+    /// `unmap_mapping_range` never crosses a closed hole (which could belong to another mapping of
+    /// the file and SIGBUS) or a kept CPU PTE.
+    pub fn next_coalesced_run(
+        &self,
+        from_page: usize,
+        may_bridge: &PageMask,
+    ) -> Option<BlockRegion> {
+        // stock divergence SD-4354: spans unset pages permitted by `may_bridge` instead of emitting
+        // one run per contiguous set subregion.
+        let first_run = self.next_contiguous_run(from_page)?;
+        let first = usize::from(first_run.first);
+        let mut outer = usize::from(first_run.outer);
+        while outer < PAGES_PER_BLOCK {
+            let Some(next_run) = self.next_contiguous_run(outer) else {
+                break;
+            };
+            let gap = BlockRegion::new(outer, usize::from(next_run.first));
+            if may_bridge.region_weight(gap) != gap.num_pages() as u32 {
+                break;
+            }
+            outer = usize::from(next_run.outer);
+        }
+        Some(BlockRegion::new(first, outer))
+    }
+
     /// `uvm_page_mask_region_weight`.
     pub fn region_weight(&self, region: BlockRegion) -> u32 {
         region.pages().filter(|p| self.test(*p)).count() as u32
@@ -1793,6 +1823,7 @@ pub struct SessionDrainStats {
 #[derive(Clone, Debug)]
 pub struct UvmPmmPool {
     free: [VramChunk; VRAM_POOL_HIGH_WATER],
+    free_zero: [bool; VRAM_POOL_HIGH_WATER],
     len: u16,
     in_use: u32,
     quarantined: u32,
@@ -1806,6 +1837,7 @@ impl UvmPmmPool {
     pub const fn new(vram_cap_mb: u32) -> Self {
         Self {
             free: [VramChunk::EMPTY; VRAM_POOL_HIGH_WATER],
+            free_zero: [false; VRAM_POOL_HIGH_WATER],
             len: 0,
             in_use: 0,
             quarantined: 0,
@@ -1872,7 +1904,7 @@ impl UvmPmmPool {
     }
 
     /// Adds `chunk` to the free heap. The caller has checked `len < VRAM_POOL_HIGH_WATER`.
-    fn heap_push(&mut self, chunk: VramChunk) {
+    fn heap_push(&mut self, chunk: VramChunk, is_zero: bool) {
         let mut hole = self.len as usize;
         self.len += 1;
         while hole > 0 {
@@ -1881,20 +1913,23 @@ impl UvmPmmPool {
                 break;
             }
             self.free[hole] = self.free[parent];
+            self.free_zero[hole] = self.free_zero[parent];
             hole = parent;
         }
         self.free[hole] = chunk;
+        self.free_zero[hole] = is_zero;
     }
 
-    /// Takes the chunk with the lowest `phys_base` out of the free heap.
-    fn heap_pop(&mut self) -> Option<VramChunk> {
+    /// Takes the chunk with the lowest `phys_base` out of the free heap, together with its clean-zero bit.
+    fn heap_pop(&mut self) -> Option<(VramChunk, bool)> {
         if self.len == 0 {
             return None;
         }
         self.len -= 1;
         let len = self.len as usize;
-        let lowest = self.free[0];
+        let lowest = (self.free[0], self.free_zero[0]);
         let moved = self.free[len];
+        let moved_zero = self.free_zero[len];
         let mut hole = 0usize;
         loop {
             let mut child = 2 * hole + 1;
@@ -1908,21 +1943,29 @@ impl UvmPmmPool {
                 break;
             }
             self.free[hole] = self.free[child];
+            self.free_zero[hole] = self.free_zero[child];
             hole = child;
         }
         self.free[hole] = moved;
+        self.free_zero[hole] = moved_zero;
         Some(lowest)
+    }
+
+    /// Pops the lowest free 2 MiB VRAM chunk and whether its entire 2 MiB is confirmed all-zero.
+    /// Returns `None` if the pool is empty or `UvmCh` is `Invalid`.
+    pub fn pop_chunk_with_zero(&mut self) -> Option<(VramChunk, bool)> {
+        if self.invalid {
+            return None;
+        }
+        let pair = self.heap_pop()?;
+        self.in_use = self.in_use.saturating_add(1);
+        Some(pair)
     }
 
     /// Pops the lowest free 2 MiB VRAM chunk for a block. Returns `None` if the pool is empty or `UvmCh` is
     /// `Invalid`.
     pub fn pop_chunk(&mut self) -> Option<VramChunk> {
-        if self.invalid {
-            return None;
-        }
-        let chunk = self.heap_pop()?;
-        self.in_use = self.in_use.saturating_add(1);
-        Some(chunk)
+        self.pop_chunk_with_zero().map(|(c, _)| c)
     }
 
     /// Whether the refill work item should be kicked: healthy pool, free count below [`VRAM_POOL_LOW_WATER`], and
@@ -1964,8 +2007,12 @@ impl UvmPmmPool {
         self.refill_queued = false;
     }
 
-    /// Puts one RM-granted or recycled chunk into the free pool.
-    pub fn push_refilled(&mut self, chunk: VramChunk) -> Result<(), PoolPushError> {
+    /// Puts one RM-granted or recycled (CE-zeroed) chunk into the free pool, recording whether it is confirmed all-zero.
+    pub fn push_refilled_clean(
+        &mut self,
+        chunk: VramChunk,
+        is_zero: bool,
+    ) -> Result<(), PoolPushError> {
         if self.invalid {
             return Err(PoolPushError::Invalid);
         }
@@ -1975,8 +2022,13 @@ impl UvmPmmPool {
         if self.total_held() >= self.cap_chunks {
             return Err(PoolPushError::CapExceeded);
         }
-        self.heap_push(chunk);
+        self.heap_push(chunk, is_zero);
         Ok(())
+    }
+
+    /// Puts one RM-granted or recycled chunk into the free pool without claiming it is clean-zero (fail-closed default).
+    pub fn push_refilled(&mut self, chunk: VramChunk) -> Result<(), PoolPushError> {
+        self.push_refilled_clean(chunk, false)
     }
 
     /// Resolves teardown of one in-use VRAM chunk after its block's GPU PTEs were unmapped with `flush` outcome.
@@ -2030,7 +2082,7 @@ impl UvmPmmPool {
         if self.invalid {
             stats.quarantined = stats.quarantined.saturating_add(u32::from(self.len));
         } else {
-            while let Some(chunk) = self.heap_pop() {
+            while let Some((chunk, _)) = self.heap_pop() {
                 on_release(chunk);
                 stats.released += 1;
             }
@@ -2064,6 +2116,8 @@ pub enum ResidencyInvariantError {
     GpuSysMappedNotCpuResident,
     /// Pages are marked `gpu_resident` without an assigned [`VramChunk`].
     GpuResidentWithoutVramChunk,
+    /// Pages marked clean-zero in `vram_zero_pages` lack a backing chunk or overlap resident/mapped GPU pages.
+    InvalidVramZeroPages,
     /// Pages are marked `cpu_resident` without an allocated CPU chunk.
     CpuResidentWithoutCpuChunk,
 }
@@ -2080,6 +2134,9 @@ pub struct BlockResidency {
     pub cpu_mapped: PageMask,
     pub gpu_mapped_vid: PageMask,
     pub gpu_mapped_sys: PageMask,
+    /// Pages in `vram_chunk` guaranteed still all-zero (never written, copied, mapped, or made GPU-resident;
+    /// stock divergence SD-4359, planner awaiting kernel executor integration).
+    pub vram_zero_pages: PageMask,
     pub vram_chunk: Option<VramChunk>,
     pub has_cpu_chunk: bool,
     pub cpu_chunk_order9: bool,
@@ -2107,6 +2164,7 @@ impl BlockResidency {
             cpu_mapped: PageMask::empty(),
             gpu_mapped_vid: PageMask::empty(),
             gpu_mapped_sys: PageMask::empty(),
+            vram_zero_pages: PageMask::empty(),
             vram_chunk: None,
             has_cpu_chunk: false,
             cpu_chunk_order9: false,
@@ -2124,6 +2182,7 @@ impl BlockResidency {
         self.cpu_mapped.clear_all_in_place();
         self.gpu_mapped_vid.clear_all_in_place();
         self.gpu_mapped_sys.clear_all_in_place();
+        self.vram_zero_pages.clear_all_in_place();
         self.vram_chunk = None;
         self.has_cpu_chunk = false;
         self.cpu_chunk_order9 = false;
@@ -2179,6 +2238,13 @@ impl BlockResidency {
         if !self.gpu_resident.is_empty() && self.vram_chunk.is_none() {
             return Err(ResidencyInvariantError::GpuResidentWithoutVramChunk);
         }
+        if !self.vram_zero_pages.is_empty()
+            && (self.vram_chunk.is_none()
+                || self.vram_zero_pages.intersects(&self.gpu_resident)
+                || self.vram_zero_pages.intersects(&self.gpu_mapped_vid))
+        {
+            return Err(ResidencyInvariantError::InvalidVramZeroPages);
+        }
         if !self.cpu_resident.is_empty() && !self.has_cpu_chunk {
             return Err(ResidencyInvariantError::CpuResidentWithoutCpuChunk);
         }
@@ -2214,9 +2280,36 @@ impl BlockResidency {
         }
     }
 
-    /// Step update after `EnsureVramChunk`.
-    pub fn apply_vram_chunk(&mut self, chunk: VramChunk) {
+    /// Step update after `EnsureVramChunk`, setting `vram_zero_pages` only when the chunk is confirmed all-zero
+    /// (stock divergence SD-4359).
+    pub fn apply_vram_chunk_clean(&mut self, chunk: VramChunk, is_zero: bool) {
         self.vram_chunk = Some(chunk);
+        if is_zero {
+            self.vram_zero_pages.fill_all_in_place(u64::MAX);
+        } else {
+            self.vram_zero_pages.clear_all_in_place();
+        }
+    }
+
+    /// Step update after `EnsureVramChunk` (fail-closed default: chunk is treated as dirty).
+    pub fn apply_vram_chunk(&mut self, chunk: VramChunk) {
+        self.apply_vram_chunk_clean(chunk, false);
+    }
+
+    /// Clears the clean-zero bits for all pages in `mask`.
+    ///
+    /// Shared single-source clearance for `apply_residency_gpu`, `apply_map_gpu_vid`, and future CE executors
+    /// (which must clear any potentially written destination pages before submission; stock divergence SD-4359).
+    pub fn clear_vram_zero(&mut self, mask: &PageMask) {
+        for w in 0..8 {
+            self.vram_zero_pages.words[w] &= !mask.words[w];
+        }
+    }
+
+    /// Detaches and returns `vram_chunk`, clearing `vram_zero_pages` so no clean bits outlive the chunk.
+    pub fn take_vram_chunk(&mut self) -> Option<VramChunk> {
+        self.vram_zero_pages.clear_all_in_place();
+        self.vram_chunk.take()
     }
 
     /// Step update after `EnsureCpuChunk`.
@@ -2234,6 +2327,7 @@ impl BlockResidency {
             self.cpu_resident.words[w] &= !m;
             self.gpu_resident.words[w] |= m;
         }
+        self.clear_vram_zero(migrated);
         if ce_payload != 0 {
             if self.last_ce_payload != 0 && self.last_ce_session != ce_session {
                 self.unquiesced_session_fence = true;
@@ -2272,7 +2366,7 @@ impl BlockResidency {
     pub fn apply_detach_vram_chunk(&mut self) {
         self.gpu_resident.clear_all_in_place();
         self.gpu_mapped_vid.clear_all_in_place();
-        self.vram_chunk = None;
+        let _ = self.take_vram_chunk();
     }
 
     /// Step update after `MapGpuVid`.
@@ -2280,6 +2374,7 @@ impl BlockResidency {
         for w in 0..8 {
             self.gpu_mapped_vid.words[w] |= mask.words[w];
         }
+        self.clear_vram_zero(mask);
     }
 
     /// Step update after `MapGpuSysRemote`.
@@ -2311,7 +2406,7 @@ impl BlockResidency {
             self.lost_on_session_stop = true;
             self.gpu_resident.clear_all_in_place();
         }
-        self.vram_chunk = None;
+        let _ = self.take_vram_chunk();
         self.cpu_mapped.clear_all_in_place();
         self.gpu_mapped_vid.clear_all_in_place();
         self.gpu_mapped_sys.clear_all_in_place();
@@ -2333,9 +2428,7 @@ impl BlockResidency {
             self.cpu_chunk_order9 = false;
         }
         if cleared_vram {
-            self.gpu_resident.clear_all_in_place();
-            self.gpu_mapped_vid.clear_all_in_place();
-            self.vram_chunk = None;
+            self.apply_detach_vram_chunk();
         }
     }
 }
@@ -2565,6 +2658,29 @@ impl MigrationPlan {
     pub const fn outcome(&self) -> PlanOutcome {
         self.outcome
     }
+
+    /// Number of video-memory pages populated by the copy engine in [`PlanStep::CePopulateAndWait`]
+    /// steps (`zero_count + copy_count`).
+    ///
+    /// Counts only [`PlanStep::CePopulateAndWait`] and explicitly excludes cross-owner eviction
+    /// scrubs ([`PlanStep::RecycleOrReleaseVramChunk`] with `scrub_full_chunk: true`) and
+    /// VRAM-to-sysmem copies ([`PlanStep::CeCopyToCpuAndWait`]). Returns `0` for already
+    /// GPU-resident blocks, [`PlanOutcome::PoolEmptySysmemFallback`] plans (where
+    /// `PlanMasks::zero_pages` is zeroed by the CPU), CPU migrations, evictions, and no-ops.
+    pub fn ce_populate_pages(&self) -> u32 {
+        let mut total = 0u32;
+        for step in self.steps() {
+            if let PlanStep::CePopulateAndWait {
+                zero_count,
+                copy_count,
+                ..
+            } = *step
+            {
+                total += u32::from(zero_count) + u32::from(copy_count);
+            }
+        }
+        total
+    }
 }
 
 /// Exact window-relative 512-bit masks accompanying a [`MigrationPlan`].
@@ -2771,6 +2887,7 @@ pub fn plan_make_resident_gpu_into(
 
     // Normal VRAM path.
     let mut any_pages = false;
+    let mut any_to_mig = false;
     let mut zero_count = 0u16;
     let mut copy_count = 0u16;
     let mut any_need_vid_map = false;
@@ -2787,10 +2904,17 @@ pub fn plan_make_resident_gpu_into(
         let to_mig = p & !g;
         let from_cpu = to_mig & c;
         let from_nowhere = to_mig & !c;
+        // stock divergence SD-4359: skip CE zeroing for nowhere-resident pages whose clean-zero bit is still set.
+        let clean_zero = if state.vram_chunk.is_some() {
+            state.vram_zero_pages.words[w]
+        } else {
+            0
+        };
+        let need_zero = from_nowhere & !clean_zero;
 
         masks.cpu_unmap.words[w] = p & cm;
         masks.gpu_revoke.words[w] = p & gs;
-        masks.zero_pages.words[w] = from_nowhere;
+        masks.zero_pages.words[w] = need_zero;
         masks.copy_pages.words[w] = from_cpu;
         masks.residency_migrated.words[w] = to_mig;
         masks.gpu_map_vid.words[w] = p;
@@ -2798,7 +2922,10 @@ pub fn plan_make_resident_gpu_into(
         if p != 0 {
             any_pages = true;
         }
-        zero_count += from_nowhere.count_ones() as u16;
+        if to_mig != 0 {
+            any_to_mig = true;
+        }
+        zero_count += need_zero.count_ones() as u16;
         copy_count += from_cpu.count_ones() as u16;
         if (p & !gv) != 0 {
             any_need_vid_map = true;
@@ -2830,10 +2957,11 @@ pub fn plan_make_resident_gpu_into(
         SlotState::Pte2M(_) => false,
         SlotState::Table => !ctx.target_mapped,
     };
-    let need_migrate = zero_count != 0 || copy_count != 0;
+    let need_ce = zero_count != 0 || copy_count != 0;
+    let need_residency = any_to_mig;
     let need_map = any_need_vid_map || promote_2m || slot_needs_map;
 
-    if !need_migrate && !need_map {
+    if !need_residency && !need_map {
         if ctx.is_fault_service {
             plan.init_in_place(PlanOutcome::Planned);
             plan.push(PlanStep::InvalidateAndReplay {
@@ -2867,13 +2995,15 @@ pub fn plan_make_resident_gpu_into(
         });
     }
     // 4) CePopulateAndWait: single push memset_8(0) + COHERENT_SYSMEM->LOCAL_FB memcopy + sysmembar release + wait (I3).
-    if need_migrate {
+    if need_ce {
         plan.push(PlanStep::CePopulateAndWait {
             zero_count,
             copy_count,
             coalesce_contiguous: state.cpu_chunk_order9,
         });
-        // 5) UpdateResidencyGpu (strictly after CE wait, strictly before VID PTE write).
+    }
+    // 5) UpdateResidencyGpu (strictly after CE wait when emitted, strictly before VID PTE write).
+    if need_residency {
         plan.push(PlanStep::UpdateResidencyGpu);
     }
     // 6) MapGpuVid: GENERIC_MEMORY 0x06, VOL=0, RWA; 2M merge sequence (clear -> invalidate -> write_2m, :6478-6520).

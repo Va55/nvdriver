@@ -1,0 +1,100 @@
+{
+  "schema_version": 1,
+  "cases": [
+    {
+      "id": "unloaded",
+      "input": {"module_loaded": false, "binding": null, "peer_binding": null},
+      "sample": {"bdf": "0000:04:00.0", "source": "hwmon/temp3_input", "unit": "mC", "state": "missing_driver", "value": null, "evidence_tier": "synthetic", "observed_at_ns": 0}
+    },
+    {
+      "id": "stock_only",
+      "input": {"module_loaded": false, "binding": "nvidia", "peer_binding": "nvidia", "text": "91000\n"},
+      "sample": {"bdf": "0000:04:00.0", "source": "hwmon/temp3_input", "unit": "mC", "state": "missing_driver", "value": null, "evidence_tier": "synthetic", "observed_at_ns": 0}
+    },
+    {
+      "id": "stock_binding_with_nvdriver_peer",
+      "input": {"binding": "nvidia", "text": "91000\n"},
+      "sample": {"bdf": "0000:04:00.0", "source": "hwmon/temp3_input", "unit": "mC", "state": "missing_driver", "value": null, "evidence_tier": "synthetic", "observed_at_ns": 0}
+    },
+    {
+      "id": "cold",
+      "input": {"before_first_sample": true, "errno": "ENODATA"},
+      "sample": {"bdf": "0000:04:00.0", "source": "hwmon/temp3_input", "unit": "mC", "state": "cold", "value": null, "evidence_tier": "synthetic", "observed_at_ns": 100000000, "errno": "ENODATA"}
+    },
+    {
+      "id": "live_mixed_ownership",
+      "input": {"peer_binding": "nvidia", "foreign_hwmon": true, "hwmon_index": 9, "text": "48000\n"},
+      "sample": {"bdf": "0000:04:00.0", "source": "hwmon/temp3_input", "unit": "mC", "state": "valid", "value": 48000, "evidence_tier": "synthetic", "observed_at_ns": 1000000000}
+    },
+    {
+      "id": "measured_zero",
+      "input": {"text": "0\n", "acquired_at_ns": 1100000000},
+      "sample": {"bdf": "0000:04:00.0", "source": "hwmon/temp3_input", "unit": "mC", "state": "valid", "value": 0, "evidence_tier": "synthetic", "observed_at_ns": 1200000000, "acquired_at_ns": 1100000000}
+    },
+    {
+      "id": "bare_enodata",
+      "input": {"errno": "ENODATA"},
+      "sample": {"bdf": "0000:04:00.0", "source": "hwmon/temp3_input", "unit": "mC", "state": "unavailable", "value": null, "evidence_tier": "synthetic", "observed_at_ns": 3200000000, "errno": "ENODATA"}
+    },
+    {
+      "id": "stale_known_age",
+      "input": {"errno": "ENODATA", "previous_acquired_at_ns": 1100000000, "freshness_limit_ns": 2000000000},
+      "sample": {"bdf": "0000:04:00.0", "source": "hwmon/temp3_input", "unit": "mC", "state": "stale", "value": null, "evidence_tier": "synthetic", "observed_at_ns": 3100000000, "errno": "ENODATA"}
+    },
+    {
+      "id": "unavailable_after_resume",
+      "input": {"text": "48000\n", "resume_counts": [0, 1]},
+      "sample": {"bdf": "0000:04:00.0", "source": "hwmon/temp3_input", "unit": "mC", "state": "unavailable", "value": null, "evidence_tier": "synthetic", "observed_at_ns": 3300000000}
+    },
+    {
+      "id": "new_session",
+      "input": {"hwmon_index": 12, "text": "49000\n", "resume_counts": [1, 1], "acquired_at_ns": 3400000000},
+      "sample": {"bdf": "0000:04:00.0", "source": "hwmon/temp3_input", "unit": "mC", "state": "valid", "value": 49000, "evidence_tier": "synthetic", "observed_at_ns": 3500000000, "acquired_at_ns": 3400000000}
+    },
+    {
+      "id": "denied",
+      "input": {"errno": "EACCES"},
+      "sample": {"bdf": "0000:04:00.0", "source": "hwmon/temp3_input", "unit": "mC", "state": "denied", "value": null, "evidence_tier": "synthetic", "observed_at_ns": 4000000000, "errno": "EACCES"}
+    },
+    {
+      "id": "known_unsupported",
+      "input": {"errno": "EOPNOTSUPP"},
+      "sample": {"bdf": "0000:04:00.0", "source": "hwmon/temp3_input", "unit": "mC", "state": "unsupported", "value": null, "evidence_tier": "synthetic", "observed_at_ns": 4000000000, "errno": "EOPNOTSUPP"}
+    },
+    {
+      "id": "wrong_source_abi",
+      "input": {"abi_supported": false, "text": "48\n"},
+      "sample": {"bdf": "0000:04:00.0", "source": "hwmon/temp3_input", "unit": "mC", "state": "unsupported", "value": null, "evidence_tier": "synthetic", "observed_at_ns": 4000000000}
+    },
+    {
+      "id": "missing_channel",
+      "input": {},
+      "sample": {"bdf": "0000:04:00.0", "source": "hwmon/temp3_input", "unit": "mC", "state": "unsupported", "value": null, "evidence_tier": "synthetic", "observed_at_ns": 4000000000, "errno": "ENOENT"}
+    },
+    {
+      "id": "invalid_payload",
+      "input": {"text": "48000 mC\n"},
+      "sample": {"bdf": "0000:04:00.0", "source": "hwmon/temp3_input", "unit": "mC", "state": "malformed", "value": null, "evidence_tier": "synthetic", "observed_at_ns": 4000000000}
+    },
+    {
+      "id": "oversized_payload",
+      "input": {"text": "0000000000000000000000000000000000000000000000000000000000048000\n"},
+      "sample": {"bdf": "0000:04:00.0", "source": "hwmon/temp3_input", "unit": "mC", "state": "malformed", "value": null, "evidence_tier": "synthetic", "observed_at_ns": 4000000000}
+    },
+    {
+      "id": "out_of_range_payload",
+      "input": {"text": "9007199254740992\n"},
+      "sample": {"bdf": "0000:04:00.0", "source": "hwmon/temp3_input", "unit": "mC", "state": "malformed", "value": null, "evidence_tier": "synthetic", "observed_at_ns": 4000000000}
+    },
+    {
+      "id": "removed_during_read",
+      "input": {"errno": "ENODEV"},
+      "sample": {"bdf": "0000:04:00.0", "source": "hwmon/temp3_input", "unit": "mC", "state": "removed", "value": null, "evidence_tier": "synthetic", "observed_at_ns": 4000000000, "errno": "ENODEV"}
+    },
+    {
+      "id": "timed_out",
+      "input": {"errno": "ETIMEDOUT"},
+      "sample": {"bdf": "0000:04:00.0", "source": "hwmon/temp3_input", "unit": "mC", "state": "timed_out", "value": null, "evidence_tier": "synthetic", "observed_at_ns": 4000000000, "errno": "ETIMEDOUT"}
+    }
+  ]
+}

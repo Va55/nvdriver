@@ -246,7 +246,7 @@ install_volta_forever() {
 
 echo "== build =="
 make modules
-KO_FILES=(kernel-open/nvidia_rs.ko)
+KO_FILES=(kernel-open/nvidia_rs.ko kernel-open/nvidia_rs_dma_retention.ko)
 HAS_MODESET_KO=0
 HAS_DRM_KO=0
 for opt_ko in kernel-open/nvidia_rs_modeset.ko kernel-open/nvidia_rs_drm.ko kernel-open/nvidia_rs_peermem.ko; do
@@ -385,7 +385,7 @@ if [ "$UNLOAD_STOCK" = "1" ]; then
 else
   echo "Keeping stock NVIDIA modules loaded (UNLOAD_STOCK=0 / side-by-side mode)."
 fi
-for m in nvidia_rs_drm nvidia_rs_modeset nvidia_rs_peermem nvidia_rs_modeset_bridge nvidia_rs_uvm_bridge nvidia_rs; do
+for m in nvidia_rs_drm nvidia_rs_modeset nvidia_rs_peermem nvidia_rs_modeset_bridge nvidia_rs_uvm_bridge nvidia_rs nvidia_rs_dma_retention; do
   # A short-circuiting grep can give lsmod SIGPIPE under pipefail.
   module_list=$(lsmod)
   if grep -q "^$m " <<<"$module_list"; then sudo rmmod "$m"; fi
@@ -589,6 +589,7 @@ EOF
       nvdriver_modprobe_options
     } | sudo tee /etc/modprobe.d/nvdriver.conf >/dev/null
     {
+      echo "nvidia_rs_dma_retention"
       echo "nvidia_rs"
       if [ "$LOAD_DESKTOP_KMS" = "1" ]; then
         if [ "$HAS_MODESET_KO" = "1" ]; then

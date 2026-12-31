@@ -546,10 +546,10 @@ impl<I: Io> Run<'_, '_, I> {
             return Ok(());
         }
         // Graphics+fb8 _nv033291rm.
-        let word = self.read(0x100800)?;
-        self.write(GPC_BROADCAST + 0x8ac, word)?;
-        let word = self.read(0x100804)?;
-        self.write(GPC_BROADCAST + 0x33c, word)?;
+        for (source, target) in super::nvlink_gv100::GPC_MMU_LTCS_MIRRORS {
+            let word = self.read(source)?;
+            self.write(target, word)?;
+        }
         if inputs.three_d {
             // Graphics+fc0 _nv033281rm.
             let count = self.ltc_count()? & 0xf;

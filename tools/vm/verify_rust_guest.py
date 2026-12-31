@@ -68,6 +68,10 @@ def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--build-flags", help="resolved common Rust flags used to build the guest")
     args = parser.parse_args(argv)
+    # A failed probe must not leave the previous run's pass available for packaging.
+    report = R / "reports/vm-rust-object-validation.json"
+    report.unlink(missing_ok=True)
+
     O = R / "target/vm-module"
     obj = O / "rust_backing.o_binary"
     module = O / "nv_rs_edu_test.ko"
@@ -154,8 +158,8 @@ def main(argv=None):
         "rust_object_sha256": hashlib.sha256(obj.read_bytes()).hexdigest(),
         "scope": "Guest-only image structure/codegen checks. Runtime success is recorded separately. Per-function bound is not a full call-chain proof.",
     }
-    (R / "reports").mkdir(exist_ok=True)
-    (R / "reports/vm-rust-object-validation.json").write_text(json.dumps(d, indent=2) + "\n")
+    report.parent.mkdir(exist_ok=True)
+    report.write_text(json.dumps(d, indent=2) + "\n")
     print("Guest Rust object validation:", checks, "maxframe=", maximum)
     return 0 if d["passed"] else 1
 

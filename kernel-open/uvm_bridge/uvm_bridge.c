@@ -1993,5 +1993,5 @@ module_init(nv_rs_uvm_bridge_init);
 module_exit(nv_rs_uvm_bridge_exit);
 
 MODULE_LICENSE("Dual MIT/GPL");
-MODULE_AUTHOR("nvidia-driver-rs");
+MODULE_AUTHOR("nvdriver");
 MODULE_DESCRIPTION("RM<->UVM nvUvmInterface* 580.178.04 symbol bridge for nvidia_rs.ko");

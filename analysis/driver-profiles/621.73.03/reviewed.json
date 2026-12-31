@@ -1,0 +1,46 @@
+{
+ "hardware:chip-id:GB202": {
+  "evidence": "a8b4b6b9d7bd0f10",
+  "note": "GB202 is not extracted in 621.73.03; local_class_db falls back safely without misrouting."
+ },
+ "hardware:chip-id:GB203": {
+  "evidence": "cc6eae80e046af78",
+  "note": "GB203 is not extracted in 621.73.03; local_class_db falls back safely without misrouting."
+ },
+ "hardware:chip-id:GB205": {
+  "evidence": "cdc0a57c7d0e0d45",
+  "note": "GB205 is not extracted in 621.73.03; local_class_db falls back safely without misrouting."
+ },
+ "hardware:chip-id:GB206": {
+  "evidence": "8e73be654feb92c2",
+  "note": "GB206 is not extracted in 621.73.03; local_class_db falls back safely without misrouting."
+ },
+ "hardware:chip-id:GB207": {
+  "evidence": "07e282d5fa4b5d6f",
+  "note": "GB207 is not extracted in 621.73.03; local_class_db falls back safely without misrouting."
+ },
+ "hardware:class-db:GB202": {
+  "evidence": "a4189f9abe23ba35",
+  "note": "621.73.03 retains AD10x-only class DB coverage until 621.73.03 ogkm GB20x extraction; local_class_db returns None for GB202 on 621.73.03."
+ },
+ "hardware:class-db:GB203": {
+  "evidence": "af9a62761718fde1",
+  "note": "621.73.03 retains AD10x-only class DB coverage until 621.73.03 ogkm GB20x extraction; local_class_db returns None for GB203 on 621.73.03."
+ },
+ "hardware:class-db:GB205": {
+  "evidence": "b1a8b95a1a7cad3d",
+  "note": "621.73.03 retains AD10x-only class DB coverage until 621.73.03 ogkm GB20x extraction; local_class_db returns None for GB205 on 621.73.03."
+ },
+ "hardware:class-db:GB206": {
+  "evidence": "b1a8b95a1a7cad3d",
+  "note": "621.73.03 retains AD10x-only class DB coverage until 621.73.03 ogkm GB20x extraction; local_class_db returns None for GB206 on 621.73.03."
+ },
+ "hardware:class-db:GB207": {
+  "evidence": "d29ea26bb5c08e1a",
+  "note": "621.73.03 retains AD10x-only class DB coverage until 621.73.03 ogkm GB20x extraction; local_class_db returns None for GB207 on 621.73.03."
+ },
+ "hardware:engine-type:NV2080_ENGINE_TYPE_SEC2": {
+  "evidence": "41154120a0237141",
+  "note": "NV2080_ENGINE_TYPE_SEC2 is only referenced by GB20x entries not present in 621.73.03 class-db.json."
+ }
+}

@@ -1,13 +1,14 @@
 #!/usr/bin/env python3
-"""Whether CONSUMER loads against PROVIDER: every `nv_rs_*` symbol CONSUMER imports is exported by PROVIDER, and where
-both carry a CONFIG_MODVERSIONS CRC for it, the two are equal. More providers can follow: a symbol then counts as
-exported by the first of them that exports it (the Stage 2 nvidia_rs_drm.ko imports from nvidia_rs.ko and from
-nvidia_rs_modeset.ko). Consumers and providers may be uncompressed or end in .ko.gz, .ko.xz or .ko.zst.
+"""Whether CONSUMER loads against PROVIDER: every symbol of the nvidia_rs modules (`nv_rs_*`, and `nvdriver_pci_*` of
+nvidia_rs_dma_retention.ko) CONSUMER imports is exported by PROVIDER, and where both carry a CONFIG_MODVERSIONS CRC
+for it, the two are equal. More providers can follow: a symbol then counts as exported by the first of them that
+exports it (the Stage 2 nvidia_rs_drm.ko imports from nvidia_rs.ko and from nvidia_rs_modeset.ko). Consumers and
+providers may be uncompressed or end in .ko.gz, .ko.xz or .ko.zst.
 
 The kernel refuses a module that imports a symbol nothing exports ("Unknown symbol") or whose recorded CRC differs
 from the exporter's ("disagrees about version of symbol"). It accepts a CRC missing on either side (the module is
-tainted instead), so that is not a refusal here either. Only the `nv_rs_` names are checked: they come from the
-nvidia_rs modules, the rest from the kernel or other modules.
+tainted instead), so that is not a refusal here either. Only these names are checked: the rest come from the kernel
+or other modules.
 
 PROVIDER's exports are its `__ksymtab_<symbol>` entries; the CRC of each is `__crc_<symbol>`, an absolute value on
 older kernels and a 32-bit word in the CRC table section on newer ones.
@@ -74,7 +75,8 @@ def consumer_versions(path: Path) -> dict[str, str]:
     return read_elf_modversions(path)
 
 
-def pair_problems(consumer: Path, provider: Path | list[Path], prefix: str = "nv_rs_") -> list[str]:
+def pair_problems(consumer: Path, provider: Path | list[Path],
+                  prefix: str | tuple[str, ...] = ("nv_rs_", "nvdriver_pci_")) -> list[str]:
     providers = [provider] if isinstance(provider, Path) else list(provider)
     with uncompressed_ko(consumer) as ko:
         _, undefined = parse_elf_symbols(ko)

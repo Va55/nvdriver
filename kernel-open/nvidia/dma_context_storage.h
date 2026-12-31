@@ -6,6 +6,8 @@
 
 bool nvdriver_pci_dma_reserve_slot(void);
 void nvdriver_pci_dma_return_slot(void);
+bool nvdriver_pci_has_retained_claim(struct device *dev);
+unsigned int nvdriver_pci_release_retained_after_flr(struct device *dev);
 
 struct nv_rs_dma_slot {
     u64 token, bytes, alignment;

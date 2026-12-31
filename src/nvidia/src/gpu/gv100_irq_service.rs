@@ -195,8 +195,7 @@ pub const PFB_NISO_INTR_MMU_NONREPLAYABLE_FAULT_NOTIFY: u32 = 1 << 29;
 /// matching stock 580.178.04 `kgmmuServicePriFaults_GV100` `bNonReplayBufDis` handling).
 pub const PFB_NISO_INTR_MMU_OTHER_FAULT_NOTIFY: u32 = 1 << 31;
 /// HUB non-replayable/PRI MMU fault interrupt bits enabled on live GV100 (`bit 31 | bit 29`,
-/// stock divergence SD-2209). Deliberately leaves bit 27 (`HUB_INTR_REPLAYABLE = 0x0800_0000`)
-/// masked so polled replayable faults in queue 1 never trigger `PMC_BIT_HUB` IRQ storms.
+/// stock divergence SD-2209). The owner of replayable queue 1 controls bit 27 separately.
 pub const GV100_HUB_NON_REPLAYABLE_INTR_MASK: u32 =
     PFB_NISO_INTR_MMU_OTHER_FAULT_NOTIFY | PFB_NISO_INTR_MMU_NONREPLAYABLE_FAULT_NOTIFY;
 
@@ -1886,23 +1885,33 @@ impl StormGuardedServicer {
     /// uncertain post-write `0x140` readback retries the clear once and wakes the IRQ
     /// thread for bounded recovery rather than dropping the wake with sources masked.
     pub fn top_half(&self, io: &mut impl RegisterIo) -> Result<bool, NvStatus> {
+        self.top_half_with_status(io).map(|(wake, _)| wake)
+    }
+
+    /// Also returns the raw stall status sampled by the top half, if it read the register.
+    pub fn top_half_with_status(
+        &self,
+        io: &mut impl RegisterIo,
+    ) -> Result<(bool, Option<u32>), NvStatus> {
         if self.active_mask == 0 {
-            return Ok(false);
+            return Ok((false, None));
         }
         let intr = io.read32(PMC_INTR_0)?;
         if is_pri_fault_word(intr) {
             return Err(NvStatus(0x40));
         }
         if (intr & self.active_mask) == 0 {
-            return Ok(false);
+            return Ok((false, Some(intr)));
         }
         io.write32(PMC_INTR_EN_CLEAR_0, self.active_mask)?;
         match io.read32(PMC_INTR_EN_0) {
-            Ok(en) if !is_pri_fault_word(en) && (en & self.active_mask) == 0 => Ok(true),
+            Ok(en) if !is_pri_fault_word(en) && (en & self.active_mask) == 0 => {
+                Ok((true, Some(intr)))
+            }
             _ => {
                 let _ = io.write32(PMC_INTR_EN_CLEAR_0, self.active_mask);
                 let _ = io.read32(PMC_INTR_EN_0);
-                Ok(true)
+                Ok((true, Some(intr)))
             }
         }
     }
@@ -2222,12 +2231,12 @@ impl StormGuardedServicer {
         res
     }
 
-    fn read_remaining_pmc(&self, io: &mut impl RegisterIo) -> Result<u32, NvStatus> {
+    fn read_remaining_pmc(io: &mut impl RegisterIo, active_mask: u32) -> Result<u32, NvStatus> {
         let raw = io.read32(PMC_INTR_0)?;
         if is_pri_fault_word(raw) {
             return Err(NvStatus(0x40));
         }
-        Ok(raw & self.active_mask)
+        Ok(raw & active_mask)
     }
 
     fn evaluate_remaining_pfifo(
@@ -2265,7 +2274,11 @@ impl StormGuardedServicer {
             )?;
             *pfifo_drained = drained2;
             *pfifo_deferred_for_batch = deferred2;
-            *remaining = Self::tag_err(self.read_remaining_pmc(io), outcome, self.active_mask)?;
+            *remaining = Self::tag_err(
+                Self::read_remaining_pmc(io, self.active_mask),
+                outcome,
+                self.active_mask,
+            )?;
         }
         Ok(())
     }
@@ -2307,9 +2320,9 @@ impl StormGuardedServicer {
         self.thread_service_inner(io, outcome, sink, false)
     }
 
-    fn thread_service_inner(
+    fn thread_service_inner<I: RegisterIo>(
         &mut self,
-        io: &mut impl RegisterIo,
+        io: &mut I,
         outcome: &mut ServiceOutcome,
         sink: &mut impl FatalFaultSink,
         reenable: bool,
@@ -2382,7 +2395,12 @@ impl StormGuardedServicer {
         let mut hub_io_failed = false;
         let mut hub_last_fault: Option<NonReplayableMmuFault> = self.quarantined_hub_fault;
         if (self.active_mask & PMC_BIT_HUB) != 0 {
-            match io.read32(PFB_NISO_INTR) {
+            match io.read32(PFB_NISO_INTR).and_then(|hub_intr| {
+                if !is_pri_fault_word(hub_intr) {
+                    io.defer_replayable_fault_irq(Some(hub_intr))?;
+                }
+                Ok(hub_intr)
+            }) {
                 Err(_) => {
                     // Contain HUB register read failures (and PRI/bus-loss reads) to
                     // PMC_BIT_HUB so PFIFO and PGRAPH stall interrupts stay armed and serviceable.
@@ -2514,7 +2532,7 @@ impl StormGuardedServicer {
         // recovery ring has no capacity, a newly arrived distinct HUB fault, or a racing
         // PGRAPH/PFIFO interrupt arriving after its leaf drained to 0.
         let active_mask = self.active_mask;
-        let resolve_hub_remaining = |io: &mut _, remaining: &mut u32, hub_io_failed: &mut bool| {
+        let resolve_hub_remaining = |io: &mut I, remaining: &mut u32, hub_io_failed: &mut bool| {
             if *hub_io_failed && (active_mask & PMC_BIT_HUB) != 0 {
                 *remaining |= PMC_BIT_HUB;
                 return;
@@ -2529,6 +2547,26 @@ impl StormGuardedServicer {
             if hub_stuck_latch {
                 return;
             }
+            // A queue-1 fault may have arrived since the first NISO read. Mask it
+            // before deciding whether a different HUB source is still stuck.
+            if io.defer_replayable_fault_irq(None).is_err() {
+                *hub_io_failed = true;
+                return;
+            }
+            // Retry a failed PMC read once, whether or not this call masked the queue-1
+            // notification. If both samples fail, the HUB latch can still establish a fresh fault.
+            let pmc = Self::read_remaining_pmc(io, active_mask);
+            let pmc = if pmc.is_err() {
+                Self::read_remaining_pmc(io, active_mask)
+            } else {
+                pmc
+            };
+            if let Ok(pmc) = pmc
+                && (pmc & PMC_BIT_HUB) == 0
+            {
+                *remaining &= !PMC_BIT_HUB;
+                return;
+            }
             match peek_non_replayable_mmu_fault(io) {
                 Ok(Some(fresh)) if hub_last_fault != Some(fresh) => {
                     *remaining &= !PMC_BIT_HUB;
@@ -2539,7 +2577,11 @@ impl StormGuardedServicer {
                 }
             }
         };
-        let mut remaining = Self::tag_err(self.read_remaining_pmc(io), outcome, self.active_mask)?;
+        let mut remaining = Self::tag_err(
+            Self::read_remaining_pmc(io, self.active_mask),
+            outcome,
+            self.active_mask,
+        )?;
         let mut recheck_pfifo_err: Option<NvStatus> = None;
         loop {
             if recheck_pfifo_err.is_none()
@@ -2591,8 +2633,11 @@ impl StormGuardedServicer {
                         ever_drained_pgraph |= drained2;
                         pgraph_deferred_for_batch = deferred2;
                         pgraph_recheck_budget_ex = !drained2 && pgraph_budget == 0 && last_real_ex2;
-                        remaining =
-                            Self::tag_err(self.read_remaining_pmc(io), outcome, self.active_mask)?;
+                        remaining = Self::tag_err(
+                            Self::read_remaining_pmc(io, self.active_mask),
+                            outcome,
+                            self.active_mask,
+                        )?;
                         continue;
                     }
                 }
@@ -6442,6 +6487,136 @@ mod tests {
             .unwrap();
         assert_eq!(stuck_out.stuck_mask, PMC_BIT_HUB);
         assert_eq!(stuck_out.rearmed_mask, PMC_BIT_PFIFO | PMC_BIT_PGRAPH);
+    }
+
+    #[test]
+    fn failed_pmc_reread_keeps_fresh_hub_fault_armed() {
+        struct LateHubGpu {
+            gpu: FakeGpu,
+            first_niso_read: bool,
+            pmc_reads: u32,
+            reread: Result<u32, NvStatus>,
+        }
+        impl RegisterIo for LateHubGpu {
+            fn read32(&mut self, offset: u32) -> Result<u32, NvStatus> {
+                let latched = self.gpu.get(MMU_FAULT_STATUS) & MMU_FAULT_STATUS_VALID != 0;
+                match offset {
+                    PFB_NISO_INTR if self.first_niso_read => {
+                        self.first_niso_read = false;
+                        self.gpu.set(MMU_FAULT_STATUS, MMU_FAULT_STATUS_VALID);
+                        Ok(0)
+                    }
+                    PFB_NISO_INTR if latched => Ok(PFB_NISO_INTR_MMU_OTHER_FAULT_NOTIFY),
+                    PMC_INTR_0 => {
+                        self.pmc_reads += 1;
+                        match self.pmc_reads {
+                            2 => self.reread,
+                            _ if latched => Ok(PMC_BIT_HUB),
+                            _ => Ok(0),
+                        }
+                    }
+                    _ => self.gpu.read32(offset),
+                }
+            }
+
+            fn write32(&mut self, offset: u32, value: u32) -> Result<(), NvStatus> {
+                self.gpu.write32(offset, value)
+            }
+        }
+
+        for reread in [Err(NvStatus(0x40)), Ok(0xbad0_0000)] {
+            for unreadable_latch in [false, true] {
+                let mut io = LateHubGpu {
+                    gpu: FakeGpu::new(),
+                    first_niso_read: true,
+                    pmc_reads: 0,
+                    reread,
+                };
+                io.gpu.set(MMU_FAULT_ADDR_LO, 0x1234_5000);
+                io.gpu.set(
+                    MMU_FAULT_INST_LO,
+                    if unreadable_latch { u32::MAX } else { 0x8000 },
+                );
+                let mut svc = StormGuardedServicer::new(GV100_LIVE_IRQ_MASK);
+                let first = svc.thread_service(&mut io).unwrap();
+                // A failed reread is retried once even when no queue-1 notification was masked here.
+                assert_eq!(io.pmc_reads, 3);
+                assert!(first.non_replayable_mmu_fault.is_none());
+                assert_ne!(io.gpu.get(MMU_FAULT_STATUS) & MMU_FAULT_STATUS_VALID, 0);
+                if unreadable_latch {
+                    assert_eq!(first.stuck_mask, PMC_BIT_HUB);
+                    assert_eq!(first.rearmed_mask, PMC_BIT_PFIFO | PMC_BIT_PGRAPH);
+                } else {
+                    assert_eq!(first.stuck_mask, 0);
+                    assert_eq!(first.rearmed_mask, GV100_LIVE_IRQ_MASK);
+                    let second = svc.thread_service(&mut io).unwrap();
+                    assert_eq!(
+                        second.non_replayable_mmu_fault.unwrap().fault_va,
+                        0x1234_5000
+                    );
+                    assert_eq!(second.stuck_mask, 0);
+                    assert_eq!(io.gpu.get(MMU_FAULT_STATUS) & MMU_FAULT_STATUS_VALID, 0);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn late_replayable_hub_fault_gets_one_confirmation_after_failed_pmc_reread() {
+        struct LateReplayableGpu {
+            gpu: FakeGpu,
+            samples: std::collections::VecDeque<Result<u32, NvStatus>>,
+            masked: bool,
+        }
+        impl RegisterIo for LateReplayableGpu {
+            fn read32(&mut self, offset: u32) -> Result<u32, NvStatus> {
+                if offset == PMC_INTR_0 {
+                    assert_eq!(self.masked, self.samples.len() < 3);
+                    return self.samples.pop_front().expect("unexpected PMC read");
+                }
+                self.gpu.read32(offset)
+            }
+
+            fn write32(&mut self, offset: u32, value: u32) -> Result<(), NvStatus> {
+                self.gpu.write32(offset, value)
+            }
+
+            fn defer_replayable_fault_irq(
+                &mut self,
+                hub_status: Option<u32>,
+            ) -> Result<bool, NvStatus> {
+                if let Some(status) = hub_status {
+                    assert_eq!(status, 0);
+                    return Ok(false);
+                }
+                assert_eq!(self.samples.len(), 2);
+                assert!(!self.masked);
+                self.masked = true;
+                Ok(true)
+            }
+        }
+
+        for unavailable in [Err(NvStatus(0x40)), Ok(0xbad0_0000)] {
+            for (confirmation, stuck) in [
+                (Ok(0), 0),
+                (unavailable, PMC_BIT_HUB),
+                (Ok(PMC_BIT_HUB), PMC_BIT_HUB),
+            ] {
+                let mut io = LateReplayableGpu {
+                    gpu: FakeGpu::new(),
+                    samples: [Ok(PMC_BIT_HUB), unavailable, confirmation].into(),
+                    masked: false,
+                };
+                let mut svc = StormGuardedServicer::new(GV100_LIVE_IRQ_MASK);
+                let outcome = svc.thread_service(&mut io).unwrap();
+                assert!(io.masked);
+                assert!(io.samples.is_empty());
+                assert!(outcome.non_replayable_mmu_fault.is_none());
+                assert_eq!(outcome.stuck_mask, stuck);
+                assert_eq!(outcome.rearmed_mask, GV100_LIVE_IRQ_MASK & !stuck);
+                assert_eq!(io.gpu.get(PMC_INTR_EN_0), outcome.rearmed_mask);
+            }
+        }
     }
 
     #[test]

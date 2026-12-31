@@ -60,6 +60,7 @@ fi
 
 if [ "$#" -eq 0 ]; then
     for candidate in \
+        "$ROOT/kernel-open/nvidia_rs_dma_retention.ko" \
         "$ROOT/kernel-open/nvidia_rs.ko" \
         "$ROOT/kernel-open/nvidia_rs_modeset.ko" \
         "$ROOT/kernel-open/nvidia_rs_drm.ko" \

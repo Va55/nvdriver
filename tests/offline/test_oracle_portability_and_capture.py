@@ -113,6 +113,16 @@ class TestOraclePortabilityAndCapture(unittest.TestCase):
         self.assertFalse(cases[0]["passed"])
         self.assertTrue(any("unsupported ioctl kind" in issue for issue in cases[0]["issues"]))
 
+    def test_compare_software_controls_rejects_non_object_roots(self):
+        mod = _load("tools/compare_software_controls.py", "compare_software_controls")
+        valid = {"records": []}
+        for root in ([], None, 1, "records"):
+            with self.subTest(root=root):
+                with self.assertRaisesRegex(SystemExit, "Original capture: expected a JSON object"):
+                    mod.compare_records(root, valid, original_path="Original capture")
+                with self.assertRaisesRegex(SystemExit, "Rust capture: expected a JSON object"):
+                    mod.compare_records(valid, root, rust_path="Rust capture")
+
     def test_numeric_gpu_ids_are_not_renamed_as_client_handles(self):
         mod = _load("tools/compare_software_controls.py", "compare_software_controls")
 

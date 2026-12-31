@@ -6,6 +6,7 @@ import ast
 import importlib.util
 import io
 import json
+import math
 from contextlib import redirect_stdout
 import os
 from pathlib import Path
@@ -128,6 +129,9 @@ class TestLlamaAndPerfBench(unittest.TestCase):
         torch.cuda.device_count.return_value = 1
         torch.cuda.get_device_name.return_value = "fixture"
         torch.ones.return_value.tolist.side_effect = self.launch_readbacks()
+        low, high = mock.Mock(), mock.Mock()
+        low.item.return_value, high.item.return_value = -2.0, 3.0
+        torch.aminmax.return_value = (low, high)
         with mock.patch.dict(sys.modules, {"torch": torch}):
             return _load_tool("perf_bench"), torch
 
@@ -232,6 +236,57 @@ class TestLlamaAndPerfBench(unittest.TestCase):
         self.assertEqual(torch.add.call_count, 60)
         output.zero_.assert_called_once_with()
         output.eq.assert_called_once_with(5.0)
+
+    def test_cuda_event_bench_requires_a_timed_iteration(self):
+        mod, torch = self.perf_tool()
+        fn, check = mock.Mock(), mock.Mock()
+        with mock.patch.dict(sys.modules, {"torch": torch}):
+            for iters in (0, -1):
+                with self.subTest(iters=iters), self.assertRaisesRegex(ValueError, "iters"):
+                    mod.cuda_event_bench(fn, iters=iters, check_last=check)
+        fn.assert_not_called()
+        check.assert_not_called()
+        torch.cuda.synchronize.assert_not_called()
+
+    def test_gemm_rejects_nonfinite_final_result(self):
+        for calls, dtype in ((40, "fp16"), (65, "fp32")):
+            for bad in (float("nan"), float("inf"), float("-inf")):
+                with self.subTest(dtype=dtype, bad=bad):
+                    self.check_nonfinite_gemm(calls, dtype, bad)
+
+    def check_nonfinite_gemm(self, calls, dtype, bad):
+        mod, torch = self.perf_tool()
+        torch.float16, torch.float32 = "fp16", "fp32"
+        event = torch.cuda.Event.return_value
+        event.elapsed_time.return_value = 300.0
+        corrupt = object()
+        good = torch.aminmax.return_value
+
+        def extrema(output):
+            if output is not corrupt:
+                return good
+            self.assertEqual(event.elapsed_time.call_count, 2 if dtype == "fp16" else 3)
+            value = mock.Mock()
+            value.item.return_value = bad
+            if math.isnan(bad):  # aminmax propagates NaN into both extrema
+                return value, value
+            return (good[0], value) if bad > 0 else (value, good[1])
+
+        # All warmups and earlier timed products are finite.
+        torch.mm.side_effect = lambda *_: corrupt if torch.mm.call_count == calls else object()
+        torch.aminmax.side_effect = extrema
+        with (mock.patch.dict(sys.modules, {"torch": torch}),
+              mock.patch.object(mod, "bench_pcie_and_d2d", return_value={}),
+              mock.patch.object(mod, "bench_llama_cpp", return_value={}),
+              redirect_stdout(io.StringIO()) as output):
+            self.assertEqual(mod.main([]), 1)
+        report = json.loads(output.getvalue())
+        self.assertFalse(report["passed"])
+        self.assertIn("GEMM", report["error"])
+        self.assertIn(dtype, report["error"])
+        self.assertEqual(torch.mm.call_count, calls)
+        self.assertNotIn("fp16_gemm_tflops", report)
+        self.assertNotIn("fp32_gemm_tflops", report)
 
     def test_perf_bench_rejects_unusable_cuda_event_times(self):
         mod, torch = self.perf_tool()
@@ -361,17 +416,20 @@ class TestLlamaAndPerfBench(unittest.TestCase):
             model = Path(td) / "model.gguf"
             binary.touch()
             model.touch()
-            for layers, buffer_device, size, expected in (
-                (25, "Vulkan1", 68.25, True),
-                (25, "Vulkan0", 68.25, False),
-                (25, "Vulkan_Host", 68.25, False),
-                (25, "CUDA1", 68.25, False),
-                (25, "Vulkan1", 0.0, False),
-                (0, "Vulkan1", 68.25, False),
+            verbose = "".join(f"load_tensors: layer {i} assigned to device Vulkan1\n" for i in range(25))
+            for prefix, layers, buffer_device, size, expected in (
+                ("", 25, "Vulkan1", 68.25, True),
+                (verbose, 25, "Vulkan1", 68.25, True),
+                ("", 25, "Vulkan0", 68.25, False),
+                ("", 25, "Vulkan_Host", 68.25, False),
+                ("", 25, "CUDA1", 68.25, False),
+                ("", 25, "Vulkan1", 0.0, False),
+                ("", 0, "Vulkan1", 68.25, False),
             ):
-                with self.subTest(layers=layers, buffer_device=buffer_device, size=size):
-                    log = (f"load_tensors: offloaded {layers}/25 layers to GPU\n"
-                           f"load_tensors: {buffer_device} model buffer size = {size} MiB")
+                with self.subTest(verbose=bool(prefix), layers=layers, buffer_device=buffer_device, size=size):
+                    offload = f"load_tensors: offloaded {layers}/25 layers to GPU"
+                    buffer = f"load_tensors: {buffer_device} model buffer size = {size} MiB"
+                    log = f"{prefix}{offload}\n{buffer}"
                     result = subprocess.CompletedProcess([], 0, "A complete deterministic answer.", log)
                     with (mock.patch.dict(os.environ, {"LLAMA_VULKAN_DEVICE": "Vulkan1"}),
                           mock.patch.object(mod, "resolve_llama_paths", return_value=(binary, model, "")),
@@ -384,6 +442,10 @@ class TestLlamaAndPerfBench(unittest.TestCase):
                     payload = json.loads(output.call_args.args[0])
                     self.assertIs(payload["passed"], expected)
                     self.assertEqual(payload["vulkan_device"], "Vulkan1")
+                    self.assertLessEqual(len(payload["vulkan_log"]), 10)
+                    if expected:
+                        self.assertIn(offload, payload["vulkan_log"])
+                        self.assertIn(buffer, payload["vulkan_log"])
 
     def test_llama_parity_rejects_invalid_vulkan_device(self):
         mod = _load_tool("llama_cpp_parity")
@@ -627,6 +689,8 @@ class TestLlamaAndPerfBench(unittest.TestCase):
         self.assertEqual(res["stream_triad_gbps"], 80.53)
         self.assertEqual(res["fp16_gemm_tflops"], 109.95)
         self.assertEqual(res["fp32_gemm_tflops"], 54.98)
+        self.assertEqual(torch.mm.call_count, 65)
+        self.assertEqual(torch.aminmax.call_count, 2)
         self.assertEqual(res["membound_ln_gelu_ms"], 2.0)
         self.assertEqual(res["transformer_fwdbwd_ms"], 10.0)
         self.assertEqual(

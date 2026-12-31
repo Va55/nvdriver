@@ -241,7 +241,8 @@ fi
 INIT
 cat "$ROOT/tools/vm/guest_poweroff.sh" >> "$FS/init"
 echo guest_poweroff >> "$FS/init"
-chmod +x "$FS/init"
+# Restored build artifacts can lose execute bits. Set them on the guest copies.
+chmod +x "$FS/init" "$FS/bin/busybox" "$FS/rmapi_test"
 # Check each writer before publishing either boot file. A POSIX pipeline only
 # returns the last command's status, so gzip can hide a failed archive build.
 (

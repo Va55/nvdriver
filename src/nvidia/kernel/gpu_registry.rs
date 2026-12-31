@@ -297,6 +297,9 @@ pub unsafe extern "C" fn nv_rs_gpu_registry_retire(gpu: *mut KernelGpu, key: *co
 }
 const _: () = assert!(core::mem::size_of::<Key>() == 16);
 
+#[cfg(all(test, feature = "host", not(nv_rs_edu_guest)))]
+pub(crate) use tests::with_test_published_gpu;
+
 #[cfg(test)]
 #[cfg(feature = "host")]
 mod tests {
@@ -323,6 +326,13 @@ mod tests {
         storage: Option<Box<MaybeUninit<KernelGpu>>>,
         published_key: Option<Key>,
         removed: bool,
+    }
+
+    #[cfg(not(nv_rs_edu_guest))]
+    pub(crate) fn with_test_published_gpu(run: impl FnOnce(*mut c_void, u64)) {
+        let mut gpu = MockGpu::new(0x7c);
+        let key = gpu.publish().unwrap();
+        run(gpu.pci, key.generation());
     }
 
     impl MockGpu {

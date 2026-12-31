@@ -287,6 +287,7 @@ void nv_rs_pci_put(struct nv_rs_pci *pci)
     pci->refcount--;
 }
 bool nv_rs_pci_is_removed(struct nv_rs_pci *pci) { return pci->removed; }
+bool nv_rs_pci_is_aer_mmio_blocked(struct nv_rs_pci *pci) { (void)pci; return false; }
 struct device *nv_rs_pci_device(struct nv_rs_pci *pci) { return &pci->pdev.dev; }
 
 /* PCI IRQ mock */

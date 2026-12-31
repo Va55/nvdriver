@@ -2,11 +2,15 @@
 
 Status: **observed on physical silicon, 2026-12-18 and 2026-12-22.** The results are from the first session, on bare `master` `0ec167a0` with no PRs stacked, unless a section says otherwise. The 2026-12-22 session used `master` `27e8a7b7` for 580.178.04 and the open #1940 stack for 620.73.04; [its section](#2026-12-22-re-run-total_mem-on-58017804-and-6207304-and-1577-with-ubuntus-libraries-o) names the build of each run.
 
-The host ran from a Ubuntu live USB stick: nothing was installed on the machine's own disks. Every hardware run went through `tools/vm/run_vfio_guest.py`, so a driver fault could only take down the disposable guest.
+**Addendum 2026-12-29.** A bare-metal Gentoo desktop run on stock `620.85.02` adds the card's first idle/P8 time series (`[T]`); see [the idle addendum](#2026-12-29-addendum-stock-6208502-desktop-idle-on-tu106-t).
+
+The host ran from a Ubuntu live USB stick for the earlier sessions (2026-12-18, 2026-12-22): nothing was installed on the machine's own disks. Every hardware run went through `tools/vm/run_vfio_guest.py`, so a driver fault could only take down the disposable guest.
+
+The 2026-12-29 addendum is a bare-metal Gentoo desktop run on stock `620.85.02` (GSP `620.85.02`, persistence mode off), KDE Plasma Wayland on this card; `kwin_wayland` was the only remaining GPU client. This addendum is separate from the earlier VFIO guest sessions and is not an nvdriver run.
 
 **Corrected 2026-12-22.** The first version of this report said that stock was never run on this card, and listed run 4 as a second passing nvdriver run. Run 4 was the stock 580.178.04 driver. nvdriver therefore has two passing runs (3 and 5), not three, and there is a paired stock baseline, now in [its own section](#paired-stock-58017804-baseline-o).
 
-`[O]` = observed on this hardware. `[A]` = derived from source, recorded data or arithmetic, not measured here.
+`[O]` = observed on this hardware. `[T]` = stock driver observed on this hardware. `[A]` = derived from source, recorded data or arithmetic, not measured here.
 
 Redacted: hostnames, user names, LAN addresses, GPU UUID.
 
@@ -219,8 +223,31 @@ This is the failure #1577 describes for cards whose BAR1 is shorter than video m
   - the CUDA Parity Suite passes 37/37 with current CUDA 12 libraries;
   - #1577 reproduced with the CUDA 12.0.1 libraries in the first session, and not in one run on `27e8a7b7`.
 
+### 2026-12-29 addendum: stock `620.85.02` desktop idle on TU106 `[T]`
+
+Bare-metal Gentoo 2.18, kernel `7.4.0-gentoo`, KDE Plasma Wayland on this card, sampled for 12 minutes after stopping background GPU clients (`llama`, `handy`, `thorium`), on stock NVIDIA `620.85.02` (GSP firmware `620.85.02`, persistence mode off). This is not an nvdriver run, and it is not headless idle: `kwin_wayland` is the only remaining GPU client and keeps the display active.
+
+A 12-minute run from `2026-12-29 23:36:51` to `23:48:56` took 49 samples every 15 s with `nvidia-smi --query-gpu=...`:
+
+| Metric | Min | Max | Mean | Median |
+|---|---:|---:|---:|---:|
+| SM clock, MHz | 375 | 540 | 433.16 | 435 |
+| Graphics clock, MHz | 375 | 540 | 432.86 | 435 |
+| Memory clock, MHz | 405 | 405 | 405 | 405 |
+| Power, W | 19.85 | 20.90 | 20.17 | 20.15 |
+| Temperature, °C | 38.97 | 43.75 | 40.37 | 39.91 |
+| GPU utilization, % | 34 | 36 | 34.86 | 35 |
+| Memory used, MiB | 311 | 325 | 313.49 | 312 |
+
+- **P-state:** `P8` in 49/49 samples; `clocks_event_reasons` was `0x1` (Idle) in 49/49.
+- **SM clock distribution:** 375 (1), 390 (4), 405 (8), 420 (10), 435 (8), 450 (9), 465 (6), 495 (2), 540 (1) MHz.
+- **Last sample:** `23:48:56`, P8, 405/405 MHz, 19.85 W, 39.06 °C, 35 % utilization, 311 MiB.
+- **An earlier run with background clients** (`llama`, `handy`, `thorium` active; 41 samples, 10 min) left P8: P8 29, P5 5, P2 7, up to 2025 MHz SM / 59.56 W. After those processes were stopped, the run above stayed in P8.
+- **Compared with stock 580.196.07 headless** on TU102 (`FIELD-REPORT-rtx-2080ti-tu102-vfio-580-196.md`, P8 300/405 MHz, 0.64–1.40 W) and TU117 (`FIELD-REPORT-gtx1650-tu117-vfio.md`, P8 300/405 MHz, 7.6 W), the higher TU106 power and SM clocks here are consistent with the active desktop compositor (34–36 % utilization), not a P-state failure. It is not a same-card stock-580 or nvdriver comparison.
+- The card was not tested headless, and stock `580.196.07` was not installed on this host. The 49-row CSV is kept by the reporter and can be attached on request.
+
 ### Limitations
-- One card, two live USB sessions, a VFIO guest only. There was no bare-metal run, no display output test and no performance measurement.
+- One card. The 2026-12-18 and 2026-12-22 sessions were a VFIO guest only: no bare-metal run, no display output test and no performance measurement on nvdriver or stock 580. The 2026-12-29 addendum is bare-metal desktop on this card, stock `620.85.02` only.
 - The first session has a single stock run (580.178.04, PTX kernel, pip CUDA 12.9 libraries); its CUDA 12.0.1 failure was not repeated under stock then. The 2026-12-22 session adds three stock runs, all with the cubin: 580.178.04 with each library set, and 620.73.04 with the pip libraries.
 - Each 2026-12-22 configuration was run once per driver.
 - The guest used the host kernel and `/usr`. The host was a live image, so the setup cannot be reproduced bit for bit from a package list.

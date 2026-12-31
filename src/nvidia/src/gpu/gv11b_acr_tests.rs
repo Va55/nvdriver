@@ -8,6 +8,9 @@ use std::vec::Vec;
 const ACR_FILE_BYTES: usize = 24832;
 const DATA_OFFSET: usize = 0x200;
 const OS_DATA: usize = 0x2c00;
+const PMU_IMEMC: u32 = 0x10_a180;
+const PMU_IMEMD: u32 = 0x10_a184;
+const PMU_IMEMT: u32 = 0x10_a188;
 const TEST_ERR_TIMEOUT: NvStatus = NvStatus(0x65);
 const TEST_ERR_GENERIC: NvStatus = NvStatus(0xffff);
 
@@ -185,6 +188,23 @@ impl RegisterIo for Mock {
         self.regs.insert(offset, value);
         Ok(())
     }
+}
+
+#[test]
+fn gv11b_imem_pads_two_blocks_and_keeps_the_full_write_order() {
+    let bytes: Vec<u8> = (0..65u32).flat_map(u32::to_le_bytes).collect();
+    let mut io = Mock::default();
+    load_imem(&mut io, 0x100, 3, true, &bytes).unwrap();
+    let mut expected = vec![(0x10_a180, 0x1100_0100), (0x10_a188, 3)];
+    for word in 0..64u32 {
+        expected.push((0x10_a184, word));
+    }
+    expected.push((0x10_a188, 4));
+    expected.push((0x10_a184, 64));
+    for _ in 65..128 {
+        expected.push((0x10_a184, 0));
+    }
+    assert_eq!(io.writes, expected);
 }
 
 #[test]

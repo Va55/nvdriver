@@ -23,6 +23,25 @@ def _resolve_rm_object(analysis_root: Path) -> Path:
     return primary
 
 
+def reconcile_dispatch(dispatch):
+    groups = dispatch['gpu_groups']
+    if len(groups) != 8:
+        raise SystemExit(f"expected 8 live GPU owner groups, found {len(groups)}")
+    owners = [group['gpu_owner'] for group in groups]
+    if len(set(owners)) != len(owners):
+        raise SystemExit("duplicate live GPU owner group")
+    live = []
+    for owner in owners:
+        rows = [e for e in dispatch['events'] if e['gpu_owner'] == owner
+                and e['stage'] == 'Load' and e['engine_ordinal'] in (69, 70)]
+        if [(e['engine_ordinal'], e['callback']['name']) for e in rows] != [
+            (69, '_nv004197rm'), (70, '_nv004147rm'),
+        ]:
+            raise SystemExit(f"unexpected Load dispatch rows for group {owner}")
+        live.extend(rows)
+    return live
+
+
 def main():
     try:
         from elftools.elf.elffile import ELFFile
@@ -113,14 +132,7 @@ def main():
         raise SystemExit("observed PT call order mismatch")
     dispatch = json.loads(inputs[0].read_text(encoding='utf-8'))
     groups = dispatch['gpu_groups']
-    if len(groups) != 8:
-        raise SystemExit(f"expected 8 live GPU owner groups in {inputs[0]}, found {len(groups)}")
-    live = []
-    for group in groups:
-        rows = [e for e in dispatch['events'] if e['gpu_owner'] == group['gpu_owner'] and e['stage'] == 'Load' and e['engine_ordinal'] in (69, 70)]
-        if len(rows) != 2 or [(e['engine_ordinal'], e['callback']['name']) for e in rows] != [(69, '_nv004197rm'), (70, '_nv004147rm')]:
-            raise SystemExit(f"unexpected Load dispatch rows for group {group['gpu_owner']}")
-        live.extend(rows)
+    live = reconcile_dispatch(dispatch)
     report = {
         'scope': 'Read-only interpretation correction/reconciliation. Production source unchanged; two separate live captures are not merged into one object/timestamp trace.',
         'artifact_sha256': SHA,

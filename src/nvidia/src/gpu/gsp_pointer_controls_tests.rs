@@ -287,3 +287,56 @@ fn ga10x_route_never_forwards_a_pointer_control_flat() {
         assert!(!ga10x_route_forwards_flat(cmd, false), "{cmd:#x} nested");
     }
 }
+
+#[test]
+fn msa_debug_values_travel_inline_and_return_only_on_success() {
+    use crate::rmapi::node::{ControlNode, Nested};
+    type Node = ControlNode<4, 16>;
+    let mut top = control_top(0x0073_136a);
+    idx::put_u32(&mut top, 24, 64);
+    let mut v1 = [0xb5; 64];
+    let ptr = 0x7fff_1234_5678;
+    idx::put_u64(&mut v1, 56, ptr);
+    assert_eq!(
+        Node::nested_plan(&top, &v1),
+        Some(Nested {
+            input: ptr,
+            output: ptr,
+            len: 26,
+        })
+    );
+    for result in [0, status::NOT_SUPPORTED.0] {
+        let mut debug = [0x37; 26];
+        let st = set_msa_properties(&v1, &mut debug, |cmd, v2| {
+            assert_eq!((cmd, v2.len()), (0x0073_1381, 80));
+            assert_eq!(v2[..52], v1[..52]);
+            assert_eq!(v2[52..54], [1, 0]);
+            assert_eq!(v2[54..], [0x37; 26]);
+            v2.fill(0x68);
+            result
+        });
+        assert_eq!(st, result);
+        assert_eq!(debug, [if result == 0 { 0x68 } else { 0x37 }; 26]);
+    }
+    idx::put_u64(&mut v1, 56, 0);
+    assert_eq!(Node::nested_plan(&top, &v1), None);
+    assert_eq!(
+        set_msa_properties(&v1, &mut [], |cmd, v2| {
+            assert_eq!(cmd, 0x0073_1381);
+            assert_eq!(v2[52..], [0; 28]);
+            0
+        }),
+        0
+    );
+}
+
+#[test]
+fn msa_refuses_incomplete_buffers_before_sending() {
+    let v1 = [1; 64];
+    for (len, nested) in [(63, 26), (64, 0), (64, 25), (64, 27)] {
+        assert_eq!(
+            set_msa_properties(&v1[..len], &mut [0; 27][..nested], |_, _| panic!()),
+            status::INVALID_ARGUMENT.0
+        );
+    }
+}

@@ -1,14 +1,20 @@
 #!/usr/bin/env python3
 """Bind one idle GPU to nvidia_rs, run first open once, and restore the GPU.
 
-This is replacement-driver hardware execution. It releases the GPU from the
-original driver, loads nvidia_rs for that one function with the read-only
-register inventory enabled, opens its device node once, unloads the module and
-rebinds the GPU to the original driver. The restore step always runs, with two
-exceptions. If the release was refused before it changed anything, the GPU stays
-as it was, with its driver_override. If the release failed without a readable
-report, nobody knows whether it changed anything: the tool then leaves the GPU
-alone and says how to restore it by hand.
+This is replacement-driver hardware execution. It releases the GPU from the original
+driver, loads nvidia_rs for that one function with the read-only register inventory
+enabled, opens its device node once, unloads the module and rebinds the GPU to the
+original driver. The restore step always runs, with these exceptions. If a step timed
+out after the release, or the first open itself did or gave no answer, the GPU stays
+without the original driver in this boot. The same holds if nvidia_rs could not be
+taken off the GPU and unloaded, or a PCI claim is retained: the GPU may still do DMA
+for it. It also holds if the host is not healthy at a look between the release and the
+teardown, and then nothing is torn down either. The restore itself can fail too: the
+tool then says which driver the GPU has and whether its dirty mark is still there. If
+the release was refused before it changed anything, or failed with the GPU still on
+the original driver, the GPU stays as it was, with its driver_override. If the release
+timed out or failed without a readable report, nobody knows whether it changed
+anything: the tool then leaves the GPU alone, and its dirty mark stays until a reboot.
 
 Settings made on that GPU with nvidia-smi under the original driver (persistence
 mode, compute mode, application clocks, power limit) are neither saved nor put back.
@@ -16,6 +22,7 @@ mode, compute mode, application clocks, power limit) are neither saved nor put b
 Requires sudo and an explicit --confirm naming the same PCI function.
 """
 import argparse
+import contextlib
 import errno
 import hashlib
 import json
@@ -25,11 +32,15 @@ import re
 import subprocess
 import sys
 import time
+import uuid
 
 import arch_gate
+import dma_retention
+import gpu_binding
 
 ROOT = Path(__file__).resolve().parents[1]
 MODULE = ROOT / "kernel-open/nvidia_rs.ko"
+HELPER = dma_retention.beside(MODULE)
 BINDING = ROOT / "tools/gpu_binding.py"
 
 
@@ -82,6 +93,17 @@ arguments = parser.parse_args()
 # must fail whether or not the caller can load a module.
 TOOL_PARAMETERS = {"pci_target", "hardware_inventory", "bringup", "bringup_bar1"}
 PROBE_TIMEOUT = 30
+OPEN_TIMEOUT = 60  # seconds for the first open, which brings the GPU up, and its close
+MAX_ERRNO = 4095  # of Linux, include/linux/err.h
+# Prints 0 or the errno.
+OPEN_ONCE = """import os, sys
+try:
+    os.close(os.open(sys.argv[1], os.O_RDWR))
+    print(0)
+except OSError as error:
+    print(error.errno)
+"""
+
 
 def module_parameters():
     """The parameter names this module image accepts."""
@@ -126,8 +148,19 @@ device = Path("/sys/bus/pci/devices") / bdf
 node = Path("/dev") / f"nvidia-rs-{bdf}"
 
 
+def bounded(command, timeout, **options):
+    """gpu_binding.run_bounded(), and a timeout is a reason to stop. Call it with the stop signals blocked, so that they do
+    not reach the child."""
+    global stopped, stuck
+    try:
+        return gpu_binding.run_bounded(command, timeout, **options)
+    except subprocess.TimeoutExpired as error:
+        stopped, stuck = "a step timed out", error.process  # here, because a Ctrl-C that waited can replace this exception
+        raise
+
+
 def run(*command, json_report=False, timeout=300):
-    result = subprocess.run(command, capture_output=True, text=True, check=False, timeout=timeout)
+    result = bounded(command, timeout, stderr=subprocess.PIPE, text=True)
     step = {"command": list(command), "exit_code": result.returncode,
             "stdout": result.stdout[-4000:], "stderr": result.stderr[-4000:]}
     if json_report:
@@ -141,13 +174,40 @@ def run(*command, json_report=False, timeout=300):
 
 
 def binding(action):
-    # A restore can wait 10 minutes for the lock of the host.
-    return run(sys.executable, str(BINDING), action, bdf, json_report=True, timeout=900)
+    return run(sys.executable, str(BINDING), action, bdf, "--lock-held",
+               *(["--after-teardown", token] if action == "restore" else []), json_report=True, timeout=900)
+
+
+def open_once():
+    """Open and close the device node in a process of its own, for at most OPEN_TIMEOUT. Returns 0 or the errno.
+
+    Only an answer of that process that is not ETIMEDOUT leaves `stopped` alone."""
+    global stopped
+    with gpu_binding.no_interrupt():  # else Ctrl-C starts the teardown while the open goes on
+        stopped = "it is not known how the first open ended"
+        result = bounded([sys.executable, "-c", OPEN_ONCE, str(node)], OPEN_TIMEOUT)
+        status, output = result.returncode, result.stdout
+        if status != 0 or not re.fullmatch(rb"(0|[1-9][0-9]*)\n", output) or int(output) > MAX_ERRNO:
+            raise RuntimeError(f"the first open ended with status {status} and said {output!r}")
+        stopped = "a step timed out" if int(output) == errno.ETIMEDOUT else None
+        return int(output)
 
 
 def driver():
-    link = device / "driver"
-    return link.resolve().name if link.exists() else None
+    """The driver of the GPU, None, or "unknown" with the error."""
+    try:
+        return Path(os.readlink(device / "driver")).name
+    except FileNotFoundError:
+        return None
+    except OSError as error:
+        return f"unknown ({error})"
+
+
+def mark_state():
+    try:
+        return "still there" if gpu_binding.lexists(mark) else "gone"
+    except OSError as error:
+        return f"unknown ({error})"
 
 
 def kernel_log():
@@ -159,6 +219,96 @@ def kernel_log():
         timeout=PROBE_TIMEOUT,
     )
     return result.returncode, result.stderr.strip(), result.stdout.splitlines()
+
+
+def teardown(owned):
+    """Take nvidia_rs off the GPU and unload the modules in `owned`.
+
+    An nvidia_rs that this run did not load belongs to somebody else: then nothing is changed.
+    Returns why the original driver must not get the GPU back, or None when nothing speaks against it.
+
+    Own copy of the order, on purpose: each step is recorded in this tool's report, and the unbind runs through run().
+    The shared rules stay in dma_retention.unload() and dma_retention.problem()."""
+    def rmmod(name):
+        step = run("rmmod", name)
+        report["steps"].append(step)
+        return step["exit_code"] == 0
+
+    try:
+        core_is_ours = MODULE.stem in owned
+        if not core_is_ours and (Path("/sys/module/nvidia_rs").exists() or driver() == "nvidia_rs"):
+            return "nvidia_rs is loaded, but not known to be from this run"
+        if core_is_ours and driver() == "nvidia_rs":
+            # Once nvidia_rs has enabled DMA it pins itself until the GPU is unbound.
+            step = run("sh", "-c", 'echo "$0" > /sys/bus/pci/drivers/nvidia_rs/unbind', bdf)
+            report["steps"].append(step)
+            if step["exit_code"] != 0 or driver() == "nvidia_rs":
+                return "the unbind from nvidia_rs failed"
+        if not dma_retention.unload(owned, rmmod):
+            return f"rmmod {owned[-1]} failed"
+        if problem := dma_retention.problem():
+            return problem
+    except (OSError, subprocess.TimeoutExpired) as error:
+        return f"the teardown broke off ({error})"
+    return None
+
+
+def unhealthy(when):
+    """Look at the health, and never touch the GPU again when it is bad once (AGENTS.md). Returns the first reason or None."""
+    global hands_off
+    with gpu_binding.no_interrupt():  # else a stop signal can come between the bad look and hands_off
+        if hands_off is None and (problem := gpu_binding.kernel_health()[1]):
+            hands_off = f"{problem} {when}"
+    return hands_off
+
+
+def need_health(when):
+    if problem := unhealthy(when):
+        raise RuntimeError(f"{problem}. Stop all GPU work")
+
+
+def add_failure(text):
+    global failure
+    failure = f"{failure}; {text}" if failure else text
+
+
+def clean_up():
+    """Give the GPU back after a clean teardown, or say why not."""
+    global failure
+    unresolved = None
+    if released:
+        if problem := unhealthy("before the teardown"):
+            unresolved = (f"{f'{stopped}; ' if stopped else ''}{problem}, so nothing was torn down "
+                          f"(loaded by this run: {', '.join(loaded) or 'nothing'})")
+        elif stuck is not None and stuck.poll() is None:  # no teardown while it uses the GPU or a module
+            unresolved = (f"process {stuck.pid} of a step that timed out is still there, so nothing was torn down "
+                          f"(loaded by this run: {', '.join(loaded) or 'nothing'})")
+        else:
+            unresolved = teardown(loaded) or stopped
+        if unresolved is None:
+            try:
+                step = binding("restore")
+            except (OSError, subprocess.TimeoutExpired) as error:  # the report and an earlier failure must not be lost
+                step = {"command": list(getattr(error, "cmd", (str(BINDING), "restore", bdf))), "exit_code": None, "error": str(error)}
+            report["steps"].append(step)
+            if step["exit_code"] != 0:
+                failure = failure or "restore failed"
+                # Here as well, because a stop signal that waits ends this tool before its report.
+                why = step.get("error") or step.get("report", {}).get("error") or step.get("stderr") or f"exit status {step['exit_code']}"
+                print(f"RESTORE FAILED: {why}\n{bdf} is bound to {driver()} now, and {mark} is {mark_state()}", file=sys.stderr)
+    elif released is False and not stopped:
+        try:
+            gpu_binding.take_mark(bdf, token)  # nvidia_rs was not loaded
+        except (OSError, SystemExit) as error:
+            add_failure(str(error))
+    else:  # the release timed out, was killed or crashed: it can be stuck in the original driver, so the mark stays
+        unresolved = f"{stopped or 'the release gave no answer'}, and it is not known whether the release changed anything"
+    if unresolved is None:
+        return
+    message = (f"NOT RESTORED: {unresolved}. {bdf} is bound to {driver()} now{' and may still do DMA for nvidia_rs' if released else ''}. "
+               f"Do not bind it to the original driver before a reboot; {mark} makes gpu_binding.py refuse that")
+    print("=" * 78 + "\n" + message + "\n" + "=" * 78, file=sys.stderr)
+    add_failure(message)
 
 
 def proc_text(path):
@@ -180,10 +330,19 @@ report = {
     "scope": "First open of nvidia_rs on one physical GPU with the read-only inventory and "
              "the selected direct bring-up level. No CUDA work runs.",
     "module_sha256": hashlib.sha256(MODULE.read_bytes()).hexdigest(),
+    "helper_file_sha256": hashlib.sha256(HELPER.read_bytes()).hexdigest(),
+    "helper_already_loaded": dma_retention.loaded(),
     "original_version": proc_text("/proc/driver/nvidia/version"),
     "steps": [], "passed": False,
 }
 report["module_parameters"] = extra
+# Until this process is over, so that nobody loads a module or gives the GPU back between the release and the restore.
+gpu_binding.lock_host()
+gpu_binding.refuse_dirty(bdf)
+gpu_binding.refuse_replacement()
+gpu_binding.refuse_claim()
+gpu_binding.refuse_override(bdf, fits=())  # insmod alone has to bind nvidia_rs, so "nvidia" is in the way as well
+mark, token = gpu_binding.dirty_sentinel(bdf), str(uuid.uuid4())
 # The firmware container is data copied from the user's own driver. Install it
 # where the kernel firmware loader looks so the inventory can report it.
 FIRMWARE = ROOT / "target/firmware/nvidia-rs/580.178.04/gv100.fw"
@@ -206,29 +365,45 @@ except OSError as error:
     log_before = len(kernel_log()[2])
     report["kernel_log_anchor"] = f"line count: /dev/kmsg not writable ({error})"
 failure = None
-loaded = False
+loaded = []
 released = None  # not known yet
+stopped = None  # why the original driver must not get the GPU back even after a clean teardown (stop signals of AGENTS.md)
+hands_off = None  # why nothing may touch the GPU any more, not even a teardown
+stuck = None  # the process of the step that timed out
+stops = contextlib.ExitStack()
+# The GPU counts as dirty from here until the restore after a clean teardown, so that a run which is killed leaves the mark.
+gpu_binding.set_mark(bdf, token)
+stops.enter_context(gpu_binding.stops_like_ctrl_c())  # SIGTERM and SIGHUP lead to the cleanup below too, like Ctrl-C
 try:
-    step = binding("release")
-    report["steps"].append(step)
-    if step["exit_code"] == 0:
-        released = True
-    elif "report" not in step:
-        raise RuntimeError("release failed without a readable report")
-    else:
-        # gpu_binding.py puts `released` into its report right before its first write.
-        released = "released" in step["report"]
-        raise RuntimeError("release failed" if released else
-                           f"release refused, nothing was changed: {step['report'].get('error')}")
-    step = run("insmod", str(MODULE), f"pci_target={bdf}", "hardware_inventory=1",
-               f"bringup={arguments.bringup}",
-               *(["runtime_engines=0"] if "runtime_engines" not in extra else []),
-               *(["bringup_bar1=1"] if arguments.bringup_bar1 else []),
-               *[f"{key}={value}" for key, value in extra.items()])
-    report["steps"].append(step)
-    if step["exit_code"] != 0:
-        raise RuntimeError("insmod failed")
-    loaded = True
+    with gpu_binding.no_interrupt():  # Ctrl-C waits until `released` says what the release did, and does not kill it
+        step = binding("release")
+        report["steps"].append(step)
+        if step["exit_code"] == 0:
+            released = True
+        elif "report" not in step:
+            raise RuntimeError("release failed without a readable report")
+        else:
+            # gpu_binding.py puts `released` into its report right before its first write.
+            tried = "released" in step["report"]
+            released = tried and driver() != "nvidia"  # else the unbind failed, and there is nothing to restore
+            raise RuntimeError("release failed" if tried else
+                               f"release refused, nothing was changed: {step['report'].get('error')}")
+    need_health("after the release")
+    parameters = [f"pci_target={bdf}", "hardware_inventory=1",
+                  f"bringup={arguments.bringup}",
+                  *(["runtime_engines=0"] if "runtime_engines" not in extra else []),
+                  *(["bringup_bar1=1"] if arguments.bringup_bar1 else []),
+                  *[f"{key}={value}" for key, value in extra.items()]]
+
+    def insmod(ko):
+        step = run("insmod", str(ko), *(parameters if ko == MODULE else []))
+        report["steps"].append(step)
+        if step["exit_code"] != 0:
+            raise RuntimeError(f"insmod {ko.name} failed")
+
+    with gpu_binding.no_interrupt():  # Ctrl-C waits until `loaded` says what is loaded
+        dma_retention.load(MODULE, insmod, loaded)
+        need_health("after the load")  # before anything that can fail and lead to the teardown
     report["driver_after_load"] = driver()
     if report["driver_after_load"] != "nvidia_rs":
         raise RuntimeError(f"GPU is bound to {report['driver_after_load']}")
@@ -252,12 +427,16 @@ try:
         if node.exists():
             break
         time.sleep(0.1)
-    try:
-        os.close(os.open(node, os.O_RDWR))
+    else:
+        stopped = "a step timed out"
+        raise RuntimeError(f"{node} did not appear")
+    need_health("before the first open")
+    open_errno = open_once()
+    if open_errno == 0:
         report["first_open"] = "succeeded"
-    except OSError as error:
-        report["first_open"] = errno.errorcode.get(error.errno, str(error.errno))
-        report["first_open_errno"] = error.errno
+    else:
+        report["first_open"] = errno.errorcode.get(open_errno, str(open_errno))
+        report["first_open_errno"] = open_errno
     # Linux gives EOPNOTSUPP and ENOTSUP the same number; errorcode names it ENOTSUP.
     expected_open = (report.get("first_open") == "succeeded"
                      if report["effective_runtime_engines"]
@@ -267,24 +446,8 @@ try:
 except Exception as error:  # the restore below must still run
     failure = str(error)
 finally:
-    if loaded:
-        report["steps"].append(run("rmmod", "nvidia_rs"))
-    if released:
-        try:
-            step = binding("restore")
-        except subprocess.TimeoutExpired as error:  # the report and an earlier failure must not be lost
-            step = {"command": list(error.cmd), "exit_code": None, "error": str(error)}
-        report["steps"].append(step)
-        if step["exit_code"] != 0 and failure is None:
-            failure = "restore failed"
-    elif released is None:
-        # The release was killed, crashed or timed out. A restore clears a driver_override, also
-        # on a GPU that was never released, so that is left to the operator.
-        message = (f"NOT RESTORED: it is not known whether the release changed anything. {bdf} is "
-                   f"bound to {driver()} now. If it was released, run "
-                   f"sudo python3 tools/gpu_binding.py restore {bdf}")
-        print("=" * 78 + "\n" + message + "\n" + "=" * 78, file=sys.stderr)
-        failure = f"{failure}; {message}"
+    with stops, gpu_binding.no_interrupt():  # a stop signal waits until the GPU is back or the operator knows why it is not
+        clean_up()
 try:
     dmesg_status, dmesg_error, lines = kernel_log()
 except subprocess.TimeoutExpired as error:

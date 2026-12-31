@@ -477,7 +477,7 @@ impl Engine for OracleEngine {
         self.0.borrow_mut().write(0x80_0000 + 8 * channel, word);
         status::OK
     }
-    fn enable(&mut self, _: u32, channel: u32) -> NvStatus {
+    fn enable(&mut self, _: u32, channel: u32, _: Instance) -> NvStatus {
         let mut fixture = self.0.borrow_mut();
         let register = Fixture::ccsr(channel) + 4;
         let value = fixture.read(register);

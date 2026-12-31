@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Offline unit tests for tests/p4/run_matched_guest.sh shutdown and GPU-hold checks."""
 
-import fcntl, hashlib, os, select, signal, subprocess, tempfile, time, unittest
+import fcntl, hashlib, os, re, select, signal, subprocess, tempfile, time, unittest
 from pathlib import Path
 RUNNER_SH, TEST_BDF = Path(__file__).resolve().parent / "run_matched_guest.sh", "0000:01:00.0"
 MODE_RUST = "P4_MODE=rust KERNEL=5.15.0-204-generic BDF=0000:01:00.0\r\n"
@@ -105,12 +105,46 @@ class MatchedGuestRunnerTest(unittest.TestCase):
                     self.assertEqual((select.select([r_fd], [], [], 0.5)[0], os.read(r_fd, 1)), ([r_fd], b""))
     def _make_guest_fixture(self, qbin_body: str, extra_env: dict[str, str] | None = None) -> tuple[Path, Path, dict[str, str]]:
         tmp = Path(self.enterContext(tempfile.TemporaryDirectory())); leg, acc = tmp / "leg", tmp / "acc"; gst = acc / "guest"
-        files = [leg / "guest-share/firmware/gp10x.fw", leg / "qemu-root/usr/share/seabios/bios-256k.bin", leg / "guest-sys/boot/vmlinuz-5.15.0-204-generic", gst / "initramfs.cpio.gz", acc / "guest/modules/nvidia_rs.ko"]
+        files = [leg / "guest-share/firmware/gp10x.fw", leg / "qemu-root/usr/share/seabios/bios-256k.bin", leg / "guest-sys/boot/vmlinuz-5.15.0-204-generic", gst / "initramfs.cpio.gz", acc / "guest/modules/nvidia_rs_dma_retention.ko", acc / "guest/modules/nvidia_rs.ko"]
         for p in files: p.parent.mkdir(parents=True, exist_ok=True); p.write_bytes(p.name.encode())
         qbin = leg / "qemu-root/usr/bin/qemu-system-x86_64"; qbin.parent.mkdir(parents=True, exist_ok=True); qbin.write_text(qbin_body, encoding="utf-8"); qbin.chmod(0o755)
         h = lambda p: hashlib.sha256(p.read_bytes()).hexdigest(); init_sh = RUNNER_SH.parent / "matched_guest_init.sh"
-        (gst / "inputs.sha256").write_text("".join(f"{h(p)}  {p}\n" for p in [*files[:-1], qbin]) + f"{h(init_sh)}  tests/p4/matched_guest_init.sh\n", encoding="utf-8"); (gst / "rust-module.sha256").write_text(f"{h(files[-1])}  {files[-1]}\n", encoding="utf-8")
+        (gst / "inputs.sha256").write_text("".join(f"{h(p)}  {p}\n" for p in [*files[:-2], qbin]) + f"{h(init_sh)}  tests/p4/matched_guest_init.sh\n", encoding="utf-8"); (gst / "rust-module.sha256").write_text("".join(f"{h(p)}  {p}\n" for p in files[-2:]), encoding="utf-8")
         return tmp, gst, dict(os.environ) | {"P4_LEGACY_DIR": str(leg), "P4_ACCEPT_DIR": str(acc), "P4_GUEST_DIR": str(gst)} | (extra_env or {})
+
+    def test_guest_gets_the_digest_of_both_rust_modules(self) -> None:
+        tmp, gst, env = self._make_guest_fixture("#!/bin/bash\nprintf '%s\\n' \"$@\" > \"$P4_GUEST_DIR/args\"\nprintf 'P4_MODE=preflight-rust\\nP4_PREFLIGHT_PASS\\nP4_TEARDOWN_EXIT=0\\nP4_GUEST_EXIT=0\\nreboot: Power down\\n'\n")
+        run = ["bash", "-euo", "pipefail", "-c", f'source "{RUNNER_SH}"; modinfo() {{ echo open_trace:bool; }}; run_matched_guest_main cuda-preflight-rust']
+        proc = subprocess.run(run, env=env, capture_output=True, text=True, check=False, timeout=20)
+        self.assertEqual(proc.returncode, 0, proc.stderr + proc.stdout)
+        words = (gst / "args").read_text(encoding="utf-8").split()
+        for name, ko in (("p4_rust_sha256", "nvidia_rs.ko"), ("p4_rust_helper_sha256", "nvidia_rs_dma_retention.ko")):
+            self.assertIn(f"{name}={hashlib.sha256((gst / 'modules' / ko).read_bytes()).hexdigest()}", words)
+        manifest = gst / "rust-module.sha256"  # of an older staging, without the helper
+        manifest.write_text("".join(line for line in manifest.read_text().splitlines(True) if "retention" not in line))
+        (gst / "args").unlink()
+        proc = subprocess.run(run, env=env, capture_output=True, text=True, check=False, timeout=20)
+        self.assertNotEqual(proc.returncode, 0)
+        self.assertIn("nvidia_rs_dma_retention.ko", proc.stderr)
+        self.assertFalse((gst / "args").exists())
+
+    def test_guest_loads_the_helper_first_and_only_checked_files(self) -> None:
+        source = (RUNNER_SH.parent / "matched_guest_init.sh").read_text(encoding="utf-8")
+        functions = "".join(source[source.index(f"{name}() {{\n"):].split("\n}\n", 1)[0] + "\n}\n" for name in ("verify_rust_input", "load_rust"))
+        for wrong in (None, "nvidia_rs_dma_retention.ko"):
+            with self.subTest(wrong=wrong):
+                root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+                files = {name: root / place / name for place, names in (("accept/guest/modules", ("nvidia_rs.ko", "nvidia_rs_dma_retention.ko")), ("lab/firmware", ("gp10x.fw",))) for name in names}
+                for path in files.values(): path.parent.mkdir(parents=True, exist_ok=True); path.write_text(path.name)
+                (root / "tmp").mkdir(); params = root / "sys/module/nvidia_rs/parameters"; params.mkdir(parents=True)
+                for name, value in (("runtime_engines", "Y"), ("bringup", "0"), ("driver_version", "580.178.04")): (params / name).write_text(value + "\n")
+                digest = {name: "0" * 64 if name == wrong else hashlib.sha256(path.read_bytes()).hexdigest() for name, path in files.items()}
+                (root / "proc").mkdir(); (root / "proc/cmdline").write_text(f"p4_open_trace=0 p4_rust_sha256={digest['nvidia_rs.ko']} p4_rust_helper_sha256={digest['nvidia_rs_dma_retention.ko']} p4_devinit_sha256={digest['gp10x.fw']}\n")
+                body = re.sub(r"/(?=(?:tmp|lib/firmware|lab|accept|etc|sys/module)/|proc/cmdline)", f"{root}/", functions)
+                script = f'set -e\nstep() {{ shift 2; "$@"; }}\ninsmod() {{ echo "insmod ${{1##*/}}" >> "{root}/log"; }}\n{body}\nload_rust pci_target=\n'
+                proc = subprocess.run(["sh", "-c", script], capture_output=True, text=True, check=False, timeout=20)
+                log = (root / "log").read_text().splitlines() if (root / "log").exists() else []
+                self.assertEqual((proc.returncode == 0, log), (True, ["insmod nvidia_rs_dma_retention.ko", "insmod nvidia_rs.ko"]) if wrong is None else (False, []), proc.stderr)
 
     def test_custom_dirs_lock_and_launcher_signals(self) -> None:
         _, gst, env = self._make_guest_fixture("#!/bin/bash\nflock -n -x \"$P4_GUEST_DIR\" true && exit 99\nprintf 'P4_MODE=preflight-stock\\nP4_PREFLIGHT_PASS\\nP4_TEARDOWN_EXIT=0\\nP4_GUEST_EXIT=0\\nreboot: Power down\\n'\n")

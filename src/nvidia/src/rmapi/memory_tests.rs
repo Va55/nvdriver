@@ -809,6 +809,15 @@ fn kernel_client_allocates_and_kernel_maps_system_memory() {
     );
 }
 
+/// The sysmem cache type comes from the allocation's coherency bits (`attr[31:29]`),
+/// not from the NVOS33 mmap flags: 0 uncached, 1 cached, 2 write-combined map to
+/// `NV_MEMORY_UNCACHED` (1), `CACHED` (0), `WRITECOMBINED` (2).
+#[test]
+fn sysmem_cache_type_is_fixed_at_allocation_coherency() {
+    assert_eq!(super::memory::sysmem_cache(0), 1); // uncached -> UNCACHED
+    assert_eq!(super::memory::sysmem_cache(1), 0); // cached -> CACHED
+    assert_eq!(super::memory::sysmem_cache(2), 2); // write-combined -> WRITECOMBINED
+}
 /// RUSD (`rmapi::rusd`): every `0xde` object of a GPU with a buffer maps that one buffer (no pages of its own),
 /// `sizeof(NV00DE_SHARED_DATA)` long and read-only whatever the caller asked; freeing the objects keeps it, the
 /// GPU's release frees it. A GPU without a buffer keeps the per-object zeroed pages.

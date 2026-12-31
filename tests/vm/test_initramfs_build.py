@@ -951,6 +951,19 @@ class ArchiveBuildTests(unittest.TestCase):
         self.assertEqual(init.count("NV_RS_VM_FAIL_POWEROFF"), 2)
         self.assertTrue(init.endswith("\nguest_poweroff\n"))
 
+    def test_guest_programs_staged_from_non_executable_artifacts(self):
+        programs = (("busybox", "bin/busybox"), ("target/vm-module/rmapi_user_test", "rmapi_test"))
+        for source, _ in programs:
+            (self.root / source).chmod(0o644)
+        self.stub("ldd", 'echo "statically linked"')
+        self.stub("cpio", 'cat >/dev/null\nprintf "synthetic archive"')
+        result = self.build()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        for source, staged in programs:
+            with self.subTest(program=staged):
+                self.assertEqual((self.root / source).stat().st_mode & 0o777, 0o644)
+                self.assertTrue((self.root / "target/vm/root" / staged).stat().st_mode & 0o100)
+
     def test_ldd_failure_rejects_build_and_preserves_archive(self):
         self.output.write_bytes(b"previous archive")
         self.stub("ldd", 'echo "ldd internal error" >&2\nexit 1')

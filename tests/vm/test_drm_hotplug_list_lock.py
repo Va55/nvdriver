@@ -8,10 +8,10 @@ from pathlib import Path
 
 if __package__:
     from .cc_helper import cc_cmd, run_probe
+    from .test_modeset_dp_dsc import DRM_SOURCE, extract_function
 else:
     from cc_helper import cc_cmd, run_probe
-
-from test_modeset_dp_dsc import DRM_SOURCE, extract_function
+    from test_modeset_dp_dsc import DRM_SOURCE, extract_function
 
 MOCK = r"""
 #include <assert.h>

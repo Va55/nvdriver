@@ -15,6 +15,8 @@
 //! - AN0 discovery token write/read (`_nv038387rm`, `_nv038383rm`)
 //! - HSHUB peer routing (`_nv035877rm`, `0x1fbc00..0x1fbc08`)
 
+use super::bar0_poll::is_pri_fault_word;
+use super::legacy_hal::{pre_gsp_boot::NV_PMC_ENABLE_PGRAPH, readable_u32};
 use super::registers::RegisterIo;
 
 /// Packed firmware descriptor for the GV100 MINION ucode image (bundle `0x1143968`, tag `0x23`).
@@ -126,16 +128,20 @@ pub const LINK_STATE_HWCFG: u8 = 0x01;
 pub const LINK_STATE_SWCFG: u8 = 0x02; // SAFE
 pub const LINK_STATE_ACTIVE: u8 = 0x03;
 
-/// HSHUB peer routing registers (`_nv035877rm`, `_nv045547rm`, `_nv045423rm`).
+/// HSHUB peer routing registers (`_nv035876rm`, `_nv044684rm`, `_nv045423rm`).
 pub const HSHUB_CONFIG0: u32 = 0x001f_bc00;
 pub const HSHUB_CONFIG1: u32 = 0x001f_bc04;
 pub const HSHUB_CONFIG2: u32 = 0x001f_bc08;
-pub const HSHUB_CONFIG6: u32 = 0x001f_bc18;
 pub const HSHUB_NUM_ACTIVE_LTCS: u32 = 0x001f_bc20;
 pub const HSHUB_NUM_ACTIVE_LTCS2: u32 = 0x001f_bc24;
 pub const FBHUB_NUM_ACTIVE_LTCS: u32 = 0x0010_0800;
 pub const FBHUB_NUM_ACTIVE_LTCS2: u32 = 0x0010_0804;
 pub const HSHUB_CONFIG0_ALL_PCIE: u32 = 0xffff_0000;
+pub(super) const GPC_MMU_LTCS_MIRRORS: [(u32, u32); 2] = [
+    (FBHUB_NUM_ACTIVE_LTCS, 0x0041_88ac),
+    (FBHUB_NUM_ACTIVE_LTCS2, 0x0041_833c),
+];
+pub const USE_NVLINK_PEER_MASK: u32 = 0x00ff_0000;
 
 /// Result of per-GPU MINION boot and link initialization.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -885,90 +891,97 @@ pub fn read_discovery_token<R: RegisterIo, D: FnMut(u32)>(
     }
 }
 
-/// Programs HSHUB (`0x1fbc00..0x1fbc08`) so `peer_id` (`0..7`) routes over NVLink
-/// using the 6-bit `link_mask` (`_nv035877rm`). Returns readback `(cfg0, cfg1, cfg2)`.
-pub fn program_hshub_peer<R: RegisterIo>(
+/// Returns the GV100 HSHUB configuration after changing one peer's route.
+/// `None` routes the peer over PCIe. The peer ID must be in `0..8`.
+pub fn hshub_peer_config<R: RegisterIo>(
     regs: &mut R,
     peer_id: u8,
-    link_mask: u8,
-) -> (u32, u32, u32) {
-    if peer_id >= 8 {
-        return (
-            rd(regs, HSHUB_CONFIG0),
-            rd(regs, HSHUB_CONFIG1),
-            rd(regs, HSHUB_CONFIG2),
-        );
-    }
-    let mask = u32::from(link_mask & GV100_LINK_MASK);
-    let mut cfg0 = rd(regs, HSHUB_CONFIG0);
-    let mut cfg1 = rd(regs, HSHUB_CONFIG1);
-    let mut cfg2 = rd(regs, HSHUB_CONFIG2);
-    // Bit (16 + peer_id) == 0 routes `peer_id` over NVLink (1 = PCIe).
-    cfg0 &= !(1u32 << (16 + u32::from(peer_id)));
-    if peer_id < 4 {
-        let shift = u32::from(peer_id) * 8;
-        cfg1 = (cfg1 & !(0xffu32 << shift)) | (mask << shift);
-    } else {
-        let shift = u32::from(peer_id - 4) * 8;
-        cfg2 = (cfg2 & !(0xffu32 << shift)) | (mask << shift);
-    }
-    wr(regs, HSHUB_CONFIG0, cfg0);
-    wr(regs, HSHUB_CONFIG1, cfg1);
-    wr(regs, HSHUB_CONFIG2, cfg2);
-    (
+    link_mask: Option<u8>,
+) -> [u32; 3] {
+    let mut config = [
         rd(regs, HSHUB_CONFIG0),
         rd(regs, HSHUB_CONFIG1),
         rd(regs, HSHUB_CONFIG2),
-    )
+    ];
+    let peer_bit = 1 << (16 + u32::from(peer_id));
+    if link_mask.is_some() {
+        config[0] &= !peer_bit;
+    } else {
+        config[0] |= peer_bit;
+    }
+    let route = &mut config[1 + usize::from(peer_id / 4)];
+    let shift = u32::from(peer_id % 4) * 8;
+    let links = u32::from(link_mask.unwrap_or(0) & GV100_LINK_MASK);
+    *route = (*route & !(0xff << shift)) | (links << shift);
+    config
 }
 
-/// Sets or clears `USE_NVLINK_PEER[peer_id]` (bit `16 + peer_id`) in
-/// `NV_PFB_FBHUB_NUM_ACTIVE_LTCS (0x100800)` and mirrors it to
-/// `NV_PFB_HSHUB_NUM_ACTIVE_LTCS (0x1fbc20)` (`_nv045547rm`, `_nv045423rm`).
-pub fn set_use_nvlink_peer<R: RegisterIo>(regs: &mut R, peer_id: u8, enable: bool) -> (u32, u32) {
-    if peer_id >= 8 {
-        return (
-            rd(regs, FBHUB_NUM_ACTIVE_LTCS),
-            rd(regs, HSHUB_NUM_ACTIVE_LTCS),
-        );
+/// `_nv035876rm` -> `_nv047574rm`. The fourth configuration word is zero on GV100.
+pub fn hshub_update_rpc(c0: u32, c1: u32, c2: u32) -> [u8; 0x20] {
+    let mut rpc = [0; 0x20];
+    rpc[1] = 0x0f; // RM_PMU_UNIT_CMDMGMT
+    rpc[2] = 0x09; // HSHUB_UPDATE
+    for (i, value) in [c0, c1, c2].into_iter().enumerate() {
+        crate::le::idx::put_u32_opaque(&mut rpc, 0x10 + i * 4, value);
     }
+    rpc
+}
+
+pub fn use_nvlink_peer_bits(cfg0: u32) -> u32 {
+    !cfg0 & USE_NVLINK_PEER_MASK
+}
+
+/// Direct fallback for `_nv044684rm`: change one FBHUB peer bit and update HSHUB.
+fn set_use_nvlink_peer<R: RegisterIo>(regs: &mut R, peer_id: u8, cfg0: u32) {
     let bit = 1u32 << (16 + u32::from(peer_id));
-    let mut fbhub = rd(regs, FBHUB_NUM_ACTIVE_LTCS);
-    if enable {
-        fbhub |= bit;
-    } else {
-        fbhub &= !bit;
+    let fbhub = rd(regs, FBHUB_NUM_ACTIVE_LTCS);
+    if readable_u32(fbhub) {
+        let updated = (fbhub & !bit) | (use_nvlink_peer_bits(cfg0) & bit);
+        if updated != fbhub {
+            wr(regs, FBHUB_NUM_ACTIVE_LTCS, updated);
+        }
     }
-    wr(regs, FBHUB_NUM_ACTIVE_LTCS, fbhub);
-    wr(regs, HSHUB_NUM_ACTIVE_LTCS, fbhub);
-    let fbhub2 = rd(regs, FBHUB_NUM_ACTIVE_LTCS2);
-    wr(regs, HSHUB_NUM_ACTIVE_LTCS2, fbhub2);
-    (
-        rd(regs, FBHUB_NUM_ACTIVE_LTCS),
-        rd(regs, HSHUB_NUM_ACTIVE_LTCS),
-    )
+    // Each HSHUB word mirrors its own FBHUB word; an unreadable source is never copied.
+    let ltcs = rd(regs, FBHUB_NUM_ACTIVE_LTCS);
+    if readable_u32(ltcs) && rd(regs, HSHUB_NUM_ACTIVE_LTCS) != ltcs {
+        wr(regs, HSHUB_NUM_ACTIVE_LTCS, ltcs);
+    }
+    let ltcs2 = rd(regs, FBHUB_NUM_ACTIVE_LTCS2);
+    if readable_u32(ltcs2) && rd(regs, HSHUB_NUM_ACTIVE_LTCS2) != ltcs2 {
+        wr(regs, HSHUB_NUM_ACTIVE_LTCS2, ltcs2);
+    }
+    sync_gpc_mmu_num_active_ltcs(regs);
 }
 
-/// Clears HSHUB NVLink routing for `peer_id` (`0..7`), restoring PCIe routing for that slot.
+/// `_nv033291rm`: broadcast the live FBHUB LTCS words once GR is out of reset.
+/// The surrounding stock peer routine leaves NISOHUB setup to `_nv058089rm`.
+pub fn sync_gpc_mmu_num_active_ltcs<R: RegisterIo>(regs: &mut R) {
+    // This path checks the GR reset bit before BAR0 access (stock divergence SD-5180).
+    let pmc = rd(regs, PMC_ENABLE);
+    if readable_u32(pmc) && pmc & NV_PMC_ENABLE_PGRAPH != 0 {
+        for (source, target) in GPC_MMU_LTCS_MIRRORS {
+            let value = rd(regs, source);
+            if readable_u32(value) {
+                wr(regs, target, value);
+            }
+        }
+    }
+}
+
+/// Programs GV100 HSHUB routing when the PMU update is unavailable.
+pub fn program_hshub_peer<R: RegisterIo>(regs: &mut R, peer_id: u8, [c0, c1, c2]: [u32; 3]) {
+    wr(regs, HSHUB_CONFIG0, c0);
+    wr(regs, HSHUB_CONFIG1, c1);
+    wr(regs, HSHUB_CONFIG2, c2);
+    set_use_nvlink_peer(regs, peer_id, c0);
+}
+
+/// Restores PCIe routing for one peer during direct engine teardown.
 pub fn clear_hshub_peer<R: RegisterIo>(regs: &mut R, peer_id: u8) {
-    if peer_id >= 8 {
-        return;
+    if peer_id < 8 {
+        let config = hshub_peer_config(regs, peer_id, None);
+        program_hshub_peer(regs, peer_id, config);
     }
-    let _ = set_use_nvlink_peer(regs, peer_id, false);
-    let mut cfg0 = rd(regs, HSHUB_CONFIG0);
-    let mut cfg1 = rd(regs, HSHUB_CONFIG1);
-    let mut cfg2 = rd(regs, HSHUB_CONFIG2);
-    cfg0 |= 1u32 << (16 + u32::from(peer_id));
-    if peer_id < 4 {
-        let shift = u32::from(peer_id) * 8;
-        cfg1 &= !(0xffu32 << shift);
-    } else {
-        let shift = u32::from(peer_id - 4) * 8;
-        cfg2 &= !(0xffu32 << shift);
-    }
-    wr(regs, HSHUB_CONFIG0, cfg0);
-    wr(regs, HSHUB_CONFIG1, cfg1);
-    wr(regs, HSHUB_CONFIG2, cfg2);
 }
 
 /// Restores HSHUB to all-PCIe boot defaults (`0xffff0000`, `0`, `0`).
@@ -1286,18 +1299,12 @@ pub const fn gv100_ce_pmc_enable_bit_for_runlist(runlist: u32) -> u32 {
     }
 }
 
-/// A register word that was actually read: not all ones (a failed read, see [`rd`]) and not
-/// a PRI error word (`0xbadxxxxx`).
-fn valid_word(raw: u32) -> bool {
-    raw != u32::MAX && (raw >> 20) != 0xbad
-}
-
 /// Returns `true` when `NV_CE_PCE2LCE_CONFIG(0..8)` and `NV_CE_GRCE_CONFIG(0..1)` already
 /// hold `entry` and none of the register reads return `u32::MAX` or a PRI error (`0xbadxxxxx`).
 pub fn gv100_pce2lce_matches<R: RegisterIo>(regs: &mut R, entry: &Gv100PceLceTopoEntry) -> bool {
     let pce_ok = entry.pce2lce.iter().enumerate().all(|(pce, &lce)| {
         let raw = rd(regs, CE_PCE2LCE_CONFIG_BASE + (pce as u32) * 4);
-        valid_word(raw) && (raw & 0xf) == (lce & 0xf)
+        !is_pri_fault_word(raw) && (raw & 0xf) == (lce & 0xf)
     });
     if !pce_ok {
         return false;
@@ -1305,8 +1312,8 @@ pub fn gv100_pce2lce_matches<R: RegisterIo>(regs: &mut R, entry: &Gv100PceLceTop
     let grce_mask = CE_GRCE_SHARED | 0xf;
     let g0 = rd(regs, CE_GRCE_CONFIG_0);
     let g1 = rd(regs, CE_GRCE_CONFIG_1);
-    valid_word(g0)
-        && valid_word(g1)
+    !is_pri_fault_word(g0)
+        && !is_pri_fault_word(g1)
         && (g0 & grce_mask) == (entry.grce_config[0] & grce_mask)
         && (g1 & grce_mask) == (entry.grce_config[1] & grce_mask)
 }
@@ -1495,11 +1502,12 @@ pub fn gv100_ce_teardown_pmc_enable<R: RegisterIo>(regs: &mut R, saved: u32) -> 
     if saved & PMC_ENABLE_ALL_CE == 0 {
         return saved;
     }
-    if matches!(regs.read32(0), Ok(boot0) if valid_word(boot0) && boot0 != PMC_BOOT_0_GV100) {
+    if matches!(regs.read32(0), Ok(boot0) if !is_pri_fault_word(boot0) && boot0 != PMC_BOOT_0_GV100)
+    {
         return saved;
     }
     let held = match regs.read32(PMC_ENABLE) {
-        Ok(now) if valid_word(now) => saved & PMC_ENABLE_ALL_CE & !now,
+        Ok(now) if !is_pri_fault_word(now) => saved & PMC_ENABLE_ALL_CE & !now,
         _ => saved & PMC_ENABLE_ALL_CE,
     };
     if held == 0 {
@@ -1544,8 +1552,11 @@ pub const fn parse_discovery_token(token: u64) -> Option<(u32, u8)> {
 
 #[cfg(test)]
 mod tests {
+    extern crate std;
+
     use super::*;
     use nv_rs_abi::NvStatus;
+    use std::{collections::BTreeMap, vec, vec::Vec};
 
     struct MockRegs {
         ioctrl: u32,
@@ -1554,6 +1565,8 @@ mod tests {
         hshub0: u32,
         hshub1: u32,
         hshub2: u32,
+        mmio: BTreeMap<u32, u32>,
+        writes: Vec<(u32, u32)>,
         dlpl_state: [u8; 6],
         rx_token: [u64; 6],
         dlcmd_count: u32,
@@ -1568,6 +1581,8 @@ mod tests {
                 hshub0: HSHUB_CONFIG0_ALL_PCIE,
                 hshub1: 0,
                 hshub2: 0,
+                mmio: BTreeMap::new(),
+                writes: Vec::new(),
                 dlpl_state: [0; 6],
                 rx_token: [0; 6],
                 dlcmd_count: 0,
@@ -1595,11 +1610,12 @@ mod tests {
                         _ => 0,
                     }
                 }
-                _ => 0,
+                _ => self.mmio.get(&offset).copied().unwrap_or(0),
             })
         }
 
         fn write32(&mut self, offset: u32, value: u32) -> Result<(), NvStatus> {
+            self.writes.push((offset, value));
             match offset {
                 a if a == MINION_BASE + FLCN_CPUCTL => {
                     self.cpuctl = value;
@@ -1624,7 +1640,9 @@ mod tests {
                         }
                     }
                 }
-                _ => {}
+                _ => {
+                    self.mmio.insert(offset, value);
+                }
             }
             Ok(())
         }
@@ -2026,14 +2044,125 @@ mod tests {
         assert_eq!(read_discovery_token(&mut regs, 3, |_| {}), Some(tok));
 
         // Stock b2:00.0 active NV2: peer 3 uses links 3 & 5 (mask 0x28).
-        let (c0, c1, c2) = program_hshub_peer(&mut regs, 3, (1 << 3) | (1 << 5));
-        assert_eq!(c0, 0xfff7_0000);
-        assert_eq!(c1, 0x2800_0000);
-        assert_eq!(c2, 0x0000_0000);
+        let config = hshub_peer_config(&mut regs, 3, Some((1 << 3) | (1 << 5)));
+        assert_eq!(config, [0xfff7_0000, 0x2800_0000, 0]);
+        program_hshub_peer(&mut regs, 3, config);
 
         clear_hshub_peer(&mut regs, 3);
         assert_eq!(regs.hshub0, HSHUB_CONFIG0_ALL_PCIE);
         assert_eq!(regs.hshub1, 0);
+    }
+
+    #[test]
+    fn gv100_direct_peer_routing_updates_hshub_before_gpc_mmu() {
+        for gr_enabled in [false, true] {
+            let mut regs = MockRegs::new();
+            regs.mmio.extend([
+                (
+                    PMC_ENABLE,
+                    if gr_enabled { NV_PMC_ENABLE_PGRAPH } else { 0 },
+                ),
+                (FBHUB_NUM_ACTIVE_LTCS, 0x10),
+                (FBHUB_NUM_ACTIVE_LTCS2, 0x41),
+            ]);
+            let config = hshub_peer_config(&mut regs, 5, Some(0x0d));
+            program_hshub_peer(&mut regs, 5, config);
+            // The second round leaves HSHUB2 (0x41) already equal to FBHUB2, so it is not rewritten.
+            for (cfg0, cfg2, ltcs, hshub2_stale) in [
+                (0xffdf_0000, 0x0d00, 0x0020_0010, true),
+                (0xffff_0000, 0, 0x10, false),
+            ] {
+                let mut expected = vec![
+                    (0x001f_bc00, cfg0),
+                    (0x001f_bc04, 0),
+                    (0x001f_bc08, cfg2),
+                    (0x0010_0800, ltcs),
+                    (0x001f_bc20, ltcs),
+                ];
+                if hshub2_stale {
+                    expected.push((0x001f_bc24, 0x41));
+                }
+                if gr_enabled {
+                    expected.extend([(0x0041_88ac, ltcs), (0x0041_833c, 0x41)]);
+                }
+                assert_eq!(regs.writes, expected);
+                regs.writes.clear();
+                if cfg2 != 0 {
+                    clear_hshub_peer(&mut regs, 5);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn gv100_unreadable_ltcs2_is_not_mirrored() {
+        // Only FBHUB_NUM_ACTIVE_LTCS2 is unreadable: its HSHUB and GPC mirrors must stay unwritten.
+        let mut regs = MockRegs::new();
+        regs.mmio.extend([
+            (PMC_ENABLE, NV_PMC_ENABLE_PGRAPH),
+            (FBHUB_NUM_ACTIVE_LTCS, 0x10),
+            (FBHUB_NUM_ACTIVE_LTCS2, 0xbad0_0000),
+        ]);
+        set_use_nvlink_peer(&mut regs, 5, 0xffdf_0000);
+        assert_eq!(
+            regs.writes,
+            [
+                (FBHUB_NUM_ACTIVE_LTCS, 0x0020_0010),
+                (HSHUB_NUM_ACTIVE_LTCS, 0x0020_0010),
+                (0x0041_88ac, 0x0020_0010),
+            ]
+        );
+    }
+
+    #[test]
+    fn gv100_unreadable_ltcs_keeps_the_other_word_mirrors() {
+        let mut regs = MockRegs::new();
+        regs.mmio.extend([
+            (PMC_ENABLE, NV_PMC_ENABLE_PGRAPH),
+            (FBHUB_NUM_ACTIVE_LTCS, u32::MAX),
+            (FBHUB_NUM_ACTIVE_LTCS2, 0x41),
+        ]);
+        set_use_nvlink_peer(&mut regs, 5, 0xffdf_0000);
+        assert_eq!(regs.writes, [(0x001f_bc24, 0x41), (0x0041_833c, 0x41)]);
+    }
+
+    #[test]
+    fn gv100_gpc_mirror_skipped_when_pmc_unreadable() {
+        let mut regs = MockRegs::new();
+        regs.mmio.extend([
+            (PMC_ENABLE, u32::MAX),
+            (FBHUB_NUM_ACTIVE_LTCS, 0x10),
+            (FBHUB_NUM_ACTIVE_LTCS2, 0x41),
+        ]);
+        sync_gpc_mmu_num_active_ltcs(&mut regs);
+        assert!(regs.writes.is_empty());
+    }
+
+    #[test]
+    fn gv100_hshub_completion_mirrors_the_sequencer_readback() {
+        let mut regs = MockRegs::new();
+        regs.mmio.extend([
+            (PMC_ENABLE, NV_PMC_ENABLE_PGRAPH),
+            (FBHUB_NUM_ACTIVE_LTCS2, 0x23),
+        ]);
+        // A completed PMU update has already programmed FBHUB and HSHUB.
+        for ltcs in [0x0003_0010, 0x0002_0010, 0x10] {
+            regs.mmio.insert(FBHUB_NUM_ACTIVE_LTCS, ltcs);
+            sync_gpc_mmu_num_active_ltcs(&mut regs);
+            assert_eq!(regs.writes, [(0x0041_88ac, ltcs), (0x0041_833c, 0x23)]);
+            regs.writes.clear();
+        }
+    }
+
+    #[test]
+    fn gv100_hshub_rpc_zeroes_turing_config_word() {
+        let rpc = hshub_update_rpc(0x1234_5678, 0x90ab_cdef, 0x8765_4321);
+        assert_eq!(&rpc[..4], &[0, 0x0f, 0x09, 0]);
+        assert_eq!(&rpc[4..0x10], &[0; 12]);
+        assert_eq!(
+            &rpc[0x10..],
+            &[0x78, 0x56, 0x34, 0x12, 0xef, 0xcd, 0xab, 0x90, 0x21, 0x43, 0x65, 0x87, 0, 0, 0, 0]
+        );
     }
 
     #[test]

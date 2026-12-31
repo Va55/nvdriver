@@ -39,6 +39,36 @@ python3 tools/collect_field_report.py
 python3 tools/collect_field_report.py --include-dmesg --json
 ```
 
+Use `--telemetry BDF` to include negotiated PCIe link speed and width from
+Linux PCI sysfs. On supported PCIe GV100 devices, this also includes one client
+VRAM snapshot and one HBM2 sample. Use the full PCI address from
+`python3 tools/nvdriver_status.py --discover`. Repeat the option for additional
+devices. By default the report collects no telemetry samples.
+
+```sh
+python3 tools/collect_field_report.py --telemetry 0000:04:00.0 --json
+```
+
+JSON includes a `telemetry` list with the full BDF and typed samples for each
+requested device. Markdown shows the value, unit and state. A cold, unsupported
+or interrupted read appears as a gap. A measured zero remains visible.
+
+The report accepts explicitly specified BDFs even when discovery is incomplete.
+Discovery returns verified peers alongside permission errors. For an explicit
+telemetry read that is denied, the report keeps the `denied` state, a null
+value and the symbolic errno in JSON.
+
+For a standalone link reading, use `nvdriver_status.py --pcie-link BDF`.
+On an active Quadro GV100 (`0x1dba`) or Tesla V100 PCIe 16 GiB (`0x1db4`)
+bound to nvdriver, `nvdriver_status.py --pcie-counters BDF` opens GPU device
+nodes through NVML in a worker with a five-second timeout. It samples TX and
+RX throughput, the replay counter, and volatile counts of corrected and
+uncorrected device-memory ECC errors. Each reading includes its status.
+A successful zero is numeric and an unavailable reading is null. A binding
+change or resume during sampling invalidates the readings. Throughput
+readings use separate NVML sampling windows and describe endpoint traffic.
+The field report collects PCIe link state through sysfs only.
+
 ### Benchmark results
 
 Use the [driver benchmark guide](DRIVER_BENCHMARK.md) to record a benchmark
@@ -210,6 +240,13 @@ single-bit corruption at boosted GPC clocks. The reporter observed no
 corruption during several days of serving with that card at its 555 MHz
 boot floor. This was an observation on the tested board and setup, not a
 qualification of boosted clocks or a result for other V100 boards.
+
+## Tesla V100-PCIE-16GB, VFIO guest, kernel 6.12.121 — [full report](FIELD-REPORT-v100-pcie.md)
+
+PCIe form factor, not SXM2, on bare `master` `665d159fc`, single session. Seven SIGKILL stress runs of managed and device
+memory give 0 faults (no Xid, 0 wrong words). Two-card BAR assignment fails at a 39-bit guest physical width and passes at
+40 bits with exact peer-to-peer copies, one run each. On plain `master` without the fault-handling change, the
+`uvm_replayable_fault_test` suite fails with Xid 31 `mapped=0`.
 
 ## Tesla V100-SXM2-32GB, stock driver baseline (575.57.08), kernel 6.12.113 — [full report](FIELD-REPORT-v100-sxm2-stock-baseline.md)
 
@@ -412,6 +449,7 @@ Suite passes **`37/37`** with current CUDA 12 libraries; all digests equal a pai
 580.178.04 run on the same card (`total_mem` and `pageable_memory_access` differ). With Ubuntu's CUDA `12.0.1` libraries a second context failed every
 time after two `RM_MAP_MEMORY` `0x1f` maps outside the static 256 MiB BAR1 window (#1577).
 One later run on `master` `27e8a7b7` did not reproduce it, and `total_mem` was then 256 KiB below stock's.
+A 2026-12-29 bare-metal addendum observes `P8` in 49/49 samples over 12 minutes of KDE Plasma Wayland desktop idle on stock `620.85.02` (SM 375–540 MHz, 19.85–20.90 W); it is not an nvdriver run.
 
 ## RTX 500 Ada Generation Laptop GPU (AD107GLM, 4 GiB), VFIO guest on a laptop host, Ubuntu 24.04 kernel 6.8 (`580.196.07` GSP-RM) — [full report](FIELD-REPORT-rtx-500-ada-laptop-ad107-vfio.md)
 

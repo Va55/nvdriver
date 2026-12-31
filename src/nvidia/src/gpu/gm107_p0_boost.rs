@@ -10,6 +10,7 @@
 //! retains its ownership until the saved state is restored or invalidated
 //! by reset, removal, or loss of exclusive access.
 
+use super::clock_order::{set_rail, ClocksFit};
 use super::hbm_clock::is_bus_error;
 use super::registers::RegisterIo;
 use nv_rs_abi::NvStatus;
@@ -189,6 +190,7 @@ fn set_voltage(
     io: &mut impl RegisterIo,
     duty: u32,
     delay_us: &mut impl FnMut(u32),
+    _: &ClocksFit,
 ) -> Result<(), ClockError> {
     check(io, PWM_PERIOD, u32::MAX, PERIOD)?;
     poll(io, PWM_DUTY, PWM_PENDING, 0, VOLTAGE_SETTLE_US, delay_us)?;
@@ -386,7 +388,12 @@ fn boost(
     saved: &mut SavedGraphicsClock,
     delay_us: &mut impl FnMut(u32),
 ) -> Result<(), ClockError> {
-    set_voltage(io, BOOST_DUTY, delay_us)?;
+    // The rail only rises here: capture() read every clock on its boot route at BOOT_DUTY,
+    // and no stage has started since.
+    set_rail(saved.stage == Stage::Voltage, |fit| {
+        set_voltage(io, BOOST_DUTY, delay_us, fit)
+    })
+    .unwrap_or(Err(ClockError::UnsupportedBoard))?;
 
     saved.stage = Stage::Gpc;
     enable_gpc(io, delay_us)?;
@@ -626,14 +633,26 @@ fn restore_routes_and_voltage(
         check(io, GPC_DETECTOR_CONTROL, DETECTOR_WRITE_ENABLE, 0)?;
         disable_pll(io, GPC_PLL, &mut delay_us)?;
     }
+    let routes = check_boot_routes(io, saved);
+    // The rail comes down only when every route reads back as it was at capture.
+    set_rail(routes.is_ok(), |fit| {
+        set_voltage(io, BOOT_DUTY, &mut delay_us, fit)
+    })
+    .unwrap_or(routes)
+}
+
+/// Whether every graphics clock is off its PLL, on the source and divider it was captured with.
+fn check_boot_routes(
+    io: &mut impl RegisterIo,
+    saved: &SavedGraphicsClock,
+) -> Result<(), ClockError> {
     check(io, MUX, GPC_MUX_BIT | HUBK07_MUX_BIT, 0)?;
     check(io, GPC_SOURCE, u32::MAX, 3)?;
     check(io, GPC_DIVIDER, u32::MAX, FALLBACK_DIVIDER)?;
     check(io, HUBK07_SOURCE, u32::MAX, 0x2000_0003)?;
     check(io, HUBK07_DIVIDER, u32::MAX, FALLBACK_DIVIDER)?;
     check(io, HUBK06_SOURCE, u32::MAX, saved.hubk06_source)?;
-    check(io, HUBK06_DIVIDER, u32::MAX, saved.hubk06_divider)?;
-    set_voltage(io, BOOT_DUTY, &mut delay_us)
+    check(io, HUBK06_DIVIDER, u32::MAX, saved.hubk06_divider)
 }
 
 #[cfg(test)]

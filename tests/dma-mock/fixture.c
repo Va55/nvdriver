@@ -128,18 +128,18 @@ static void abandon_pci_on_quarantine(void)
  CHECK(device.refs==2&&device.dma_users==1);
  CHECK(nv_rs_dma_allocate(c,4096,4096,&b)==0);
  CHECK(nv_rs_dma_map(c,&b,&m)==0);
- /* If PCIe DMA quiescence fails, abandon_pci must fail closed and retain the PCI lease. */
+ /* If PCIe DMA quiescence fails while active, abandon_pci must fail closed and retain the PCI lease. */
  mock_quiesce_error=-ETIMEDOUT;
  CHECK(nv_rs_dma_context_abandon_pci(c)==-ETIMEDOUT);
  CHECK(device.refs==2&&device.dma_users==1&&c->pci==&device&&!c->pci_abandoned);
  CHECK(mock_live_allocations==before+1);
+ /* A removed lease hands off the context even when quiesce reports an error. */
  device.removed=true;
- CHECK(nv_rs_dma_context_abandon_pci(c)==-ETIMEDOUT);
- CHECK(device.refs==2&&device.dma_users==1&&mock_live_allocations==before+1);
- mock_quiesce_error=0;
  CHECK(nv_rs_dma_context_abandon_pci(c)==0);
  device.removed=false;
+ mock_quiesce_error=0;
  CHECK(device.refs==1&&device.dma_users==0&&c->pci==NULL&&c->pci_abandoned);
+ CHECK(device.abandoned_dma==c&&c->retention_slot&&nv_rs_dma_retained_count()==1);
  CHECK(mock_live_allocations==before+1);
  /* Idempotent second call must not underflow refs; abandonment is terminal for all DMA operations. */
  CHECK(nv_rs_dma_context_abandon_pci(c)==0);
@@ -152,13 +152,12 @@ static void abandon_pci_on_quarantine(void)
    CHECK(nv_rs_dma_context_close(c)==-ENODEV);
  }
  CHECK(device.refs==1&&device.dma_users==0&&mock_live_allocations==before+1);
- CHECK(nv_rs_has_retained(&device.dev)&&device.dev.refs==1&&mock_module_refs==1);
  { /* While the module unloads nothing can be freed later: no reference may stay behind. */
   struct nv_rs_retained late={0};struct nv_rs_pci other;
   init_pci(&other);mock_module_going=true;
   nv_rs_retain(&late,&other.dev,NULL);
   mock_module_going=false;
-  CHECK(!nv_rs_has_retained(&other.dev)&&other.dev.refs==0&&mock_module_refs==1);
+  CHECK(!nv_rs_has_retained(&other.dev)&&other.dev.refs==0&&mock_module_refs==0);
  }
 }
 static void retention_limit(void)
@@ -178,7 +177,7 @@ static void retention_limit(void)
   CHECK(nv_rs_dma_allocate(c,4096,4096,&b)==0);
   CHECK(nv_rs_dma_context_abandon_pci(c)==0);
   /* The released lease puts its ref and DMA user back; the retained set keeps the token and the memory. */
-  CHECK(c->pci==NULL&&c->pci_abandoned&&!c->retention_slot&&p->refs==1&&p->dma_users==0);
+  CHECK(c->pci==NULL&&c->pci_abandoned&&c->retention_slot&&p->refs==1&&p->dma_users==0);
  }
  /* One earlier release plus these 159 exhausted the 160 tokens. */
  CHECK(!nv_rs_dma_retention_available());
@@ -194,13 +193,11 @@ static void retention_limit(void)
   fresh.removed=false;
   CHECK(nv_rs_dma_context_create(&fresh,32,&c)==-EBUSY);
   CHECK(c==NULL&&fresh.refs==1&&fresh.dma_users==0);
-  /* Freeing what is kept for one device, after its reset, returns that set's memory, token, device reference and
-   * module pin, and touches no other device's. */
-  CHECK(mock_module_refs==160&&mock_live_allocations==160);
-  CHECK(!nv_rs_has_retained(&fresh.dev)&&nv_rs_free_retained(&fresh.dev)==0);
-  CHECK(nv_rs_free_retained(&device.dev)==1);
-  CHECK(mock_module_refs==159&&mock_live_allocations==159&&device.dev.refs==0);
-  CHECK(!nv_rs_has_retained(&device.dev)&&nv_rs_free_retained(&device.dev)==0);
+  /* Reaping the abandoned contexts for one device frees its memory and returns its token. */
+  CHECK(mock_live_allocations==160&&nv_rs_dma_retained_count()==160);
+  CHECK(nv_rs_dma_context_reap_abandoned(device.abandoned_dma)==1);
+  device.abandoned_dma=NULL;
+  CHECK(mock_live_allocations==159&&nv_rs_dma_retained_count()==159);
   CHECK(nv_rs_dma_retention_available());
   CHECK(nv_rs_dma_context_create(&fresh,32,&c)==0&&nv_rs_dma_context_close(c)==0);
  }

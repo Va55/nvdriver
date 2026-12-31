@@ -126,11 +126,22 @@ class ManagedAccessTest(unittest.TestCase):
         self.assertNotIn("cuCtxDestroy_v2", cu.events)
 
     def test_opt_in_and_bounds_before_cuda(self):
-        with patch.object(probe.cuda, "Cuda") as ctor, redirect_stderr(io.StringIO()):
-            for argv in ([], ["--run", "--repetitions", "0"], ["--run", "--repetitions", "6"]):
-                with self.assertRaises(SystemExit):
+        cases = (
+            ([], "the following arguments are required: --run"),
+            (["--run", "--repetitions", "0"], "argument --repetitions: invalid choice"),
+            (["--run", "--repetitions", "6"], "argument --repetitions: invalid choice"),
+        )
+        for argv, message in cases:
+            with (
+                self.subTest(argv=argv),
+                patch.object(probe.cuda, "Cuda") as ctor,
+                redirect_stderr(io.StringIO()) as stderr,
+            ):
+                with self.assertRaises(SystemExit) as exc:
                     probe.main(argv)
-            ctor.assert_not_called()
+                self.assertEqual(exc.exception.code, 2)
+                self.assertIn(message, stderr.getvalue())
+                ctor.assert_not_called()
         cu = HostCuda("multi")
         with self.assertRaisesRegex(probe.cuda.ProbeError, "expected_one_visible_gpu"):
             probe.managed_access(cu, 1)

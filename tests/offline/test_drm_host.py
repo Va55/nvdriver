@@ -844,6 +844,7 @@ MOCK_HEADERS: dict[str, str] = {
             const struct drm_connector_funcs *funcs;
             const struct drm_connector_helper_funcs *helper_private;
             struct drm_connector_state *state;
+            struct drm_encoder *encoder;
             struct drm_display_info display_info;
             enum drm_connector_status status;
             u8 polled;
@@ -861,6 +862,7 @@ MOCK_HEADERS: dict[str, str] = {
         struct drm_atomic_state {
             struct drm_device *dev;
             struct drm_modeset_acquire_ctx *acquire_ctx;
+            bool allow_modeset;
             bool async_update;
             bool legacy_cursor_update;
             struct drm_plane *planes[8];
@@ -1038,6 +1040,12 @@ MOCK_HEADERS: dict[str, str] = {
             u32 conn_dpy_ids[4];
             u32 conn_types[4];
             u8 conn_connected[4];
+            u32 conn_phys_idx[4];
+            u32 conn_phys_loc[4];
+            u32 conn_or_type[4];
+            u32 conn_or_proto[4];
+            u32 conn_possible_heads[4];
+            u32 conn_ddc_partners[4];
 
             /* KMS call counters & injections */
             int open_dev_calls;
@@ -1059,9 +1067,14 @@ MOCK_HEADERS: dict[str, str] = {
             int get_crc32_rc;
             u32 crc_comp, crc_rg, crc_out;
             int get_edid_rc;
+            u32 last_get_edid_dpy_id;
             u32 get_edid_len;
             u8 edid_data[256];
+            bool mock_edid_has_audio;
+            u8 mock_edid_eld[96];
             int validate_mode_rc;
+            int validate_mode_calls;
+            u32 last_validate_dpy_id;
             int move_cursor_calls;
             int move_cursor_rc;
             int grant_perm_calls;
@@ -1110,6 +1123,8 @@ MOCK_HEADERS: dict[str, str] = {
             u32 last_commit_head;
             u32 last_commit_dpy_id;
             u8 last_commit_enable;
+            u8 last_commit_audio_eld_len;
+            u8 last_commit_audio_eld[96];
             u32 last_commit_hdisplay;
             u32 last_commit_vdisplay;
             u32 last_commit_pclk;
@@ -1384,6 +1399,9 @@ MOCK_HEADERS: dict[str, str] = {
         void drm_atomic_helper_plane_destroy_state(struct drm_plane *plane, struct drm_plane_state *state);
         int drm_atomic_helper_set_config(void *a);
         int drm_atomic_helper_page_flip(void *a);
+        void __drm_atomic_helper_crtc_reset(struct drm_crtc *crtc, struct drm_crtc_state *state);
+        void __drm_atomic_helper_crtc_duplicate_state(struct drm_crtc *crtc, struct drm_crtc_state *state);
+        void __drm_atomic_helper_crtc_destroy_state(struct drm_crtc_state *state);
         void drm_atomic_helper_crtc_reset(struct drm_crtc *crtc);
         struct drm_crtc_state *drm_atomic_helper_crtc_duplicate_state(struct drm_crtc *crtc);
         void drm_atomic_helper_crtc_destroy_state(struct drm_crtc *crtc, struct drm_crtc_state *state);
@@ -2244,7 +2262,10 @@ MOCK_SUPPORT_C = textwrap.dedent(
         }
         struct drm_crtc *c, *ct;
         list_for_each_entry_safe(c, ct, &dev->mode_config.crtc_list, head) {
-            kfree(c->state);
+            if (c->state && c->funcs && c->funcs->atomic_destroy_state)
+                c->funcs->atomic_destroy_state(c, c->state);
+            else
+                kfree(c->state);
             c->state = NULL;
             list_del_init(&c->head);
         }
@@ -2262,7 +2283,10 @@ MOCK_SUPPORT_C = textwrap.dedent(
         }
         struct drm_crtc *c;
         drm_for_each_crtc(c, dev) {
-            if (!c->state) c->state = kzalloc(sizeof(*c->state), GFP_KERNEL);
+            if (!c->state && c->funcs && c->funcs->reset)
+                c->funcs->reset(c);
+            else if (!c->state)
+                c->state = kzalloc(sizeof(*c->state), GFP_KERNEL);
         }
         struct drm_connector *cn;
         list_for_each_entry(cn, &dev->mode_config.connector_list, head) {
@@ -2345,7 +2369,7 @@ MOCK_SUPPORT_C = textwrap.dedent(
     }
     void drm_connector_cleanup(struct drm_connector *connector) { (void)connector; }
     int drm_connector_attach_encoder(struct drm_connector *connector, struct drm_encoder *encoder) {
-        (void)connector; (void)encoder; return 0;
+        connector->encoder = encoder; return 0;
     }
     struct drm_connector *drm_connector_lookup(struct drm_device *dev, struct drm_file *file_priv, u32 id) {
         (void)file_priv;
@@ -2373,7 +2397,15 @@ MOCK_SUPPORT_C = textwrap.dedent(
         return &g_mock_edid;
     }
     int drm_edid_connector_update(struct drm_connector *connector, const struct drm_edid *drm_edid) {
-        (void)connector; (void)drm_edid; return 0;
+        if (drm_edid) {
+            connector->display_info.has_audio = M.mock_edid_has_audio;
+            memset(connector->eld, 0, sizeof(connector->eld));
+            memcpy(connector->eld, M.mock_edid_eld, sizeof(M.mock_edid_eld));
+        } else {
+            connector->display_info.has_audio = false;
+            memset(connector->eld, 0, sizeof(connector->eld));
+        }
+        return 0;
     }
     int drm_edid_connector_add_modes(struct drm_connector *connector) { (void)connector; return 2; }
     void drm_edid_free(const struct drm_edid *drm_edid) { (void)drm_edid; }
@@ -2453,6 +2485,13 @@ MOCK_SUPPORT_C = textwrap.dedent(
     void drm_atomic_helper_plane_destroy_state(struct drm_plane *p, struct drm_plane_state *s) { (void)p; kfree(s); }
     int drm_atomic_helper_set_config(void *a) { (void)a; return 0; }
     int drm_atomic_helper_page_flip(void *a) { (void)a; return 0; }
+    void __drm_atomic_helper_crtc_reset(struct drm_crtc *c, struct drm_crtc_state *s) {
+        c->state = s; s->crtc = c;
+    }
+    void __drm_atomic_helper_crtc_duplicate_state(struct drm_crtc *c, struct drm_crtc_state *s) {
+        *s = *c->state;
+    }
+    void __drm_atomic_helper_crtc_destroy_state(struct drm_crtc_state *s) { (void)s; }
     void drm_atomic_helper_crtc_reset(struct drm_crtc *c) { (void)c; }
     struct drm_crtc_state *drm_atomic_helper_crtc_duplicate_state(struct drm_crtc *c) { (void)c; return NULL; }
     void drm_atomic_helper_crtc_destroy_state(struct drm_crtc *c, struct drm_crtc_state *s) { (void)c; kfree(s); }
@@ -2574,13 +2613,19 @@ MOCK_SUPPORT_C = textwrap.dedent(
             out[i].dpy_id = M.conn_dpy_ids[i];
             out[i].type = M.conn_types[i];
             out[i].connected = M.conn_connected[i];
-            out[i].possible_heads = 0x3u;
+            out[i].possible_heads = M.conn_possible_heads[i] ? M.conn_possible_heads[i] : 0x3u;
+            out[i].physical_index = M.conn_phys_idx[i];
+            out[i].physical_location = M.conn_phys_loc[i];
+            out[i].or_type = M.conn_or_type[i];
+            out[i].or_protocol = M.conn_or_proto[i];
+            out[i].ddc_partners = M.conn_ddc_partners[i];
         }
         *out_count = n;
         return 0;
     }
     static int kms_get_edid(struct nv_rs_kms_device *dev, u32 dpy_id, u8 *buf, u32 buf_len, u32 *out_len) {
-        (void)dev; (void)dpy_id;
+        (void)dev;
+        M.last_get_edid_dpy_id = dpy_id;
         if (M.get_edid_rc) return M.get_edid_rc;
         u32 n = min(M.get_edid_len, buf_len);
         memcpy(buf, M.edid_data, n);
@@ -2660,6 +2705,8 @@ MOCK_SUPPORT_C = textwrap.dedent(
         M.last_commit_head = c->head;
         M.last_commit_dpy_id = c->dpy_id;
         M.last_commit_enable = c->enable;
+        M.last_commit_audio_eld_len = c->audio_eld_len;
+        memcpy(M.last_commit_audio_eld, c->audio_eld, sizeof(M.last_commit_audio_eld));
         M.last_commit_hdisplay = c->mode.hdisplay;
         M.last_commit_vdisplay = c->mode.vdisplay;
         M.last_commit_pclk = c->mode.pixel_clock_khz;
@@ -2680,7 +2727,9 @@ MOCK_SUPPORT_C = textwrap.dedent(
     }
     static int kms_validate_mode(struct nv_rs_kms_device *dev, u32 dpy, u32 type, u32 sor,
                                  const struct nv_rs_kms_mode_timings *tm, u32 fmt) {
-        (void)dev; (void)dpy; (void)type; (void)sor; (void)tm; (void)fmt;
+        (void)dev; (void)type; (void)sor; (void)tm; (void)fmt;
+        M.validate_mode_calls++;
+        M.last_validate_dpy_id = dpy;
         return M.validate_mode_rc;
     }
     static int kms_enable_vblank(struct nv_rs_kms_device *dev, u32 head) {
@@ -3414,14 +3463,18 @@ TEST_HARNESS_C = textwrap.dedent(
         struct drm_crtc *crtc = list_first_entry(&dev->mode_config.crtc_list, struct drm_crtc, head);
         struct drm_plane *primary = crtc->primary;
         struct drm_plane *cursor = crtc->cursor;
-        struct drm_crtc_state cs;
-        memset(&cs, 0, sizeof(cs));
-        cs.crtc = crtc;
-        cs.enable = true;
-        cs.active = true;
-        cs.adjusted_mode.hdisplay = 1920;
-        cs.adjusted_mode.vdisplay = 1080;
-        cs.adjusted_mode.clock = 148500;
+        struct drm_crtc_state *saved_crtc_st = crtc->state;
+        if (!crtc->state)
+            crtc->funcs->reset(crtc);
+        struct drm_crtc_state *cs = crtc->funcs->atomic_duplicate_state(crtc);
+        assert(cs != NULL);
+        memset(cs, 0, sizeof(*cs));
+        cs->crtc = crtc;
+        cs->enable = true;
+        cs->active = true;
+        cs->adjusted_mode.hdisplay = 1920;
+        cs->adjusted_mode.vdisplay = 1080;
+        cs->adjusted_mode.clock = 148500;
 
         /* Primary rejects fractional src_x (low 16 bits nonzero) */
         struct drm_plane_state ps;
@@ -3439,7 +3492,7 @@ TEST_HARNESS_C = textwrap.dedent(
         st.new_plane_states[0] = &ps;
         st.num_planes = 1;
         st.crtcs[0] = crtc;
-        st.new_crtc_states[0] = &cs;
+        st.new_crtc_states[0] = cs;
         st.num_crtcs = 1;
         assert(primary->helper_private->atomic_check(primary, &st) == -EINVAL);
         ps.src_x = 0;
@@ -3493,13 +3546,13 @@ TEST_HARNESS_C = textwrap.dedent(
         M.validate_mode_rc = 0;
 
         /* CRTC atomic_check, active atomic_flush, and atomic_disable */
-        cs.enable = true;
-        cs.active = true;
-        cs.mode_changed = true;
-        cs.adjusted_mode = dm;
-        cs.adjusted_mode.clock = 0;
+        cs->enable = true;
+        cs->active = true;
+        cs->mode_changed = true;
+        cs->adjusted_mode = dm;
+        cs->adjusted_mode.clock = 0;
         assert(crtc->helper_private->atomic_check(crtc, &st) == -EINVAL);
-        cs.adjusted_mode.clock = 148500;
+        cs->adjusted_mode.clock = 148500;
         assert(crtc->helper_private->atomic_check(crtc, &st) == 0);
 
         struct drm_connector_state conn_st;
@@ -3507,9 +3560,9 @@ TEST_HARNESS_C = textwrap.dedent(
         conn_st.connector = conn;
         conn_st.crtc = crtc;
         struct drm_connector_state *saved_conn_st = conn->state;
-        struct drm_crtc_state *saved_crtc_st = crtc->state;
         struct drm_plane_state *saved_prim_st = primary->state;
         struct drm_plane_state *saved_cur_st = cursor->state;
+        struct drm_crtc_state *reset_crtc_st = crtc->state;
         conn->state = &conn_st;
         ps.visible = true;
         ps.crtc_w = fb->width;
@@ -3521,7 +3574,7 @@ TEST_HARNESS_C = textwrap.dedent(
         st.planes[1] = cursor;
         st.new_plane_states[1] = &cps;
         st.num_planes = 2;
-        crtc->state = &cs;
+        crtc->state = cs;
         primary->state = &ps;
         cursor->state = &cps;
 
@@ -3546,6 +3599,9 @@ TEST_HARNESS_C = textwrap.dedent(
         assert(M.last_commit_head == 0 && M.last_commit_enable == 0);
         conn->state = saved_conn_st;
         crtc->state = saved_crtc_st;
+        if (!saved_crtc_st && reset_crtc_st)
+            crtc->funcs->atomic_destroy_state(crtc, reset_crtc_st);
+        crtc->funcs->atomic_destroy_state(crtc, cs);
         primary->state = saved_prim_st;
         cursor->state = saved_cur_st;
 
@@ -3560,6 +3616,609 @@ TEST_HARNESS_C = textwrap.dedent(
         close_handle(&fp, ap.handle);
         drv->postclose(dev, &fp);
 
+        mock_drm_module_exit();
+        mock_drm_assert_clean();
+    }
+
+    static u32 count_drm_connectors(struct drm_device *dev)
+    {
+        struct drm_connector *c;
+        u32 n = 0;
+
+        list_for_each_entry(c, &dev->mode_config.connector_list, head)
+            n++;
+        return n;
+    }
+
+    static void test_dpp_partner_connectors(void)
+    {
+        struct drm_device *dev;
+        struct drm_connector *c0, *c1;
+
+        /* 1. Two DP++ partner pairs matching GA104M 10de:249d (TMDS listed before DP
+         *    on pair 0 to verify DP sibling wins as primary regardless of order). */
+        mock_drm_reset();
+        M.enum_gpu_count = 1;
+        M.enum_gpu_ids[0] = 0x100u;
+        M.conn_count = 4;
+        M.conn_dpy_ids[0] = 0x200u;
+        M.conn_dpy_ids[1] = 0x100u;
+        M.conn_dpy_ids[2] = 0x400u;
+        M.conn_dpy_ids[3] = 0x800u;
+        for (int i = 0; i < 4; i++) {
+            M.conn_types[i] = NV_RS_KMS_CONN_DP;
+            M.conn_connected[i] = 0;
+            M.conn_or_type[i] = NV_RS_KMS_OR_TYPE_SOR;
+        }
+        M.conn_phys_idx[0] = 1u; M.conn_phys_loc[0] = 1u; M.conn_ddc_partners[0] = 0x100u;
+        M.conn_or_proto[0] = NV_RS_KMS_SOR_PROTO_SINGLE_TMDS_A;
+        M.conn_phys_idx[1] = 1u; M.conn_phys_loc[1] = 1u; M.conn_ddc_partners[1] = 0x200u;
+        M.conn_or_proto[1] = NV_RS_KMS_SOR_PROTO_DP_A;
+        M.conn_phys_idx[2] = 0u; M.conn_phys_loc[2] = 0u; M.conn_ddc_partners[2] = 0x800u;
+        M.conn_or_proto[2] = NV_RS_KMS_SOR_PROTO_DP_B;
+        M.conn_phys_idx[3] = 0u; M.conn_phys_loc[3] = 0u; M.conn_ddc_partners[3] = 0x400u;
+        M.conn_or_proto[3] = NV_RS_KMS_SOR_PROTO_SINGLE_TMDS_B;
+
+        assert(mock_drm_module_init() == 0);
+        dev = M.registered_devs[0];
+        assert(count_drm_connectors(dev) == 2u);
+        c0 = list_first_entry(&dev->mode_config.connector_list, struct drm_connector, head);
+        c1 = list_next_entry(c0, head);
+
+        /* Verify initial active dpy_id on each connector is its DP sibling (0x100, 0x400) */
+        M.get_edid_rc = 0;
+        M.get_edid_len = 128;
+        M.last_get_edid_dpy_id = 0u;
+        assert(c0->helper_private->get_modes(c0) >= 1 && M.last_get_edid_dpy_id == 0x100u);
+        M.last_get_edid_dpy_id = 0u;
+        assert(c1->helper_private->get_modes(c1) >= 1 && M.last_get_edid_dpy_id == 0x400u);
+
+        /* Verify both sibling display IDs resolve to the same grouped connector via ioctl 0x11 */
+        struct drm_driver *drv = M.captured_driver;
+        struct file f1 = { .refs = 1 };
+        struct drm_file fp;
+        memset(&fp, 0, sizeof(fp));
+        fp.filp = &f1;
+        assert(drv->open(dev, &fp) == 0);
+        struct uapi_conn_for_dpy q = { .dpyId = 0x100u };
+        assert(find_ioctl(drv, 0x11)(dev, &q, &fp) == 0 && q.connectorId == c0->base.id);
+        q = (struct uapi_conn_for_dpy){ .dpyId = 0x200u };
+        assert(find_ioctl(drv, 0x11)(dev, &q, &fp) == 0 && q.connectorId == c0->base.id);
+        q = (struct uapi_conn_for_dpy){ .dpyId = 0x400u };
+        assert(find_ioctl(drv, 0x11)(dev, &q, &fp) == 0 && q.connectorId == c1->base.id);
+        q = (struct uapi_conn_for_dpy){ .dpyId = 0x800u };
+        assert(find_ioctl(drv, 0x11)(dev, &q, &fp) == 0 && q.connectorId == c1->base.id);
+
+        /* Set up CRTC flush harness on c0 to distinguish ordinary flips vs atomic modesets */
+        struct drm_crtc *crtc = list_first_entry(&dev->mode_config.crtc_list, struct drm_crtc, head);
+        struct drm_crtc_state *saved_crtc_st = crtc->state;
+        if (!crtc->state)
+            crtc->funcs->reset(crtc);
+        struct drm_crtc_state *reset_crtc_st = crtc->state;
+        struct drm_crtc_state *cs = crtc->funcs->atomic_duplicate_state(crtc);
+        assert(cs != NULL);
+        memset(cs, 0, sizeof(*cs));
+        struct drm_connector_state conn_st;
+        struct drm_atomic_state st;
+        memset(&conn_st, 0, sizeof(conn_st));
+        memset(&st, 0, sizeof(st));
+        cs->crtc = crtc;
+        cs->enable = true;
+        cs->active = true;
+        cs->adjusted_mode = (struct drm_display_mode){ .clock = 148500, .hdisplay = 1920, .vdisplay = 1080 };
+        st.num_crtcs = 1;
+        st.crtcs[0] = crtc;
+        st.new_crtc_states[0] = cs;
+        conn_st.connector = c0;
+        conn_st.crtc = crtc;
+        struct drm_connector_state *saved_conn_st = c0->state;
+        c0->state = &conn_st;
+        crtc->state = cs;
+
+        /* Hotplug passive DP++ adapter on TMDS sibling 0x200:
+         * - get_modes() sees 0x200
+         * - format-only flip (allow_modeset=false) validates AND commits programmed route 0x100
+         * - legacy SETPLANE and cursor updates (allow_modeset=true, no connector in state)
+         *   keep programmed route 0x100
+         * - identical-mode modeset (allow_modeset=true, connector in state) marks mode_changed,
+         *   validates 0x200, and promotes/commits 0x200 */
+        struct uapi_alloc_nvkms ap_old = { .memory_size = 64 * 1024 };
+        struct uapi_alloc_nvkms ap_new = { .memory_size = 64 * 1024 };
+        assert(find_ioctl(drv, 0x0b)(dev, &ap_old, &fp) == 0);
+        assert(find_ioctl(drv, 0x0b)(dev, &ap_new, &fp) == 0);
+        struct drm_format_info fmt_old = { .format = DRM_FORMAT_XRGB8888, .num_planes = 1, .cpp = { 4, 0, 0, 0 }, .hsub = 1, .vsub = 1 };
+        struct drm_format_info fmt_new = { .format = 0x34325241u, .num_planes = 1, .cpp = { 4, 0, 0, 0 }, .hsub = 1, .vsub = 1 };
+        struct drm_mode_fb_cmd2 cmd_old, cmd_new;
+        memset(&cmd_old, 0, sizeof(cmd_old));
+        cmd_old.width = 64;
+        cmd_old.height = 64;
+        cmd_old.pixel_format = DRM_FORMAT_XRGB8888;
+        cmd_old.handles[0] = ap_old.handle;
+        cmd_old.pitches[0] = 256;
+        cmd_new = cmd_old;
+        cmd_new.pixel_format = 0x34325241u;
+        cmd_new.handles[0] = ap_new.handle;
+        struct drm_framebuffer *fb_old = dev->mode_config.funcs->fb_create(dev, &fp, &fmt_old, &cmd_old);
+        struct drm_framebuffer *fb_new = dev->mode_config.funcs->fb_create(dev, &fp, &fmt_new, &cmd_new);
+        assert(!IS_ERR(fb_old) && !IS_ERR(fb_new));
+        struct drm_plane_state old_ps = { .fb = fb_old };
+        struct drm_plane_state new_ps = { .fb = fb_new };
+        struct drm_plane primary = { .state = &old_ps };
+        struct drm_plane *saved_primary = crtc->primary;
+        crtc->primary = &primary;
+        st.num_planes = 1;
+        st.planes[0] = &primary;
+        st.old_plane_states[0] = &old_ps;
+        st.new_plane_states[0] = &new_ps;
+
+        /* Probe initial active DP sibling 0x100 with Sink A audio ELD ("SNKA"). */
+        u8 eld_a[96] = { 0 };
+        eld_a[0] = (2u << 3);
+        eld_a[2] = 7u;
+        eld_a[4] = (3u << 5) | 4u;
+        eld_a[5] = (1u << 4);
+        memcpy(eld_a + 20, "SNKA", 4);
+        eld_a[24] = 0x09; eld_a[25] = 0x07; eld_a[26] = 0x07;
+        u8 eld_b[96] = { 0 };
+        memcpy(eld_b, eld_a, sizeof(eld_b));
+        memcpy(eld_b + 20, "SNKB", 4);
+
+        M.mock_edid_has_audio = true;
+        memcpy(M.mock_edid_eld, eld_a, sizeof(eld_a));
+        M.last_get_edid_dpy_id = 0u;
+        assert(c0->helper_private->get_modes(c0) >= 1 && M.last_get_edid_dpy_id == 0x100u);
+
+        /* Hotplug passive DP++ adapter on TMDS sibling 0x200 with Sink B audio ELD ("SNKB"):
+         * - get_modes() sees 0x200 and updates connector ELD to SNKB
+         * - format-only flip (allow_modeset=false) keeps programmed route 0x100 AND SNKA ELD
+         * - legacy SETPLANE and cursor updates keep 0x100 AND SNKA ELD
+         * - identical-mode modeset (allow_modeset=true, connector in state) promotes 0x200 AND SNKB ELD */
+        M.conn_connected[0] = 1u;
+        assert(c0->funcs->detect(c0, true) == connector_status_connected);
+        memcpy(M.mock_edid_eld, eld_b, sizeof(eld_b));
+        M.last_get_edid_dpy_id = 0u;
+        assert(c0->helper_private->get_modes(c0) >= 1 && M.last_get_edid_dpy_id == 0x200u);
+
+        st.allow_modeset = false;
+        st.legacy_cursor_update = false;
+        st.num_conns = 0;
+        cs->mode_changed = false;
+        M.validate_mode_calls = 0;
+        M.last_validate_dpy_id = 0u;
+        assert(dev->mode_config.funcs->atomic_check(dev, &st) == 0 && !cs->mode_changed);
+        assert(crtc->helper_private->atomic_check(crtc, &st) == 0);
+        assert(M.validate_mode_calls == 1 && M.last_validate_dpy_id == 0x100u);
+        M.commit_head_calls = 0;
+        M.last_commit_dpy_id = 0u;
+        crtc->helper_private->atomic_flush(crtc, &st);
+        assert(M.commit_head_calls == 1 && M.last_commit_dpy_id == 0x100u);
+        assert(M.last_commit_audio_eld_len == 96u && memcmp(M.last_commit_audio_eld + 20, "SNKA", 4) == 0);
+        assert(M.last_commit_audio_eld[8] == 0x00u && M.last_commit_audio_eld[9] == 0x01u);
+
+        /* Legacy SETPLANE (allow_modeset=true, no connector in state) keeps 0x100 and SNKA. */
+        st.allow_modeset = true;
+        st.legacy_cursor_update = false;
+        st.num_conns = 0;
+        cs->mode_changed = false;
+        M.validate_mode_calls = 0;
+        M.last_validate_dpy_id = 0u;
+        assert(dev->mode_config.funcs->atomic_check(dev, &st) == 0 && !cs->mode_changed);
+        assert(crtc->helper_private->atomic_check(crtc, &st) == 0);
+        assert(M.validate_mode_calls == 1 && M.last_validate_dpy_id == 0x100u);
+        crtc->helper_private->atomic_flush(crtc, &st);
+        assert(M.commit_head_calls == 2 && M.last_commit_dpy_id == 0x100u);
+        assert(M.last_commit_audio_eld_len == 96u && memcmp(M.last_commit_audio_eld + 20, "SNKA", 4) == 0);
+
+        /* Legacy cursor update (allow_modeset=true, legacy_cursor_update=true) keeps 0x100 and SNKA. */
+        st.allow_modeset = true;
+        st.legacy_cursor_update = true;
+        st.num_conns = 1;
+        st.conns[0] = c0;
+        st.new_conn_states[0] = &conn_st;
+        cs->mode_changed = false;
+        M.validate_mode_calls = 0;
+        M.last_validate_dpy_id = 0u;
+        assert(dev->mode_config.funcs->atomic_check(dev, &st) == 0 && !cs->mode_changed);
+        assert(crtc->helper_private->atomic_check(crtc, &st) == 0);
+        assert(M.validate_mode_calls == 1 && M.last_validate_dpy_id == 0x100u);
+        crtc->helper_private->atomic_flush(crtc, &st);
+        assert(M.commit_head_calls == 3 && M.last_commit_dpy_id == 0x100u);
+        assert(M.last_commit_audio_eld_len == 96u && memcmp(M.last_commit_audio_eld + 20, "SNKA", 4) == 0);
+
+        /* Identical-mode modeset (allow_modeset=true, connector in state) promotes 0x200 and SNKB. */
+        st.allow_modeset = true;
+        st.legacy_cursor_update = false;
+        st.num_conns = 1;
+        st.conns[0] = c0;
+        st.new_conn_states[0] = &conn_st;
+        cs->mode_changed = false;
+        M.validate_mode_calls = 0;
+        M.last_validate_dpy_id = 0u;
+        assert(dev->mode_config.funcs->atomic_check(dev, &st) == 0 && cs->mode_changed);
+        assert(crtc->helper_private->atomic_check(crtc, &st) == 0);
+        assert(M.validate_mode_calls == 1 && M.last_validate_dpy_id == 0x200u);
+        crtc->helper_private->atomic_flush(crtc, &st);
+        assert(M.commit_head_calls == 4 && M.last_commit_dpy_id == 0x200u);
+        assert(M.last_commit_audio_eld_len == 96u && memcmp(M.last_commit_audio_eld + 20, "SNKB", 4) == 0);
+        assert(M.last_commit_audio_eld[8] == 0x00u && M.last_commit_audio_eld[9] == 0x02u);
+        /* Both sibling IDs still resolve to c0 after promotion */
+        q = (struct uapi_conn_for_dpy){ .dpyId = 0x100u };
+        assert(find_ioctl(drv, 0x11)(dev, &q, &fp) == 0 && q.connectorId == c0->base.id);
+
+        /* Switch to native DP on primary sibling 0x100: ordinary flip stays on 0x200/SNKB until modeset */
+        M.conn_connected[0] = 0u;
+        M.conn_connected[1] = 1u;
+        assert(c0->funcs->detect(c0, true) == connector_status_connected);
+        memcpy(M.mock_edid_eld, eld_a, sizeof(eld_a));
+        M.last_get_edid_dpy_id = 0u;
+        assert(c0->helper_private->get_modes(c0) >= 1 && M.last_get_edid_dpy_id == 0x100u);
+        st.allow_modeset = false;
+        st.num_conns = 0;
+        cs->mode_changed = false;
+        assert(dev->mode_config.funcs->atomic_check(dev, &st) == 0 && !cs->mode_changed);
+        assert(crtc->helper_private->atomic_check(crtc, &st) == 0);
+        crtc->helper_private->atomic_flush(crtc, &st);
+        assert(M.commit_head_calls == 5 && M.last_commit_dpy_id == 0x200u);
+        assert(M.last_commit_audio_eld_len == 96u && memcmp(M.last_commit_audio_eld + 20, "SNKB", 4) == 0);
+        assert(M.last_commit_audio_eld[8] == 0x00u && M.last_commit_audio_eld[9] == 0x02u);
+        st.allow_modeset = true;
+        st.num_conns = 1;
+        st.conns[0] = c0;
+        st.new_conn_states[0] = &conn_st;
+        cs->mode_changed = false;
+        assert(dev->mode_config.funcs->atomic_check(dev, &st) == 0 && cs->mode_changed);
+        assert(crtc->helper_private->atomic_check(crtc, &st) == 0);
+        crtc->helper_private->atomic_flush(crtc, &st);
+        assert(M.commit_head_calls == 6 && M.last_commit_dpy_id == 0x100u);
+        assert(M.last_commit_audio_eld_len == 96u && memcmp(M.last_commit_audio_eld + 20, "SNKA", 4) == 0);
+        assert(M.last_commit_audio_eld[8] == 0x00u && M.last_commit_audio_eld[9] == 0x01u);
+
+        /* Forced detect returning to 0x100 between atomic_check (which validated 0x200)
+         * and nonblocking atomic_flush: flush still programs the validated 0x200 route
+         * (without leaking 0x100's SNKA ELD into unprobed 0x200) while keeping 0x100
+         * pending for the next modeset. */
+        M.conn_connected[1] = 0u;
+        M.conn_connected[0] = 1u;
+        assert(c0->funcs->detect(c0, true) == connector_status_connected);
+        st.allow_modeset = true;
+        st.legacy_cursor_update = false;
+        st.num_conns = 1;
+        st.conns[0] = c0;
+        st.new_conn_states[0] = &conn_st;
+        cs->mode_changed = false;
+        M.validate_mode_calls = 0;
+        M.last_validate_dpy_id = 0u;
+        assert(dev->mode_config.funcs->atomic_check(dev, &st) == 0 && cs->mode_changed);
+        assert(crtc->helper_private->atomic_check(crtc, &st) == 0);
+        assert(M.validate_mode_calls == 1 && M.last_validate_dpy_id == 0x200u);
+        M.conn_connected[0] = 0u;
+        M.conn_connected[1] = 1u;
+        assert(c0->funcs->detect(c0, true) == connector_status_connected);
+        crtc->helper_private->atomic_flush(crtc, &st);
+        assert(M.commit_head_calls == 7 && M.last_commit_dpy_id == 0x200u);
+        assert(M.last_commit_audio_eld_len == 0u);
+        memcpy(M.mock_edid_eld, eld_a, sizeof(eld_a));
+        M.last_get_edid_dpy_id = 0u;
+        assert(c0->helper_private->get_modes(c0) >= 1 && M.last_get_edid_dpy_id == 0x100u);
+        /* Subsequent flip keeps programmed 0x200 without leaking SNKA; next modeset promotes 0x100/SNKA. */
+        st.allow_modeset = false;
+        st.num_conns = 0;
+        cs->mode_changed = false;
+        assert(dev->mode_config.funcs->atomic_check(dev, &st) == 0 && !cs->mode_changed);
+        assert(crtc->helper_private->atomic_check(crtc, &st) == 0);
+        crtc->helper_private->atomic_flush(crtc, &st);
+        assert(M.commit_head_calls == 8 && M.last_commit_dpy_id == 0x200u);
+        assert(M.last_commit_audio_eld_len == 0u);
+        st.allow_modeset = true;
+        st.num_conns = 1;
+        st.conns[0] = c0;
+        st.new_conn_states[0] = &conn_st;
+        cs->mode_changed = false;
+        assert(dev->mode_config.funcs->atomic_check(dev, &st) == 0 && cs->mode_changed);
+        assert(crtc->helper_private->atomic_check(crtc, &st) == 0);
+        crtc->helper_private->atomic_flush(crtc, &st);
+        assert(M.commit_head_calls == 9 && M.last_commit_dpy_id == 0x100u);
+        assert(M.last_commit_audio_eld_len == 96u && memcmp(M.last_commit_audio_eld + 20, "SNKA", 4) == 0);
+        assert(M.last_commit_audio_eld[8] == 0x00u && M.last_commit_audio_eld[9] == 0x01u);
+
+        /* Nonblocking modeset swaps state before flush: a plane-only check running
+         * in that gap inherits the modeset's validated 0x200/SNKB snapshot via
+         * duplicate_state so both flushes program 0x200 with SNKB. */
+        M.conn_connected[1] = 0u;
+        M.conn_connected[0] = 1u;
+        assert(c0->funcs->detect(c0, true) == connector_status_connected);
+        memcpy(M.mock_edid_eld, eld_b, sizeof(eld_b));
+        assert(c0->helper_private->get_modes(c0) >= 1 && M.last_get_edid_dpy_id == 0x200u);
+        st.allow_modeset = true;
+        st.legacy_cursor_update = false;
+        st.num_conns = 1;
+        st.conns[0] = c0;
+        st.new_conn_states[0] = &conn_st;
+        cs->mode_changed = false;
+        assert(dev->mode_config.funcs->atomic_check(dev, &st) == 0 && cs->mode_changed);
+        assert(crtc->helper_private->atomic_check(crtc, &st) == 0);
+        crtc->state = cs;
+        struct drm_crtc_state *flip_cs = crtc->funcs->atomic_duplicate_state(crtc);
+        assert(flip_cs != NULL);
+        flip_cs->mode_changed = false;
+        struct drm_atomic_state flip_st = st;
+        flip_st.allow_modeset = false;
+        flip_st.num_conns = 0;
+        flip_st.new_crtc_states[0] = flip_cs;
+        assert(dev->mode_config.funcs->atomic_check(dev, &flip_st) == 0 && !flip_cs->mode_changed);
+        assert(crtc->helper_private->atomic_check(crtc, &flip_st) == 0);
+        crtc->helper_private->atomic_flush(crtc, &st);
+        assert(M.commit_head_calls == 10 && M.last_commit_dpy_id == 0x200u);
+        assert(M.last_commit_audio_eld_len == 96u && memcmp(M.last_commit_audio_eld + 20, "SNKB", 4) == 0);
+        assert(M.last_commit_audio_eld[8] == 0x00u && M.last_commit_audio_eld[9] == 0x02u);
+        crtc->helper_private->atomic_flush(crtc, &flip_st);
+        assert(M.commit_head_calls == 11 && M.last_commit_dpy_id == 0x200u);
+        assert(M.last_commit_audio_eld_len == 96u && memcmp(M.last_commit_audio_eld + 20, "SNKB", 4) == 0);
+        assert(M.last_commit_audio_eld[8] == 0x00u && M.last_commit_audio_eld[9] == 0x02u);
+        crtc->funcs->atomic_destroy_state(crtc, flip_cs);
+
+        /* Forced detect returning to 0x200 after modeset #1 (validating 0x100) swaps state
+         * (before flush), followed by modeset #2 check (which snapshots 0x200 and SNKB with
+         * promote_pending_route=true): modeset #1 flush commits 0x100 with SNKA and leaves
+         * 0x200/SNKB pending; modeset #2 flush commits 0x200 with SNKB and syncs info back. */
+        M.conn_connected[0] = 0u;
+        M.conn_connected[1] = 1u;
+        assert(c0->funcs->detect(c0, true) == connector_status_connected);
+        memcpy(M.mock_edid_eld, eld_a, sizeof(eld_a));
+        assert(c0->helper_private->get_modes(c0) >= 1 && M.last_get_edid_dpy_id == 0x100u);
+        st.allow_modeset = true;
+        st.num_conns = 1;
+        cs->mode_changed = false;
+        assert(dev->mode_config.funcs->atomic_check(dev, &st) == 0 && cs->mode_changed);
+        assert(crtc->helper_private->atomic_check(crtc, &st) == 0);
+        crtc->state = cs;
+        M.conn_connected[1] = 0u;
+        M.conn_connected[0] = 1u;
+        assert(c0->funcs->detect(c0, true) == connector_status_connected);
+        memcpy(M.mock_edid_eld, eld_b, sizeof(eld_b));
+        assert(c0->helper_private->get_modes(c0) >= 1 && M.last_get_edid_dpy_id == 0x200u);
+        struct drm_crtc_state *ms2_cs = crtc->funcs->atomic_duplicate_state(crtc);
+        assert(ms2_cs != NULL);
+        ms2_cs->mode_changed = false;
+        struct drm_atomic_state ms2_st = st;
+        ms2_st.new_crtc_states[0] = ms2_cs;
+        assert(dev->mode_config.funcs->atomic_check(dev, &ms2_st) == 0 && ms2_cs->mode_changed);
+        assert(crtc->helper_private->atomic_check(crtc, &ms2_st) == 0);
+        crtc->helper_private->atomic_flush(crtc, &st);
+        assert(M.commit_head_calls == 12 && M.last_commit_dpy_id == 0x100u);
+        assert(M.last_commit_audio_eld_len == 96u && memcmp(M.last_commit_audio_eld + 20, "SNKA", 4) == 0);
+        assert(M.last_commit_audio_eld[8] == 0x00u && M.last_commit_audio_eld[9] == 0x01u);
+        crtc->helper_private->atomic_flush(crtc, &ms2_st);
+        assert(M.commit_head_calls == 13 && M.last_commit_dpy_id == 0x200u);
+        assert(M.last_commit_audio_eld_len == 96u && memcmp(M.last_commit_audio_eld + 20, "SNKB", 4) == 0);
+        assert(M.last_commit_audio_eld[8] == 0x00u && M.last_commit_audio_eld[9] == 0x02u);
+        /* The committed route (not the pending-preferred EDID route) is 0x200. */
+        struct uapi_dpy_for_conn committed = { .connectorId = c0->base.id };
+        assert(find_ioctl(drv, 0x10)(dev, &committed, &fp) == 0 && committed.dpyId == 0x200u);
+        M.last_get_edid_dpy_id = 0u;
+        assert(c0->helper_private->get_modes(c0) >= 1 && M.last_get_edid_dpy_id == 0x200u);
+        crtc->funcs->atomic_destroy_state(crtc, ms2_cs);
+        /* Restore 0x100 with SNKA for same-ID reprobe and final unplug assertions. */
+        M.conn_connected[0] = 0u;
+        M.conn_connected[1] = 1u;
+        assert(c0->funcs->detect(c0, true) == connector_status_connected);
+        memcpy(M.mock_edid_eld, eld_a, sizeof(eld_a));
+        M.mock_edid_has_audio = true;
+        assert(c0->helper_private->get_modes(c0) >= 1 && M.last_get_edid_dpy_id == 0x100u);
+        cs->mode_changed = true;
+        assert(crtc->helper_private->atomic_check(crtc, &st) == 0);
+        crtc->helper_private->atomic_flush(crtc, &st);
+        assert(M.commit_head_calls == 14 && M.last_commit_dpy_id == 0x100u);
+        assert(M.last_commit_audio_eld_len == 96u && memcmp(M.last_commit_audio_eld + 20, "SNKA", 4) == 0);
+        crtc->state = cs;
+
+        /* Same-ID reprobe updates ELD on inherited plane-only flips without modeset:
+         * - SNKA -> SNKB reprobe on 0x100 commits SNKB on the next plane-only flip
+         * - no-audio reprobe on 0x100 clears audio_eld_len to 0 on the next flip
+         * - probing pending sibling 0x200 with audio does not leak into 0x100 flips */
+        memcpy(M.mock_edid_eld, eld_b, sizeof(eld_b));
+        M.last_get_edid_dpy_id = 0u;
+        assert(c0->helper_private->get_modes(c0) >= 1 && M.last_get_edid_dpy_id == 0x100u);
+        struct drm_crtc_state *eld_cs = crtc->funcs->atomic_duplicate_state(crtc);
+        assert(eld_cs != NULL);
+        eld_cs->mode_changed = false;
+        struct drm_atomic_state eld_st = st;
+        eld_st.allow_modeset = false;
+        eld_st.num_conns = 0;
+        eld_st.new_crtc_states[0] = eld_cs;
+        assert(dev->mode_config.funcs->atomic_check(dev, &eld_st) == 0 && !eld_cs->mode_changed);
+        assert(crtc->helper_private->atomic_check(crtc, &eld_st) == 0);
+        crtc->helper_private->atomic_flush(crtc, &eld_st);
+        assert(M.commit_head_calls == 15 && M.last_commit_dpy_id == 0x100u);
+        assert(M.last_commit_audio_eld_len == 96u && memcmp(M.last_commit_audio_eld + 20, "SNKB", 4) == 0);
+        assert(M.last_commit_audio_eld[8] == 0x00u && M.last_commit_audio_eld[9] == 0x01u);
+
+        M.mock_edid_has_audio = false;
+        M.last_get_edid_dpy_id = 0u;
+        assert(c0->helper_private->get_modes(c0) >= 1 && M.last_get_edid_dpy_id == 0x100u);
+        eld_cs->mode_changed = false;
+        assert(dev->mode_config.funcs->atomic_check(dev, &eld_st) == 0 && !eld_cs->mode_changed);
+        assert(crtc->helper_private->atomic_check(crtc, &eld_st) == 0);
+        crtc->helper_private->atomic_flush(crtc, &eld_st);
+        assert(M.commit_head_calls == 16 && M.last_commit_dpy_id == 0x100u);
+        assert(M.last_commit_audio_eld_len == 0u);
+
+        M.conn_connected[1] = 0u;
+        M.conn_connected[0] = 1u;
+        assert(c0->funcs->detect(c0, true) == connector_status_connected);
+        M.mock_edid_has_audio = true;
+        memcpy(M.mock_edid_eld, eld_a, sizeof(eld_a));
+        M.last_get_edid_dpy_id = 0u;
+        assert(c0->helper_private->get_modes(c0) >= 1 && M.last_get_edid_dpy_id == 0x200u);
+        eld_cs->mode_changed = false;
+        assert(dev->mode_config.funcs->atomic_check(dev, &eld_st) == 0 && !eld_cs->mode_changed);
+        assert(crtc->helper_private->atomic_check(crtc, &eld_st) == 0);
+        crtc->helper_private->atomic_flush(crtc, &eld_st);
+        assert(M.commit_head_calls == 17 && M.last_commit_dpy_id == 0x100u);
+        assert(M.last_commit_audio_eld_len == 0u);
+        crtc->funcs->atomic_destroy_state(crtc, eld_cs);
+
+        /* Regression: if 0x200 is checked with SNKB, then re-probed no-audio into
+         * pending_eld, then forced detect reverts to 0x100 before flush (invalidating
+         * pending_eld.valid), promotion must NOT restore stale SNKB into route_eld;
+         * the next plane-only flip on 0x200 must keep audio_eld_len == 0. */
+        M.conn_connected[1] = 0u;
+        M.conn_connected[0] = 1u;
+        assert(c0->funcs->detect(c0, true) == connector_status_connected);
+        M.mock_edid_has_audio = true;
+        memcpy(M.mock_edid_eld, eld_b, sizeof(eld_b));
+        assert(c0->helper_private->get_modes(c0) >= 1 && M.last_get_edid_dpy_id == 0x200u);
+        st.allow_modeset = true;
+        st.legacy_cursor_update = false;
+        st.num_conns = 1;
+        cs->mode_changed = false;
+        assert(dev->mode_config.funcs->atomic_check(dev, &st) == 0 && cs->mode_changed);
+        assert(crtc->helper_private->atomic_check(crtc, &st) == 0);
+        crtc->state = cs;
+        M.mock_edid_has_audio = false;
+        assert(c0->helper_private->get_modes(c0) >= 1 && M.last_get_edid_dpy_id == 0x200u);
+        M.conn_connected[0] = 0u;
+        M.conn_connected[1] = 1u;
+        assert(c0->funcs->detect(c0, true) == connector_status_connected);
+        crtc->helper_private->atomic_flush(crtc, &st);
+        assert(M.commit_head_calls == 18 && M.last_commit_dpy_id == 0x200u);
+        struct drm_crtc_state *rev_cs = crtc->funcs->atomic_duplicate_state(crtc);
+        assert(rev_cs != NULL);
+        rev_cs->mode_changed = false;
+        struct drm_atomic_state rev_st = st;
+        rev_st.allow_modeset = false;
+        rev_st.num_conns = 0;
+        rev_st.new_crtc_states[0] = rev_cs;
+        assert(dev->mode_config.funcs->atomic_check(dev, &rev_st) == 0 && !rev_cs->mode_changed);
+        assert(crtc->helper_private->atomic_check(crtc, &rev_st) == 0);
+        crtc->helper_private->atomic_flush(crtc, &rev_st);
+        assert(M.commit_head_calls == 19 && M.last_commit_dpy_id == 0x200u);
+        assert(M.last_commit_audio_eld_len == 0u);
+        crtc->funcs->atomic_destroy_state(crtc, rev_cs);
+        M.conn_connected[0] = 0u;
+        M.conn_connected[1] = 1u;
+        assert(c0->funcs->detect(c0, true) == connector_status_connected);
+
+        crtc->primary = saved_primary;
+        fb_new->funcs->destroy(fb_new);
+        fb_old->funcs->destroy(fb_old);
+        close_handle(&fp, ap_new.handle);
+        close_handle(&fp, ap_old.handle);
+
+        /* Unplug both -> disconnected, back on primary DP dpy_id */
+        M.conn_connected[1] = 0u;
+        assert(c0->funcs->detect(c0, true) == connector_status_disconnected);
+        M.last_get_edid_dpy_id = 0u;
+        assert(c0->helper_private->get_modes(c0) >= 1 && M.last_get_edid_dpy_id == 0x100u);
+
+        c0->state = saved_conn_st;
+        crtc->state = saved_crtc_st;
+        if (!saved_crtc_st && reset_crtc_st)
+            crtc->funcs->atomic_destroy_state(crtc, reset_crtc_st);
+        crtc->funcs->atomic_destroy_state(crtc, cs);
+        drv->postclose(dev, &fp);
+        mock_drm_module_exit();
+        mock_drm_assert_clean();
+
+        /* 2. Without OR info (or_type=0), mutual ddc_partners with valid matching
+         *    (physical_index, physical_location) still collapses into 1 connector. */
+        mock_drm_reset();
+        M.enum_gpu_count = 1;
+        M.enum_gpu_ids[0] = 0x100u;
+        M.conn_count = 2;
+        M.conn_dpy_ids[0] = 0x100u; M.conn_ddc_partners[0] = 0x200u;
+        M.conn_dpy_ids[1] = 0x200u; M.conn_ddc_partners[1] = 0x100u;
+        for (int i = 0; i < 2; i++) {
+            M.conn_types[i] = NV_RS_KMS_CONN_DP;
+            M.conn_phys_idx[i] = 1u;
+            M.conn_phys_loc[i] = 1u;
+            M.conn_or_type[i] = 0u;
+        }
+        assert(mock_drm_module_init() == 0);
+        assert(count_drm_connectors(M.registered_devs[0]) == 1u);
+        mock_drm_module_exit();
+        mock_drm_assert_clean();
+
+        /* 3. Negative guards: two DP_A entries stay separate; unknown physical_index stays separate. */
+        mock_drm_reset();
+        M.enum_gpu_count = 1;
+        M.enum_gpu_ids[0] = 0x100u;
+        M.conn_count = 2;
+        M.conn_dpy_ids[0] = 0x100u; M.conn_ddc_partners[0] = 0x200u;
+        M.conn_dpy_ids[1] = 0x200u; M.conn_ddc_partners[1] = 0x100u;
+        for (int i = 0; i < 2; i++) {
+            M.conn_types[i] = NV_RS_KMS_CONN_DP;
+            M.conn_phys_idx[i] = 1u;
+            M.conn_phys_loc[i] = 1u;
+            M.conn_or_type[i] = NV_RS_KMS_OR_TYPE_SOR;
+            M.conn_or_proto[i] = NV_RS_KMS_SOR_PROTO_DP_A;
+        }
+        assert(mock_drm_module_init() == 0);
+        assert(count_drm_connectors(M.registered_devs[0]) == 2u);
+        mock_drm_module_exit();
+        mock_drm_assert_clean();
+
+        mock_drm_reset();
+        M.enum_gpu_count = 1;
+        M.enum_gpu_ids[0] = 0x100u;
+        M.conn_count = 2;
+        M.conn_dpy_ids[0] = 0x100u; M.conn_ddc_partners[0] = 0x200u;
+        M.conn_dpy_ids[1] = 0x200u; M.conn_ddc_partners[1] = 0x100u;
+        for (int i = 0; i < 2; i++) {
+            M.conn_types[i] = NV_RS_KMS_CONN_DP;
+            M.conn_phys_idx[i] = U32_MAX;
+            M.conn_phys_loc[i] = 1u;
+            M.conn_or_type[i] = 0u;
+        }
+        assert(mock_drm_module_init() == 0);
+        assert(count_drm_connectors(M.registered_devs[0]) == 2u);
+        mock_drm_module_exit();
+        mock_drm_assert_clean();
+
+        /* 4. Overlapping possible_heads intersects for the shared encoder;
+         *    disjoint possible_heads prevents pairing. */
+        mock_drm_reset();
+        M.enum_gpu_count = 1;
+        M.enum_gpu_ids[0] = 0x100u;
+        M.conn_count = 2;
+        M.conn_dpy_ids[0] = 0x100u; M.conn_ddc_partners[0] = 0x200u;
+        M.conn_dpy_ids[1] = 0x200u; M.conn_ddc_partners[1] = 0x100u;
+        M.conn_possible_heads[0] = 0x3u;
+        M.conn_possible_heads[1] = 0x1u;
+        for (int i = 0; i < 2; i++) {
+            M.conn_types[i] = NV_RS_KMS_CONN_DP;
+            M.conn_phys_idx[i] = 1u;
+            M.conn_phys_loc[i] = 1u;
+            M.conn_or_type[i] = NV_RS_KMS_OR_TYPE_SOR;
+            M.conn_or_proto[i] = i == 0 ? NV_RS_KMS_SOR_PROTO_DP_A
+                                        : NV_RS_KMS_SOR_PROTO_SINGLE_TMDS_A;
+        }
+        assert(mock_drm_module_init() == 0);
+        assert(count_drm_connectors(M.registered_devs[0]) == 1u);
+        c0 = list_first_entry(&M.registered_devs[0]->mode_config.connector_list,
+                              struct drm_connector, head);
+        assert(c0->encoder && c0->encoder->possible_crtcs == 0x1u);
+        mock_drm_module_exit();
+        mock_drm_assert_clean();
+
+        mock_drm_reset();
+        M.enum_gpu_count = 1;
+        M.enum_gpu_ids[0] = 0x100u;
+        M.conn_count = 2;
+        M.conn_dpy_ids[0] = 0x100u; M.conn_ddc_partners[0] = 0x200u;
+        M.conn_dpy_ids[1] = 0x200u; M.conn_ddc_partners[1] = 0x100u;
+        M.conn_possible_heads[0] = 0x1u;
+        M.conn_possible_heads[1] = 0x2u;
+        for (int i = 0; i < 2; i++) {
+            M.conn_types[i] = NV_RS_KMS_CONN_DP;
+            M.conn_phys_idx[i] = 1u;
+            M.conn_phys_loc[i] = 1u;
+            M.conn_or_type[i] = NV_RS_KMS_OR_TYPE_SOR;
+            M.conn_or_proto[i] = i == 0 ? NV_RS_KMS_SOR_PROTO_DP_A
+                                        : NV_RS_KMS_SOR_PROTO_SINGLE_TMDS_A;
+        }
+        assert(mock_drm_module_init() == 0);
+        assert(count_drm_connectors(M.registered_devs[0]) == 2u);
         mock_drm_module_exit();
         mock_drm_assert_clean();
     }
@@ -3586,6 +4245,8 @@ TEST_HARNESS_C = textwrap.dedent(
             test_semsurf_and_syncobj_fences();
         else if (strcmp(name, "fb_atomic_conn") == 0)
             test_fb_dumb_atomic_and_connectors();
+        else if (strcmp(name, "dpp_partners") == 0)
+            test_dpp_partner_connectors();
         else {
             fprintf(stderr, "unknown test case: %s\n", name);
             return 2;
@@ -3676,6 +4337,9 @@ class DrmHostTests(unittest.TestCase):
 
     def test_fb_dumb_atomic_and_connectors(self) -> None:
         self._run_case("fb_atomic_conn")
+
+    def test_dpp_partner_connectors(self) -> None:
+        self._run_case("dpp_partners")
 
 
 if __name__ == "__main__":

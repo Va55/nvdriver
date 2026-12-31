@@ -7,6 +7,7 @@ import sys
 import subprocess
 import tempfile
 import unittest
+from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "tools"))
 from qualify_composable_hardware import qualify
@@ -60,6 +61,22 @@ class MatrixTests(unittest.TestCase):
     def check(self, rows):
         return qualify({"schema": 1, "candidate_commit": COMMIT, "architectures": rows}, self.root)
 
+    def test_report_read_error_names_the_failed_evidence(self):
+        row = self.row(0x17)
+        name = row["parity"]["path"]
+        read_bytes = Path.read_bytes
+
+        def read(path):
+            if path.name == name:
+                raise OSError("simulated read failure")
+            return read_bytes(path)
+
+        with patch.object(Path, "read_bytes", read):
+            result = self.check([row])
+        self.assertEqual(result["rows"][0]["blockers"],
+                         [f"{name}: cannot read report: simulated read failure"])
+        self.assertFalse(result["passes_declared_checks"])
+
     def test_ambiguous_pinned_report_refused(self):
         a, b = self.row(0x17), self.row(0x19)
         for suffix in (b',"passed":true}', b',"extra":{"x":1,"x":2}}',
@@ -73,6 +90,14 @@ class MatrixTests(unittest.TestCase):
                 row["first_open"] = {"path": path.name,
                                      "sha256": hashlib.sha256(raw).hexdigest()}
                 self.assertFalse(self.check([a, row])["passes_declared_checks"])
+
+    def test_first_open_errno_requires_integer_zero_when_present(self):
+        a, b = self.row(0x17), self.row(0x19)
+        first = json.loads((self.root / b["first_open"]["path"]).read_bytes())
+        for value, passes in ((0, True), (False, False), (0.0, False)):
+            with self.subTest(value=value, kind=type(value)):
+                b["first_open"] = self.report("errno.json", {**first, "first_open_errno": value})
+                self.assertEqual(self.check([a, b])["passes_declared_checks"], passes)
 
     def test_structured_performance_coverage_and_mismatch(self):
         rows = [self.row(0x17), self.row(0x19)]
@@ -118,12 +143,26 @@ class MatrixTests(unittest.TestCase):
         self.assertEqual(result["content_checked_gate_blockers"],
                          ["build receipts not checked for every architecture"])
 
+    def test_report_symlink_loop_blocks_only_its_row(self):
+        a, b = self.row(0x17), self.row(0x19)
+        loop = self.root / "loop.json"
+        loop.symlink_to(loop.name)
+        b["first_open"]["path"] = loop.name
+        result = self.check([a, b])
+        self.assertEqual(result["rows"][0]["blockers"], [])
+        self.assertIn(loop.name, result["rows"][1]["blockers"][0])
+        self.assertFalse(result["passes_declared_checks"])
+
     def test_two_architectures_required(self):
         a, b = self.row(0x17), self.row(0x19)
         self.assertFalse(self.check([])["passes_declared_checks"])
         self.assertFalse(self.check([a])["passes_declared_checks"])
         self.assertTrue(self.check([a, b])["passes_declared_checks"])
         self.assertFalse(self.check([a, self.row(0x17, 3)])["passes_declared_checks"])
+
+    def test_matching_labels_do_not_establish_a_pci_address(self):
+        rows = [self.row(0x17), self.row(0x19, bdf="gpu-1")]
+        self.assertFalse(self.check(rows)["passes_declared_checks"])
 
     def test_parity_report_reuse_rejected_even_with_matching_bdf(self):
         a = self.row(0x17, bdf="0000:01:00.0")
