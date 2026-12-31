@@ -1238,19 +1238,24 @@ impl TempXpControls {
     }
 
     /// Restores `0x8b8c0`, `0x88150[8:7]`, and ASPM in reverse order, recording any
-    /// unrecovered baselines into `pending_restore`.
+    /// unrecovered baselines into `pending_restore`. Returns true only when this call
+    /// successfully wrote the original `0x8b8c0` word, which also clears a PEX
+    /// link-speed-control hold bit left set by a failed helper restore.
     fn restore<R: RegisterIo>(
         &self,
         io: &mut R,
         cleanup_err: &mut Option<NvStatus>,
         mut pending_restore: Option<&mut PendingLegacyPcieRestore>,
-    ) {
+    ) -> bool {
+        let mut restored_8b8c0 = false;
         if self.wrote_8b8c0 {
             if let Err(err) = io.write32(NV_XP_DL_MGR_0, self.orig_8b8c0) {
                 update_cleanup_err(cleanup_err, err);
                 if let Some(pending) = pending_restore.as_deref_mut() {
                     pending.xp_dl_mgr_0 = pending.xp_dl_mgr_0.or(Some(self.orig_8b8c0));
                 }
+            } else {
+                restored_8b8c0 = true;
             }
         }
         if self.wrote_88150 {
@@ -1295,6 +1300,7 @@ impl TempXpControls {
                 }
             }
         }
+        restored_8b8c0
     }
 }
 
@@ -1362,7 +1368,10 @@ fn retry_recovery_retrain_to_before<R: RegisterIo>(
         mirror
     })();
     let mut cleanup_err: Option<NvStatus> = None;
-    temp_xp.restore(io, &mut cleanup_err, Some(pending));
+    let temp_restored_hold = temp_xp.restore(io, &mut cleanup_err, Some(pending));
+    if temp_restored_hold {
+        pending.pex_hold_written = false;
+    }
     if res.is_ok() {
         pending.recovery_retrain_to = None;
         pending.recovery_cfg0_width = None;
@@ -1539,6 +1548,10 @@ fn run_pascal_xp_link_change_attempts<R: RegisterIo>(
 struct XpLinkChangeError {
     error: LegacyBifError,
     promoted: bool,
+    /// PEX command was still busy when the attempt failed; every saved-target
+    /// restore (upstream TLS, endpoint target, prerequisites) is deferred and
+    /// recorded in pending state instead of writing while PEX is active.
+    pex_busy: bool,
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1556,6 +1569,7 @@ fn trigger_pascal_xp_link_change<R: RegisterIo>(
     let fail_primary = |status| XpLinkChangeError {
         error: LegacyBifError::primary(status),
         promoted: false,
+        pex_busy: false,
     };
     // Snapshot all control baselines after ensuring any in-flight link training has settled
     // before modifying ASPM, `0x88150` (`_nv017318rm`), or `0x8b8c0` so any read/timeout error
@@ -1606,7 +1620,20 @@ fn trigger_pascal_xp_link_change<R: RegisterIo>(
 
     let mut cleanup_err: Option<NvStatus> = None;
     let mut skipped_recovery_target: Option<PcieSpeed> = None;
+    let mut pex_busy_status: Option<NvStatus> = None;
     if res.is_err() {
+        if pex_attempted {
+            if let Err(status) = confirm_pex_idle(io) {
+                // A still-busy PEX command blocks every saved-target restore. Defer
+                // upstream TLS, endpoint target, CFG0 rate, and prerequisite writes
+                // to pending state so a later open can restore them after idle.
+                pex_busy_status = Some(status);
+                update_cleanup_err(&mut cleanup_err, status);
+                skipped_recovery_target = Some(before);
+            }
+        }
+    }
+    if res.is_err() && pex_busy_status.is_none() {
         // Restore upstream bridge TLS before any recovery retrain back to `before`.
         // Track inner TLS failure separately because the outer rollback path retries
         // `upstream_tls.restore`; a recovered retry must not leave a stale `cleanup_status`.
@@ -1676,7 +1703,12 @@ fn trigger_pascal_xp_link_change<R: RegisterIo>(
             }
         }
     }
-    temp_xp.restore(io, &mut cleanup_err, pending_restore.as_deref_mut());
+    let temp_restored_hold = temp_xp.restore(io, &mut cleanup_err, pending_restore.as_deref_mut());
+    if pex_hold_pending && temp_restored_hold {
+        // Temporary-control cleanup wrote the original 0x8b8c0 word, which clears
+        // the hold bit the PEX helper failed to restore.
+        pex_hold_pending = false;
+    }
     if let Some(target_before) = skipped_recovery_target {
         if let Some(pending) = pending_restore.as_deref_mut() {
             pending.recovery_retrain_to = pending.recovery_retrain_to.or(Some(target_before));
@@ -1698,7 +1730,9 @@ fn trigger_pascal_xp_link_change<R: RegisterIo>(
 
     match (res, cleanup_err) {
         (Err(status), mut cleanup_status) => {
-            if pex_hold_pending && cleanup_status.is_none() {
+            if pex_busy_status.is_some() {
+                cleanup_status = Some(cleanup_status.unwrap_or(status));
+            } else if pex_hold_pending && cleanup_status.is_none() {
                 cleanup_status = Some(status);
             }
             Err(XpLinkChangeError {
@@ -1707,6 +1741,7 @@ fn trigger_pascal_xp_link_change<R: RegisterIo>(
                     cleanup_status,
                 },
                 promoted: false,
+                pex_busy: pex_busy_status.is_some(),
             })
         }
         (Ok(_), Some(err)) => Err(XpLinkChangeError {
@@ -1715,6 +1750,7 @@ fn trigger_pascal_xp_link_change<R: RegisterIo>(
                 cleanup_status: Some(err),
             },
             promoted: true,
+            pex_busy: false,
         }),
         (Ok(pair), None) => Ok(pair),
     }
@@ -2135,6 +2171,54 @@ fn apply_legacy_bif_link_speed_inner<R: RegisterIo>(
             );
         }};
     }
+    // Records every saved prerequisite baseline into pending state without writing
+    // any target or prerequisite register (used when a still-busy PEX command defers
+    // all restores to a later open).
+    macro_rules! record_prereqs_pending {
+        ($pending:expr) => {{
+            if let Some(p) = $pending.as_deref_mut() {
+                if let Some(v) = s_88150 {
+                    p.xve_priv_xv_0 = p.xve_priv_xv_0.or(Some(v));
+                }
+                if let Some(v) = s_88080 {
+                    p.xve_dev_ctrl = p.xve_dev_ctrl.or(Some(v));
+                }
+                if let Some(v) = s_88484 {
+                    p.record_prereq_reg(NV_XVE_PRIV_MISC_2, v);
+                }
+                if let Some(v) = s_88708 {
+                    p.record_prereq_reg(NV_XVE_PRIV_XV_708, v);
+                }
+                if let Some(v) = s_8c384 {
+                    p.record_prereq_reg(NV_XP_CYA_8C384, v);
+                }
+                if let Some(v) = s_8b940 {
+                    p.record_prereq_reg(NV_XP_CYA_8B940, v);
+                }
+                if let Some(v) = s_cfg0 {
+                    p.prereq_cfg0_rate = p.prereq_cfg0_rate.or(Some(v & 0x000c_0000));
+                }
+                if let Some(v) = s_cya1 {
+                    p.record_prereq_reg(NV_XP_PL_CYA_1, v);
+                }
+                if let Some(v) = s_cya0 {
+                    p.record_prereq_reg(NV_XP_PL_CYA_0, v);
+                }
+                if let Some(v) = s_lcs2 {
+                    p.xve_lcs2 = p.xve_lcs2.or(Some(v));
+                }
+                if let Some(v) = s_8841c {
+                    p.record_prereq_reg(NV_XVE_PRIV_MISC_1, v);
+                }
+                if let Some(v) = s_2241c {
+                    p.record_prereq_reg(NV_THERM_PCIE_GEN_CTRL, v);
+                }
+                if let Some(v) = s_8c300 {
+                    p.record_prereq_reg(NV_XP_CYA_8C300, v);
+                }
+            }
+        }};
+    }
     if let Err(err) = prereq_res {
         let mut cleanup_status = None;
         rollback_prereqs!(io, true, &mut cleanup_status, pending_restore);
@@ -2181,8 +2265,15 @@ fn apply_legacy_bif_link_speed_inner<R: RegisterIo>(
         Err(XpLinkChangeError {
             mut error,
             promoted,
+            pex_busy,
         }) => {
-            if !promoted {
+            if pex_busy {
+                // PEX is still busy: defer every saved-target restore (upstream TLS,
+                // endpoint target, CFG0 rate, prerequisites) to a later open and only
+                // record the obligations.
+                upstream_tls.record_pending(pending_restore.as_deref_mut());
+                record_prereqs_pending!(pending_restore);
+            } else if !promoted {
                 let mut outer_only = None;
                 upstream_tls.restore(&mut set_upstream_tls, &mut outer_only);
                 upstream_tls.record_pending(pending_restore.as_deref_mut());
@@ -10593,10 +10684,11 @@ mod legacy_pex_tests {
 
     /// Register mock covering both the legacy XP mirror-retrain path and the
     /// PEX link-training path on the shared `NV_XP_PL_LINK_CONFIG_0` /
-    /// `NV_XVE_PEX_LINK_CONTROL` (`0x8c040`) register. A write to
-    /// `NV_XVE_LINK_SPEED_CONTROL` (`0x8b8c0`) with the bit-2 hold clear arms the
-    /// next trigger write as a PEX command (the PEX helper clears the inherited
-    /// hold before programming its trigger; the XP mirror path does not).
+    /// `NV_XVE_PEX_LINK_CONTROL` (`0x8c040`) register. A first write to
+    /// `NV_XVE_LINK_SPEED_CONTROL` (`0x8b8c0`) with the bit-2 hold clear arms PEX
+    /// mode; every trigger stays classified as PEX until a later clear-hold write
+    /// restores the hold after at least one PEX trigger (the PEX helper clears the
+    /// inherited hold before programming its trigger; the XP mirror path does not).
     struct LegacyPexMock {
         regs: [u32; 16],
         pex_generation: u32,
@@ -10604,7 +10696,10 @@ mod legacy_pex_tests {
         pex_triggers: u32,
         xp_triggers: u32,
         armed: bool,
-        fail_hold_restore: bool,
+        pex_trigger_seen: bool,
+        fail_hold_restore_after_trigger: bool,
+        fail_hold_restore_once_after_trigger: bool,
+        keep_pex_busy: bool,
         lcs2_writes: u32,
     }
 
@@ -10646,7 +10741,10 @@ mod legacy_pex_tests {
                 pex_triggers: 0,
                 xp_triggers: 0,
                 armed: false,
-                fail_hold_restore: false,
+                pex_trigger_seen: false,
+                fail_hold_restore_after_trigger: false,
+                fail_hold_restore_once_after_trigger: false,
+                keep_pex_busy: false,
                 lcs2_writes: 0,
             }
         }
@@ -10682,10 +10780,22 @@ mod legacy_pex_tests {
                 self.lcs2_writes += 1;
             }
             if offset == NV_XVE_LINK_SPEED_CONTROL && (value & 4) == 0 {
-                if self.fail_hold_restore {
-                    return Err(NvStatus(0x20));
+                if self.pex_trigger_seen {
+                    if self.fail_hold_restore_after_trigger {
+                        return Err(NvStatus(0x20));
+                    }
+                    if self.fail_hold_restore_once_after_trigger {
+                        self.fail_hold_restore_once_after_trigger = false;
+                        return Err(NvStatus(0x20));
+                    }
                 }
-                self.armed = true;
+                if !self.armed {
+                    self.armed = true;
+                    self.pex_trigger_seen = false;
+                } else if self.pex_trigger_seen {
+                    self.armed = false;
+                    self.pex_trigger_seen = false;
+                }
                 if let Some(i) = Self::idx(offset) {
                     self.regs[i] = value;
                 }
@@ -10697,9 +10807,19 @@ mod legacy_pex_tests {
             if offset == NV_XP_PL_LINK_CONFIG_0 && (value & 0x1) != 0 {
                 let requested = 3 - ((value >> 18) & 0x3);
                 if self.armed {
-                    self.armed = false;
+                    self.pex_trigger_seen = true;
                     self.pex_triggers += 1;
-                    self.set_speed(self.pex_generation);
+                    if self.keep_pex_busy {
+                        self.regs[i] = value | 1;
+                    } else {
+                        let reached = if requested >= 3 {
+                            self.pex_generation
+                        } else {
+                            requested
+                        };
+                        self.set_speed(reached);
+                        self.regs[i] = value & !0x1f;
+                    }
                 } else {
                     self.xp_triggers += 1;
                     let reached = if self.mirror_generation == 0 {
@@ -10710,8 +10830,8 @@ mod legacy_pex_tests {
                         requested
                     };
                     self.set_speed(reached);
+                    self.regs[i] = value & !0x1f;
                 }
-                self.regs[i] = value & !0x1f;
             } else {
                 self.regs[i] = value;
             }
@@ -10779,13 +10899,20 @@ mod legacy_pex_tests {
 
     #[test]
     fn legacy_pex_shortfall_returns_the_observed_generation() {
-        let (io, pending, upstream_tls, res) = run_legacy_override(true, 2, 2);
+        // Distinct generations prove the observation came from PEX, not the
+        // mirror retrain: the mirror settles at Gen1 while every PEX retry
+        // (all 11 attempts) stays classified as PEX and settles at Gen2.
+        let (io, pending, upstream_tls, res) = run_legacy_override(true, 2, 1);
         assert_eq!(
             res,
             Ok(Some((PcieSpeed::Gen1, PcieSpeed::Gen3, PcieSpeed::Gen2))),
             "PEX completing below target keeps the achieved speed"
         );
-        assert_eq!(io.pex_triggers, 1);
+        assert_eq!(io.pex_triggers, 11, "all PEX retries stay in PEX mode");
+        assert_eq!(
+            io.xp_triggers, 11,
+            "the mirror retrain owns only its own attempts"
+        );
         assert_eq!(io.speed(), PcieSpeed::Gen2);
         assert_eq!(io.regs[7] & 4, 0);
         assert_eq!(upstream_tls, 3);
@@ -10795,7 +10922,7 @@ mod legacy_pex_tests {
     #[test]
     fn legacy_pex_hold_restore_failure_retains_pending_and_is_cleanup_fatal() {
         let mut io = LegacyPexMock::new(3, 2);
-        io.fail_hold_restore = true;
+        io.fail_hold_restore_after_trigger = true;
         let mut pending = PendingLegacyPcieRestore::default();
         let upstream_tls = core::cell::Cell::new(1u32);
         let res = apply_legacy_bif_pcie_gen_override_with_upstream_and_pending_pex(
@@ -10822,6 +10949,10 @@ mod legacy_pex_tests {
                 })
             ),
             "a retained PEX hold restore failure must be cleanup-fatal: {res:?}"
+        );
+        assert!(
+            io.pex_triggers >= 1,
+            "the PEX trigger ran before the restore failure was injected"
         );
         assert!(pending.pex_fallback);
         assert!(pending.pex_hold_written);
@@ -10893,5 +11024,91 @@ mod legacy_pex_tests {
         assert!(!upstream_only.pex_fallback);
         assert!(!upstream_only.pex_hold_written);
         assert!(upstream_only.is_empty());
+    }
+
+    #[test]
+    fn pex_busy_failure_defers_all_target_restores_to_pending() {
+        let mut io = LegacyPexMock::new(3, 2);
+        io.keep_pex_busy = true;
+        let mut pending = PendingLegacyPcieRestore::default();
+        let upstream_tls = core::cell::Cell::new(1u32);
+        let set_calls = core::cell::Cell::new(0u32);
+        let res = apply_legacy_bif_pcie_gen_override_with_upstream_and_pending_pex(
+            LegacyBifChip::Gp102ToGp104,
+            3,
+            3,
+            test_port(),
+            || upstream_tls.get() as i32,
+            |v| {
+                upstream_tls.set(v);
+                set_calls.set(set_calls.get() + 1);
+                0
+            },
+            Some(&mut pending),
+            true,
+            &mut io,
+            |_| {},
+        );
+        assert!(
+            matches!(
+                res,
+                Err(LegacyBifError {
+                    status: NvStatus(0x65),
+                    cleanup_status: Some(_)
+                })
+            ),
+            "busy PEX completion is cleanup-fatal: {res:?}"
+        );
+        // Only the initial bridge raise wrote the upstream target; the rollback
+        // layers must not restore it while PEX is still busy.
+        assert_eq!(set_calls.get(), 1, "upstream TLS restored while PEX busy");
+        assert_eq!(io.lcs2_writes, 1, "endpoint target restored while PEX busy");
+        assert_eq!(io.xp_triggers, 11, "recovery XP retrain ran while PEX busy");
+        assert!(io.regs[9] & 0x1f != 0, "mock PEX command is still busy");
+        assert!(pending.pex_fallback, "PEX obligation retained");
+        assert_eq!(pending.recovery_retrain_to, Some(PcieSpeed::Gen1));
+        assert!(pending.upstream_tls.is_some(), "upstream target retained");
+        assert!(pending.xve_lcs2.is_some(), "endpoint target retained");
+        assert!(!pending.is_empty());
+    }
+
+    #[test]
+    fn temp_control_cleanup_clearing_hold_removes_pex_hold_obligation() {
+        let mut io = LegacyPexMock::new(3, 2);
+        io.fail_hold_restore_once_after_trigger = true;
+        let mut pending = PendingLegacyPcieRestore::default();
+        let upstream_tls = core::cell::Cell::new(1u32);
+        let res = apply_legacy_bif_pcie_gen_override_with_upstream_and_pending_pex(
+            LegacyBifChip::Gp102ToGp104,
+            3,
+            3,
+            test_port(),
+            || upstream_tls.get() as i32,
+            |v| {
+                upstream_tls.set(v);
+                0
+            },
+            Some(&mut pending),
+            true,
+            &mut io,
+            |_| {},
+        );
+        assert!(
+            matches!(
+                res,
+                Err(LegacyBifError {
+                    status: NvStatus(0x20),
+                    cleanup_status: None
+                })
+            ),
+            "a clean rollback after temp-control hold restore is note-only: {res:?}"
+        );
+        assert!(io.pex_triggers >= 1);
+        assert_eq!(io.regs[7] & 4, 0, "temp-control cleanup cleared the hold");
+        assert!(
+            !pending.pex_hold_written,
+            "hold obligation dropped after cleanup cleared the register"
+        );
+        assert!(pending.is_empty(), "clean rollback leaves nothing pending");
     }
 }
