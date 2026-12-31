@@ -2934,8 +2934,9 @@ impl PcieBifState {
     fn wait_for_training_clear_pex(
         io: &mut impl RegisterIo,
         delay_us: &mut impl FnMut(u32),
-    ) -> Result<(), NvStatus> {
-        Self::wait_for_training_clear_word_pex(io, delay_us).map(|_| ())
+    ) -> Result<PcieSpeed, NvStatus> {
+        let settled = Self::wait_for_training_clear_word_pex(io, delay_us)?;
+        Self::decode_settled_speed_pex(settled)
     }
 
     fn retrain_to_effective_speed_pex(
@@ -3163,10 +3164,7 @@ impl PcieBifState {
             // Never report a no-op match or mid-training baseline while an earlier
             // (e.g. rollback) retrain is still in flight: wait for training to settle
             // and use the settled pre-change speed as `before`.
-            Self::wait_for_training_clear_pex(io, &mut delay_us).map_err(|st| (st, entry_speed))?;
-            self.read_settled_link_status_pex(io, &mut delay_us)
-                .map_err(|st| (st, entry_speed))?
-                .speed
+            Self::wait_for_training_clear_pex(io, &mut delay_us).map_err(|st| (st, entry_speed))?
         } else {
             entry_speed.ok_or((NvStatus(0x56), None))?
         };
@@ -9026,6 +9024,45 @@ mod pex_tests {
                 "{fault:#x}"
             );
         }
+    }
+
+    #[test]
+    fn tracked_transition_keeps_settled_entry_speed_when_next_read_fails() {
+        struct EntrySettledThenFault {
+            reads: u32,
+        }
+        impl RegisterIo for EntrySettledThenFault {
+            fn read32(&mut self, offset: u32) -> Result<u32, NvStatus> {
+                match offset {
+                    NV_XVE_LINK_CONTROL_STATUS => {
+                        self.reads += 1;
+                        match self.reads {
+                            1 => Ok((16 << 20) | LINK_STATUS_TRAINING_BIT | (3 << 16)),
+                            2 => Ok((16 << 20) | (2 << 16)),
+                            _ => Err(NvStatus(0x20)),
+                        }
+                    }
+                    NV_XVE_LINK_CONTROL_STATUS_2 => Ok(1),
+                    _ => Ok(0),
+                }
+            }
+            fn write32(&mut self, _offset: u32, _value: u32) -> Result<(), NvStatus> {
+                Ok(())
+            }
+        }
+        let bif = PcieBifState::new(PcieSpeed::Gen3);
+        let mut regs = EntrySettledThenFault { reads: 0 };
+        // Entry reports Gen3 mid-training; the training-clear poll settles at Gen2;
+        // the following status read fails. The retained baseline must be the settled
+        // Gen2 sample, not the transient training-time Gen3 entry speed.
+        let res = bif.transition_link_speed_with_retrain_tracked(
+            &mut regs,
+            PcieSpeed::Gen1,
+            PcieSpeed::Gen3,
+            false,
+            |_| {},
+        );
+        assert_eq!(res, Err((NvStatus(0x20), Some(PcieSpeed::Gen2))));
     }
 
     #[test]
