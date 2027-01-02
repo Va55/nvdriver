@@ -9,6 +9,7 @@
 //! - `inc/kernel/gpu/gsp/gsp_init_args.h` (`sizeof(GSP_ARGUMENTS_CACHED) == 200`)
 //! - `src/kernel/gpu/gsp/kernel_gsp.c` (`_setupLogBufferBaremetal`, `kgspSetupLibosInitArgs_IMPL`)
 
+use crate::gpu::bar0_poll::read32_checked;
 use crate::gpu::gsp_boot::{
     program_libos_boot_args_addr, LibosMemoryRegionInitArgument, LibosMemoryRegionKind,
     LibosMemoryRegionLoc,
@@ -2033,9 +2034,7 @@ pub fn execute_gsp_sequencer_core_op(
                 }
             })?;
             let fbif_ctl_reg = gsp.fbif_base + flcn_off::FBIF_CTL;
-            let fbif_ctl = io
-                .read32(fbif_ctl_reg)
-                .map_err(HsFalconExecError::Quiesced)?;
+            let fbif_ctl = read32_checked(io, fbif_ctl_reg).map_err(HsFalconExecError::Quiesced)?;
             if let Err(err) = io.write32(fbif_ctl_reg, fbif_ctl | (1 << 7)) {
                 return Err(match io.write32(fbif_ctl_reg, fbif_ctl) {
                     Ok(()) => HsFalconExecError::Quiesced(err),
@@ -2994,6 +2993,22 @@ mod tests {
                 transcfg_restored: false,
             })
         );
+
+        // 5b. CORE_RESET FBIF_CTL PRI fault or bus loss fails closed with Quiesced(INVALID_STATE)
+        // without writing a corrupted FBIF_CTL value or clearing DMACTL.
+        for bad in [u32::MAX, 0xbad0_0000, 0xbadf_5040] {
+            let mut io = SeqCoreIo::new();
+            io.regs.insert(gsp.fbif_base + flcn_off::FBIF_CTL, bad);
+            io.regs.insert(gsp.reg_base + flcn_off::DMACTL, 0x77);
+            assert_eq!(
+                execute_gsp_sequencer_core_op(&mut io, opcode::CORE_RESET, 0, 0, |_| {}),
+                Err(HsFalconExecError::Quiesced(
+                    crate::rmapi::status::INVALID_STATE
+                ))
+            );
+            assert_eq!(io.regs[&(gsp.fbif_base + flcn_off::FBIF_CTL)], bad);
+            assert_eq!(io.regs[&(gsp.reg_base + flcn_off::DMACTL)], 0x77);
+        }
 
         // 6. CORE_START / CORE_WAIT_FOR_HALT errors -> Unquiesced.
         let mut io = SeqCoreIo::new();

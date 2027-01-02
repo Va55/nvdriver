@@ -1112,7 +1112,13 @@ pub extern "C" fn nv_rs_modeset_interface() -> u32 {
 /// Handles `NV0073` (`DispCommon`) RM control commands directly when invoked via
 /// `nv_rs_modeset_op` (`RM_CONTROL` = `0x36`), returning `Some(status)` if handled.
 #[inline(never)]
-unsafe fn try_handle_disp_ctrl(cmd: u32, params_ptr: *mut u8, params_size: u32) -> Option<u32> {
+unsafe fn try_handle_disp_ctrl(
+    h_client: u32,
+    h_object: u32,
+    cmd: u32,
+    params_ptr: *mut u8,
+    params_size: u32,
+) -> Option<u32> {
     unsafe {
         if (cmd >> 16) != 0x0073 {
             return None;
@@ -1121,6 +1127,15 @@ unsafe fn try_handle_disp_ctrl(cmd: u32, params_ptr: *mut u8, params_size: u32) 
             return Some(nv_rs_core::gpu::display::display_channels::NV_ERR_INVALID_ARGUMENT);
         }
         let buf = slice::from_raw_parts_mut(params_ptr, params_size as usize);
+        #[cfg(not(nv_rs_edu_guest))]
+        if cmd == nv_rs_core::gpu::display::display_channels::ctrl::NV0073_CTRL_CMD_SYSTEM_GET_SCANLINE {
+            // Strict lock order: nv_rs_rm_api_lock -> nv_rs_rmapi_lock.
+            let _node_guard = RmapiNodeLockGuard::acquire();
+            if let Some(status) = crate::rmapi_node::disp_get_scanline_live(disp_mut(), h_client, h_object, buf) {
+                return Some(status);
+            }
+        }
+        let _ = (h_client, h_object);
         disp_mut().handle_nv0073_ctrl(cmd, buf, irqs_mut())
     }
 }
@@ -1134,6 +1149,7 @@ unsafe fn try_handle_disp_alloc(nvos21: *mut u8) -> Option<u32> {
         // +0x00 hRoot, +0x04 hObjectParent, +0x08 hObjectNew, +0x0c hClass,
         // +0x10 pAllocParms (u64), +0x18 status (u32)
         let h_client = *(nvos21 as *const u32);
+        let h_parent = *(nvos21.add(0x04) as *const u32);
         let h_object_new = *(nvos21.add(0x08) as *const u32);
         let h_class = *(nvos21.add(0x0c) as *const u32);
         if !DisplayProfile::is_display_rm_class(h_class) {
@@ -1159,7 +1175,20 @@ unsafe fn try_handle_disp_alloc(nvos21: *mut u8) -> Option<u32> {
             ptr::read_unaligned(alloc_parms)
         };
         let status = match disp_mut().alloc_object_for(h_client, h_object_new, h_class, instance, 0) {
-            Ok(_) => NV_OK,
+            Ok(_) => {
+                if h_class == nv_rs_core::gpu::display::display_channels::NV04_DISPLAY_COMMON {
+                    // Record the owning GPU (from the parent device) so `disp_get_scanline_live`
+                    // can resolve this object; it is not in the generic table.
+                    let gpu = {
+                        let _node_guard = RmapiNodeLockGuard::acquire();
+                        crate::rmapi_node::query_object_gpu_id(h_client, h_parent)
+                    };
+                    if let Some(gpu) = gpu {
+                        disp_mut().set_channel_gpu_for(h_client, h_object_new, gpu);
+                    }
+                }
+                NV_OK
+            }
             Err(e) => e,
         };
         Some(status)
@@ -1445,10 +1474,12 @@ unsafe fn modeset_op_locked(ops_cmd: *mut core::ffi::c_void, op_raw: u32, guard:
                     // +0x00 hClient, +0x04 hObject, +0x08 cmd, +0x0c flags,
                     // +0x10 params (u64), +0x18 paramsSize (u32), +0x1c status (u32)
                     let nvos54 = (ops_cmd as *mut u8).add(8);
+                    let h_client = *(nvos54 as *const u32);
+                    let h_object = *(nvos54.add(0x04) as *const u32);
                     let cmd = *(nvos54.add(0x08) as *const u32);
                     let params_ptr = *(nvos54.add(0x10) as *const u64) as *mut u8;
                     let params_size = *(nvos54.add(0x18) as *const u32);
-                    if let Some(status) = try_handle_disp_ctrl(cmd, params_ptr, params_size) {
+                    if let Some(status) = try_handle_disp_ctrl(h_client, h_object, cmd, params_ptr, params_size) {
                         *(nvos54.add(0x1c) as *mut u32) = status;
                         return;
                     }
@@ -3026,6 +3057,7 @@ pub unsafe extern "C" fn nv_rs_nvkms_surface_register(
     height: u32,
     layout: u32,
     format: u32,
+    iso_type: u32,
     backing_token: u64,
     out_surface_handle: *mut u32,
 ) -> i32 {
@@ -3043,6 +3075,7 @@ pub unsafe extern "C" fn nv_rs_nvkms_surface_register(
         height,
         layout,
         format,
+        iso_type,
         backing_token,
     ) {
         Ok(h) => {

@@ -8,6 +8,7 @@
 #ifndef NV_RS_FILE_CLEANUP_HOST_FIXTURE
 #include <linux/module.h>
 #include <linux/workqueue.h>
+#include "nv_rs_wq.h"
 #endif
 struct nv_rs_file_cleanup_queue {struct workqueue_struct *work;};
 struct nv_rs_file_cleanup {
@@ -35,12 +36,25 @@ static void nv_rs_file_cleanup_worker(struct work_struct *work)
 }
 static int nv_rs_file_cleanup_queue_init(struct nv_rs_file_cleanup_queue *queue)
 {
+#ifdef __KERNEL__
+    /* Non-GPL: flush_workqueue is EXPORT_SYMBOL, so the shared system queue is used. */
+    queue->work = NV_RS_SYSTEM_PERCPU_WQ;
+    return 0;
+#else
     queue->work=alloc_ordered_workqueue("nvidia_rs_file_cleanup",WQ_MEM_RECLAIM);
     return queue->work?0:-ENOMEM;
+#endif
 }
 static void nv_rs_file_cleanup_queue_destroy(struct nv_rs_file_cleanup_queue *queue)
 {
+#ifdef __KERNEL__
+    if (queue->work) {
+        flush_workqueue(queue->work);
+        queue->work = NULL;
+    }
+#else
     if(queue->work){destroy_workqueue(queue->work);queue->work=NULL;}
+#endif
 }
 static void nv_rs_file_cleanup_init(struct nv_rs_file_cleanup *item,
         struct nv_rs_file_cleanup_queue *queue,void *context,

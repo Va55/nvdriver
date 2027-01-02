@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT
+// SPDX-License-Identifier: LicenseRef-MITNC-1.1
 /* Guest userspace test of the Rust RM API nodes: the client-level slice and the device,
  * subdevice, BinaryApi and confidential-compute classes driven end to end through the
  * character devices, with the QEMU EDU function as the one bound GPU (the test module
@@ -144,9 +144,8 @@ static int reap(pid_t *child)
     return WIFEXITED(status) ? WEXITSTATUS(status) : -1;
 }
 static void on_alarm(int number) { (void)number; }
-/* The entry gate (entry_gate.h): while it is closed an ioctl and a close sleep, a signal ends an ioctl with EINTR, and
- * all of them go through once it opens. An open of the GPU's misc node does not sleep but gets EAGAIN, and an open of
- * the control node does not wait. Not counted in `checks`: the recorded results keep their number. */
+/* The entry gate (entry_gate.h): while it is closed an ioctl, a close and an open of the GPU's node sleep, a signal ends
+ * an ioctl with EINTR, and all of them go through once it opens. An open of the control node does not wait. Not counted in `checks`: the recorded results keep their number. */
 static int gate_checks(int fd)
 {
     struct sigaction interrupt = { .sa_handler = on_alarm }; /* no SA_RESTART */
@@ -165,8 +164,7 @@ static int gate_checks(int fd)
     error = errno;
     CHECK(setitimer(ITIMER_REAL, &off, NULL) == 0);
     CHECK(result == -1 && error == EINTR);
-    CHECK(open(GPU_NODE, O_RDWR | O_CLOEXEC) == -1 && errno == EAGAIN);
-    for (int what = 0; what < 2; what++) {
+    for (int what = 0; what < 3; what++) {
         int ready[2];
         char byte;
         CHECK(pipe(ready) == 0);
@@ -181,8 +179,10 @@ static int gate_checks(int fd)
                 _exit(1);
             if (what == 0)
                 ok = ioctl(fd, ESC(0xd2, sizeof v), &v) == 0;
-            else
+            else if (what == 1)
                 ok = close(own) == 0;
+            else
+                ok = open(GPU_NODE, O_RDWR | O_CLOEXEC) >= 0;
             _exit(ok && write(ready[1], "", 1) == 1 ? 0 : 1);
         }
         /* it must go to sleep in that call: asleep alone does not say so, an open that got through would sleep in the
@@ -269,7 +269,7 @@ static int batch_sample(int fd, unsigned pages, int mode, uint64_t *total)
         uint64_t end = batch_ns();
         if (alias == MAP_FAILED)
             return -1;
-        int bad = !start || end <= start;
+        int bad = !start || end < start;
         for (unsigned page = 0; page < pages; ++page)
             if (alias[page * 4096 + page] != pattern(page))
                 bad = 1;
@@ -277,7 +277,9 @@ static int batch_sample(int fd, unsigned pages, int mode, uint64_t *total)
             return -1;
         *total += end - start;
     }
-    return 0;
+    /* Two guest clock reads can share a tick. Check all eight mappings and
+     * require a positive total, as tools/vm/guest_results.py does. */
+    return *total ? 0 : -1;
 }
 static int page_batch_benchmark(int fd)
 {

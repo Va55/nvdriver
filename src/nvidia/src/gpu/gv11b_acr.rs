@@ -169,10 +169,7 @@ impl SecurityState {
 
 const GENERIC: NvStatus = NvStatus(0xffff);
 
-/// Returns `true` if `val` is a PRI bus fault or unpowered all-ones readback.
-pub const fn is_pri_error(v: u32) -> bool {
-    v == u32::MAX || (v >> 20) == 0xbad
-}
+pub use super::bar0_poll::is_pri_fault_word as is_pri_error;
 
 fn read_checked_status<R: RegisterIo>(io: &mut R, reg: u32) -> Result<u32, NvStatus> {
     let val = io.read32(reg)?;

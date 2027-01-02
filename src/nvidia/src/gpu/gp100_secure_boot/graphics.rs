@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT
+// SPDX-License-Identifier: LicenseRef-MITNC-1.1
 //! GR and PFIFO around the ACR's run: their reset, the MMU's debug buffers, and at the end the
 //! start of GPCCS and FECS.
 use super::{

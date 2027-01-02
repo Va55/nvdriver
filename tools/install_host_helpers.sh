@@ -21,6 +21,162 @@ nvdriver_stop_persistenced() {
   fi
 }
 
+# Pause NVIDIA Container Toolkit's path-triggered CDI refresh during stock
+# replacement (#4053): depmod rewrites modules.dep before modprobe nvidia_rs,
+# which otherwise fires nvidia-cdi-refresh.service and reloads stock nvidia.
+nvdriver_cdi_unit_loaded() {
+  local load_state
+  load_state=$(systemctl show -p LoadState --value "$1" 2>/dev/null || true)
+  [ "$load_state" = "loaded" ]
+}
+
+nvdriver_cdi_unit_active_or_activating() {
+  local state=""
+  if state=$(systemctl is-active "$1" 2>/dev/null); then
+    return 0
+  fi
+  case "$state" in
+    active|activating|reloading) return 0 ;;
+  esac
+  return 1
+}
+
+nvdriver_cdi_pause_lock_acquire() {
+  local lock="${NVDRIVER_CDI_PAUSE_LOCK:-/run/lock/nvdriver-cdi-refresh.lock}"
+  local tries="${NVDRIVER_CDI_PAUSE_LOCK_TRIES:-60}"
+  if [ "${CDI_PAUSE_LOCK_HELD:-0}" = "1" ]; then
+    return 0
+  fi
+  sudo mkdir -p -- "$(dirname -- "$lock")" 2>/dev/null || true
+  while ! sudo mkdir -- "$lock" 2>/dev/null; do
+    tries=$((tries - 1))
+    if [ "$tries" -le 0 ]; then
+      echo "ABORT: cannot acquire $lock for CDI refresh pause coordination." >&2
+      return 1
+    fi
+    sleep 1
+  done
+  CDI_PAUSE_LOCK_HELD=1
+}
+
+nvdriver_cdi_pause_lock_release() {
+  local lock="${NVDRIVER_CDI_PAUSE_LOCK:-/run/lock/nvdriver-cdi-refresh.lock}"
+  if [ "${CDI_PAUSE_LOCK_HELD:-0}" = "1" ]; then
+    CDI_PAUSE_LOCK_HELD=0
+    sudo rmdir -- "$lock" 2>/dev/null || true
+  fi
+}
+
+nvdriver_stop_cdi_refresh() {
+  local owner_file="${NVDRIVER_CDI_PAUSE_OWNER:-/run/lock/nvdriver-cdi-refresh.owner}"
+  local path_loaded=0 path_active=0 prior_paused=0 service_loaded=0
+  CDI_REFRESH_PATH_WAS_ACTIVE=0
+  CDI_REFRESH_PAUSE_TOKEN=""
+  CDI_REFRESH_PATH_RESTORED=0
+  CDI_PAUSE_LOCK_HELD="${CDI_PAUSE_LOCK_HELD:-0}"
+  if [ "$1" != "1" ] || ! command -v systemctl >/dev/null 2>&1; then
+    return 0
+  fi
+  if nvdriver_cdi_unit_loaded nvidia-cdi-refresh.path; then
+    path_loaded=1
+  fi
+  if nvdriver_cdi_unit_loaded nvidia-cdi-refresh.service; then
+    service_loaded=1
+  fi
+  if [ "$path_loaded" = "0" ] && [ "$service_loaded" = "0" ] && ! sudo test -f "$owner_file" 2>/dev/null; then
+    return 0
+  fi
+  nvdriver_cdi_pause_lock_acquire || return 1
+  if sudo test -f "$owner_file" 2>/dev/null; then
+    prior_paused=1
+  fi
+  if [ "$path_loaded" = "1" ] && nvdriver_cdi_unit_active_or_activating nvidia-cdi-refresh.path; then
+    path_active=1
+    if ! sudo systemctl stop nvidia-cdi-refresh.path 2>/dev/null; then
+      nvdriver_cdi_pause_lock_release
+      echo "ABORT: failed to stop nvidia-cdi-refresh.path; stop it before replacing stock nvidia." >&2
+      return 1
+    fi
+    CDI_REFRESH_PATH_WAS_ACTIVE=1
+  fi
+  if [ "$path_active" = "1" ] || [ "$prior_paused" = "1" ]; then
+    CDI_REFRESH_PAUSE_TOKEN="$$-${RANDOM:-0}"
+    if ! printf '%s\n' "$CDI_REFRESH_PAUSE_TOKEN" | sudo tee "$owner_file" >/dev/null 2>&1; then
+      CDI_REFRESH_PAUSE_TOKEN=""
+      nvdriver_cdi_pause_lock_release
+      echo "ABORT: failed to record CDI refresh pause ownership at $owner_file." >&2
+      return 1
+    fi
+    CDI_REFRESH_PATH_WAS_ACTIVE=1
+  fi
+  # Stop an activating or active oneshot refresh service without an is-active guard (#4053).
+  if [ "$service_loaded" = "1" ]; then
+    if ! sudo systemctl stop nvidia-cdi-refresh.service 2>/dev/null; then
+      nvdriver_cdi_pause_lock_release
+      echo "ABORT: failed to stop nvidia-cdi-refresh.service; wait for it to finish or stop it before replacing stock nvidia." >&2
+      return 1
+    fi
+  fi
+  nvdriver_cdi_pause_lock_release
+}
+
+nvdriver_restore_cdi_refresh() {
+  local refresh_service="${1:-0}"
+  local owner_file="${NVDRIVER_CDI_PAUSE_OWNER:-/run/lock/nvdriver-cdi-refresh.owner}"
+  local current_owner=""
+  CDI_REFRESH_PATH_RESTORED=0
+  if [ "${CDI_REFRESH_PATH_WAS_ACTIVE:-0}" != "1" ]; then
+    nvdriver_cdi_pause_lock_release
+    return 0
+  fi
+  if ! nvdriver_cdi_pause_lock_acquire; then
+    echo "WARN: could not acquire CDI pause lock to restore nvidia-cdi-refresh.path; check 'systemctl status nvidia-cdi-refresh.path'." >&2
+    return 0
+  fi
+  if [ -n "${CDI_REFRESH_PAUSE_TOKEN:-}" ] && sudo test -f "$owner_file" 2>/dev/null; then
+    current_owner=$(sudo cat -- "$owner_file" 2>/dev/null || true)
+    if [ -n "$current_owner" ] && [ "$current_owner" != "$CDI_REFRESH_PAUSE_TOKEN" ]; then
+      # A newer overlapping installer claimed pause ownership; leave the path paused for it.
+      CDI_REFRESH_PATH_WAS_ACTIVE=0
+      nvdriver_cdi_pause_lock_release
+      return 0
+    fi
+  fi
+  if sudo systemctl start nvidia-cdi-refresh.path 2>/dev/null; then
+    sudo rm -f -- "$owner_file" 2>/dev/null || true
+    CDI_REFRESH_PATH_WAS_ACTIVE=0
+    CDI_REFRESH_PATH_RESTORED=1
+    if [ "$refresh_service" = "1" ]; then
+      sudo systemctl start nvidia-cdi-refresh.service 2>/dev/null || \
+        echo "WARN: nvidia-cdi-refresh.service did not refresh; run 'sudo systemctl restart nvidia-cdi-refresh.service'." >&2
+    fi
+  else
+    echo "WARN: nvidia-cdi-refresh.path did not restart; check 'systemctl status nvidia-cdi-refresh.path'." >&2
+  fi
+  nvdriver_cdi_pause_lock_release
+}
+
+# Refuse to report a replacement install verified if stock nvidia reloaded
+# during the install window or remained pinned with no boot-time takeover (#4053).
+nvdriver_verify_stock_absent() {
+  local unload_stock="$1" autoload="$2" configure_modprobe="$3" stock_was_pinned="$4" module_root="$5"
+  if [ "$unload_stock" != "1" ]; then
+    return 0
+  fi
+  if [ ! -d "$module_root/nvidia" ] || [ -L "$module_root/nvidia" ]; then
+    return 0
+  fi
+  if [ "$stock_was_pinned" != "1" ]; then
+    echo "ABORT: stock nvidia reloaded during install and reclaimed the GPU; nvidia_rs is not active." >&2
+    return 1
+  fi
+  if [ "$autoload" != "1" ] && [ "$configure_modprobe" = "1" ]; then
+    echo "ABORT: stock nvidia is still pinned and AUTOLOAD=0 does not switch drivers at boot; stop GPU users and rerun, or pass AUTOLOAD=1." >&2
+    return 1
+  fi
+  return 0
+}
+
 nvdriver_owns_devnode_mount() {
   local dst="$1" root="$2" src="" src_identity dst_identity name index
   name=$(basename -- "$dst")

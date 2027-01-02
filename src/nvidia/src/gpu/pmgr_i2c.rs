@@ -271,6 +271,9 @@ pub struct Ina3221Reading {
     pub mfg_id: u16,
     pub die_id: u16,
     pub ch_mw: [u32; 3],
+    /// Current in mA and bus voltage in mV of each channel: the two values that make `ch_mw`.
+    pub ch_ma: [u32; 3],
+    pub ch_mv: [u32; 3],
     pub total_mw: u32,
 }
 
@@ -610,10 +613,12 @@ where
             mfg_id,
             die_id,
             ch_mw: [0; 3],
+            ch_ma: [0; 3],
+            ch_mv: [0; 3],
             total_mw: 0,
         });
     }
-    let mut ch_mw = [0u32; 3];
+    let (mut ch_mw, mut ch_ma, mut ch_mv) = ([0u32; 3], [0u32; 3], [0u32; 3]);
     let mut total_mw = 0u32;
     let regs_pair = [
         (INA3221_REG_CH1_SHUNT, INA3221_REG_CH1_BUS),
@@ -632,14 +637,16 @@ where
         if bus == 0xffff {
             return Err(I2cError::InvalidSample);
         }
-        let mw = ina3221_channel_mw_fxp8_8(shunt, bus, shunt_fxp8_8[i]);
-        ch_mw[i] = mw;
+        let (mw, ma, mv) = ina3221_channel_fxp8_8(shunt, bus, shunt_fxp8_8[i]);
+        (ch_mw[i], ch_ma[i], ch_mv[i]) = (mw, ma, mv);
         total_mw = total_mw.saturating_add(mw);
     }
     Ok(Ina3221Reading {
         mfg_id,
         die_id,
         ch_mw,
+        ch_ma,
+        ch_mv,
         total_mw,
     })
 }
@@ -671,18 +678,30 @@ pub const fn ina3221_channel_mw(shunt_raw: u16, bus_raw: u16, shunt_mohm: u32) -
 /// Converts INA3221 raw shunt/bus registers to channel power in milliwatts for a shunt
 /// resistance encoded in UFXP8.8 milliohms (`1/256 mOhm`).
 pub const fn ina3221_channel_mw_fxp8_8(shunt_raw: u16, bus_raw: u16, shunt_fxp8_8: u32) -> u32 {
+    ina3221_channel_fxp8_8(shunt_raw, bus_raw, shunt_fxp8_8).0
+}
+
+/// The power in mW of [`ina3221_channel_mw_fxp8_8`], with the current in mA and the bus voltage in
+/// mV that make it. All are 0 for a channel without a shunt.
+const fn ina3221_channel_fxp8_8(
+    shunt_raw: u16,
+    bus_raw: u16,
+    shunt_fxp8_8: u32,
+) -> (u32, u32, u32) {
     if shunt_fxp8_8 == 0 {
-        return 0;
+        return (0, 0, 0);
     }
+    let bus_mv = ((bus_raw >> 3) as u64) * 8;
     let shunt_signed = (shunt_raw as i16) >> 3;
     if shunt_signed <= 0 {
-        return 0;
+        return (0, 0, bus_mv as u32);
     }
     let shunt_uv = (shunt_signed as u64) * 40;
-    let bus_mv = ((bus_raw >> 3) as u64) * 8;
     // I (mA) = V_shunt (uV) / (R_shunt_fxp8_8 / 256 mOhm) = (V_shunt * 256) / R_shunt_fxp8_8.
     let current_ma = (shunt_uv * 256) / (shunt_fxp8_8 as u64);
-    ((bus_mv * current_ma) / 1_000) as u32
+    // Rounded to nearest, as in the PMU firmware of stock 580.178.04 (`0x139e5`).
+    let mw = (bus_mv * current_ma + 500) / 1_000;
+    (mw as u32, current_ma as u32, bus_mv as u32)
 }
 
 #[cfg(test)]

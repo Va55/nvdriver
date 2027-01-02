@@ -1,4 +1,4 @@
-//! The heap the 615.71.09 CPU-RM reports for an AD10x GPU run by GSP-RM (Linux, PMA): `NV2080_CTRL_FB_INFO_INDEX_
+//! The heap the 615.71.09 CPU-RM reports for a TU10x/TU11x or AD10x GPU run by GSP-RM (Linux, PMA): `NV2080_CTRL_FB_INFO_INDEX_
 //! HEAP_SIZE` is `pmaGetTotalMemory` (mem_mgr_gm107.c `_fbGetFbInfos`), the sum of the PMA regions, and CUDA reports
 //! that sum as the device's total memory.
 //!
@@ -18,7 +18,8 @@
 //! 4 KiB pages, 64 KiB big pages: `kgmmuGetMaxBigPageSize_GM107` returns 128 KiB only with per-VA-space big pages,
 //! which kern_gmmu.c `_kgmmuInitRegistryOverrides` leaves off without `RmDisableBigPagePerAddressSpace`, so it returns
 //! `defaultBigPageSize`, 64 KiB on AD10x in g_kern_gmmu_nvoc.c), the maximum context size (`memmgrGetMaxContextSize_
-//! AD102` -> `_GA100` -> `_TU102`: 32 MiB with PMA plus 7 MiB for CeUtils; the GA100 100 MiB applies to GSP-RM only),
+//! AD102` -> `_GA100` -> `_TU102`, on Turing `_TU102` itself: 32 MiB with PMA plus 7 MiB for CeUtils; the GA100
+//! 100 MiB applies to GSP-RM only; Turing adds [`TURING_CONTEXT_RESERVE`], GB20x [`GB20X_CLIENT_CONTEXT_RESERVE`]),
 //! 1 MiB for UVM (`memmgrCalcReservedFbSpaceForUVM_GM107`), and the MMU fault buffers (0: both are in system memory
 //! without confidential compute, `kgmmuFaultBufferGetAddressSpace`); no registry increase, no attribute buffer
 //! (`memmgrGetGrHeapReservationSize_b2b553`), no fault method buffers (GSP-RM's). The sum is rounded up to 64 KiB.
@@ -51,6 +52,11 @@ use crate::gpu::gsp_gmc::FbRegion;
 const MIB: u64 = 1 << 20;
 /// `memmgrGetMaxContextSize_GB202` adds 50 MiB on the default GSP client.
 pub const GB20X_CLIENT_CONTEXT_RESERVE: u64 = 50 * MIB;
+/// `memmgrGetMaxContextSize_GV100` (the base of `_TU102`) adds 120 MiB when GR context buffers cannot come from PMA
+/// (`!ctxBufPoolIsSupported`): `PDB_PROP_GPU_MOVE_CTX_BUFFERS_TO_PMA` is `gpuIsCtxBufAllocInPmaSupported_HAL`, which
+/// only GA100 and later implement, so on every Turing. Stock 620.73.04 on the RTX 2080 reserves 159 MiB of contexts
+/// [O].
+pub const TURING_CONTEXT_RESERVE: u64 = 120 * MIB;
 const PAGE_64K: u64 = 0x1_0000;
 /// `kgmmuGetMaxBigPageSize_GM107` -> `defaultBigPageSize` (AD10x, per-VA-space big pages off).
 const BIG_PAGE: u64 = 0x1_0000;
@@ -59,8 +65,8 @@ const fn round_up(x: u64, a: u64) -> u64 {
     x.div_ceil(a) * a
 }
 
-/// The parts of the CPU-RM's reserved heap, as `memmgrCalcReservedFbSpaceHal_GM107` adds them up for an AD10x GSP
-/// client on Linux. Its fault buffers and fault method buffers are 0 there.
+/// The parts of the CPU-RM's reserved heap, as `memmgrCalcReservedFbSpaceHal_GM107` adds them up for a TU10x/TU11x or
+/// AD10x GSP client on Linux. Its fault buffers and fault method buffers are 0 there.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct HeapParts {
     /// circular buffer & fudge, the only fast part
@@ -92,9 +98,9 @@ impl HeapParts {
     }
 }
 
-/// `memmgrCalcReservedFbSpaceHal_GM107` for an AD10x GSP client on Linux: the CPU-RM reserved heap (fast + slow)
-/// for `usable` bytes of non-reserved video memory and a user register access map of `access_map` bytes
-/// (`pGpu->userRegisterAccessMapSize`, 0 when GSP-RM reports none), capped at half of `usable`.
+/// `memmgrCalcReservedFbSpaceHal_GM107` for a TU10x/TU11x or AD10x GSP client on Linux: the CPU-RM reserved heap
+/// (fast + slow) for `usable` bytes of non-reserved video memory and a user register access map of `access_map`
+/// bytes (`pGpu->userRegisterAccessMapSize`, 0 when GSP-RM reports none), capped at half of `usable`.
 pub const fn reserved_heap(usable: u64, access_map: u64, extra_context: u64) -> u64 {
     let p = HeapParts::of(usable, access_map, extra_context);
     let fast = p.circular;

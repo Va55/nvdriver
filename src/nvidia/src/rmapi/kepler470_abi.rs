@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT
+// SPDX-License-Identifier: LicenseRef-MITNC-1.1
 //! Offline query and validation interface over the 470.256.02 legacy-RM control
 //! catalogue: class/ancestry lookup, exported-method lookup, caller/parameter-size
 //! metadata checks, and an explicit "not ported" dispatch placeholder.

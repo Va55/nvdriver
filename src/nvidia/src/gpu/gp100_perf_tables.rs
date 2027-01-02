@@ -10,16 +10,19 @@
 use super::gp100_vbios_tables::{
     records, table_v10, u16_at, u32_at, Error, Gp100Rom, Result, Table,
 };
+use super::vfe_table::{
+    self, Equation, Fault, Variable, EQU_COMPARE, EQU_DISABLED, EQU_MINMAX, EQU_QUADRATIC,
+    EQU_QUADRATIC_FXP, NO_EQUATION, VAR_DISABLED, VAR_PRODUCT, VAR_SENSED_FUSE, VAR_SENSED_TEMP,
+    VAR_VOLTAGE,
+};
 
 const MAX_PSTATES: usize = 16;
 const PSTATE_CLOCKS: usize = super::gp100_clock_tables::DOMAIN_COUNT;
 const PSTATE_BYTES: usize = 3 + PSTATE_CLOCKS * 6;
 const BASE_CLOCK_BYTES: usize = 1 + 4 * 10;
 const MAX_BASE_CLOCKS: usize = 16;
-const MAX_VARIABLES: usize = 16;
+pub const MAX_VARIABLES: usize = 16;
 const MAX_EQUATIONS: usize = 255;
-const VARIABLE_BYTES: usize = 0x19;
-const EQUATION_BYTES: usize = 0x18;
 const MAX_FIELDS: usize = 32;
 const MAX_FIELD_REGISTERS: usize = 16;
 const MAX_THERM_DEVICES: usize = 32;
@@ -202,23 +205,6 @@ impl<'a> BaseClocks<'a> {
     }
 }
 
-/// VFE 3.x variable types (nvgpu `VBIOS_VFE_3X_VAR_ENTRY_TYPE_*`).
-pub const VAR_DISABLED: u8 = 0;
-pub const VAR_VOLTAGE: u8 = 2;
-pub const VAR_SENSED_TEMP: u8 = 3;
-pub const VAR_SENSED_FUSE: u8 = 4;
-pub const VAR_PRODUCT: u8 = 5;
-
-/// VFE 3.x equation types (nvgpu `VBIOS_VFE_3X_EQU_ENTRY_TYPE_*`).
-pub const EQU_DISABLED: u8 = 0;
-pub const EQU_QUADRATIC: u8 = 1;
-pub const EQU_MINMAX: u8 = 2;
-pub const EQU_COMPARE: u8 = 3;
-pub const EQU_QUADRATIC_FXP: u8 = 4;
-
-pub type Variable = [u8; VARIABLE_BYTES];
-pub type Equation = [u8; EQUATION_BYTES];
-
 /// VFE variables and equations with the BIT `V` fuse field tables.
 pub struct Vfe<'a> {
     variables: &'a [Variable],
@@ -249,25 +235,17 @@ impl<'a> Vfe<'a> {
     pub fn from_rom(rom: &Gp100Rom<'a>, thermal: &Thermal<'_>) -> Result<Self> {
         let table = Table::Vfe;
         let data = rom.perf_table(table, 0x20)?;
-        let &[0x30, 7, 0x19, nv, 0x18, ne, polling_period_ms, ..] = data else {
-            return Err(Error::Header(table));
-        };
-        let (nv, ne) = (usize::from(nv), usize::from(ne));
-        if nv == 0 || nv > MAX_VARIABLES || ne == 0 || ne > MAX_EQUATIONS {
-            return Err(Error::Header(table));
-        }
-        let variables = records(table, data, 7, VARIABLE_BYTES, nv)?
-            .as_chunks::<VARIABLE_BYTES>()
-            .0;
-        let equations = records(table, data, 7 + nv * VARIABLE_BYTES, EQUATION_BYTES, ne)?
-            .as_chunks::<EQUATION_BYTES>()
-            .0;
+        let rows =
+            vfe_table::split(data, MAX_VARIABLES, MAX_EQUATIONS).map_err(|fault| match fault {
+                Fault::Header => Error::Header(table),
+                Fault::Truncated => Error::Truncated(table),
+            })?;
         let vfe = Self {
-            variables,
-            equations,
+            variables: rows.variables,
+            equations: rows.equations,
             fields: vfield_rows(rom, Table::VfieldFields, 0, MAX_FIELDS)?,
             field_registers: vfield_rows(rom, Table::VfieldRegisters, 2, MAX_FIELD_REGISTERS)?,
-            polling_period_ms,
+            polling_period_ms: rows.polling_period_ms,
         };
         vfe.check_fields()?;
         vfe.check_variables(thermal)?;
@@ -335,7 +313,7 @@ impl<'a> Vfe<'a> {
                 }
                 VAR_PRODUCT => {
                     // Both operands are earlier, enabled variables.
-                    for operand in [variable[9], variable[10]] {
+                    for operand in vfe_table::variable_operands(variable).unwrap_or_default() {
                         let earlier = self.variables[..index].get(usize::from(operand));
                         if earlier.is_none_or(|v| v[0] == VAR_DISABLED) {
                             return Err(reference);
@@ -354,14 +332,6 @@ impl<'a> Vfe<'a> {
             .is_some_and(|e| e[0] != EQU_DISABLED)
     }
 
-    fn successors(equation: &Equation) -> [u8; 3] {
-        match equation[0] {
-            EQU_MINMAX => [equation[2], equation[0x0b], equation[0x0c]],
-            EQU_COMPARE => [equation[2], equation[0x0f], equation[0x10]],
-            _ => [equation[2], SKIP, SKIP],
-        }
-    }
-
     fn check_equations(&self) -> Result<()> {
         for (index, equation) in self.equations.iter().enumerate() {
             let bad = Error::Record(Table::Vfe, index as u8);
@@ -369,7 +339,7 @@ impl<'a> Vfe<'a> {
             match equation[0] {
                 // Disabled equations are blank: no variable, no successor.
                 EQU_DISABLED => {
-                    if !crate::le::idx::eq(&equation[1..3], &[SKIP, SKIP])
+                    if !crate::le::idx::eq(&equation[1..3], &[SKIP, NO_EQUATION])
                         || equation[3..].iter().any(|&b| b != 0)
                     {
                         return Err(bad);
@@ -389,40 +359,23 @@ impl<'a> Vfe<'a> {
             if equation[0x17] > 4 {
                 return Err(bad);
             }
-            let [next, first, second] = Self::successors(equation);
-            if (next != SKIP && !self.equation_enabled(next))
-                || (equation[0] == EQU_MINMAX || equation[0] == EQU_COMPARE)
-                    && !(self.equation_enabled(first) && self.equation_enabled(second))
+            let next = equation[2];
+            let branches = vfe_table::branch_equations(equation);
+            if next != NO_EQUATION && !self.equation_enabled(next)
+                || branches.is_some_and(|to| to.iter().any(|&to| !self.equation_enabled(to)))
             {
                 return Err(reference);
             }
         }
-        // No cycles: resolve equations whose successors are resolved.
-        let mut resolved = [false; MAX_EQUATIONS];
-        loop {
-            let mut progress = false;
-            let mut pending = false;
-            for (index, equation) in self.equations.iter().enumerate() {
-                if equation[0] == EQU_DISABLED || resolved[index] {
-                    continue;
-                }
-                let ready = Self::successors(equation)
-                    .iter()
-                    .all(|&n| n == SKIP || resolved[usize::from(n)]);
-                if ready {
-                    resolved[index] = true;
-                    progress = true;
-                } else {
-                    pending = true;
-                }
-            }
-            if !pending {
-                return Ok(());
-            }
-            if !progress {
-                return Err(Error::Reference(Table::Vfe, u8::MAX));
-            }
+        // No cycles.
+        if !vfe_table::resolve(
+            |index| self.equations.get(usize::from(index)).copied(),
+            |equation| equation[0] != EQU_DISABLED,
+            |_, _| true,
+        ) {
+            return Err(Error::Reference(Table::Vfe, u8::MAX));
         }
+        Ok(())
     }
 
     /// Check that every equation index another table names is enabled.
@@ -592,6 +545,7 @@ impl<'a> Thermal<'a> {
 pub(super) mod tests {
     extern crate std;
     use super::super::gp100_vbios_tables::fixture::{table, Image};
+    use super::super::vfe_table::{EQUATION_BYTES, VARIABLE_BYTES};
     use super::*;
     use std::vec::Vec;
 

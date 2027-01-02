@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT
+// SPDX-License-Identifier: LicenseRef-MITNC-1.1
 /* Export all 76 nv_rs_uvm_iface_* Rust FFI entry points from nvidia_rs.ko.
  *
  * Keeping these in the nv_rs_* namespace avoids colliding with stock nvidia.ko's

@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT
+// SPDX-License-Identifier: LicenseRef-MITNC-1.1
 //! GP104 SEC2 EMEM command/message queue transport for signed FECS/GPCCS bootstrap.
 //! Stock `580.178.04` `nv-kernel.o_binary` offsets: `_nv055749rm`/`_nv055594rm`
 //! (`0x87a00`/`0x87a04`/`0x87a30`/`0x87a34`), `_nv055648rm` (`0x87ac0`/`0x87ac4`), `_nv055741rm` (`0x100_0000`).

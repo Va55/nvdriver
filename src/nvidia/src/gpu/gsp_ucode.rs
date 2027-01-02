@@ -105,7 +105,9 @@ pub const FALCON_BL_CODE_SIZE: u32 = 0x200;
 
 /// The Booters of tag 580.196.07 (`tools/extract_gsp_bindata.py --release 580.196.07`; the notices in
 /// `licenses/gsp-rm-boot-ga102-mit.txt` and `licenses/gsp-booter-tu10x-mit.txt`): new ucode for every family, same
-/// layout. The bootloaders of 580.196.07 are byte-identical to 580.178.04's.
+/// layout. The bootloaders of 580.196.07 are byte-identical to 580.178.04's. Later GMCAPI releases whose OGKM
+/// Turing Booters equal this set (620.73.04, 620.85.02, 621.73.03) record `Firmware::tu_booters =
+/// Some(V580_196_07)` and select these images; they are not copied under `ucode/<release>/`.
 const BOOTERS_580_196: [(&[u8], &[u8]); 3] = [
     (
         include_bytes!("ucode/580.196.07/booter_load_tu102.bin"),
@@ -121,7 +123,8 @@ const BOOTERS_580_196: [(&[u8], &[u8]); 3] = [
     ),
 ];
 
-/// Booter Load and Unload for a firmware family and GSP-RM release, or `None` when none is bundled.
+/// Booter Load and Unload for a firmware family and bundled Booter set ([`GspFwRelease`]), or `None` when none
+/// is bundled. GMCAPI profiles map to a set via [`crate::profile::Firmware::tu_booters`] (content match).
 pub const fn booters_for(
     family: GspFirmwareChipFamily,
     release: GspFwRelease,
@@ -306,7 +309,9 @@ mod tests {
             let (ol, _) = booters_for(f, GspFwRelease::V580_178_04).unwrap();
             assert_ne!(l, ol, "{f:?}");
         }
+        // GMCAPI releases with equal OGKM Booters select V580_196_07 via Firmware::tu_booters; no per-release copy.
         assert!(booters_for(Tu10x, GspFwRelease::V620_73_04).is_none());
+        assert!(booters_for(Tu10x, GspFwRelease::V620_85_02).is_none());
     }
 
     #[test]

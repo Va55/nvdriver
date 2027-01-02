@@ -1,5 +1,6 @@
 extern crate std;
 use super::*;
+use crate::gpu::gv100_pmu_tables as tables;
 use crate::gpu::pmu_clk_groups::tests as clocks;
 use crate::gpu::pmu_volt::target_volt_uv_for_ndiv;
 use std::vec::Vec;
@@ -125,6 +126,28 @@ fn a_fuse_that_can_not_be_used_counts_as_the_slowest_die() {
     );
 }
 
+/// The PMU reads the value for a card without the fuse as 32 bits (`0x1b918`), so the table it gets must
+/// hold all of them.
+#[test]
+fn the_value_without_a_fuse_is_sent_whole() {
+    let mut rom = rom();
+    let at = VFE + 7 + 13;
+    rom[at..at + 4].copy_from_slice(&0x0102_0304u32.to_le_bytes());
+    let vb = Vbios::new(&rom, 0, rom.len() as u32, 0).unwrap();
+    let variables = tables::GROUPS.iter().position(|g| g.class == 0x19).unwrap();
+    let mut sent = [0u8; 4];
+    tables::emit(&vb, variables, &mut |at, byte| {
+        if let Some(slot) = (at as usize)
+            .checked_sub(0x30 + 0x148)
+            .and_then(|i| sent.get_mut(i))
+        {
+            *slot = byte;
+        }
+    })
+    .unwrap();
+    assert_eq!(sent, [4, 3, 2, 1]);
+}
+
 #[test]
 fn swapped_or_unknown_tables_are_noticed() {
     let changed = |at: usize, value: u8| {
@@ -162,7 +185,7 @@ fn swapped_or_unknown_tables_are_noticed() {
     }
 }
 
-/// Limits above the largest number of the calculation have the same value there. Their order still counts.
+/// Also limits far above every clock and voltage count, and their order.
 #[test]
 fn an_upside_down_range_of_large_or_equal_limits_is_noticed() {
     // The ranges of the temperature x voltage variable and of the equation of the guard.
@@ -173,7 +196,7 @@ fn an_upside_down_range_of_large_or_equal_limits_is_noticed() {
             ([3e10, 2e10], false),
             ([-2e10, -3e10], false),
             ([f32::MAX, f32::MIN], false),
-            ([3e10, 3e10], true),
+            ([1e9, 1e9], true),
             ([0.0, -0.0], true),
             ([-0.0, 0.0], true),
             ([1e-9, 0.0], false),

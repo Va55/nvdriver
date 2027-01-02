@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT
+// SPDX-License-Identifier: LicenseRef-MITNC-1.1
 //! Pascal SM numbering: which TPC gets which SM id, and how a TPC is named in each table.
 //!
 //! Covers `ppc_nr` PES groups per GPC (`1..=3`: 1 on GP107, 2 on GP100, 3 on

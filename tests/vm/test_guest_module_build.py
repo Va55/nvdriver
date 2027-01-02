@@ -80,7 +80,11 @@ class GuestModuleBuildTests(unittest.TestCase):
             "objtree := $(CURDIR)\n"
             "include $(src)/Makefile\n"
             "modules:\n"
-            '\t@test -n "$(filter -DNV_RS_HAVE_TIMER_DELETE_SYNC,$(ccflags-y))"\n',
+            '\t@test -n "$(filter -DNV_RS_HAVE_TIMER_DELETE_SYNC,$(ccflags-y))"\n'
+            '\t@test -n "$(filter -DNV_RS_PCI_TEST_EDU,$(ccflags-y))"\n'
+            '\t@test -n "$(filter -DNV_RS_GPL_PM_RUNTIME=1,$(CFLAGS_pci_adapter.o))"\n'
+            '\t@test -n "$(filter -DNV_RS_GPL_CLASS_DEVICE=1,$(CFLAGS_rmapi_node.o))"\n'
+            '\t@test -n "$(filter -DNV_RS_GPL_IOMMU=1,$(CFLAGS_rmapi_node.o))"\n',
             encoding="utf-8",
         )
         return checkout, script, kernel, external_target

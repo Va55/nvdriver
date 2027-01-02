@@ -449,6 +449,27 @@ mod tests {
         });
     }
 
+    /// A GPU that comes out of D3cold has no memory size before its own boot is over: that is no size of 0.
+    #[test]
+    fn the_memory_size_is_read_after_the_gpu_boot() {
+        with_test_gmc_pci(&[], |gsp| {
+            for (family, reg, value, mb) in [
+                (Family::Ga10x, 0x11_83a4, 0x4000, 0x4000),
+                (Family::Tu10x, 0x10_0ce0, 0x8a, 0x2000),
+            ] {
+                gsp.fw_family = family;
+                let [cpuctl, plm, progress, ..] = fw::gsp_after_reset_regs(family).unwrap();
+                for (reg, value) in [(cpuctl, 0x10), (plm, 1), (progress, 1), (reg, 0)] {
+                    gsp.wr(reg, value);
+                }
+                assert_eq!(gsp.read_fb_mb(), Err(ETIMEDOUT), "{family:?}");
+                gsp.wr(progress, 0xff);
+                gsp.wr(reg, value);
+                assert_eq!(gsp.read_fb_mb(), Ok(mb), "{family:?}");
+            }
+        });
+    }
+
     /// The record of a GMCAPI event with 8 bytes of data.
     fn gmc_event(command: u32) -> [u8; nv_rs_core::gpu::gsp_rpc::GMCAPI_HEADER_BYTES + 8] {
         let mut event = [0u8; nv_rs_core::gpu::gsp_rpc::GMCAPI_HEADER_BYTES + 8];
@@ -495,12 +516,17 @@ mod tests {
         fw::wr32(&mut halted, 8, length).unwrap();
         for records in [
             [(NVDM_TYPE_GMCAPI, &done[..]), (NVDM_TYPE_GMCAPI, &refused[..])],
+            [(NVDM_TYPE_GMCAPI, &refused[..]), (NVDM_TYPE_GMCAPI, &done[..])],
             [(NVDM_TYPE_GMCAPI, &done[..]), (NVDM_TYPE_RM_RPC, &halted[..])],
             [(NVDM_TYPE_RM_RPC, &halted[..]), (NVDM_TYPE_GMCAPI, &done[..])],
         ] {
-            with_test_gmc_pci(&records, |gsp| assert_eq!(gsp.wait_resume_done_gmc(), Err(ENODEV)));
+            with_test_gmc_pci(&records, |gsp| {
+                gsp.strict = true;
+                assert_eq!(gsp.wait_resume_done_gmc(), Err(ENODEV));
+            });
             // a deadline that has passed ends a round after one record, with the other one still queued
             with_test_gmc_pci(&records, |gsp| {
+                gsp.strict = true;
                 let first = gsp.resume_done_gmc(0);
                 assert_ne!(first, Ok(true));
                 if first == Ok(false) {
@@ -508,6 +534,27 @@ mod tests {
                 }
             });
         }
+    }
+
+    #[test]
+    fn failed_falcon_command_stops_default_transport() {
+        with_test_gmc_pci(&[], |gsp| {
+            assert!(!gsp.strict);
+            assert_eq!(gsp.gmc_falcon_result(b"done\0", Err(super::super::NV_ERR_TIMEOUT)), Err(ENODEV));
+            assert!(!gsp.running);
+        });
+    }
+
+    /// GSP-RM that waits for a refused falcon request shows the mailbox bit of a suspend: Booter must not save it.
+    #[test]
+    fn a_615_suspend_is_not_confirmed_after_a_refused_falcon_request() {
+        use nv_rs_core::gpu::gsp_rpc::{gmcapi_cmd::EXEC_HS_BINARY, NVDM_TYPE_GMCAPI};
+        with_test_gmc_pci(&[(NVDM_TYPE_GMCAPI, &gmc_event(EXEC_HS_BINARY))], |gsp| {
+            gsp.fwr(GSP, 0x040, 0x8000_0000);
+            assert!(!gsp.suspend_gmc(0));
+            assert!(!gsp.running);
+            assert_eq!(gsp.send_gmc(nv_rs_core::gpu::gsp_rpc::NVDM_TYPE_RM_RPC, 0), Err(ENODEV));
+        });
     }
 
     /// #3594 review (randomchaos7800-hub): a GPU that is lost after `GSP_SUSPEND` was sent has not suspended, whatever

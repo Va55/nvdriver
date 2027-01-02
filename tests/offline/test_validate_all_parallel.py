@@ -140,8 +140,8 @@ read() {
                 reported = [n for n in self.steps(result.stdout) if n not in ("kernel_rlibs", "host_rlibs")]
                 self.assertEqual(reported, names)
                 # skipped: no oracle Python, built on a failed guest build, no live run; a scan that only warns
-                other = {"parity_ledger_strict", "gpu_clock_gating_gv100", "gpu_clock_gating_gm200", "initramfs", "guest",
-                         "guest_iommu", "live", "silent_errors"}
+                other = {"parity_ledger_strict", "gpu_clock_gating_gv100", "gpu_clock_gating_gm200", "gpu_gp106_acr_binary",
+                         "initramfs", "guest", "guest_iommu", "live", "silent_errors"}
                 self.assertEqual(set(names) - set(failed), other)
 
     def test_a_killed_step_is_a_failure(self):

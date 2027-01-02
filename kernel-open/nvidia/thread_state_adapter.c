@@ -39,13 +39,22 @@ void *nv_rs_thread_task_get(u32 *flags)
         return NULL;
     *flags = ((current->flags & PF_KTHREAD) ? 1 : 0) |
              ((current->flags & PF_EXITING) ? 2 : 0);
+#ifndef __KERNEL__
     get_task_struct(current);
+#endif
     return current;
 }
 void nv_rs_thread_task_put(void *task)
 {
+#ifndef __KERNEL__
     if (task)
         put_task_struct((struct task_struct *)task);
+#else
+    /* Non-GPL: __put_task_struct is EXPORT_SYMBOL_GPL. ThreadState entries are
+     * registered and unregistered strictly by `current` while running, and
+     * nv_rs_thread_task_current() only compares the opaque pointer identity. */
+    (void)task;
+#endif
 }
 bool nv_rs_thread_task_current(void *task)
 {

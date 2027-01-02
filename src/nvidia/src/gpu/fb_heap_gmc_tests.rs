@@ -124,6 +124,50 @@ fn rtx4090_total_is_stocks() {
 }
 
 #[test]
+fn rtx2080_total_is_stocks() {
+    // GSP-RM 620.73.04's usable region on the RTX 2080 (TU104, 8 GiB), the same under stock and nvidia_rs
+    let regions = [region(0x22a_0000, 0x1_f4c3_ffff, 0, 8)];
+    let p = PmaRegions::of(&regions).unwrap();
+    let reserved = cpu_rm_reserved(true, false);
+    assert_eq!(p.cpu_rm_carve(reserved), 0x3_0000);
+    // stock's CPU-RM reserved heap (FB_STATS_GET `cpu.reserved_heap`) and HEAP_SIZE 7984064 KiB [O]
+    assert_eq!(
+        reserved_heap(p.usable - 0x3_0000, ACCESS_MAP, TURING_CONTEXT_RESERVE),
+        189_267_968
+    );
+    assert_eq!(
+        p.total(ACCESS_MAP, reserved, TURING_CONTEXT_RESERVE),
+        7_984_064 * 1024
+    );
+    // nvidia_rs's own split on this card leaves clients more than that, so the client heap has to be capped to it
+    let (base, last) = (0x700_0000, 0x1_f4c3_ffff);
+    assert_eq!(
+        cap_client_extent(base, last, 7_984_064 * 1024) - base + 1,
+        7_984_064 * 1024
+    );
+    assert!(last - base + 1 > 7_984_064 * 1024);
+}
+
+/// The same card without a console reservation: the CPU-RM asks for one only while the firmware framebuffer is at the
+/// start of BAR1 (`nv_get_screen_info`, `NV_IS_CONSOLE_MAPPED`). After a PCI remove and rescan moved BAR1 it is not, so
+/// GSP-RM's usable region starts 3 MiB lower than in [`rtx2080_total_is_stocks`].
+#[test]
+fn rtx2080_total_without_a_console_is_stocks() {
+    let regions = [region(0x1fa_0000, 0x1_f4c3_ffff, 0, 8)];
+    let p = PmaRegions::of(&regions).unwrap();
+    let reserved = cpu_rm_reserved(true, false);
+    // stock 620.73.04 in this state: `cpu.reserved_heap`, and its heap region 0x1fa0000-0x1e977ffff [O]
+    assert_eq!(
+        reserved_heap(p.usable - 0x3_0000, ACCESS_MAP, TURING_CONTEXT_RESERVE),
+        189_333_504
+    );
+    assert_eq!(
+        p.total(ACCESS_MAP, reserved, TURING_CONTEXT_RESERVE),
+        0x1_e978_0000 - 0x1fa_0000
+    );
+}
+
+#[test]
 fn r580_rtx5070_ti_pma_total_matches_stock() {
     use crate::gpu::ga10x_gsp::{
         bar1_usable_and_pt_bytes, parse_static_info, plan_internal_vram_split, static_info, wr32,

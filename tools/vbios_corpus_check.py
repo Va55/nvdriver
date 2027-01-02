@@ -35,9 +35,9 @@ Steps:
      copy and the flash size are assumptions; no other board has been checked. One GP102
      (Tesla P40, #1468) shows 55 AA at 0 and NVGI at 0x7f600 in a 512 KiB window: one board's
      observation of a different layout, which this view does not model.
-3. Parsers. src/nvidia/tests/vbios_corpus.rs runs, on each view at offset 0: the PROM DCB
-   reader (display_outputs::read_prom_dcb_board_info_checked_into), BoardOutputs::enumerate,
-   rom_bit::locate_validated and the BIT token directory, and parse_bit_perf_ptrs.
+3. Parsers. src/nvidia/tests/vbios_corpus.rs runs, on each view at offset 0: the driver's PROM DCB
+   reader (display_outputs::read_prom_dcb_board_info_checked_into), rom_bit::locate_validated
+   and the BIT token directory, and parse_bit_perf_ptrs.
    It also calls parsers that have no reference here, among them the CPU-image path: prefix strip,
    image list, chain validation and the GV100 PMU tables. A view's "chain" in the report says how
    far that path got ("valid", number of "images", "pmu_groups" of 9 that were built): a parser that
@@ -406,8 +406,6 @@ def cmp_dcb(p, envy):
     if d.get("ok") is not True:
         return "parse-failure", [f"PROM DCB reader returned {d.get('ok')}"]
     iss = []
-    if p["enum"] in ("PANIC", None) or not p["enum"].get("same", False):
-        iss.append(f"enumerate() differs from the PROM reader: {p['enum']}")
     ev, outs = envy["entries"], d["outputs"]
     if len(ev) != d["count"]:
         iss.append(f"entry count envytools {len(ev)}, parser {d['count']}")

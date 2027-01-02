@@ -391,7 +391,7 @@ check_fw_profile() {
 profile_verdict() { # profile_verdict KERNEL_LOG
     local k=$1 l s u d=""
     grep -qE 'ga10x: (615|gmc): static info decode' "$k" && d="; static info decode FAILED"
-    grep -qE 'ga10x: (615|gmc): EXEC_HS_BINARY failed' "$k" && d="$d; EXEC_HS_BINARY FAILED"
+    grep -qE 'ga10x: (615|gmc): GMCAPI falcon command failed' "$k" && d="$d; EXEC_HS_BINARY FAILED"
     # DEBUGINFO = CrashCat wayfinder level 0: signature 0xdead in bits 15:0 when GSP left a crash report
     l=$(grep -E 'ga10x: (615|gmc): GSP mailbox0, mailbox1, DEBUGINFO' "$k" | tail -n 1)
     if [ -n "$l" ]; then

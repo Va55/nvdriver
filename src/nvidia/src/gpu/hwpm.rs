@@ -6,6 +6,7 @@
 //! PMA streamout buffer binding (`HWPM PMA instblk`), and SM debugger trap controls
 //! needed by `ncu` (Nsight Compute), `nsys` (Nsight Systems), CUPTI, and `cuda-gdb`.
 
+use crate::gpu::bar0_poll::read32_checked;
 use crate::gpu::registers::RegisterIo;
 use nv_rs_abi::NvStatus;
 
@@ -118,11 +119,17 @@ impl HwpmState {
         if gpu_va == 0 || size == 0 || (size & 0xfff) != 0 {
             return NvStatus(0x0000_001f); // NV_ERR_INVALID_ARGUMENT
         }
-        let _ = regs.write32(NV_PERF_PMASYS_OUTBASE, gpu_va as u32);
-        let _ = regs.write32(NV_PERF_PMASYS_OUTBASEUPPER, (gpu_va >> 32) as u32);
-        let _ = regs.write32(NV_PERF_PMASYS_OUTSIZE, size);
-        let _ = regs.write32(NV_PERF_PMASYS_MEM_BYTES, 0);
-        let _ = regs.write32(NV_PERF_PMASYS_CONTROL, 0x0000_0001);
+        let res: Result<(), NvStatus> = (|| {
+            regs.write32(NV_PERF_PMASYS_OUTBASE, gpu_va as u32)?;
+            regs.write32(NV_PERF_PMASYS_OUTBASEUPPER, (gpu_va >> 32) as u32)?;
+            regs.write32(NV_PERF_PMASYS_OUTSIZE, size)?;
+            regs.write32(NV_PERF_PMASYS_MEM_BYTES, 0)?;
+            regs.write32(NV_PERF_PMASYS_CONTROL, 0x0000_0001)?;
+            Ok(())
+        })();
+        if let Err(err) = res {
+            return err;
+        }
         self.pma_out_base = gpu_va;
         self.pma_out_size = size;
         self.pma_bound = true;
@@ -131,7 +138,9 @@ impl HwpmState {
 
     /// Unbinds and stops PMA streamout.
     pub fn unbind_pma_stream<R: RegisterIo>(&mut self, regs: &mut R) -> NvStatus {
-        let _ = regs.write32(NV_PERF_PMASYS_CONTROL, 0);
+        if let Err(err) = regs.write32(NV_PERF_PMASYS_CONTROL, 0) {
+            return err;
+        }
         self.pma_bound = false;
         self.pma_out_base = 0;
         self.pma_out_size = 0;
@@ -145,11 +154,10 @@ impl HwpmState {
         attach: bool,
         stop_on_any_warp: bool,
     ) -> NvStatus {
-        self.sm_debugger_attached = attach;
-        self.sm_stop_on_any_warp = stop_on_any_warp;
-        let mut ctrl = regs
-            .read32(NV_PGRAPH_PRI_GPCS_TPCS_SM_DBGR_CONTROL0)
-            .unwrap_or(0);
+        let mut ctrl = match read32_checked(regs, NV_PGRAPH_PRI_GPCS_TPCS_SM_DBGR_CONTROL0) {
+            Ok(v) => v,
+            Err(err) => return err,
+        };
         if attach {
             ctrl |= 0x0000_0001; // DEBUGGER_MODE_ON
         } else {
@@ -160,18 +168,19 @@ impl HwpmState {
         } else {
             ctrl &= !0x0000_0010;
         }
-        let _ = regs.write32(NV_PGRAPH_PRI_GPCS_TPCS_SM_DBGR_CONTROL0, ctrl);
+        if let Err(err) = regs.write32(NV_PGRAPH_PRI_GPCS_TPCS_SM_DBGR_CONTROL0, ctrl) {
+            return err;
+        }
+        self.sm_debugger_attached = attach;
+        self.sm_stop_on_any_warp = stop_on_any_warp;
         NvStatus::OK
     }
 
     /// Reads SM warp and global exception status registers (`0x83de030c` / `cuda-gdb` trap inspection).
     pub fn read_sm_esr<R: RegisterIo>(&self, regs: &mut R) -> (u32, u32) {
-        let warp_esr = regs
-            .read32(NV_PGRAPH_PRI_GPCS_TPCS_SM_HWW_WARP_ESR)
-            .unwrap_or(0);
-        let global_esr = regs
-            .read32(NV_PGRAPH_PRI_GPCS_TPCS_SM_HWW_GLOBAL_ESR)
-            .unwrap_or(0);
+        let warp_esr = read32_checked(regs, NV_PGRAPH_PRI_GPCS_TPCS_SM_HWW_WARP_ESR).unwrap_or(0);
+        let global_esr =
+            read32_checked(regs, NV_PGRAPH_PRI_GPCS_TPCS_SM_HWW_GLOBAL_ESR).unwrap_or(0);
         (warp_esr, global_esr)
     }
 }
@@ -245,5 +254,83 @@ mod tests {
         assert_eq!(st.release_cg_controls(CG_MASK_ALL), NvStatus::OK);
         assert_eq!(st.release_hwpm_legacy(0x1001), NvStatus::OK);
         assert_eq!(st.hwpm_legacy_owner, 0);
+    }
+
+    #[test]
+    fn hwpm_propagates_register_errors_and_fails_closed_on_pri_faults() {
+        struct FaultRegs {
+            read_result: Result<u32, NvStatus>,
+            fail_write_at: Option<u32>,
+            writes: usize,
+        }
+        impl RegisterIo for FaultRegs {
+            fn read32(&mut self, _offset: u32) -> Result<u32, NvStatus> {
+                self.read_result
+            }
+            fn write32(&mut self, offset: u32, _value: u32) -> Result<(), NvStatus> {
+                if self.fail_write_at == Some(offset) {
+                    return Err(NvStatus(0x0f));
+                }
+                self.writes += 1;
+                Ok(())
+            }
+        }
+
+        // 1. bind_pma_stream propagates write failure without marking PMA bound.
+        let mut st = HwpmState::new();
+        let mut regs = FaultRegs {
+            read_result: Ok(0),
+            fail_write_at: Some(NV_PERF_PMASYS_CONTROL),
+            writes: 0,
+        };
+        assert_eq!(
+            st.bind_pma_stream(&mut regs, 0x1000_0000, 0x10000),
+            NvStatus(0x0f)
+        );
+        assert!(!st.pma_bound);
+        assert_eq!(st.pma_out_base, 0);
+        assert_eq!(st.pma_out_size, 0);
+
+        // 2. unbind_pma_stream propagates write failure without clearing bound state.
+        st.pma_bound = true;
+        st.pma_out_base = 0x1000_0000;
+        st.pma_out_size = 0x10000;
+        assert_eq!(st.unbind_pma_stream(&mut regs), NvStatus(0x0f));
+        assert!(st.pma_bound);
+        assert_eq!(st.pma_out_base, 0x1000_0000);
+
+        // 3. configure_sm_debugger fails closed on PRI faults, bus loss, and read/write errors
+        // without issuing a corrupted RMW write or mutating cached debugger flags.
+        for bad in [u32::MAX, 0xbad0_0000, 0xbadf_5040] {
+            let mut st = HwpmState::new();
+            let mut regs = FaultRegs {
+                read_result: Ok(bad),
+                fail_write_at: None,
+                writes: 0,
+            };
+            assert_eq!(
+                st.configure_sm_debugger(&mut regs, true, true),
+                crate::rmapi::status::INVALID_STATE
+            );
+            assert_eq!(regs.writes, 0);
+            assert!(!st.sm_debugger_attached);
+            assert!(!st.sm_stop_on_any_warp);
+
+            // read_sm_esr must not fabricate exception bits from PRI faults or bus loss.
+            assert_eq!(st.read_sm_esr(&mut regs), (0, 0));
+        }
+
+        let mut st = HwpmState::new();
+        let mut regs = FaultRegs {
+            read_result: Ok(0x100),
+            fail_write_at: Some(NV_PGRAPH_PRI_GPCS_TPCS_SM_DBGR_CONTROL0),
+            writes: 0,
+        };
+        assert_eq!(
+            st.configure_sm_debugger(&mut regs, true, true),
+            NvStatus(0x0f)
+        );
+        assert!(!st.sm_debugger_attached);
+        assert!(!st.sm_stop_on_any_warp);
     }
 }

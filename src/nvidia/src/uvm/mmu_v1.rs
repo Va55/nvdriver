@@ -351,6 +351,58 @@ pub const fn poisoned_pte() -> u64 {
     make_pte(Aperture::Video, POISON_ADDR, Protection::ReadOnly, false) | PTE_PRIVILEGE_TRUE
 }
 
+/// The MMU v1 form of a leaf 4 KiB PTE in the Pascal/Volta MMU v2 format
+/// ([`super::mmu_v2::make_pte_4k_kind`] and friends), mirroring [`super::mmu_v3::from_v2_pte`]:
+/// preserves aperture (video, peer, system coherent, system non-coherent), physical address,
+/// read-only protection, caching, privilege, and 8-bit kind. MMU v1 has no `ATOMIC_DISABLE` bit.
+///
+/// An invalid entry (`PTE_VALID_TRUE == 0`) or a system-memory address above MMU v1's 40-bit
+/// limit (`>= 1 << 40`) becomes `0` so an access faults instead of aliasing a lower physical page.
+#[inline]
+pub const fn from_v2_pte(v2: u64) -> u64 {
+    use super::mmu_v2;
+    if v2 & mmu_v2::PTE_VALID_TRUE == 0 {
+        return 0;
+    }
+    let kind = v2 >> 56;
+    if kind == PTE_KIND_SMSKED_MESSAGE {
+        return make_sked_reflected_pte();
+    }
+    let cached = v2 & mmu_v2::PTE_VOL_TRUE == 0;
+    let prot = if v2 & mmu_v2::PTE_READ_ONLY_TRUE != 0 {
+        Protection::ReadOnly
+    } else {
+        Protection::ReadWrite
+    };
+    let priv_bit = if v2 & mmu_v2::PTE_PRIVILEGE_TRUE != 0 {
+        PTE_PRIVILEGE_TRUE
+    } else {
+        0
+    };
+    let aperture = (v2 >> 1) & 0x3;
+    let pte = if aperture < 2 {
+        let phys = ((v2 >> 8) & 0x01ff_ffff) << 12;
+        let aper = if aperture == 1 {
+            Aperture::Peer(((v2 >> 33) & 0x7) as u8)
+        } else {
+            Aperture::Video
+        };
+        make_pte_kind(aper, phys, prot, cached, kind)
+    } else {
+        let page = (v2 >> 8) & 0x3fff_ffff_ffff;
+        if page >> 28 != 0 {
+            return 0;
+        }
+        let phys = page << 12;
+        if aperture == 2 {
+            make_pte_kind(Aperture::SystemCoherent, phys, prot, cached, kind)
+        } else {
+            make_pte_sys_non_coherent_kind(phys, prot, cached, kind)
+        }
+    };
+    pte | priv_bit
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -505,5 +557,77 @@ mod tests {
         );
         assert_eq!(try_channel_resource_pte(0, MAX_VIDMEM_PHYS, true), None);
         assert_eq!(try_channel_resource_pte(0, MAX_SYSMEM_PHYS, false), None);
+    }
+
+    #[test]
+    fn from_v2_pte_equals_the_v1_encoders() {
+        use crate::uvm::mmu_v2;
+        for kind in [PTE_KIND_PITCH, PTE_KIND_GENERIC_16BX2] {
+            for prot in [
+                Protection::ReadOnly,
+                Protection::ReadWrite,
+                Protection::ReadWriteAtomic,
+            ] {
+                for cached in [false, true] {
+                    let pa = 0x0_7fdf_0000;
+                    let v2 = mmu_v2::make_pte_4k_kind(pa, true, prot, cached, kind);
+                    let v1 = make_pte_kind(Aperture::Video, pa, prot, cached, kind);
+                    assert_eq!(from_v2_pte(v2), v1);
+
+                    let pa = 0x7f_2345_6000; // system memory above 37-bit vidmem width
+                    let v2 = mmu_v2::make_pte_4k_kind(pa, false, prot, cached, kind);
+                    let v1 = make_pte_kind(Aperture::SystemCoherent, pa, prot, cached, kind);
+                    assert_eq!(from_v2_pte(v2), v1);
+
+                    let v2 = mmu_v2::make_pte_sys_non_coherent_4k_kind(pa, prot, cached, kind);
+                    let v1 = make_pte_sys_non_coherent_kind(pa, prot, cached, kind);
+                    assert_eq!(from_v2_pte(v2), v1);
+
+                    let pa = 0x0_8000_1000;
+                    let v2 = mmu_v2::make_pte_peer_4k_kind(pa, 5, prot, cached, kind);
+                    let v1 = make_pte_kind(Aperture::Peer(5), pa, prot, cached, kind);
+                    assert_eq!(from_v2_pte(v2), v1);
+                }
+            }
+        }
+
+        // Privileged channel resource PTEs round-trip bit-for-bit.
+        for is_video in [true, false] {
+            for id in [0, 10, 11] {
+                let pa = 0x0_8000_0000;
+                let v2 = mmu_v2::channel_resource_pte(id, pa, is_video);
+                let v1 = channel_resource_pte(id, pa, is_video);
+                assert_eq!(from_v2_pte(v2), v1);
+            }
+        }
+
+        // SKED reflected PTE and invalid entries.
+        assert_eq!(
+            from_v2_pte(mmu_v2::make_sked_reflected_pte()),
+            make_sked_reflected_pte()
+        );
+        assert_eq!(from_v2_pte(0), 0);
+        assert_eq!(from_v2_pte(PTE_KIND_SMSKED_MESSAGE << 56), 0);
+
+        // System memory at the end of MMU v1's 40-bit range, and one page above it.
+        let last_sys = MAX_SYSMEM_PHYS - PAGE_4K;
+        let v2_ok = mmu_v2::make_pte_4k(last_sys, false, Protection::ReadWrite, true);
+        let v1_ok = make_pte(
+            Aperture::SystemCoherent,
+            last_sys,
+            Protection::ReadWrite,
+            true,
+        );
+        assert_eq!(from_v2_pte(v2_ok), v1_ok);
+
+        let v2_hi = mmu_v2::make_pte_4k(MAX_SYSMEM_PHYS, false, Protection::ReadWrite, true);
+        assert_eq!(from_v2_pte(v2_hi), 0);
+        let v2_nc_hi = mmu_v2::make_pte_sys_non_coherent_4k_kind(
+            MAX_SYSMEM_PHYS,
+            Protection::ReadWrite,
+            true,
+            PTE_KIND_PITCH,
+        );
+        assert_eq!(from_v2_pte(v2_nc_hi), 0);
     }
 }

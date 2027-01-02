@@ -68,6 +68,187 @@ stat() {
             'nvdriver_stop_persistenced 1; echo "$PERSISTENCED_WAS_ACTIVE"'),
             ["sudo systemctl stop nvidia-persistenced", "1"])
 
+    def test_cdi_refresh_paused_only_in_replacement_and_restored_once(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            lock = Path(tmp) / "cdi.lock"
+            owner = Path(tmp) / "cdi.owner"
+            env_setup = (
+                f'export NVDRIVER_CDI_PAUSE_LOCK="{lock}" NVDRIVER_CDI_PAUSE_OWNER="{owner}"; '
+                'sudo() { '
+                '  if [ "$1" = systemctl ]; then printf "sudo %s\\n" "$*"; return 0; fi; '
+                '  command "$@"; '
+                '}; '
+                'systemctl() { '
+                '  if [ "$1" = show ]; then echo loaded; return 0; fi; '
+                '  if [ "$1" = is-active ]; then echo active; return 0; fi; '
+                '  return 0; '
+                '}; '
+            )
+            # Coexistence leaves nvidia-cdi-refresh.path alone.
+            self.assertEqual(self.run_policy(
+                env_setup +
+                'nvdriver_stop_cdi_refresh 0; echo "$CDI_REFRESH_PATH_WAS_ACTIVE"; nvdriver_restore_cdi_refresh'),
+                ["0"])
+            # Replacement stops active path + loaded service and restores path idempotently.
+            self.assertEqual(self.run_policy(
+                env_setup +
+                'nvdriver_stop_cdi_refresh 1; echo "$CDI_REFRESH_PATH_WAS_ACTIVE"; '
+                'nvdriver_restore_cdi_refresh; nvdriver_restore_cdi_refresh; echo "$CDI_REFRESH_PATH_WAS_ACTIVE"'),
+                [
+                    "sudo systemctl stop nvidia-cdi-refresh.path",
+                    "sudo systemctl stop nvidia-cdi-refresh.service",
+                    "1",
+                    "sudo systemctl start nvidia-cdi-refresh.path",
+                    "0",
+                ])
+            self.assertFalse(owner.exists())
+            # Missing units are neither stopped nor started on restore.
+            self.assertEqual(self.run_policy(
+                env_setup +
+                'systemctl() { if [ "$1" = show ]; then echo not-found; return 0; fi; return 3; }; '
+                'nvdriver_stop_cdi_refresh 1; echo "$CDI_REFRESH_PATH_WAS_ACTIVE"; nvdriver_restore_cdi_refresh'),
+                ["0"])
+            # Activating oneshot service (is-active returns 3/"activating") is still stopped.
+            self.assertEqual(self.run_policy(
+                env_setup +
+                'systemctl() { '
+                '  if [ "$1" = show ]; then '
+                '    if [ "$5" = nvidia-cdi-refresh.service ]; then echo loaded; else echo not-found; fi; return 0; '
+                '  fi; '
+                '  if [ "$1" = is-active ]; then echo activating; return 3; fi; '
+                '  return 0; '
+                '}; '
+                'nvdriver_stop_cdi_refresh 1; echo "$CDI_REFRESH_PATH_WAS_ACTIVE"'),
+                ["sudo systemctl stop nvidia-cdi-refresh.service", "0"])
+            # Failure to stop path or service aborts teardown instead of silently succeeding.
+            self.assertEqual(self.run_policy(
+                env_setup +
+                'sudo() { if [ "$1" = systemctl ] && [ "$2" = stop ] && [ "$3" = nvidia-cdi-refresh.path ]; then return 1; fi; '
+                '  if [ "$1" = systemctl ]; then printf "sudo %s\\n" "$*"; return 0; fi; command "$@"; }; '
+                'if nvdriver_stop_cdi_refresh 1 2>/dev/null; then echo ok; else echo fail; fi'),
+                ["fail"])
+            self.assertEqual(self.run_policy(
+                env_setup +
+                'sudo() { if [ "$1" = systemctl ] && [ "$2" = stop ] && [ "$3" = nvidia-cdi-refresh.service ]; then return 1; fi; '
+                '  if [ "$1" = systemctl ]; then printf "sudo %s\\n" "$*"; return 0; fi; command "$@"; }; '
+                'if nvdriver_stop_cdi_refresh 1 2>/dev/null; then echo ok; else echo fail; fi; '
+                'echo "$CDI_REFRESH_PATH_WAS_ACTIVE"; nvdriver_restore_cdi_refresh'),
+                [
+                    "sudo systemctl stop nvidia-cdi-refresh.path",
+                    "fail",
+                    "1",
+                    "sudo systemctl start nvidia-cdi-refresh.path",
+                ])
+            # Failed start retains CDI_REFRESH_PATH_WAS_ACTIVE=1 so an exit trap retries it.
+            self.assertEqual(self.run_policy(
+                env_setup +
+                'attempts=0; '
+                'sudo() { '
+                '  if [ "$1" = systemctl ] && [ "$2" = start ]; then '
+                '    attempts=$((attempts + 1)); printf "start-%s\\n" "$attempts"; '
+                '    [ "$attempts" -ge 2 ]; return; '
+                '  fi; '
+                '  if [ "$1" = systemctl ]; then printf "sudo %s\\n" "$*"; return 0; fi; '
+                '  command "$@"; '
+                '}; '
+                'nvdriver_stop_cdi_refresh 1; '
+                'nvdriver_restore_cdi_refresh 2>/dev/null; echo "after1=$CDI_REFRESH_PATH_WAS_ACTIVE restored=$CDI_REFRESH_PATH_RESTORED"; '
+                'nvdriver_restore_cdi_refresh; echo "after2=$CDI_REFRESH_PATH_WAS_ACTIVE restored=$CDI_REFRESH_PATH_RESTORED"'),
+                [
+                    "sudo systemctl stop nvidia-cdi-refresh.path",
+                    "sudo systemctl stop nvidia-cdi-refresh.service",
+                    "start-1",
+                    "after1=1 restored=0",
+                    "start-2",
+                    "after2=0 restored=1",
+                ])
+            # Overlapping installer B claims pause ownership while path is already stopped;
+            # installer A must not restart path prematurely, and installer B restores it at the end.
+            self.assertEqual(self.run_policy(
+                env_setup +
+                'nvdriver_stop_cdi_refresh 1; token_a="$CDI_REFRESH_PAUSE_TOKEN"; '
+                'systemctl() { if [ "$1" = show ]; then echo loaded; return 0; fi; echo inactive; return 3; }; '
+                'nvdriver_stop_cdi_refresh 1; token_b="$CDI_REFRESH_PAUSE_TOKEN"; '
+                'CDI_REFRESH_PAUSE_TOKEN="$token_a"; CDI_REFRESH_PATH_WAS_ACTIVE=1; '
+                'nvdriver_restore_cdi_refresh 1; echo "a_restored=$CDI_REFRESH_PATH_RESTORED"; '
+                'CDI_REFRESH_PAUSE_TOKEN="$token_b"; CDI_REFRESH_PATH_WAS_ACTIVE=1; '
+                'nvdriver_restore_cdi_refresh 1; echo "b_restored=$CDI_REFRESH_PATH_RESTORED"'),
+                [
+                    "sudo systemctl stop nvidia-cdi-refresh.path",
+                    "sudo systemctl stop nvidia-cdi-refresh.service",
+                    "sudo systemctl stop nvidia-cdi-refresh.service",
+                    "a_restored=0",
+                    "sudo systemctl start nvidia-cdi-refresh.path",
+                    "sudo systemctl start nvidia-cdi-refresh.service",
+                    "b_restored=1",
+                ])
+            self.assertFalse(owner.exists())
+            self.assertFalse(lock.exists())
+            # Signal / EXIT cleanup while CDI_PAUSE_LOCK_HELD=1 releases lock and restores paused path
+            # without self-deadlocking, and also releases lock when path was never paused.
+            self.assertEqual(self.run_policy(
+                env_setup +
+                'rc=0; ( '
+                '  trap "nvdriver_restore_cdi_refresh" EXIT; '
+                '  sudo() { '
+                '    if [ "$1" = systemctl ] && [ "$2" = stop ] && [ "$3" = nvidia-cdi-refresh.service ]; then exit 143; fi; '
+                '    if [ "$1" = systemctl ]; then printf "sudo %s\\n" "$*"; return 0; fi; '
+                '    command "$@"; '
+                '  }; '
+                '  nvdriver_stop_cdi_refresh 1 '
+                ') || rc=$?; echo "rc=$rc"'),
+                [
+                    "sudo systemctl stop nvidia-cdi-refresh.path",
+                    "sudo systemctl start nvidia-cdi-refresh.path",
+                    "rc=143",
+                ])
+            self.assertFalse(owner.exists())
+            self.assertFalse(lock.exists())
+            self.assertEqual(self.run_policy(
+                env_setup +
+                'trap "nvdriver_restore_cdi_refresh" EXIT; '
+                'nvdriver_cdi_pause_lock_acquire; '
+                'exit 0'),
+                [])
+            self.assertFalse(lock.exists())
+
+    def test_verify_stock_absent_rejects_reload_and_unblacklisted_pin(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            # Clean takeover: /sys/module/nvidia absent.
+            self.assertEqual(self.run_policy(
+                'if nvdriver_verify_stock_absent 1 0 1 0 "$1"; then echo ok; else echo fail; fi', root), ["ok"])
+            # Real /sys/module/nvidia present:
+            (root / "nvidia").mkdir()
+            # 1) Coexistence mode (UNLOAD_STOCK=0) accepts stock nvidia.
+            self.assertEqual(self.run_policy(
+                'if nvdriver_verify_stock_absent 0 0 1 0 "$1"; then echo ok; else echo fail; fi', root), ["ok"])
+            # 2) Stock reloaded during install (was not pinned at unload) -> abort even under AUTOLOAD=1.
+            self.assertEqual(self.run_policy(
+                'if nvdriver_verify_stock_absent 1 1 1 0 "$1" 2>/dev/null; then echo ok; else echo fail; fi', root), ["fail"])
+            self.assertEqual(self.run_policy(
+                'if nvdriver_verify_stock_absent 1 0 1 0 "$1" 2>/dev/null; then echo ok; else echo fail; fi', root), ["fail"])
+            # 3) Stock was pinned and AUTOLOAD=0 (trial mode) -> abort (neither live nor boot takeover).
+            self.assertEqual(self.run_policy(
+                'if nvdriver_verify_stock_absent 1 0 1 1 "$1" 2>/dev/null; then echo ok; else echo fail; fi', root), ["fail"])
+            # 4) Stock was pinned and AUTOLOAD=1 or CONFIGURE_MODPROBE=0 -> allowed for reboot takeover.
+            self.assertEqual(self.run_policy(
+                'if nvdriver_verify_stock_absent 1 1 1 1 "$1"; then echo ok; else echo fail; fi', root), ["ok"])
+            self.assertEqual(self.run_policy(
+                'if nvdriver_verify_stock_absent 1 0 0 1 "$1"; then echo ok; else echo fail; fi', root), ["ok"])
+            # 5) Symlink /sys/module/nvidia (not real stock dir) -> accepted.
+            (root / "nvidia").rmdir()
+            (root / "nvidia").symlink_to(root / "nvidia_rs")
+            self.assertEqual(self.run_policy(
+                'if nvdriver_verify_stock_absent 1 0 1 0 "$1"; then echo ok; else echo fail; fi', root), ["ok"])
+
+    def test_installer_pauses_cdi_refresh_across_depmod_and_verifies_stock_absent(self):
+        source = (ROOT / "install.sh").read_text()
+        self.assertLess(source.index('nvdriver_stop_cdi_refresh "$UNLOAD_STOCK"'), source.index('sudo depmod -a "$KREL"'))
+        self.assertLess(source.index('release_policy_lock keep_cdi'), source.index('sudo modprobe nvidia_rs'))
+        self.assertLess(source.index('nvdriver_verify_stock_absent '), source.index('echo "nvdriver installed and verified."'))
+        self.assertLess(source.index('echo "nvdriver installed and verified."'), source.rindex('nvdriver_restore_cdi_refresh'))
+
     def test_coexistence_only_detaches_owned_nodes(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)

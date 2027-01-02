@@ -2,7 +2,9 @@
 //! Real clock/reset, framebuffer image, Falcon VM/instance, DMEM/start/wait
 //! providers are mandatory. No synthetic owner, WPR authorization or ready
 //! token is created. Missing leaves quarantine the retained partial owner.
-use super::{acr_image::ServiceError, falcon_imem, registers::RegisterIo};
+use super::{
+    acr_image::ServiceError, bar0_poll::read32_checked, falcon_imem, registers::RegisterIo,
+};
 use nv_rs_abi::NvStatus;
 pub type ServiceResult<T, E> = Result<T, ServiceError<E>>;
 /// Canonical fields of the actual constructed Falcon owner. There is no Default
@@ -193,7 +195,7 @@ impl<B: BootIo> Bootstrap<B> {
             .delay_one_microsecond()
             .map_err(Error::Unavailable)?;
         self.io.write32(0x14, u32::MAX).map_err(Error::Register)?;
-        let saved_dma = self.io.read32(4).map_err(Error::Register)?;
+        let saved_dma = read32_checked(&mut self.io, 4).map_err(Error::Register)?;
         self.io.engine().virtual_dma = true;
         self.io.write32(4, 0).map_err(Error::Register)?;
         self.io.engine().second_mapping = false;
@@ -215,7 +217,7 @@ impl<B: BootIo> Bootstrap<B> {
             self.io.legacy_dma_setup().map_err(Error::Unavailable)?;
         }
         let dmem_status = self.io.copy_dmem(descriptor).map_err(Error::Service)?;
-        let hardware = self.io.read32(0x108).map_err(Error::Register)?;
+        let hardware = read32_checked(&mut self.io, 0x108).map_err(Error::Register)?;
         let (transfer, entry) = falcon_imem::bootloader_transfer(metadata, code, hardware)
             .map_err(Error::Bootloader)?;
         falcon_imem::load(&mut self.io, code, transfer, max_words).map_err(Error::Bootloader)?;
@@ -665,5 +667,41 @@ mod tests {
             boot.io().events().last(),
             Some(&Some(Event::Write32(4, 0x1357_2468)))
         );
+    }
+
+    #[test]
+    fn launch_fails_closed_on_pri_fault_and_bus_loss_in_saved_dma_and_hwcfg() {
+        for bad in [0xffff_ffff, 0xbad0_0000, 0xbadf_5040] {
+            let mut io = MockBootIo::new(MockBootloader::valid(1, 256));
+            io.saved_dma_reg = bad;
+            let mut boot = Bootstrap::new(io);
+            let mut desc = [0u8; 0x54];
+            assert_eq!(
+                boot.launch(&mut desc, &3, 64),
+                Err(Error::Register(crate::rmapi::status::INVALID_STATE))
+            );
+            assert_eq!(boot.phase(), Phase::Failed);
+            assert!(boot.ownership().vm.is_none());
+            assert!(boot.ownership().image.is_none());
+            assert!(!boot.io().events().contains(&Some(Event::Write32(4, 0))));
+            assert!(!boot.io().events().contains(&Some(Event::Start)));
+
+            let mut io = MockBootIo::new(MockBootloader::valid(1, 256));
+            io.hwcfg_reg = bad;
+            let mut boot = Bootstrap::new(io);
+            let mut desc = [0u8; 0x54];
+            assert_eq!(
+                boot.launch(&mut desc, &3, 64),
+                Err(Error::Register(crate::rmapi::status::INVALID_STATE))
+            );
+            assert_eq!(boot.phase(), Phase::Failed);
+            assert!(boot.ownership().vm.is_some());
+            assert!(boot.ownership().image.is_some());
+            assert!(!boot.io().events().iter().any(|ev| matches!(
+                ev,
+                Some(Event::Write32(0x40 | 0x104 | 0x180 | 0x184 | 0x188, _))
+            )));
+            assert!(!boot.io().events().contains(&Some(Event::Start)));
+        }
     }
 }

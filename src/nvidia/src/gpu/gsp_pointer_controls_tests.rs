@@ -256,12 +256,10 @@ fn ga10x_route_refuses_v1_caps_controls_without_a_nested_buffer() {
     }
 }
 
-/// The GA10x route (`gsp_route::pre`) never forwards a pointer control flat, whether or not
-/// the caller's block came with a nested buffer: every `NvP64` control of either ABI and every
-/// POINTER_CONTROLS entry. The examples from the finding are named. The three ROUTE_TO_PHYSICAL
-/// controls stock forwards flat, and ordinary inline controls, still go.
+/// The generic GA10x filter blocks both pointer lists even without a nested buffer. The three
+/// stock flat ROUTE_TO_PHYSICAL controls and ordinary inline controls still pass.
 #[test]
-fn ga10x_route_never_forwards_a_pointer_control_flat() {
+fn ga10x_generic_filter_blocks_pointer_controls() {
     for cmd in [
         0x2080_0122,
         0x0080_180f,

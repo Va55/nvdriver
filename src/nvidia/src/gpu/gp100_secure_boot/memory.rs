@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT
+// SPDX-License-Identifier: LicenseRef-MITNC-1.1
 //! The video memory of one start: where everything lies, the PMU's page tables, and the writes.
 use super::{read, Error, RegisterIo};
 use crate::{

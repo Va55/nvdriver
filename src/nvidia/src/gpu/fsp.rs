@@ -12,6 +12,7 @@
 //! `kern_fsp_cot_payload.h`, `gb20b/dev_sec_pri.h`, `gb20b/dev_boot.h`, `sec2_nvdm_format.h`,
 //! `kernel_sec2_gb20b.c`, `g_kernel_sec2_nvoc.c`, and `gspifpub.h`.
 
+use super::bar0_poll::{is_pri_fault_word, read32_checked};
 use super::ga10x_gsp::{copy, rd32, span, span_mut, wr32, wr64, zero, Error, Result};
 use super::gsp_boot::riscv_reg::NV_PGSP_FALCON_HWCFG2;
 use super::gsp_boot::GspFirmwareChipFamily;
@@ -346,15 +347,16 @@ pub fn program_sysmem_flush(
 impl CotChannel {
     /// Checks whether the COT peer (FSP on `GB20x`, FWSEC/SEC2 on `GB20B`) finished secure boot.
     pub fn boot_complete(&self, io: &mut impl RegisterIo) -> core::result::Result<bool, NvStatus> {
-        Ok(io.read32(self.boot_complete_reg)? == self.boot_complete_val)
+        Ok(read32_checked(io, self.boot_complete_reg)? == self.boot_complete_val)
     }
 
     /// Checks whether both EMEM queues are empty and the GPU still responds.
     pub fn can_send(&self, io: &mut impl RegisterIo) -> core::result::Result<bool, NvStatus> {
-        let head = io.read32(self.queue_head)?;
-        Ok(head != u32::MAX
-            && head == io.read32(self.queue_tail)?
-            && io.read32(self.msgq_head)? == io.read32(self.msgq_tail)?)
+        let head = read32_checked(io, self.queue_head)?;
+        let tail = read32_checked(io, self.queue_tail)?;
+        let msg_head = read32_checked(io, self.msgq_head)?;
+        let msg_tail = read32_checked(io, self.msgq_tail)?;
+        Ok(head == tail && msg_head == msg_tail)
     }
 
     /// Stages the EMEM writes of one packet on channel 0 before publishing the queue cursors.
@@ -370,12 +372,12 @@ impl CotChannel {
         packet: &[u8],
     ) -> core::result::Result<StagedSend, NvStatus> {
         if packet.is_empty() || packet.len() > CHANNEL_BYTES || !packet.len().is_multiple_of(4) {
-            return Err(NvStatus(0x1f)); // NV_ERR_INVALID_ARGUMENT
+            return Err(NvStatus::INVALID_ARGUMENT);
         }
         io.write32(self.ememc, EMEMC_AINCW)?;
         let mut off = 0usize;
         while off < packet.len() {
-            let word = rd32(packet, off).map_err(|_| NvStatus(0x1f))?;
+            let word = rd32(packet, off).map_err(|_| NvStatus::INVALID_ARGUMENT)?;
             io.write32(self.ememd, word)?;
             off += 4;
         }
@@ -409,8 +411,8 @@ impl CotChannel {
         &self,
         io: &mut impl RegisterIo,
     ) -> core::result::Result<Option<PendingReply>, NvStatus> {
-        let head = io.read32(self.msgq_head)?;
-        let tail = io.read32(self.msgq_tail)?;
+        let head = read32_checked(io, self.msgq_head)?;
+        let tail = read32_checked(io, self.msgq_tail)?;
         Ok((head != tail).then_some(PendingReply {
             channel: *self,
             head,
@@ -473,6 +475,7 @@ impl PendingReply {
         let mut w = [0u32; 5];
         if (20..=CHANNEL_BYTES).contains(&bytes) {
             io.write32(channel.ememc, EMEMC_AINCR)?;
+            // Keep raw reads: EMEM carries binary NVDM/MCTP reply words that may equal any u32.
             for v in w.iter_mut() {
                 *v = io.read32(channel.ememd)?;
             }
@@ -507,8 +510,8 @@ impl ReadReply {
         io: &mut I,
         acknowledge: impl FnOnce(&mut I, u32, u32, u32) -> core::result::Result<(), NvStatus>,
     ) -> core::result::Result<Reply, NvStatus> {
-        let live_head = io.read32(self.channel.msgq_head)?;
-        let live_tail = io.read32(self.channel.msgq_tail)?;
+        let live_head = read32_checked(io, self.channel.msgq_head)?;
+        let live_tail = read32_checked(io, self.channel.msgq_tail)?;
         if live_head != self.head || live_tail != self.tail {
             return Err(NvStatus(0x40)); // NV_ERR_INVALID_STATE
         }
@@ -596,10 +599,16 @@ pub fn take_reply(io: &mut impl RegisterIo) -> core::result::Result<Option<Reply
 }
 
 /// `_kfspIsGspTargetMaskReleased`: the GSP's registers answer the CPU again (`0xbadf41xx` or 0 while they are
-/// the FSP's alone).
+/// the FSP's alone). Other PRI errors and PCIe bus loss (`0xffff_ffff`) fail closed with `INVALID_STATE`.
 pub fn gsp_released(io: &mut impl RegisterIo) -> core::result::Result<bool, NvStatus> {
     let v = io.read32(NV_PGSP_FALCON_HWCFG2)?;
-    Ok(v != 0 && v & 0xffff_ff00 != 0xbadf_4100)
+    if v == 0 || (v & 0xffff_ff00) == 0xbadf_4100 {
+        return Ok(false);
+    }
+    if is_pri_fault_word(v) {
+        return Err(crate::rmapi::status::INVALID_STATE);
+    }
+    Ok(true)
 }
 
 #[cfg(test)]
@@ -1077,5 +1086,57 @@ mod tests {
         assert!(boots_through_cot(fam202));
         assert_eq!(cot_channel_for_family(fam202), Some(FSP_CHANNEL));
         assert_eq!(fmc_firmware_name(fam202), Some(FMC_GB202_FIRMWARE));
+    }
+
+    #[test]
+    fn cot_channel_and_gsp_released_fail_closed_on_pri_fault_and_bus_loss() {
+        let inv = crate::rmapi::status::INVALID_STATE;
+        for bad in [u32::MAX, 0xbad0_0000, 0xbadf_5040] {
+            let mut io = Mock::default();
+            io.regs.insert(THERM_FSP_BOOT_COMPLETE, bad);
+            assert_eq!(boot_complete(&mut io), Err(inv));
+
+            // Even when all 4 cursors match the same PRI error word, can_send must fail closed.
+            let mut io = Mock::default();
+            io.regs.insert(QUEUE_HEAD, bad);
+            io.regs.insert(QUEUE_TAIL, bad);
+            io.regs.insert(MSGQ_HEAD, bad);
+            io.regs.insert(MSGQ_TAIL, bad);
+            assert_eq!(can_send(&mut io), Err(inv));
+            assert!(poll_reply(&mut io).is_err());
+
+            // Bus loss and non-0xbadf_41xx PRI errors on HWCFG2 must NOT falsely report released.
+            let mut io = Mock::default();
+            io.regs.insert(NV_PGSP_FALCON_HWCFG2, bad);
+            assert_eq!(gsp_released(&mut io), Err(inv));
+        }
+
+        // Target-mask PRI sentinel 0xbadf_41xx still reports Ok(false) (keep waiting).
+        let mut io = Mock::default();
+        io.regs.insert(NV_PGSP_FALCON_HWCFG2, 0xbadf_4100);
+        assert_eq!(gsp_released(&mut io), Ok(false));
+
+        // ReadReply::take fails closed without acknowledging if live cursors read a PRI fault.
+        let mut io = Mock {
+            emem: vec![0xc000_0000, 0x1510_de7e, 7, 0x14, 0],
+            ..Mock::default()
+        };
+        io.regs.insert(MSGQ_HEAD, 0);
+        io.regs.insert(MSGQ_TAIL, 16);
+        let read = poll_reply(&mut io)
+            .unwrap()
+            .expect("pending reply")
+            .read(&mut io)
+            .unwrap();
+        io.regs.insert(MSGQ_HEAD, 0xbadf_5040);
+        let mut ack_called = false;
+        assert_eq!(
+            read.take(&mut io, |_, _, _, _| {
+                ack_called = true;
+                Ok(())
+            }),
+            Err(inv)
+        );
+        assert!(!ack_called);
     }
 }

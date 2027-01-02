@@ -10,9 +10,13 @@ import signal
 import subprocess
 import sys
 import tempfile
-import time
 import unittest
 from unittest import mock
+
+if __package__:
+    from . import processes
+else:
+    import processes
 
 ROOT = Path(__file__).resolve().parents[2]
 
@@ -42,7 +46,7 @@ def _sigterm_ignoring_descendant_code(desc_pid_file: Path) -> str:
 
 
 def _force_kill_descendant_in_group(desc_pid: int | None, pgid: int | None) -> None:
-    if desc_pid is None or pgid is None or not _is_pid_running(desc_pid):
+    if desc_pid is None or pgid is None or not processes.is_pid_running(desc_pid):
         return
     try:
         if os.getpgid(desc_pid) == pgid:
@@ -74,43 +78,6 @@ def _write_surviving_descendant_cargo(
     return _write_descendant_cargo(
         directory, leader_pid_file, _sigterm_ignoring_descendant_code(desc_pid_file)
     )
-
-
-def _wait_pid_file(path: Path, timeout: float = 5.0) -> int:
-    deadline = time.monotonic() + timeout
-    while time.monotonic() < deadline:
-        if path.exists():
-            text = path.read_text(encoding="utf-8").strip()
-            if text:
-                return int(text)
-        time.sleep(0.02)
-    raise AssertionError(f"timed out waiting for PID file {path}")
-
-
-def _is_pid_running(pid: int) -> bool:
-    try:
-        os.kill(pid, 0)
-    except ProcessLookupError:
-        return False
-    try:
-        stat = Path(f"/proc/{pid}/stat").read_text(encoding="utf-8")
-    except (FileNotFoundError, ProcessLookupError):
-        return False
-    rparen = stat.rfind(")")
-    if rparen != -1:
-        fields = stat[rparen + 2 :].split()
-        if fields and fields[0] in ("Z", "X", "x"):
-            return False
-    return True
-
-
-def _wait_pid_gone(pid: int, timeout: float = 3.0) -> bool:
-    deadline = time.monotonic() + timeout
-    while time.monotonic() < deadline:
-        if not _is_pid_running(pid):
-            return True
-        time.sleep(0.02)
-    return not _is_pid_running(pid)
 
 
 class CargoTestRunnersTest(unittest.TestCase):
@@ -170,8 +137,8 @@ class CargoTestRunnersTest(unittest.TestCase):
                 calls += 1
                 if calls == 1:
                     received_timeouts.append(timeout)
-                    _wait_pid_file(leader_pid_file)
-                    _wait_pid_file(desc_pid_file)
+                    processes.wait_pid_file(leader_pid_file)
+                    processes.wait_pid_file(desc_pid_file)
                     return original_wait(channel, 0.05)
                 return original_wait(channel, timeout)
 
@@ -179,11 +146,11 @@ class CargoTestRunnersTest(unittest.TestCase):
                 with self.assertRaises(subprocess.TimeoutExpired):
                     runner.run_cargo_test(str(fake), tmp_path / "Cargo.toml", timeout=10, grace=0.5)
             self.assertEqual(received_timeouts, [10])
-            leader_pid = _wait_pid_file(leader_pid_file)
-            desc_pid = _wait_pid_file(desc_pid_file)
-            self.assertTrue(_wait_pid_gone(leader_pid), "leader process should be terminated")
+            leader_pid = processes.wait_pid_file(leader_pid_file)
+            desc_pid = processes.wait_pid_file(desc_pid_file)
+            self.assertTrue(processes.wait_pid_gone(leader_pid), "leader process should be terminated")
             self.assertTrue(
-                _wait_pid_gone(desc_pid),
+                processes.wait_pid_gone(desc_pid),
                 "descendant ignoring SIGTERM must be killed by unconditional SIGKILL",
             )
 
@@ -219,8 +186,8 @@ class CargoTestRunnersTest(unittest.TestCase):
                 nonlocal calls
                 calls += 1
                 if calls == 1:
-                    _wait_pid_file(leader_pid_file)
-                    _wait_pid_file(child_pid_file)
+                    processes.wait_pid_file(leader_pid_file)
+                    processes.wait_pid_file(child_pid_file)
                     return original_wait(channel, 0.05)
                 return original_wait(channel, timeout)
 
@@ -239,8 +206,8 @@ class CargoTestRunnersTest(unittest.TestCase):
             self.assertTrue(marker_file.exists(), "child SIGTERM handler should finish before SIGKILL")
             self.assertEqual(marker_file.read_text(encoding="utf-8"), "graceful")
             self.assertEqual(marker_existed_before_sigkill, [True])
-            self.assertTrue(_wait_pid_gone(_wait_pid_file(leader_pid_file)))
-            self.assertTrue(_wait_pid_gone(_wait_pid_file(child_pid_file)))
+            self.assertTrue(processes.wait_pid_gone(processes.wait_pid_file(leader_pid_file)))
+            self.assertTrue(processes.wait_pid_gone(processes.wait_pid_file(child_pid_file)))
 
     def test_run_cargo_test_keyboard_interrupt_and_repeated_sigint_during_cleanup(self):
         runner = _load("_cargo_test_runner", "tools/_cargo_test_runner.py")
@@ -256,8 +223,8 @@ class CargoTestRunnersTest(unittest.TestCase):
                 nonlocal calls
                 calls += 1
                 if calls == 1:
-                    _wait_pid_file(leader_pid_file)
-                    _wait_pid_file(desc_pid_file)
+                    processes.wait_pid_file(leader_pid_file)
+                    processes.wait_pid_file(desc_pid_file)
                     os.kill(os.getpid(), signal.SIGINT)
                     return original_wait(channel, timeout)
 
@@ -272,10 +239,10 @@ class CargoTestRunnersTest(unittest.TestCase):
                     mock.patch.object(runner, "_wait_readable", side_effect=wait_with_sigints):
                 with self.assertRaises(KeyboardInterrupt):
                     runner.run_cargo_test(str(fake), tmp_path / "Cargo.toml", timeout=10, grace=0.5)
-            leader_pid = _wait_pid_file(leader_pid_file)
-            desc_pid = _wait_pid_file(desc_pid_file)
-            self.assertTrue(_wait_pid_gone(leader_pid), "leader must be cleaned up on SIGINT")
-            self.assertTrue(_wait_pid_gone(desc_pid), "second SIGINT during cleanup must not skip SIGKILL")
+            leader_pid = processes.wait_pid_file(leader_pid_file)
+            desc_pid = processes.wait_pid_file(desc_pid_file)
+            self.assertTrue(processes.wait_pid_gone(leader_pid), "leader must be cleaned up on SIGINT")
+            self.assertTrue(processes.wait_pid_gone(desc_pid), "second SIGINT during cleanup must not skip SIGKILL")
 
     def test_cleanup_reaped_leader_still_kills_surviving_group_members(self):
         runner = _load("_cargo_test_runner", "tools/_cargo_test_runner.py")
@@ -291,10 +258,10 @@ class CargoTestRunnersTest(unittest.TestCase):
             desc_pid: int | None = None
             desc_gone = False
             try:
-                desc_pid = _wait_pid_file(desc_pid_file)
+                desc_pid = processes.wait_pid_file(desc_pid_file)
                 proc.wait(timeout=5)
                 runner._cleanup_process_group(proc, 0.5)
-                desc_gone = _wait_pid_gone(desc_pid)
+                desc_gone = processes.wait_pid_gone(desc_pid)
                 self.assertTrue(desc_gone, "reaped leader must not skip group cleanup")
             finally:
                 if proc.returncode is None:
@@ -324,8 +291,8 @@ class CargoTestRunnersTest(unittest.TestCase):
                 original_wait = runner._wait_readable
 
                 def cancel_at_result(channel, timeout):
-                    pid = _wait_pid_file(leader)
-                    _wait_pid_file(descendant)
+                    pid = processes.wait_pid_file(leader)
+                    processes.wait_pid_file(descendant)
                     os.kill(pid, signal.SIGTERM)
                     ready = original_wait(channel, timeout)
                     self.assertTrue(ready)
@@ -339,7 +306,7 @@ class CargoTestRunnersTest(unittest.TestCase):
                         with self.assertRaises(exception):
                             runner.run_cargo_test(str(fake), directory / "Cargo.toml", grace=0.1)
                     self.assertEqual(signal.getsignal(signal.SIGCHLD), signal.SIG_IGN)
-                    self.assertTrue(_wait_pid_gone(_wait_pid_file(descendant)))
+                    self.assertTrue(processes.wait_pid_gone(processes.wait_pid_file(descendant)))
                 finally:
                     signal.signal(signal.SIGCHLD, previous)
 
@@ -362,8 +329,8 @@ class CargoTestRunnersTest(unittest.TestCase):
                 start_new_session=True,
             )
             try:
-                leader_pid = _wait_pid_file(leader_pid_file)
-                desc_pid = _wait_pid_file(desc_pid_file)
+                leader_pid = processes.wait_pid_file(leader_pid_file)
+                desc_pid = processes.wait_pid_file(desc_pid_file)
                 os.killpg(driver.pid, signal.SIGTERM)
                 rc = driver.wait(timeout=5)
             finally:
@@ -371,8 +338,8 @@ class CargoTestRunnersTest(unittest.TestCase):
                     os.killpg(driver.pid, signal.SIGKILL)
                     driver.wait(timeout=5)
             self.assertEqual(rc, 128 + signal.SIGTERM)
-            self.assertTrue(_wait_pid_gone(leader_pid), "isolated cargo leader must exit on runner SIGTERM")
-            self.assertTrue(_wait_pid_gone(desc_pid), "surviving descendant must be killed on runner SIGTERM")
+            self.assertTrue(processes.wait_pid_gone(leader_pid), "isolated cargo leader must exit on runner SIGTERM")
+            self.assertTrue(processes.wait_pid_gone(desc_pid), "surviving descendant must be killed on runner SIGTERM")
 
     def test_signal_during_timeout_cleanup_propagates_cancellation(self):
         runner = _load("_cargo_test_runner", "tools/_cargo_test_runner.py")
@@ -385,8 +352,8 @@ class CargoTestRunnersTest(unittest.TestCase):
             original_killpg = os.killpg
 
             def wait_then_timeout(channel, _timeout):
-                _wait_pid_file(leader_pid_file)
-                _wait_pid_file(desc_pid_file)
+                processes.wait_pid_file(leader_pid_file)
+                processes.wait_pid_file(desc_pid_file)
                 return original_wait(channel, 0.05)
 
             def signal_during_cleanup(group, sig):
@@ -402,8 +369,8 @@ class CargoTestRunnersTest(unittest.TestCase):
             ):
                 runner.run_cargo_test(str(fake), tmp_path / "Cargo.toml", timeout=10, grace=0.5)
             self.assertEqual(signal.getsignal(signal.SIGINT), prev_sigint)
-            self.assertTrue(_wait_pid_gone(_wait_pid_file(leader_pid_file)))
-            self.assertTrue(_wait_pid_gone(_wait_pid_file(desc_pid_file)))
+            self.assertTrue(processes.wait_pid_gone(processes.wait_pid_file(leader_pid_file)))
+            self.assertTrue(processes.wait_pid_gone(processes.wait_pid_file(desc_pid_file)))
 
     def test_second_signal_during_finally_cleanup_does_not_skip_sigkill(self):
         runner = _load("_cargo_test_runner", "tools/_cargo_test_runner.py")
@@ -417,8 +384,8 @@ class CargoTestRunnersTest(unittest.TestCase):
             sent_second = False
 
             def cancel_after_result(channel, timeout):
-                pid = _wait_pid_file(leader_pid_file)
-                _wait_pid_file(desc_pid_file)
+                pid = processes.wait_pid_file(leader_pid_file)
+                processes.wait_pid_file(desc_pid_file)
                 os.kill(pid, signal.SIGTERM)
                 ready = original_wait(channel, timeout)
                 self.assertTrue(ready)
@@ -441,7 +408,7 @@ class CargoTestRunnersTest(unittest.TestCase):
                 runner.run_cargo_test(str(fake), tmp_path / "Cargo.toml", timeout=10, grace=0.2)
             self.assertTrue(sent_second)
             self.assertEqual(signal.getsignal(signal.SIGINT), prev_sigint)
-            self.assertTrue(_wait_pid_gone(_wait_pid_file(desc_pid_file)))
+            self.assertTrue(processes.wait_pid_gone(processes.wait_pid_file(desc_pid_file)))
 
     def test_cancel_during_final_reap_still_kills_surviving_descendant(self):
         runner = _load("_cargo_test_runner", "tools/_cargo_test_runner.py")
@@ -466,7 +433,7 @@ class CargoTestRunnersTest(unittest.TestCase):
 
                 def wait_with_signal(timeout=None):
                     nonlocal desc_pid
-                    desc_pid = _wait_pid_file(desc_pid_file)
+                    desc_pid = processes.wait_pid_file(desc_pid_file)
                     rc = real_wait(timeout=timeout)
                     os.kill(os.getpid(), signal.SIGTERM)
                     return rc
@@ -483,7 +450,7 @@ class CargoTestRunnersTest(unittest.TestCase):
                     runner.run_cargo_test(str(fake), tmp_path / "Cargo.toml", timeout=10, grace=0.2)
                 self.assertEqual(ctx.exception.code, 128 + signal.SIGTERM)
                 self.assertIsNotNone(desc_pid)
-                desc_gone = _wait_pid_gone(desc_pid)
+                desc_gone = processes.wait_pid_gone(desc_pid)
                 self.assertTrue(desc_gone, "signal during final reap must still kill surviving descendant")
             finally:
                 if not desc_gone:

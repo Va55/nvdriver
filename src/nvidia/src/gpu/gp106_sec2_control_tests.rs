@@ -406,3 +406,259 @@ fn reset_rejects_an_absent_or_ambiguous_enable_mask_before_io() {
     );
     assert_eq!(bus.events.len(), 1);
 }
+
+struct FaultBus {
+    fault_at: Option<u32>,
+    bad: u32,
+    enabled: bool,
+    only_while_disabled: bool,
+    fault_after_write_3c0: bool,
+    saw_write_3c0: bool,
+    events: Vec<(&'static str, u32, u32)>,
+}
+
+impl FaultBus {
+    fn enabled(fault_at: u32, bad: u32) -> Self {
+        Self {
+            fault_at: Some(fault_at),
+            bad,
+            enabled: true,
+            only_while_disabled: false,
+            fault_after_write_3c0: false,
+            saw_write_3c0: false,
+            events: Vec::new(),
+        }
+    }
+
+    fn disabled(fault_at: Option<u32>, bad: u32) -> Self {
+        Self {
+            fault_at,
+            bad,
+            enabled: false,
+            only_while_disabled: true,
+            fault_after_write_3c0: false,
+            saw_write_3c0: false,
+            events: Vec::new(),
+        }
+    }
+
+    fn wrote(&self, address: u32) -> bool {
+        self.events
+            .iter()
+            .any(|&(kind, addr, _)| kind == "w" && addr == address)
+    }
+
+    fn writes_at(&self, address: u32) -> Vec<u32> {
+        self.events
+            .iter()
+            .filter(|&&(kind, addr, _)| kind == "w" && addr == address)
+            .map(|&(_, _, value)| value)
+            .collect()
+    }
+}
+
+impl RegisterIo for FaultBus {
+    fn read32(&mut self, address: u32) -> Result<u32, NvStatus> {
+        let target_match = match self.fault_at {
+            Some(addr) => address == addr,
+            None => address >= BASE,
+        };
+        let fault_active = target_match
+            && (!self.only_while_disabled || !self.enabled)
+            && (!self.fault_after_write_3c0 || self.saw_write_3c0);
+        let value = if fault_active {
+            self.bad
+        } else if address == 0x200 && self.enabled {
+            1 << 14
+        } else {
+            0
+        };
+        self.events.push(("r", address, value));
+        Ok(value)
+    }
+
+    fn write32(&mut self, address: u32, value: u32) -> Result<(), NvStatus> {
+        self.events.push(("w", address, value));
+        if address == 0x200 {
+            self.enabled = value & (1 << 14) != 0;
+        }
+        if address == BASE + 0x3c0 {
+            self.saw_write_3c0 = true;
+        }
+        Ok(())
+    }
+}
+
+impl Io for FaultBus {
+    type Timer = ();
+    fn timeout_start(&mut self) -> Result<(), NvStatus> {
+        Ok(())
+    }
+    fn timeout_check(&mut self, _: &mut (), _: u32) -> Result<NvStatus, NvStatus> {
+        Ok(TIMEOUT)
+    }
+    fn delay_us(&mut self, _: u32) -> Result<(), NvStatus> {
+        Ok(())
+    }
+}
+
+#[test]
+fn pri_fault_and_bus_loss_fail_closed_in_bind_reset_and_wait_halt() {
+    let invalid = crate::rmapi::status::INVALID_STATE;
+    let map = mapping(0x1_0000);
+    for bad in [0xbadf_5040, 0xbad0_0050, u32::MAX] {
+        // bind stops before writing BASE + 0x48 on PRI fault / bus loss.
+        let mut bus = FaultBus::enabled(BASE + 0x48, bad);
+        assert_eq!(bind(&mut bus, &map, true), Err(invalid));
+        assert_eq!(bus.events, std::vec![("r", BASE + 0x48, bad)]);
+
+        // bind_wait rejects faulting IRQSTAT / FBIF reads before timeout/ack.
+        let mut bus = FaultBus::enabled(BASE + 8, bad);
+        assert_eq!(bind(&mut bus, &map, false), Err(invalid));
+        assert!(!bus.wrote(BASE + 4));
+
+        // reset stops on HWCFG1 fault without setting capable/byte_5d5/byte_5d4.
+        let mut bus = FaultBus::enabled(BASE + 0x12c, bad);
+        let mut fields = ResetFields::default();
+        let res = reset(
+            &mut bus,
+            &mut fields,
+            ResetInputs {
+                enable_mask: 1 << 14,
+                boot0: 0x1234,
+                interrupt_managed: false,
+            },
+            true,
+        );
+        assert_eq!(res, Err(ResetError::Service(invalid)));
+        assert_eq!(fields, ResetFields::default());
+        assert!(!bus.wrote(BASE + 0x84));
+
+        // wait_halt never treats a faulting CPUCTL word as halted.
+        let mut bus = FaultBus::enabled(BASE + 0x100, bad);
+        assert_eq!(wait_halt(&mut bus), Err(invalid));
+    }
+}
+
+#[test]
+fn reset_fails_closed_on_sec2_fault_words_while_enabled() {
+    let inputs = ResetInputs {
+        enable_mask: 1 << 14,
+        boot0: 0x1234,
+        interrupt_managed: false,
+    };
+    let invalid = crate::rmapi::status::INVALID_STATE;
+    for bad in [0xbadf_1200, u32::MAX] {
+        for fault_at in [BASE + 0x3c0, BASE + 0x40, BASE + 0x10c] {
+            let mut bus = FaultBus::enabled(fault_at, bad);
+            let mut fields = ResetFields::default();
+            assert_eq!(
+                reset(&mut bus, &mut fields, inputs, true),
+                Err(ResetError::Service(invalid))
+            );
+            if fault_at != BASE + 0x10c {
+                assert!(
+                    !bus.wrote(fault_at),
+                    "unexpected write to {fault_at:#x} on {bad:#x}"
+                );
+            }
+            assert!(!bus.wrote(BASE + 0x84));
+        }
+    }
+}
+
+#[test]
+fn reset_skips_pri_error_writes_and_fails_on_bus_loss_while_disabled() {
+    let inputs = ResetInputs {
+        enable_mask: 1 << 14,
+        boot0: 0x1234,
+        interrupt_managed: false,
+    };
+    let invalid = crate::rmapi::status::INVALID_STATE;
+
+    // Single-register PRI-error vs bus-loss checks on both enable and disable paths.
+    // Include 0xbad0_0002 so DMACTL bits [2:1] are set if a PRI error word were misread as data.
+    for fault_at in [BASE + 0x3c0, BASE + 0x40, BASE + 0x10c] {
+        for pri_err in [0xbadf_1200, 0xbad0_0002] {
+            // PRI error while disabled: skip faulted write / end scrub poll, never fabricate 0.
+            let mut bus = FaultBus::disabled(Some(fault_at), pri_err);
+            let mut fields = ResetFields::default();
+            let status = reset(&mut bus, &mut fields, inputs, true).unwrap();
+            assert_eq!(status.interface_scrub, Some(NvStatus::OK));
+            assert!(bus.enabled);
+            if fault_at == BASE + 0x3c0 {
+                assert!(bus.writes_at(BASE + 0x3c0).is_empty());
+            } else {
+                assert_eq!(bus.writes_at(BASE + 0x3c0), std::vec![1, 0]);
+            }
+            if fault_at == BASE + 0x40 {
+                // Only the post-enable scrub(io, true) writes BASE + 0x40; the disabled scrub skips it.
+                assert_eq!(bus.writes_at(BASE + 0x40), std::vec![0]);
+                let enable_pos = bus
+                    .events
+                    .iter()
+                    .position(|&(k, a, v)| k == "w" && a == 0x200 && v & (1 << 14) != 0)
+                    .unwrap();
+                assert!(!bus.events[..enable_pos]
+                    .iter()
+                    .any(|&(k, a, _)| k == "w" && a == BASE + 0x40));
+            }
+
+            // Disable path (starts enabled, clears PMC bit 14, then calls pulse(io, false)).
+            let mut bus = FaultBus::disabled(Some(fault_at), pri_err);
+            bus.enabled = true;
+            let mut fields = ResetFields::default();
+            let status = reset(&mut bus, &mut fields, inputs, false).unwrap();
+            assert_eq!(status.interface_scrub, Some(NvStatus::OK));
+            assert!(!bus.enabled);
+            if fault_at != BASE + 0x10c {
+                assert!(!bus.wrote(fault_at));
+            }
+        }
+
+        // Bus loss while disabled: fail closed unconditionally without returning OK.
+        let mut bus = FaultBus::disabled(Some(fault_at), u32::MAX);
+        let mut fields = ResetFields::default();
+        assert_eq!(
+            reset(&mut bus, &mut fields, inputs, true),
+            Err(ResetError::Service(invalid))
+        );
+        assert!(!bus.enabled);
+        if fault_at != BASE + 0x10c {
+            assert!(!bus.wrote(fault_at));
+        }
+
+        let mut bus = FaultBus::disabled(Some(fault_at), u32::MAX);
+        bus.enabled = true;
+        let mut fields = ResetFields::default();
+        assert_eq!(
+            reset(&mut bus, &mut fields, inputs, false),
+            Err(ResetError::Service(invalid))
+        );
+        if fault_at != BASE + 0x10c {
+            assert!(!bus.wrote(fault_at));
+        }
+    }
+
+    // If the first 0x3c0 read succeeds and the deassert read faults while disabled,
+    // fail closed instead of fabricating 0 or leaving reset asserted silently.
+    let mut bus = FaultBus::disabled(Some(BASE + 0x3c0), 0xbadf_1200);
+    bus.fault_after_write_3c0 = true;
+    let mut fields = ResetFields::default();
+    assert_eq!(
+        reset(&mut bus, &mut fields, inputs, true),
+        Err(ResetError::Service(invalid))
+    );
+    assert_eq!(bus.writes_at(BASE + 0x3c0), std::vec![1]);
+    assert!(!bus.enabled);
+
+    // Full [true, false, true] reset sequence when all SEC2 registers return PRI error while disabled.
+    let mut bus = FaultBus::disabled(None, 0xbadf_1200);
+    let mut fields = ResetFields::default();
+    for enable in [true, false, true] {
+        let status = reset(&mut bus, &mut fields, inputs, enable).unwrap();
+        assert_eq!(status.interface_scrub, Some(NvStatus::OK));
+    }
+    assert!(bus.enabled);
+    assert!(bus.writes_at(BASE + 0x3c0).is_empty());
+}

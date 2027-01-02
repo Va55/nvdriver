@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT
+// SPDX-License-Identifier: LicenseRef-MITNC-1.1
 /*
  * GA10x Hardware SR-IOV Reveal via ftrace IPMODIFY (no CONFIG_LIVEPATCH needed).
  *

@@ -66,9 +66,28 @@ pub struct Receipt {
 }
 
 pub fn valid_inputs(inputs: &pmu_ls_start::Inputs) -> bool {
-    inputs.surface_bytes == SURFACE_BYTES
-        && inputs.instance_address & (PAGE - 1) == 0
-        && inputs.instance_address >> 40 == 0
+    if inputs.surface_bytes != SURFACE_BYTES
+        || inputs.instance_address & (PAGE - 1) != 0
+        || inputs.surface_address & (PAGE - 1) != 0
+    {
+        return false;
+    }
+    let surface_bytes = u64::from(SURFACE_BYTES).next_multiple_of(PAGE);
+    let Some(instance_end) = inputs
+        .instance_address
+        .checked_add(PAGE)
+        .filter(|end| *end <= ADDRESS_LIMIT)
+    else {
+        return false;
+    };
+    let Some(surface_end) = inputs
+        .surface_address
+        .checked_add(surface_bytes)
+        .filter(|end| *end <= ADDRESS_LIMIT)
+    else {
+        return false;
+    };
+    instance_end <= inputs.surface_address || surface_end <= inputs.instance_address
 }
 
 fn prepare_transport(transport: &mut pmu_fbq::Transport) -> Result<(), NvStatus> {
@@ -226,16 +245,42 @@ mod tests {
 
     #[test]
     fn init_rejects_instance_address_truncation_and_bad_inputs() {
+        let surface_aligned = u64::from(SURFACE_BYTES).next_multiple_of(PAGE);
         let mut inputs = pmu_ls_start::Inputs::traced_v100();
-        inputs.instance_address = (1 << 40) - PAGE;
         assert!(valid_inputs(&inputs));
-        inputs.instance_address = 1 << 40;
+        inputs.instance_address = ADDRESS_LIMIT - PAGE;
+        assert!(valid_inputs(&inputs));
+        inputs.instance_address = ADDRESS_LIMIT;
         assert!(!valid_inputs(&inputs));
         inputs.instance_address = PAGE + 4;
         assert!(!valid_inputs(&inputs));
         inputs.instance_address = PAGE;
         inputs.surface_bytes = SURFACE_BYTES - 1;
         assert!(!valid_inputs(&inputs));
+
+        // Surface alignment, 40-bit end bound, and non-overlap with the instance block.
+        let mut s = pmu_ls_start::Inputs::traced_v100();
+        s.surface_address = ADDRESS_LIMIT - surface_aligned;
+        assert!(valid_inputs(&s));
+        s.surface_address = ADDRESS_LIMIT - surface_aligned + PAGE;
+        assert!(!valid_inputs(&s));
+        s.surface_address = u64::MAX - PAGE + 1;
+        assert!(!valid_inputs(&s));
+        s.surface_address = PAGE + 0x80;
+        assert!(!valid_inputs(&s));
+
+        // Exact adjacency is valid; any overlap between instance and super-surface is rejected.
+        let mut adj = pmu_ls_start::Inputs::traced_v100();
+        adj.instance_address = 0x10_0000;
+        adj.surface_address = adj.instance_address + PAGE;
+        assert!(valid_inputs(&adj));
+        adj.surface_address = adj.instance_address;
+        assert!(!valid_inputs(&adj));
+        adj.instance_address = 0x40_0000;
+        adj.surface_address = adj.instance_address - surface_aligned;
+        assert!(valid_inputs(&adj));
+        adj.surface_address = adj.instance_address - surface_aligned + PAGE;
+        assert!(!valid_inputs(&adj));
     }
 
     #[test]

@@ -1,14 +1,22 @@
-// SPDX-License-Identifier: MIT
+// SPDX-License-Identifier: LicenseRef-MITNC-1.1
 /*
  * Native Linux dma-buf + P2PDMA export over GPU BAR1/VRAM bus addresses.
  *
- * Single- and multi-extent RM video memory exports (including batched
- * NV_ESC_EXPORT_TO_DMABUF_FD calls for >128 VMM chunks), contiguous physical
- * range coalescing, >1 GiB scatterlist segmentation, optional write-combined
- * CPU mmap, and revocation when the GPU goes away. Importers must be
- * peer-to-peer capable and revocable (dma_buf_attach_revocable()), e.g. the
- * NVMe dma-buf I/O path of io_uring.
+ * Linux's dma-buf subsystem exports dma_buf_* as EXPORT_SYMBOL_GPL, so the
+ * stock divergence SD-5225: Linux dma-buf backend is gated behind NV_RS_GPL_DMABUF. The GPUDirect RDMA
+ * P2P page-table helpers (nv_rs_p2p_*) at the bottom of this file are pure
+ * non-GPL and always enabled.
  */
+#include <linux/err.h>
+#include <linux/mm.h>
+#include <linux/module.h>
+#include <linux/pci.h>
+#include <linux/slab.h>
+#include "dmabuf_p2p.h"
+#include "pci_adapter.h"
+#include "rmapi_node.h"
+
+#ifdef NV_RS_GPL_DMABUF
 #include <linux/atomic.h>
 #include <linux/completion.h>
 #include <linux/dma-buf.h>
@@ -87,6 +95,9 @@ struct nv_rs_dmabuf_priv {
     bool pins_dropped;
     /* true when at least one pin holds or will need a dynamic BAR1 translation (revoked on runtime stop) */
     bool has_dyn_bar1;
+    /* true when at least one pin uses the pre-GSP runtime BAR1 identity window, which is
+     * cleared on runtime stop (revoked together with dynamic BAR1 pins) */
+    bool has_runtime_bar1;
     /* hybrid export: extents are VRAM offsets until the first map/mmap places them in BAR1 */
     bool bar1_deferred;
     /* BAR1 bus addresses while a deferred export is held; NULL otherwise */
@@ -695,7 +706,7 @@ static bool nv_rs_dmabuf_attach_allowed(struct dma_buf_attachment *attachment)
 #endif
     if (!dmabuf_p2p_dynamic || !attachment->importer_ops)
         return false;
-#if defined(NV_RS_HAVE_DMABUF_INVALIDATE_MAPPINGS)
+#if defined(NV_RS_HAVE_DMABUF_OPS_INVALIDATE_MAPPINGS)
     if (!attachment->importer_ops->invalidate_mappings)
         return false;
 #else
@@ -1287,6 +1298,27 @@ static bool nv_rs_dmabuf_pins_have_dyn_bar1(const struct nv_rs_dmabuf_pin *pins,
     return false;
 }
 
+static bool nv_rs_dmabuf_pins_have_runtime_bar1(const struct nv_rs_dmabuf_pin *pins, u32 num_pins)
+{
+    u32 i;
+
+    if (!pins)
+        return false;
+    for (i = 0; i < num_pins; i++) {
+        if (pins[i].runtime_bar1)
+            return true;
+    }
+    return false;
+}
+
+/* True while the GPU's pre-GSP runtime BAR1 identity window is published. */
+static bool nv_rs_dmabuf_runtime_static_live(struct pci_dev *pdev)
+{
+    u64 static_limit = 0;
+
+    return nv_rs_rmapi_pdev_bar1_static_limit(pdev, &static_limit) && static_limit != 0;
+}
+
 /* The extents of one dma-buf are all VRAM offsets or all bus addresses: a VRAM offset taken for a bus address
  * would hand out system memory. */
 static bool nv_rs_dmabuf_pins_deferred_is(const struct nv_rs_dmabuf_pin *pins, u32 num_pins,
@@ -1507,8 +1539,10 @@ static bool nv_rs_dmabuf_matches_revoke(struct nv_rs_dmabuf_priv *priv,
         break;
     case NV_RS_DMABUF_REVOKE_DYN_BAR1:
         /* An export that was all static when it was created is placed in the dynamic window if the
-         * border has moved below it since: then only the cookie tells. */
-        match = priv->has_dyn_bar1 || priv->bar1_cookie;
+         * border has moved below it since: then only the cookie tells. A pin in the pre-GSP
+         * runtime BAR1 identity window is retired with the runtime, so it revokes here too
+         * (stock divergence SD-5159). */
+        match = priv->has_dyn_bar1 || priv->bar1_cookie || priv->has_runtime_bar1;
         break;
     case NV_RS_DMABUF_REVOKE_BAR1_ABOVE:
         match = nv_rs_dmabuf_bar1_above_locked(priv, bar1_start, static_end);
@@ -1537,6 +1571,7 @@ static struct dma_buf *nv_rs_dmabuf_create_internal(
     u64 batch_size;
     bool has_dyn_bar1;
     int error;
+    bool has_runtime_bar1;
 
     if (!pins)
         num_pins = total_objects;
@@ -1578,8 +1613,10 @@ static struct dma_buf *nv_rs_dmabuf_create_internal(
     priv->filled_size = batch_size;
     priv->allow_mmap = allow_mmap;
     has_dyn_bar1 = nv_rs_dmabuf_pins_have_dyn_bar1(pins, num_pins);
+    has_runtime_bar1 = nv_rs_dmabuf_pins_have_runtime_bar1(pins, num_pins);
     priv->has_dyn_bar1 = has_dyn_bar1;
     priv->bar1_deferred = pins && pins[0].bar1_deferred;
+    priv->has_runtime_bar1 = has_runtime_bar1;
     memcpy(priv->extents, extents, (size_t)num_extents * sizeof(*extents));
     priv->num_extents = num_extents;
 
@@ -1593,7 +1630,8 @@ static struct dma_buf *nv_rs_dmabuf_create_internal(
      * admission (refused here) or runs later and finds the dma-buf listed. */
     mutex_lock(&nv_rs_dmabuf_list_lock);
     if (nv_rs_dmabuf_removing_locked(pdev) ||
-        (has_dyn_bar1 && !nv_rs_rmapi_dyn_bar1_is_live(gpu_id))) {
+        (has_dyn_bar1 && !nv_rs_rmapi_dyn_bar1_is_live(gpu_id)) ||
+        (has_runtime_bar1 && !nv_rs_dmabuf_runtime_static_live(pdev))) {
         mutex_unlock(&nv_rs_dmabuf_list_lock);
         /* the pins go back to the caller */
         nv_rs_dmabuf_free_priv(priv);
@@ -1707,6 +1745,7 @@ int nv_rs_dmabuf_export_append_fd(int fd,
     struct nv_rs_dmabuf_priv *priv;
     u64 batch_size;
     bool batch_has_dyn;
+    bool batch_has_runtime;
     bool list_locked = false;
     int ret = 0;
 
@@ -1723,15 +1762,18 @@ int nv_rs_dmabuf_export_append_fd(int fd,
     }
 
     batch_has_dyn = nv_rs_dmabuf_pins_have_dyn_bar1(pins, num_pins);
+    batch_has_runtime = nv_rs_dmabuf_pins_have_runtime_bar1(pins, num_pins);
     priv = dmabuf->priv;
-    if (batch_has_dyn) {
+    if (batch_has_dyn || batch_has_runtime) {
         mutex_lock(&nv_rs_dmabuf_list_lock);
         list_locked = true;
     }
     mutex_lock(&priv->lock);
     if (priv->revoked || priv->peer_suspended || priv->suspended ||
         nv_rs_dmabuf_pdev_blocked(priv->pdev) ||
-        (batch_has_dyn && !nv_rs_rmapi_dyn_bar1_is_live(gpu_id))) {
+        (batch_has_dyn && !nv_rs_rmapi_dyn_bar1_is_live(gpu_id)) ||
+        ((batch_has_runtime || priv->has_runtime_bar1) &&
+         !nv_rs_dmabuf_runtime_static_live(priv->pdev))) {
         ret = -ENODEV;
         goto out_unlock;
     }
@@ -1759,11 +1801,14 @@ int nv_rs_dmabuf_export_append_fd(int fd,
     if (ret)
         goto out_unlock;
 
-    /* Publish has_dyn_bar1 only after all fallible reservations succeed, while still holding
-     * list_lock -> priv->lock so a failed append leaves a static-only export intact and a
-     * committed dynamic append cannot escape a concurrent runtime revoke scan. */
+    /* Publish has_dyn_bar1 / has_runtime_bar1 only after all fallible reservations succeed,
+     * while still holding list_lock -> priv->lock so a failed append leaves a static-only
+     * export intact and a committed runtime append cannot escape a concurrent runtime revoke
+     * scan. */
     if (batch_has_dyn)
         priv->has_dyn_bar1 = true;
+    if (batch_has_runtime)
+        priv->has_runtime_bar1 = true;
 
     memcpy(&priv->extents[priv->num_extents], extents, (size_t)num_extents * sizeof(*extents));
     priv->num_extents += num_extents;
@@ -3910,6 +3955,117 @@ int nv_rs_dmabuf_export_bar1_fd(struct pci_dev *pdev,
     return fd;
 }
 EXPORT_SYMBOL(nv_rs_dmabuf_export_bar1_fd);
+#else /* !NV_RS_GPL_DMABUF */
+unsigned int nv_rs_dmabuf_topo_check_override(void) { return 0; }
+struct dma_buf *nv_rs_dmabuf_export_bar1(struct pci_dev *pdev, u64 bar1_offset, u64 size)
+{ (void)pdev; (void)bar1_offset; (void)size; return ERR_PTR(-EOPNOTSUPP); }
+EXPORT_SYMBOL(nv_rs_dmabuf_export_bar1);
+int nv_rs_dmabuf_export_bar1_fd(struct pci_dev *pdev, u64 bar1_offset, u64 size)
+{ (void)pdev; (void)bar1_offset; (void)size; return -EOPNOTSUPP; }
+EXPORT_SYMBOL(nv_rs_dmabuf_export_bar1_fd);
+struct dma_buf *nv_rs_dmabuf_export_create(struct pci_dev *pdev, u64 owner, u32 h_client,
+    u32 gpu_id, u32 total_objects, u64 total_size, bool allow_mmap,
+    const struct nv_rs_dmabuf_extent *extents, u32 num_extents,
+    const struct nv_rs_dmabuf_pin *pins, u32 num_pins)
+{
+    (void)pdev; (void)owner; (void)h_client; (void)gpu_id; (void)total_objects;
+    (void)total_size; (void)allow_mmap; (void)extents; (void)num_extents;
+    (void)pins; (void)num_pins;
+    return ERR_PTR(-EOPNOTSUPP);
+}
+int nv_rs_dmabuf_reserve_fd(struct nv_rs_dmabuf_pending *pending, struct dma_buf *dmabuf)
+{ (void)pending; (void)dmabuf; return -EOPNOTSUPP; }
+void nv_rs_dmabuf_publish_fd(struct nv_rs_dmabuf_pending *pending, bool delivered)
+{ (void)pending; (void)delivered; }
+int nv_rs_dmabuf_export_append_fd(int fd, u64 owner, u32 h_client, u32 gpu_id,
+    u32 total_objects, u32 index, const struct nv_rs_dmabuf_extent *extents,
+    u32 num_extents, const struct nv_rs_dmabuf_pin *pins, u32 num_pins)
+{
+    (void)fd; (void)owner; (void)h_client; (void)gpu_id; (void)total_objects;
+    (void)index; (void)extents; (void)num_extents; (void)pins; (void)num_pins;
+    return -EOPNOTSUPP;
+}
+void nv_rs_dmabuf_revoke_pdev(struct pci_dev *pdev, struct nv_rs_dmabuf_removal *removal)
+{ (void)pdev; if (removal) { INIT_LIST_HEAD(&removal->list); removal->pdev = pdev; } }
+void nv_rs_dmabuf_revoke_all_pdev(struct pci_dev *pdev) { (void)pdev; }
+void nv_rs_dmabuf_revoke_dyn_bar1(struct pci_dev *pdev) { (void)pdev; }
+bool nv_rs_dmabuf_any_live(void) { return false; }
+void nv_rs_dmabuf_revoke_bar1_above(struct pci_dev *pdev, u64 static_end) { (void)pdev; (void)static_end; }
+void nv_rs_dmabuf_drop_pdev_pins(struct pci_dev *pdev) { (void)pdev; }
+void nv_rs_dmabuf_removal_done(struct nv_rs_dmabuf_removal *removal) { (void)removal; }
+int nv_rs_dmabuf_register_block_pdev(struct pci_dev *pdev) { (void)pdev; return 0; }
+void nv_rs_dmabuf_unregister_block_pdev(struct pci_dev *pdev) { (void)pdev; }
+void nv_rs_dmabuf_block_pdev(struct pci_dev *pdev, bool blocked) { (void)pdev; (void)blocked; }
+void nv_rs_dmabuf_block_pdev_reason(struct pci_dev *pdev, u32 reason_mask, bool blocked)
+{ (void)pdev; (void)reason_mask; (void)blocked; }
+u64 nv_rs_dmabuf_block_pdev_pm(struct pci_dev *pdev) { (void)pdev; return 0; }
+int nv_rs_dmabuf_aer_init(void) { return 0; }
+void nv_rs_dmabuf_invalidate_pdev_nowait(struct pci_dev *pdev) { (void)pdev; }
+int nv_rs_dmabuf_quiesce_pdev_bounded(struct pci_dev *pdev, unsigned long deadline, bool permanent)
+{ (void)pdev; (void)deadline; (void)permanent; return 0; }
+void nv_rs_dmabuf_commit_pdev_suspend(struct pci_dev *pdev) { (void)pdev; }
+int nv_rs_dmabuf_commit_pdev_suspend_bounded(struct pci_dev *pdev, unsigned long deadline)
+{ (void)pdev; (void)deadline; return 0; }
+void nv_rs_dmabuf_restore_pdev(struct pci_dev *pdev) { (void)pdev; }
+void nv_rs_dmabuf_restore_unblocked_pdev(struct pci_dev *pdev) { (void)pdev; }
+u64 nv_rs_dmabuf_block_pdev_runtime(struct pci_dev *pdev, bool *was_held)
+{ (void)pdev; if (was_held) *was_held = false; return 0; }
+void nv_rs_dmabuf_mark_runtime_committed(struct pci_dev *pdev, u64 expected_rt_gen)
+{ (void)pdev; (void)expected_rt_gen; }
+bool nv_rs_dmabuf_rollback_runtime_bounded(struct pci_dev *pdev, unsigned long deadline, u64 expected_rt_gen)
+{ (void)pdev; (void)deadline; (void)expected_rt_gen; return true; }
+bool nv_rs_dmabuf_restore_runtime_bounded(struct pci_dev *pdev, unsigned long deadline, u64 expected_rt_gen)
+{ (void)pdev; (void)deadline; (void)expected_rt_gen; return true; }
+void nv_rs_dmabuf_restore_runtime_gen(struct pci_dev *pdev, u64 expected_rt_gen)
+{ (void)pdev; (void)expected_rt_gen; }
+void nv_rs_dmabuf_restore_pdev_bounded(struct pci_dev *pdev, unsigned long deadline, u64 expected_pm_gen)
+{ (void)pdev; (void)deadline; (void)expected_pm_gen; }
+void nv_rs_dmabuf_restore_aer_pdev(struct pci_dev *pdev) { (void)pdev; }
+void nv_rs_dmabuf_flush_aer_invalidations(void) {}
+struct nv_rs_dmabuf_priv *nv_rs_dmabuf_ext_register(struct pci_dev *pdev, struct dma_buf *dmabuf,
+    loff_t mmap_offset, loff_t mmap_size)
+{ (void)pdev; (void)dmabuf; (void)mmap_offset; (void)mmap_size; return ERR_PTR(-EOPNOTSUPP); }
+EXPORT_SYMBOL(nv_rs_dmabuf_ext_register);
+int nv_rs_dmabuf_ext_attach_check(struct nv_rs_dmabuf_priv *priv, struct dma_buf_attachment *attachment)
+{ (void)priv; (void)attachment; return -EOPNOTSUPP; }
+EXPORT_SYMBOL(nv_rs_dmabuf_ext_attach_check);
+int nv_rs_dmabuf_ext_map_begin(struct nv_rs_dmabuf_priv *priv) { (void)priv; return -EOPNOTSUPP; }
+EXPORT_SYMBOL(nv_rs_dmabuf_ext_map_begin);
+void nv_rs_dmabuf_ext_mark_peer_mapped(struct nv_rs_dmabuf_priv *priv) { (void)priv; }
+EXPORT_SYMBOL(nv_rs_dmabuf_ext_mark_peer_mapped);
+void nv_rs_dmabuf_ext_map_end(struct nv_rs_dmabuf_priv *priv) { (void)priv; }
+EXPORT_SYMBOL(nv_rs_dmabuf_ext_map_end);
+bool nv_rs_dmabuf_ext_is_unavailable(struct nv_rs_dmabuf_priv *priv) { (void)priv; return true; }
+EXPORT_SYMBOL(nv_rs_dmabuf_ext_is_unavailable);
+bool nv_rs_dmabuf_ext_is_cpu_unavailable(struct nv_rs_dmabuf_priv *priv) { (void)priv; return true; }
+EXPORT_SYMBOL(nv_rs_dmabuf_ext_is_cpu_unavailable);
+vm_fault_t nv_rs_dmabuf_ext_fault_pfn(struct nv_rs_dmabuf_priv *priv, struct vm_area_struct *vma,
+    unsigned long address, unsigned long pfn)
+{ (void)priv; (void)vma; (void)address; (void)pfn; return VM_FAULT_SIGBUS; }
+EXPORT_SYMBOL(nv_rs_dmabuf_ext_fault_pfn);
+bool nv_rs_dmabuf_ext_try_get(struct dma_buf *dmabuf) { (void)dmabuf; return false; }
+EXPORT_SYMBOL(nv_rs_dmabuf_ext_try_get);
+int nv_rs_dmabuf_ext_revoke_bar1(struct nv_rs_dmabuf_priv *priv, struct dma_buf *dmabuf,
+    unsigned long deadline, bool permanent)
+{ (void)priv; (void)dmabuf; (void)deadline; (void)permanent; return 0; }
+EXPORT_SYMBOL(nv_rs_dmabuf_ext_revoke_bar1);
+void nv_rs_dmabuf_ext_commit_bar1(struct nv_rs_dmabuf_priv *priv, bool permanent)
+{ (void)priv; (void)permanent; }
+EXPORT_SYMBOL(nv_rs_dmabuf_ext_commit_bar1);
+int nv_rs_dmabuf_ext_commit_bar1_until(struct dma_buf *dmabuf, struct nv_rs_dmabuf_priv *priv,
+    bool permanent, bool has_deadline, unsigned long deadline)
+{ (void)dmabuf; (void)priv; (void)permanent; (void)has_deadline; (void)deadline; return 0; }
+EXPORT_SYMBOL(nv_rs_dmabuf_ext_commit_bar1_until);
+int nv_rs_dmabuf_ext_restore_bar1_until(struct nv_rs_dmabuf_priv *priv,
+    bool has_deadline, unsigned long deadline)
+{ (void)priv; (void)has_deadline; (void)deadline; return 0; }
+EXPORT_SYMBOL(nv_rs_dmabuf_ext_restore_bar1_until);
+void nv_rs_dmabuf_ext_restore_bar1(struct nv_rs_dmabuf_priv *priv) { (void)priv; }
+EXPORT_SYMBOL(nv_rs_dmabuf_ext_restore_bar1);
+void nv_rs_dmabuf_ext_release(struct nv_rs_dmabuf_priv *priv) { (void)priv; }
+EXPORT_SYMBOL(nv_rs_dmabuf_ext_release);
+void nv_rs_dmabuf_flush_unpins(void) {}
+#endif /* NV_RS_GPL_DMABUF */
 
 int nv_rs_p2p_get_pages(struct pci_dev *pdev,
                         u64 bar1_offset,

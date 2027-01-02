@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT
+// SPDX-License-Identifier: LicenseRef-MITNC-1.1
 /* Export all nv_rs_modeset_* Rust FFI entry points from nvidia_rs.ko.
  *
  * Keeping these in the nv_rs_* namespace avoids colliding with stock nvidia.ko's
@@ -139,7 +139,7 @@ extern int nv_rs_nvkms_surface_register(u64 file_id, u32 device_handle, u32 rm_d
                                         u8 use_fd, s32 plane0_fd, u64 plane0_offset,
                                         u32 plane0_pitch, u64 plane0_size, u32 width,
                                         u32 height, u32 layout, u32 format,
-                                        u64 backing_token, u32 *out_surface_handle);
+                                        u32 iso_type, u64 backing_token, u32 *out_surface_handle);
 extern int nv_rs_nvkms_surface_unregister(u64 file_id, u32 device_handle, u32 surface_handle,
                                           u8 skip_sync);
 extern int nv_rs_nvkms_surface_grant(u64 owner_file_id, u32 device_handle, u32 surface_handle,
@@ -1001,7 +1001,11 @@ static void nv_rs_sysmem_park_release(struct nv_rs_modeset_sysmem_park *p, bool 
 		p->sgt = NULL;
 	}
 	if (p->dma_dev) {
+#ifdef KBUILD_MODNAME
+		kobject_put(&p->dma_dev->kobj);
+#else
 		put_device(p->dma_dev);
+#endif
 		p->dma_dev = NULL;
 	}
 	if (p->pages) {
@@ -1331,6 +1335,8 @@ struct nv_rs_hda_wake_ctx {
 	unsigned int count;
 };
 
+/* stock divergence SD-5247: HDA codec dynamic-power wake gated behind -DNV_RS_GPL_PM_RUNTIME=1. */
+#if !defined(KBUILD_MODNAME) || defined(NV_RS_GPL_PM_RUNTIME)
 static int nv_rs_wake_hda_child(struct device *child, void *data)
 {
 	struct nv_rs_hda_wake_ctx *ctx = data;
@@ -1398,6 +1404,27 @@ void nv_rs_modeset_audio_dynamic_power_put(struct device **devs,
 		}
 	}
 }
+#else
+/* Non-GPL module builds omit HDA child runtime-PM waking because pm_runtime_* and
+ * device_for_each_child are EXPORT_SYMBOL_GPL. Build with -DNV_RS_GPL_PM_RUNTIME=1
+ * to restore immediate codec wake before ELD updates. */
+unsigned int nv_rs_modeset_audio_dynamic_power_get(struct pci_dev *hda_pdev,
+						   struct device **devs,
+						   unsigned int max_devs)
+{
+	(void)hda_pdev;
+	(void)devs;
+	(void)max_devs;
+	return 0U;
+}
+
+void nv_rs_modeset_audio_dynamic_power_put(struct device **devs,
+					   unsigned int count)
+{
+	(void)devs;
+	(void)count;
+}
+#endif
 
 EXPORT_SYMBOL(nv_rs_modeset_audio_dynamic_power_get);
 EXPORT_SYMBOL(nv_rs_modeset_audio_dynamic_power_put);

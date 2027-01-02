@@ -71,8 +71,8 @@ KMS_HW_QUIESCE_HEADS_FOR_ENABLE_STUB = (
     "{ (void)d; (void)h; (void)dpy; (void)a; return 0; }"
 )
 KMS_FAIL_NOOP_STUB = (
-    "static inline int kms_fail_stub(int st) { return st; }\n"
-    "#define kms_fail(st, fmt, ...) kms_fail_stub((int)(st))"
+    "static inline int kms_fail_stub(int st, ...) { return st; }\n"
+    "#define kms_fail(st, ...) kms_fail_stub((int)(st), __VA_ARGS__)"
 )
 KMS_DP_SLEEP_RESTORE_STUBS = (
     "static bool kms_dp_link_down_test(const struct nv_rs_kms_device *d, u32 dpy) "

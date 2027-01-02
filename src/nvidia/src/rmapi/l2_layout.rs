@@ -35,7 +35,7 @@ impl L2Layout {
         if !matches!(architecture, 0x120 | 0x130 | 0x140) {
             return None;
         }
-        let rd = |offset| try_rd(offset).filter(|v| v >> 20 != 0xbad && *v != u32::MAX);
+        let rd = |offset| try_rd(offset).filter(|v| !crate::gpu::bar0_poll::is_pri_fault_word(*v));
         let fbps = rd(NUM_FBPS)? & 0x1f;
         let ltcs = rd(NUM_LTC_PER_FBP)? & 0x1f;
         let slices = (rd(CBC_PARAM)? >> 28) * ltcs;

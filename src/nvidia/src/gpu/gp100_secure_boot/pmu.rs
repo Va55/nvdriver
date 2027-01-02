@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT
+// SPDX-License-Identifier: LicenseRef-MITNC-1.1
 //! The PMU falcon: its reset, its instance block, and the runs of the ACR's two images.
 use super::{
     answer,

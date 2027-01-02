@@ -51,7 +51,7 @@ class ReadNvdriverGpuMinorsTests(unittest.TestCase):
             node.mkdir(parents=True)
             (node / "device").symlink_to(pci_dev)
 
-            with mock.patch.object(mod, "DRIVER", driver), mock.patch.object(mod, "MISC", misc):
+            with mock.patch.object(mod, "DRIVER", driver), mock.patch.object(mod, "NODE_CLASSES", (misc,)):
                 stdout = io.StringIO()
                 with contextlib.redirect_stdout(stdout):
                     mod.main()
@@ -86,7 +86,7 @@ class ReadNvdriverGpuMinorsTests(unittest.TestCase):
 
             with (
                 mock.patch.object(mod, "DRIVER", driver),
-                mock.patch.object(mod, "MISC", misc),
+                mock.patch.object(mod, "NODE_CLASSES", (misc,)),
                 mock.patch.object(mod.fcntl, "ioctl", side_effect=fake_ioctl),
                 mock.patch("builtins.open", mock.mock_open()),
             ):
@@ -123,7 +123,7 @@ class ReadNvdriverGpuMinorsTests(unittest.TestCase):
 
             with (
                 mock.patch.object(mod, "DRIVER", driver),
-                mock.patch.object(mod, "MISC", misc),
+                mock.patch.object(mod, "NODE_CLASSES", (misc,)),
                 mock.patch.object(mod, "identity", side_effect=racing_identity),
             ):
                 with self.assertRaises(SystemExit) as ctx:
@@ -320,8 +320,8 @@ class LoadNvdriverModuleTests(unittest.TestCase):
                     node = misc / f"nvidia-rs-rmapi-gpu{minor}"
                     node.mkdir()
                     (node / "device").symlink_to(dev)
-                with mock.patch.object(mod, "DRIVER", driver), mock.patch.object(mod, "MISC", misc):
-                    with self.assertRaisesRegex(ValueError, "conflicting GPU misc nodes"):
+                with mock.patch.object(mod, "DRIVER", driver), mock.patch.object(mod, "NODE_CLASSES", (misc,)):
+                    with self.assertRaisesRegex(ValueError, "conflicting GPU nodes"):
                         list(mod.binding_records())
         # Legacy CARD_INFO conflicts (duplicate legacy minors for one BDF, or one minor for two BDFs) fail closed.
         for cards in (
@@ -338,10 +338,10 @@ class LoadNvdriverModuleTests(unittest.TestCase):
                 (misc / "nvidia-rs-rmapi-gpu1").mkdir()
                 with (
                     mock.patch.object(mod, "DRIVER", driver),
-                    mock.patch.object(mod, "MISC", misc),
+                    mock.patch.object(mod, "NODE_CLASSES", (misc,)),
                     mock.patch.object(mod, "legacy_minors", return_value=iter(cards)),
                 ):
-                    with self.assertRaisesRegex(ValueError, "conflicting GPU misc nodes"):
+                    with self.assertRaisesRegex(ValueError, "conflicting GPU nodes"):
                         list(mod.binding_records())
 
 

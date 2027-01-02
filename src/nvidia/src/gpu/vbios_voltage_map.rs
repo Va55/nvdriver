@@ -6,10 +6,10 @@
 //! size, which entry sizes are accepted, the 5-bit mode, the 22-bit signed limits, and which
 //! coefficients each mode takes. A table that fails one of those checks is rejected here.
 //!
-//! Bounds are this module's own: a read that is not inside the given image fails, and only the
-//! bytes that are read are checked, not the whole span the header declares. The rule by
-//! which stock's format reader refuses a read is not derived, so no equality with stock is
-//! claimed for a table that runs past the end of an image.
+//! The bytes come from a byte reader, which returns `None` for a byte it does not have. Only the
+//! bytes that are read are checked, not the whole span the header declares. The rule by which
+//! stock's format reader refuses a read is not derived, so no equality with stock is claimed for
+//! a table that runs past the end of an image.
 //!
 //! This module does not evaluate an entry; [`super::vbios_voltage_map_eval`] does, with stock's
 //! arithmetic. The fields keep positional names. Version `0x10` tables are not decoded.
@@ -155,36 +155,17 @@ fn entry_fields(entry: &[u8]) -> Option<VoltageMapEntry> {
     })
 }
 
-fn entry_at(
-    rom: &[u8],
-    table: usize,
-    header: &VoltageMapHeader,
-    index: u8,
-) -> Option<VoltageMapEntry> {
-    let entry = table
-        .checked_add(usize::from(header.header_size))?
-        .checked_add(usize::from(header.entry_size) * usize::from(index))?;
-    entry_fields(rom.get(entry..entry.checked_add(entry_read_len(header))?)?)
-}
-
-/// The header of the version `0x20` table at `table` in `rom`.
+/// The header of the version `0x20` table at `table`, over `byte`.
 ///
 /// `None` for a table that fails one of the stock parser's layout checks: a pointer of 0 or
 /// `0xffff_ffff`, a first byte other than `0x20`, a header smaller than 9 bytes, an entry
 /// smaller than `0x22` bytes, or any of the `entry_count` entries with a mode above 3.
 ///
-/// Also `None` when a byte this function reads is not inside `rom`. It reads the bytes of the
+/// Also `None` when a byte this function reads is not available. It reads the bytes of the
 /// header format for the header size (9, 10, 12, 13 or 15) and, for each entry, the 34 or 38
 /// bytes of the entry format. It does **not** check the rest of a larger header or entry: a
-/// `Some` result does not mean that the whole declared table lies inside `rom`. That bound is
-/// this function's own (see the module text).
-pub fn voltage_map20_header(rom: &[u8], table: u32) -> Option<VoltageMapHeader> {
-    voltage_map20_header_with(table, |at| rom.get(usize::try_from(at).ok()?).copied())
-}
-
-/// [`voltage_map20_header`] over a byte reader, for a ROM that is not in memory. `byte` returns
-/// `None` for an offset outside the image.
-pub fn voltage_map20_header_with(
+/// `Some` result does not mean that the whole declared table is inside the image.
+pub fn voltage_map20_header(
     table: u32,
     mut byte: impl FnMut(u32) -> Option<u8>,
 ) -> Option<VoltageMapHeader> {
@@ -204,35 +185,33 @@ pub fn voltage_map20_header_with(
     };
     read_window(&mut raw[2..read], table.checked_add(2)?, &mut byte)?;
     let header = header_fields(&raw)?;
-    let mut entry = table.checked_add(u32::from(header.header_size))?;
-    let mut index = 0;
-    while index < header.entry_count {
-        let mut raw = [0u8; MAX_ENTRY_READ];
-        let raw = &mut raw[..entry_read_len(&header)];
-        read_window(raw, entry, &mut byte)?;
-        entry_fields(raw)?;
-        entry = entry.checked_add(u32::from(header.entry_size))?;
-        index += 1;
+    for index in 0..header.entry_count {
+        voltage_map20_entry(table, &header, index, &mut byte)?;
     }
     Some(header)
 }
 
 /// Entry `index` of the table; `None` for an index at or above the entry count.
 ///
-/// `header` must be the value [`voltage_map20_header`] returned for the same `rom` contents and
-/// the same `table` offset. The function does not check that, and with another header it reads
-/// at positions that belong to no entry. Like the header function it checks only the 34 or 38
-/// bytes it reads.
+/// `header` must be the value [`voltage_map20_header`] returned for the same bytes and the same
+/// `table` offset. The function does not check that, and with another header it reads at
+/// positions that belong to no entry.
+#[inline(never)]
 pub fn voltage_map20_entry(
-    rom: &[u8],
     table: u32,
     header: &VoltageMapHeader,
     index: u8,
+    mut byte: impl FnMut(u32) -> Option<u8>,
 ) -> Option<VoltageMapEntry> {
     if index >= header.entry_count {
         return None;
     }
-    entry_at(rom, usize::try_from(table).ok()?, header, index)
+    // A header, and at most 255 entries of 255 bytes: no overflow.
+    let at = u32::from(header.header_size) + u32::from(header.entry_size) * u32::from(index);
+    let mut raw = [0u8; MAX_ENTRY_READ];
+    let raw = &mut raw[..entry_read_len(header)];
+    read_window(raw, table.checked_add(at)?, &mut byte)?;
+    entry_fields(raw)
 }
 
 #[cfg(test)]

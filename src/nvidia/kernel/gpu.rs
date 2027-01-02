@@ -465,6 +465,10 @@ pub struct KernelGpu {
     // Retained stock GP100 HBMPLL coefficient (0 = no pending restore) so a failed
     // shutdown restore or unverified tune cannot drop the factory baseline across opens.
     gp100_hbm_baseline: AtomicU32,
+    // A Tesla P4 open-loop clock restore that did not finish (`gp104_open_loop::Retained`: boot,
+    // held and attempted words; all 0 = none), kept past the runtime worker so the next start
+    // finishes it before it reads the clocks. Only the runtime worker of this GPU touches it.
+    p4_clock_retained: [AtomicU32; 9],
     // Unrecovered legacy PCIe control baselines from a failed legacy BIF link-speed
     // cleanup (synchronized by `LegacyPcieRetentionGuard`), plus latched recovery identity
     // (PCIe DSN + 128-bit BAR0 silicon fuse UUID), monotonic binding generation, one-way
@@ -918,6 +922,33 @@ impl GpuLease {
         // SAFETY: `self` holds a live pinned lease to `KernelGpu` and reads an atomic field.
         let raw = unsafe { (*self.raw.as_ptr()).gp100_hbm_baseline.load(Ordering::Acquire) };
         (raw != 0).then_some(nv_rs_core::gpu::hbm_clock::HbmCoeff(raw))
+    }
+    /// A Tesla P4 open-loop clock restore that did not finish, kept by [`Self::retain_p4_clock`].
+    pub(crate) fn p4_clock_retained(&self) -> Option<nv_rs_core::gpu::gp104_open_loop::Retained> {
+        // SAFETY: `self` holds a live pinned lease to `KernelGpu` and reads atomic fields.
+        let words = unsafe { &(*self.raw.as_ptr()).p4_clock_retained };
+        let w: [u32; 9] = core::array::from_fn(|i| words[i].load(Ordering::Acquire));
+        (w[0] != 0).then_some(nv_rs_core::gpu::gp104_open_loop::Retained {
+            boot: [w[0], w[1], w[2]],
+            held: [w[3], w[4], w[5]],
+            attempted: [w[6], w[7], w[8]],
+        })
+    }
+    /// Keeps `retained` (or, with `None`, forgets it) for the next runtime start of this GPU.
+    pub(crate) fn retain_p4_clock(&self, retained: Option<nv_rs_core::gpu::gp104_open_loop::Retained>) {
+        let w = retained.map_or([0; 9], |r| {
+            let [b0, b1, b2] = r.boot;
+            let [h0, h1, h2] = r.held;
+            let [a0, a1, a2] = r.attempted;
+            [b0, b1, b2, h0, h1, h2, a0, a1, a2]
+        });
+        // SAFETY: `self` holds a live pinned lease to `KernelGpu` and writes atomic fields.
+        let words = unsafe { &(*self.raw.as_ptr()).p4_clock_retained };
+        // Only this GPU's runtime worker reads or writes the record, so the order of the stores
+        // does not matter to it.
+        for (word, value) in words.iter().zip(w) {
+            word.store(value, Ordering::Release);
+        }
     }
     /// Releases a previously reserved (uncommitted) GP100 HBMPLL retention slot when no
     /// clock change was applied.
@@ -2294,6 +2325,7 @@ impl KernelGpu {
                 pci_dsn: AtomicU64::new(0),
                 software: UnsafeCell::new(None),
                 gp100_hbm_baseline: AtomicU32::new(0),
+                p4_clock_retained: [const { AtomicU32::new(0) }; 9],
                 legacy_pcie_pending: UnsafeCell::new(empty_pending_legacy_pcie()),
                 legacy_pcie_owner_gen: NEXT_LEGACY_PCIE_OWNER_GEN.fetch_add(1, Ordering::Relaxed),
                 legacy_pcie_dsn: AtomicU64::new(0),
@@ -2515,6 +2547,10 @@ impl KernelGpu {
             ptr::write(
                 ptr::addr_of_mut!((*storage).gp100_hbm_baseline),
                 self.gp100_hbm_baseline,
+            );
+            ptr::write(
+                ptr::addr_of_mut!((*storage).p4_clock_retained),
+                self.p4_clock_retained,
             );
             ptr::write(
                 ptr::addr_of_mut!((*storage).legacy_pcie_pending),
@@ -4590,6 +4626,13 @@ const _: () = assert!(mem::size_of::<ProbeInfo>() == 20);
 /// Serialize users of `RETAINED_GP104_RECOVERY` across the PM tests and the DMA fixture.
 #[cfg(test)]
 pub(crate) fn gp104_recovery_table() -> std::sync::MutexGuard<'static, ()> {
+    static TABLE: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    TABLE.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// Serialize users of `RETAINED_LEGACY_PCIE_SLOTS` across the PM tests and adapter fixtures.
+#[cfg(test)]
+pub(crate) fn legacy_pcie_restore_table() -> std::sync::MutexGuard<'static, ()> {
     static TABLE: std::sync::Mutex<()> = std::sync::Mutex::new(());
     TABLE.lock().unwrap_or_else(|e| e.into_inner())
 }
@@ -7883,6 +7926,7 @@ mod pm_tests {
 
     #[test]
     fn retained_legacy_pcie_restore_pins_module_and_preserves_unverified_identity() {
+        let _legacy_pcie = legacy_pcie_restore_table();
         static PINS: AtomicU32 = AtomicU32::new(0);
         fn pin_get() -> bool {
             PINS.fetch_add(1, Ordering::AcqRel);
@@ -9228,6 +9272,7 @@ mod pm_tests {
 
     #[test]
     fn match_endpoint_identity_treats_missing_boot0_as_unverified() {
+        let _legacy_pcie = legacy_pcie_restore_table();
         let uuid_a = [0x11u8; 16];
         let uuid_b = [0x22u8; 16];
         let stored = LegacyPcieIdentity {
@@ -9686,6 +9731,7 @@ mod pm_tests {
 
     #[test]
     fn bridge_renumbering_swap_and_presence_guard_preserve_records() {
+        let _legacy_pcie = legacy_pcie_restore_table();
         static SWAP_PINS: AtomicU32 = AtomicU32::new(0);
         fn sw_get() -> bool {
             SWAP_PINS.fetch_add(1, Ordering::AcqRel);
@@ -9907,6 +9953,7 @@ mod pm_tests {
 
     #[test]
     fn reduced_cfg_size_dsn_zero_on_nonzero_saved_bridge_returns_unverified_bridge() {
+        let _legacy_pcie = legacy_pcie_restore_table();
         static REDUCED_PINS: AtomicU32 = AtomicU32::new(0);
         fn rd_get() -> bool {
             REDUCED_PINS.fetch_add(1, Ordering::AcqRel);

@@ -20,6 +20,7 @@
 //! `tools/check_gpu_pmu_level_binary.py`. What a function does not reproduce
 //! is refused (`NOT_SUPPORTED` as the outer error), never approximated.
 use super::{
+    bar0_poll::read32_checked_gpu_lost,
     clock_gating::Object22c8,
     firmware_pack::Pack,
     firmware_unpack::{self, Limits, Workspace},
@@ -103,7 +104,7 @@ pub fn clock_domain_13_classified<S: RegisterIo>(
     gpu_90e: bool,
     gpu_4de2: bool,
 ) -> Result<ClockDomain13, NvStatus> {
-    let word = io.read32(CLOCK_MUX)?;
+    let word = read32_checked_gpu_lost(io, CLOCK_MUX)?;
     let Some(input) = CLOCK_MUX_TABLE
         .iter()
         .position(|&(mask, value)| word & mask == value)
@@ -119,9 +120,9 @@ pub fn clock_domain_13_classified<S: RegisterIo>(
     if input != INPUT_DIVIDER {
         return Ok(ClockDomain13::AlternateMux);
     }
-    let divider = io.read32(CLOCK_DIVIDER)?;
-    let config = io.read32(CLOCK_PLL_CONFIG)?;
-    let coefficient = io.read32(CLOCK_PLL_COEFFICIENT)?;
+    let divider = read32_checked_gpu_lost(io, CLOCK_DIVIDER)?;
+    let config = read32_checked_gpu_lost(io, CLOCK_PLL_CONFIG)?;
+    let coefficient = read32_checked_gpu_lost(io, CLOCK_PLL_COEFFICIENT)?;
     let mut pll = 0u32;
     if config & 1 != 0 {
         let mut status = NvStatus::OK;
@@ -380,6 +381,8 @@ pub fn interrupt_pass<S: RegisterIo>(
     gate: &PassGate,
     pmu_pmc_mask: u32,
 ) -> Result<bool, NvStatus> {
+    // BOOT0 is read unguarded because `_nv013843rm` only reports an all-ones
+    // value and ends the pass via `gate.gpu_915`.
     io.read32(BOOT0)?;
     if !gate.gpu_915 || gate.gpu_917 || gate.gpu_918 != 0 || gate.gpu_926 {
         return Ok(false);
@@ -387,7 +390,7 @@ pub fn interrupt_pass<S: RegisterIo>(
     if gate.gpu_69e4 == 3 {
         return Ok(false);
     }
-    Ok(io.read32(PMC_INTR_0)? & pmu_pmc_mask != 0)
+    Ok(read32_checked_gpu_lost(io, PMC_INTR_0)? & pmu_pmc_mask != 0)
 }
 
 /// Whether the Lpwr function `_nv043006rm(gpu, lpwr, enable)` does anything.
@@ -453,7 +456,7 @@ pub trait MemoryIo: RegisterIo {
 fn ltc_wait<S: MemoryIo>(io: &mut S, register: u32, mask: u32) -> Result<NvStatus, NvStatus> {
     let mut timeout = io.timeout_start()?;
     loop {
-        if io.read32(register)? & mask == 0 {
+        if read32_checked_gpu_lost(io, register)? & mask == 0 {
             return Ok(NvStatus::OK);
         }
         io.yield_now()?;
@@ -482,7 +485,7 @@ pub fn memory_system_044310<S: MemoryIo>(
     mode: u32,
     lpwr_present: bool,
 ) -> Result<NvStatus, NvStatus> {
-    let count = io.read32(LTC_COUNT)? & 0x1f;
+    let count = read32_checked_gpu_lost(io, LTC_COUNT)? & 0x1f;
     let command = match mode {
         0 => 1,
         1 => 2,
@@ -498,7 +501,7 @@ pub fn memory_system_044310<S: MemoryIo>(
     let mut status = NvStatus::OK;
     for ltc in 0..count.min(LTC_OBJECTS) {
         let base = LTC_BASE + LTC_STRIDE * ltc;
-        let slices = io.read32(base + LTC_SLICES)? >> 28;
+        let slices = read32_checked_gpu_lost(io, base + LTC_SLICES)? >> 28;
         for slice in 0..slices {
             status = ltc_wait(
                 io,

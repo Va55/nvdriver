@@ -56,6 +56,9 @@ fn test_runlist(engine: u32) -> Option<u32> {
     match engine {
         1 | 9 | 10 => Some(0),
         11..=16 => Some(engine - 9),
+        channel::ENGINE_NVDEC0 => Some(1),
+        channel::ENGINE_NVENC0 => Some(2),
+        0x1c => Some(4), // ENGINE_NVENC1
         _ => None,
     }
 }
@@ -120,6 +123,12 @@ pub(super) struct RecordingEngine {
     instances: u64,
     /// Method buffers the core handed back for reuse.
     pub reused: Vec<u64>,
+    /// `(group id, mode)` of every MAIN compute-preemption write.
+    pub preempt_modes: Vec<(u32, u32)>,
+    /// The answer of `gp107_has_gr_main`.
+    pub gr_main: Result<bool, NvStatus>,
+    /// (channel, compute mode) of each graphics object that was allocated or joined.
+    pub gr_alloc_modes: Vec<(u32, u32)>,
     /// The BAR0 registers a control can read; every other one is refused.
     pub bar0: BTreeMap<u32, u32>,
     /// BAR0 register offsets read via [`Engine::read_bar0`].
@@ -178,6 +187,9 @@ impl Default for RecordingEngine {
             ce2_runlist: None,
             unavailable_userd_block: None,
             reused: Vec::new(),
+            preempt_modes: Vec::new(),
+            gr_main: Ok(true),
+            gr_alloc_modes: Vec::new(),
             pinned_userd_block_owner: None,
             quarantined_groups: Vec::new(),
             retained_gr_pdbs: Vec::new(),
@@ -264,7 +276,7 @@ impl Engine for RecordingEngine {
         if self.pascal_runtime_ramfc {
             Ok(false)
         } else {
-            Err(status::NOT_SUPPORTED)
+            self.gr_main
         }
     }
     fn timestamp(&mut self, _: u32) -> [u32; 2] {
@@ -631,6 +643,21 @@ impl Engine for RecordingEngine {
         ));
         self.result("preempt")
     }
+    fn gp107_write_compute_preemption(
+        &mut self,
+        _: u32,
+        group: u32,
+        mode: ComputePreemptMode,
+    ) -> NvStatus {
+        let mode = mode as u32;
+        let result = self.result("compute-preempt");
+        if result == status::OK {
+            self.log
+                .push(format!("compute-preempt group={group:x} mode={mode}"));
+            self.preempt_modes.push((group, mode));
+        }
+        result
+    }
     fn preempt_faulted_group(&mut self, gpu: u32, group: u32) -> NvStatus {
         match self.result("preempt-faulted") {
             status::OK => self.preempt_group(gpu, group, true, None),
@@ -674,7 +701,22 @@ impl Engine for RecordingEngine {
             }
         }
     }
+    fn video_object_alloc(
+        &mut self,
+        _: u32,
+        channel: u32,
+        runlist: u32,
+        _: Instance,
+        class: u32,
+    ) -> NvStatus {
+        self.log.push(format!(
+            "video-alloc ch={channel:x} runlist={runlist} class={class:x}"
+        ));
+        self.result("video-alloc")
+    }
     fn gr_object_alloc(&mut self, _: u32, object: &GrObject) -> NvStatus {
+        self.gr_alloc_modes
+            .push((object.channel, object.compute_preempt_mode));
         self.log.push(format!(
             "gr-alloc group={:x} ch={:x} veid={:x} external={} first={}",
             object.group,
@@ -6584,7 +6626,7 @@ fn pascal_channel_reports_framebuffer_userd_address_space() {
 }
 
 #[test]
-fn pascal_video_classes_are_reported_but_allocation_is_unsupported() {
+fn pascal_video_classes_are_reported_and_gp10x_allocation_is_admitted() {
     // Chip, PCI device and the numbers of decoders and encoders with the GP100 and the GP10x classes.
     for (boot0, pci, gp100, gp10x) in [
         (0x1300_00a1, 0x15f8_10de, [1, 3], [0, 0]),
@@ -6594,30 +6636,6 @@ fn pascal_video_classes_are_reported_but_allocation_is_unsupported() {
         (0x1370_00a1, 0x1c82_10de, [0, 0], [1, 1]),
         (0x1380_00a1, 0x1d01_10de, [0, 0], [1, 0]),
     ] {
-        let mut world = World::bare();
-        let mut facts = GpuFacts::new(boot0, pci, 0, 0xa1);
-        facts.video = v100().facts.unwrap().video;
-        world.node.gpus.set_facts(GPU, facts).unwrap();
-        world.populate(world.client);
-        assert_eq!(
-            world
-                .alloc(
-                    DEVICE,
-                    TSG,
-                    channel::CLASS_GROUP,
-                    &group_params(0, SPACE, 1)
-                )
-                .0,
-            0
-        );
-        let channel = ChannelParams::workload(0, NOTIFIER, 0).bytes();
-        assert_eq!(
-            world
-                .alloc(TSG, CH0, channel::CLASS_CHANNEL_PASCAL, &channel)
-                .0,
-            0
-        );
-        world.engine.take();
         let handle = 0x5c00_0050;
         for (class, instances) in [
             (channel::CLASS_NVDEC_GP100, gp100[0]),
@@ -6628,9 +6646,41 @@ fn pascal_video_classes_are_reported_but_allocation_is_unsupported() {
             (channel::CLASS_NVDEC, 0),
             (channel::CLASS_NVENC, 0),
         ] {
+            let admitted_class = matches!(
+                class,
+                channel::CLASS_NVDEC_GP104 | channel::CLASS_NVENC_GP104
+            );
             for instance in 0..3 {
+                let mut world = World::bare();
+                let mut facts = GpuFacts::new(boot0, pci, 0, 0xa1);
+                facts.video = v100().facts.unwrap().video;
+                world.node.gpus.set_facts(GPU, facts).unwrap();
+                world.populate(world.client);
+                assert_eq!(
+                    world
+                        .alloc(
+                            DEVICE,
+                            TSG,
+                            channel::CLASS_GROUP,
+                            &group_params(0, SPACE, 1)
+                        )
+                        .0,
+                    0
+                );
+                let channel = ChannelParams::workload(0, NOTIFIER, 0).bytes();
+                assert_eq!(
+                    world
+                        .alloc(TSG, CH0, channel::CLASS_CHANNEL_PASCAL, &channel)
+                        .0,
+                    0
+                );
+                world.engine.take();
                 let expected = if instance < instances {
-                    status::NOT_SUPPORTED
+                    if admitted_class {
+                        status::OK
+                    } else {
+                        status::NOT_SUPPORTED
+                    }
                 } else {
                     status::INVALID_CLASS
                 };
@@ -6642,13 +6692,141 @@ fn pascal_video_classes_are_reported_but_allocation_is_unsupported() {
                     "{boot0:#x} {class:#x} {instance}"
                 );
                 let table = &world.node.classes.channels;
-                assert!(table.object(world.client, handle).is_none());
-                assert!(!table.channel(world.client, CH0).unwrap().runlist_set);
-                assert!(!table.group(world.client, TSG).unwrap().runlist_assigned);
-                assert!(world.engine.take().is_empty());
+                if expected == status::OK {
+                    let obj = table.object(world.client, handle).expect("object stored");
+                    let (want_desc, want_eng, want_rl) = if class == channel::CLASS_NVDEC_GP104 {
+                        (
+                            channel::ENGDESC_NVDEC | instance,
+                            channel::ENGINE_NVDEC0 + instance,
+                            1,
+                        )
+                    } else {
+                        (
+                            channel::ENGDESC_NVENC | instance,
+                            channel::ENGINE_NVENC0 + instance,
+                            if instance == 0 { 2 } else { 4 },
+                        )
+                    };
+                    assert_eq!(
+                        (obj.class, obj.engine_descriptor, obj.engine),
+                        (class, want_desc, want_eng)
+                    );
+                    assert_eq!(table.channel(world.client, CH0).unwrap().runlist, want_rl);
+                    assert!(table.channel(world.client, CH0).unwrap().runlist_set);
+                    assert!(table.group(world.client, TSG).unwrap().runlist_assigned);
+                    assert!(world.engine.take().iter().any(|e| {
+                        e == &format!("video-alloc ch=0 runlist={want_rl} class={class:x}")
+                    }));
+                    assert_eq!(world.free(handle), status::OK.0);
+                    assert!(world
+                        .node
+                        .classes
+                        .channels
+                        .object(world.client, handle)
+                        .is_none());
+                } else {
+                    assert!(table.object(world.client, handle).is_none());
+                    assert!(!table.channel(world.client, CH0).unwrap().runlist_set);
+                    assert!(!table.group(world.client, TSG).unwrap().runlist_assigned);
+                    assert!(world.engine.take().is_empty());
+                }
             }
         }
     }
+}
+
+#[test]
+fn gp104_video_classes_reject_non_pascal_chips_and_propagate_errors() {
+    // GV100 must reject 0xc2b0/0xc2b7 with INVALID_CLASS end-to-end through object_alloc.
+    let mut world = World::bare();
+    let mut facts = GpuFacts::new(0x1400_00a1, 0x1db4_10de, 0, 0xa1);
+    facts.video = v100().facts.unwrap().video;
+    world.node.gpus.set_facts(GPU, facts).unwrap();
+    world.populate(world.client);
+    assert_eq!(
+        world
+            .alloc(
+                DEVICE,
+                TSG,
+                channel::CLASS_GROUP,
+                &group_params(0, SPACE, 1)
+            )
+            .0,
+        0
+    );
+    let ch = ChannelParams::workload(0, NOTIFIER, 0).bytes();
+    assert_eq!(world.alloc(TSG, CH0, channel::CLASS_CHANNEL, &ch).0, 0);
+    world.engine.take();
+    for class in [channel::CLASS_NVDEC_GP104, channel::CLASS_NVENC_GP104] {
+        let params = [0u8; 12];
+        assert_eq!(
+            world.alloc(CH0, 0x5c00_0060, class, &params).0,
+            status::INVALID_CLASS.0,
+            "gv100 {class:#x}"
+        );
+        assert!(world.engine.take().is_empty());
+    }
+
+    // Turing (TU104) and Ampere (GA102) must not advertise 0xc2b0/0xc2b7 in class_db, so
+    // gpu.rs's class_on predicate rejects them with INVALID_CLASS.
+    let stage = crate::rmapi::providers::class_db::Stage::Constructed;
+    for arch in [[0x160, 0x04, 0xa1], [0x170, 0x02, 0xa1]] {
+        assert!(
+            !crate::rmapi::providers::class_db::records_for_arch(arch, stage).any(
+                |(class, _)| matches!(
+                    class,
+                    channel::CLASS_NVDEC_GP104 | channel::CLASS_NVENC_GP104
+                )
+            )
+        );
+    }
+
+    // Engine failure during video_object_alloc must propagate without storing the object.
+    let mut world = World::bare();
+    let mut facts = GpuFacts::new(0x1340_00a1, 0x1b80_10de, 0, 0xa1);
+    facts.video = v100().facts.unwrap().video;
+    world.node.gpus.set_facts(GPU, facts).unwrap();
+    world.populate(world.client);
+    assert_eq!(
+        world
+            .alloc(
+                DEVICE,
+                TSG,
+                channel::CLASS_GROUP,
+                &group_params(0, SPACE, 1)
+            )
+            .0,
+        0
+    );
+    let ch = ChannelParams::workload(0, NOTIFIER, 0).bytes();
+    assert_eq!(
+        world.alloc(TSG, CH0, channel::CLASS_CHANNEL_PASCAL, &ch).0,
+        0
+    );
+    world.engine.take();
+    // 0xc2b7 requires a 12-byte parameter block; an empty/NULL block is rejected before the engine is called.
+    // (When a non-NULL pointer is supplied, RM_ALLOC prepare() copies the fixed 12-byte resource-table size.)
+    assert_eq!(
+        world
+            .alloc(CH0, 0x5c00_0062, channel::CLASS_NVENC_GP104, &[])
+            .0,
+        status::INVALID_ARGUMENT.0
+    );
+    assert!(world.engine.take().is_empty());
+    world.engine.fail = Some(("video-alloc", status::NO_MEMORY));
+    let params = [0u8; 12];
+    assert_eq!(
+        world
+            .alloc(CH0, 0x5c00_0061, channel::CLASS_NVDEC_GP104, &params)
+            .0,
+        status::NO_MEMORY.0
+    );
+    assert!(world
+        .node
+        .classes
+        .channels
+        .object(world.client, 0x5c00_0061)
+        .is_none());
 }
 
 #[test]
@@ -6791,8 +6969,14 @@ fn gp100_ce2_allocation_preserves_the_compute_channel_runlist() {
 }
 
 #[test]
-fn pascal_userd_map_requires_owned_backing_and_revokes_the_mapping_cookie() {
-    for boot0 in [0x1300_00a1, 0x1340_00a1, 0x1360_00a1] {
+fn bar1_userd_map_requires_owned_backing_and_revokes_the_mapping_cookie() {
+    for (boot0, class) in [
+        (0x1170_00a2, channel::CLASS_CHANNEL_MAXWELL),
+        (0x1300_00a1, channel::CLASS_CHANNEL_PASCAL),
+        (0x1340_00a1, channel::CLASS_CHANNEL_PASCAL),
+        (0x1360_00a1, channel::CLASS_CHANNEL_PASCAL),
+        (0x1370_00a1, channel::CLASS_CHANNEL_PASCAL),
+    ] {
         let mut world = World::bare();
         let mut facts = GpuFacts::new(boot0, 0x15f8_10de, 0x0000_10de, 0xa1);
         facts.video = v100().facts.unwrap().video;
@@ -6804,11 +6988,7 @@ fn pascal_userd_map_requires_owned_backing_and_revokes_the_mapping_cookie() {
         let mut params = ChannelParams::workload(0, NOTIFIER, SHARE);
         params.userd = 0;
         params.userd_offset = 0;
-        let allocate = |world: &mut World| {
-            world
-                .alloc(TSG, CH0, channel::CLASS_CHANNEL_PASCAL, &params.bytes())
-                .0
-        };
+        let allocate = |world: &mut World| world.alloc(TSG, CH0, class, &params.bytes()).0;
 
         let mut map = [0u8; 0x38];
         put(&mut map, 0, client);
@@ -6832,17 +7012,7 @@ fn pascal_userd_map_requires_owned_backing_and_revokes_the_mapping_cookie() {
         // proceeds through object extent validation and `os.map_video_with_cookie` when
         // BAR1 takeover is not active.
         let caller_params = ChannelParams::workload(0, NOTIFIER, SHARE);
-        assert_eq!(
-            world
-                .alloc(
-                    TSG,
-                    CH0,
-                    channel::CLASS_CHANNEL_PASCAL,
-                    &caller_params.bytes()
-                )
-                .0,
-            0
-        );
+        assert_eq!(world.alloc(TSG, CH0, class, &caller_params.bytes()).0, 0);
         assert_eq!(map_userd(&mut world, &map), 0);
         assert!(world.os.userd_calls.is_empty());
         assert_eq!(world.free(CH0), 0);
@@ -6886,12 +7056,7 @@ fn pascal_userd_map_requires_owned_backing_and_revokes_the_mapping_cookie() {
         for slot in 0..channel::CHID_BLOCK {
             let handle = CH0 + slot;
             if slot != 0 {
-                assert_eq!(
-                    world
-                        .alloc(TSG, handle, channel::CLASS_CHANNEL_PASCAL, &params.bytes())
-                        .0,
-                    0
-                );
+                assert_eq!(world.alloc(TSG, handle, class, &params.bytes()).0, 0);
             }
             put(&mut map, 8, handle);
             assert_eq!(map_userd(&mut world, &map), 0);
@@ -12899,6 +13064,529 @@ fn a_debugger_reads_and_clears_the_sm_errors_of_its_context() {
         assert_eq!(read(&mut world, 0, sms, 0), (0, Vec::new()));
         assert_eq!(clear(&mut world, 0, sms), 0);
     }
+}
+
+/// One 0x20801210 parameter block: flags, hChannel, gfxp mode, cilp mode.
+fn preempt_params(flags: u32, channel: u32, gfxp: u32, cilp: u32) -> Vec<u8> {
+    let mut params = vec![0u8; channel::CTXSW_PREEMPT_PARAMS];
+    put(&mut params, 0, flags);
+    put(&mut params, 4, channel);
+    put(&mut params, 8, gfxp);
+    put(&mut params, 12, cilp);
+    params
+}
+
+/// `v100_cilp` off: 0x20801210 keeps its range-check-only reply and writes nothing.
+#[test]
+fn ctxsw_preemption_mode_default_off_changes_nothing() {
+    let mut world = World::new();
+    world.compute_group(TSG, SHARE);
+    assert_eq!(
+        world
+            .channel(TSG, CH0, &ChannelParams::workload(0, 0, SHARE))
+            .0,
+        0
+    );
+    world.engine.take();
+    let cmd = gpu::CMD_GR_SET_CTXSW_PREEMPTION_MODE;
+    assert_eq!(
+        world
+            .control(SUBDEVICE, cmd, &preempt_params(1, CH0, 0, 2))
+            .0,
+        0
+    );
+    assert_eq!(
+        world
+            .control(SUBDEVICE, cmd, &preempt_params(1, CH0, 0, 3))
+            .0,
+        status::INVALID_ARGUMENT.0
+    );
+    assert!(world.engine.preempt_modes.is_empty());
+    assert!(world.engine.take().is_empty());
+}
+
+/// `v100_cilp` on: the requested compute mode reaches MAIN+0x84 of the requesting
+/// group only, once, and the group's next schedule does not write it again.
+#[test]
+fn ctxsw_preemption_mode_reaches_the_requesting_group_only() {
+    let mut world = World::new();
+    world.node.gpus.props.v100_cilp = true;
+    world.compute_group(TSG, SHARE);
+    assert_eq!(
+        world
+            .channel(TSG, CH0, &ChannelParams::workload(0, 0, SHARE))
+            .0,
+        0
+    );
+    const TSG2: u32 = 0x5c00_0030;
+    const SHARE2: u32 = 0x5c00_0031;
+    world.compute_group(TSG2, SHARE2);
+    assert_eq!(
+        world
+            .channel(TSG2, CH0 + 1, &ChannelParams::workload(1, 0, SHARE2))
+            .0,
+        0
+    );
+    let first = world
+        .node
+        .classes
+        .channels
+        .group(world.client, TSG)
+        .unwrap()
+        .id;
+    let second = world
+        .node
+        .classes
+        .channels
+        .group(world.client, TSG2)
+        .unwrap()
+        .id;
+    let cmd = gpu::CMD_GR_SET_CTXSW_PREEMPTION_MODE;
+    assert_eq!(
+        world
+            .control(SUBDEVICE, cmd, &preempt_params(1, CH0, 0, 2))
+            .0,
+        0
+    );
+    assert_eq!(world.engine.preempt_modes, vec![(first, 2)]);
+    // The other group keeps the default: its schedule writes nothing.
+    let client = world.client;
+    world
+        .node
+        .classes
+        .channels
+        .set_context_bound(client, CH0 + 1, true);
+    assert_eq!(world.control(TSG2, channel::CMD_SCHEDULE, &[1, 0, 0]).0, 0);
+    assert_eq!(world.engine.preempt_modes, vec![(first, 2)]);
+    assert_ne!(first, second);
+}
+
+/// `v100_cilp` on: a graphics object and a channel that joins the scheduled group can make the
+/// group's MAIN image, so both carry the mode that the control stored before.
+#[test]
+fn graphics_objects_and_joins_carry_the_stored_compute_mode() {
+    let mut world = World::new();
+    world.node.gpus.props.v100_cilp = true;
+    world.engine.default_pdb = Some(DIRECTORY.address);
+    let (space, tsg, object) = (0x5c00_0008, 0x5c00_0015, 0x5c00_0060);
+    let mut space_params = [0u8; 56];
+    space_params[40..48].copy_from_slice(&0x1000_0000u64.to_le_bytes());
+    let made = world.alloc(DEVICE, space, vaspace::CLASS_VASPACE, &space_params);
+    assert_eq!(made.0, 0);
+    let made = world.alloc(
+        DEVICE,
+        tsg,
+        channel::CLASS_GROUP,
+        &group_params(0, space, 1),
+    );
+    assert_eq!(made.0, 0);
+    let made = world.channel(tsg, CH0, &ChannelParams::workload(0, 0, 0));
+    assert_eq!(made.0, 0);
+    let cmd = gpu::CMD_GR_SET_CTXSW_PREEMPTION_MODE;
+    let set = world.control(SUBDEVICE, cmd, &preempt_params(1, CH0, 0, 2));
+    assert_eq!(set.0, 0);
+    assert_eq!(world.alloc(CH0, object, channel::CLASS_3D_VOLTA, &[]).0, 0);
+    assert_eq!(world.control(tsg, channel::CMD_SCHEDULE, &[1, 0, 0]).0, 0);
+    let joined = world.channel(tsg, CH1, &ChannelParams::workload(1, 0, 0));
+    assert_eq!(joined.0, 0);
+    assert_eq!(world.engine.gr_alloc_modes, vec![(0, 2), (1, 2)]);
+}
+
+/// `v100_cilp` on: stock's refusals of an invalid mode, an invalid graphics mode, an
+/// unsupported GFXP request, and a handle that is no channel.
+#[test]
+fn ctxsw_preemption_mode_refuses_invalid_requests() {
+    let mut world = World::new();
+    world.node.gpus.props.v100_cilp = true;
+    world.compute_group(TSG, SHARE);
+    assert_eq!(
+        world
+            .channel(TSG, CH0, &ChannelParams::workload(0, 0, SHARE))
+            .0,
+        0
+    );
+    let cmd = gpu::CMD_GR_SET_CTXSW_PREEMPTION_MODE;
+    assert_eq!(
+        world
+            .control(SUBDEVICE, cmd, &preempt_params(1, CH0, 0, 3))
+            .0,
+        status::INVALID_ARGUMENT.0
+    );
+    assert_eq!(
+        world
+            .control(SUBDEVICE, cmd, &preempt_params(3, CH0, 2, 0))
+            .0,
+        status::INVALID_ARGUMENT.0
+    );
+    // GFXP needs preemption buffers that nvdriver does not allocate.
+    assert_eq!(
+        world
+            .control(SUBDEVICE, cmd, &preempt_params(3, CH0, 1, 0))
+            .0,
+        status::NOT_SUPPORTED.0
+    );
+    // Stock's channel lookup answers OBJECT_NOT_FOUND for a handle that is no channel [E].
+    assert_eq!(
+        world
+            .control(SUBDEVICE, cmd, &preempt_params(1, 0x9999, 0, 2))
+            .0,
+        status::OBJECT_NOT_FOUND.0
+    );
+    assert!(world.engine.preempt_modes.is_empty());
+}
+
+/// `v100_cilp` on but another chip: the range-check-only reply is unchanged.
+#[test]
+fn ctxsw_preemption_mode_other_chip_keeps_range_check_only() {
+    let mut world = World::new();
+    world.node.gpus.props.v100_cilp = true;
+    world.node.gpus.facts_mut(GPU).unwrap().boot0 = 0x1340_00a1; // GP104
+    world.compute_group(TSG, SHARE);
+    assert_eq!(
+        world
+            .channel(TSG, CH0, &ChannelParams::workload(0, 0, SHARE))
+            .0,
+        0
+    );
+    let cmd = gpu::CMD_GR_SET_CTXSW_PREEMPTION_MODE;
+    assert_eq!(
+        world
+            .control(SUBDEVICE, cmd, &preempt_params(1, CH0, 0, 2))
+            .0,
+        0
+    );
+    assert_eq!(
+        world
+            .control(SUBDEVICE, cmd, &preempt_params(1, CH0, 0, 3))
+            .0,
+        status::INVALID_ARGUMENT.0
+    );
+    assert!(world.engine.preempt_modes.is_empty());
+}
+
+/// A group freed and created again with the same handles starts at the default.
+#[test]
+fn ctxsw_preemption_mode_is_not_inherited_by_a_new_group() {
+    let mut world = World::new();
+    world.node.gpus.props.v100_cilp = true;
+    world.compute_group(TSG, SHARE);
+    assert_eq!(
+        world
+            .channel(TSG, CH0, &ChannelParams::workload(0, 0, SHARE))
+            .0,
+        0
+    );
+    let cmd = gpu::CMD_GR_SET_CTXSW_PREEMPTION_MODE;
+    assert_eq!(
+        world
+            .control(SUBDEVICE, cmd, &preempt_params(1, CH0, 0, 2))
+            .0,
+        0
+    );
+    assert_eq!(world.engine.preempt_modes.len(), 1);
+    assert_eq!(world.free(CH0), 0);
+    assert_eq!(world.free(TSG), 0);
+    world.compute_group(TSG, SHARE);
+    assert_eq!(
+        world
+            .channel(TSG, CH0, &ChannelParams::workload(0, 0, SHARE))
+            .0,
+        0
+    );
+    let client = world.client;
+    world
+        .node
+        .classes
+        .channels
+        .set_context_bound(client, CH0, true);
+    assert_eq!(world.control(TSG, channel::CMD_SCHEDULE, &[1, 0, 0]).0, 0);
+    assert_eq!(world.engine.preempt_modes.len(), 1);
+}
+
+/// The captured CUDA order (rmapi-channel-slice-requirements.md 2.8): the group is
+/// scheduled first and hChannel is its TSG handle. The control brackets the live
+/// group - disable, preempt and wait, write MAIN+0x84, re-enable - and succeeds.
+#[test]
+fn ctxsw_preemption_mode_after_schedule_uses_the_tsg_handle() {
+    let mut world = World::new();
+    world.node.gpus.props.v100_cilp = true;
+    world.compute_group(TSG, SHARE);
+    assert_eq!(
+        world
+            .channel(TSG, CH0, &ChannelParams::workload(0, 0, SHARE))
+            .0,
+        0
+    );
+    let client = world.client;
+    world
+        .node
+        .classes
+        .channels
+        .set_context_bound(client, CH0, true);
+    assert_eq!(world.control(TSG, channel::CMD_SCHEDULE, &[1, 0, 0]).0, 0);
+    let group = world.node.classes.channels.group(client, TSG).unwrap().id;
+    let chid = world.id(CH0);
+    world.engine.take();
+    let cmd = gpu::CMD_GR_SET_CTXSW_PREEMPTION_MODE;
+    assert_eq!(
+        world
+            .control(SUBDEVICE, cmd, &preempt_params(1, TSG, 0, 2))
+            .0,
+        0
+    );
+    assert_eq!(world.engine.preempt_modes, vec![(group, 2)]);
+    let log = world.engine.take();
+    let at = |needle: &str| {
+        log.iter()
+            .position(|line| line.starts_with(needle))
+            .unwrap_or_else(|| panic!("no {needle:?} in {log:?}"))
+    };
+    let disable = at(&format!("disable ch={chid:x}"));
+    let preempt = at("preempt group=");
+    let write = at("compute-preempt group=");
+    let enable = at(&format!("enable ch={chid:x}"));
+    assert!(
+        disable < preempt && preempt < write && write < enable,
+        "{log:?}"
+    );
+}
+
+/// A running group whose MAIN image is not made yet, or is being retired, is not stopped. Without
+/// an image the mode is kept for it; a retiring image refuses the request and nothing changes.
+#[test]
+fn ctxsw_preemption_mode_stops_no_group_without_a_usable_image() {
+    for (gr_main, reply, stored) in [
+        (Ok(false), status::OK, ComputePreemptMode::Cilp),
+        (
+            Err(status::STATE_IN_USE),
+            status::STATE_IN_USE,
+            ComputePreemptMode::Wfi,
+        ),
+    ] {
+        let mut world = World::new();
+        world.node.gpus.props.v100_cilp = true;
+        world.compute_group(TSG, SHARE);
+        let made = world.channel(TSG, CH0, &ChannelParams::workload(0, 0, SHARE));
+        assert_eq!(made.0, 0);
+        let client = world.client;
+        let table = &mut world.node.classes.channels;
+        table.set_context_bound(client, CH0, true);
+        assert_eq!(world.control(TSG, channel::CMD_SCHEDULE, &[1, 0, 0]).0, 0);
+        world.engine.take();
+        world.engine.gr_main = gr_main;
+        // The preemption of a group that never ran on GR does not end.
+        world.engine.fail = Some(("preempt", status::TIMEOUT));
+        let cmd = gpu::CMD_GR_SET_CTXSW_PREEMPTION_MODE;
+        let set = world.control(SUBDEVICE, cmd, &preempt_params(1, TSG, 0, 2));
+        assert_eq!(set.0, reply.0);
+        let log = world.engine.take();
+        assert!(
+            !log.iter()
+                .any(|line| ["disable", "preempt", "compute-preempt"]
+                    .contains(&line.split(' ').next().unwrap())),
+            "{log:?}"
+        );
+        assert!(world.engine.preempt_modes.is_empty());
+        let group = world.node.classes.channels.group(client, TSG).unwrap();
+        assert_eq!(group.compute_preemption, stored);
+    }
+}
+
+/// A preemption that times out writes nothing, returns the wait's error and leaves
+/// the group re-enabled, as `_nv027707rm` does.
+#[test]
+fn ctxsw_preemption_mode_preempt_timeout_writes_nothing() {
+    let mut world = World::new();
+    world.node.gpus.props.v100_cilp = true;
+    world.compute_group(TSG, SHARE);
+    assert_eq!(
+        world
+            .channel(TSG, CH0, &ChannelParams::workload(0, 0, SHARE))
+            .0,
+        0
+    );
+    let client = world.client;
+    world
+        .node
+        .classes
+        .channels
+        .set_context_bound(client, CH0, true);
+    assert_eq!(world.control(TSG, channel::CMD_SCHEDULE, &[1, 0, 0]).0, 0);
+    let chid = world.id(CH0);
+    world.engine.take();
+    world.engine.fail = Some(("preempt", status::TIMEOUT));
+    let cmd = gpu::CMD_GR_SET_CTXSW_PREEMPTION_MODE;
+    assert_eq!(
+        world
+            .control(SUBDEVICE, cmd, &preempt_params(1, TSG, 0, 2))
+            .0,
+        status::TIMEOUT.0
+    );
+    world.engine.fail = None;
+    assert!(world.engine.preempt_modes.is_empty());
+    let log = world.engine.take();
+    assert!(
+        log.iter()
+            .any(|line| line == &format!("disable ch={chid:x}")),
+        "{log:?}"
+    );
+    assert!(
+        log.iter()
+            .any(|line| line == &format!("enable ch={chid:x}")),
+        "{log:?}"
+    );
+    // Stock stores the requested modes on the context before the bracket.
+    assert_eq!(
+        world
+            .node
+            .classes
+            .channels
+            .group(world.client, TSG)
+            .unwrap()
+            .compute_preemption,
+        ComputePreemptMode::Cilp
+    );
+}
+
+/// `v100_cilp` on and a GV100 Subdevice, but the group belongs to a second GPU of
+/// another chip: stock routes the control by hChannel, so nothing GV100-specific is
+/// written there and the previous range-check-only reply is kept.
+#[test]
+fn ctxsw_preemption_mode_does_not_write_a_group_of_another_gpu() {
+    let mut gpu0 = v100();
+    gpu0.card.minor_number = 0;
+    let mut gpu1 = gv11b();
+    gpu1.card.gpu_id = GPU + 1;
+    gpu1.card.pci_info.bus = 0xb4;
+    gpu1.card.minor_number = 1;
+    gpu1.card.fb_size = 0;
+    gpu1.facts.as_mut().unwrap().video = None;
+    let mut node = Box::new(Node::new());
+    node.gpus.add(gpu0).unwrap();
+    node.gpus.add(gpu1).unwrap();
+    node.gpu_open(0).unwrap();
+    node.gpu_open(1).unwrap();
+    let mut world = World {
+        node,
+        engine: RecordingEngine::default(),
+        os: TestOs::default(),
+        who: Caller {
+            owner: 0x1000,
+            pid: 0,
+            admin: false,
+            gpu_access: 0b11,
+            pinned: false,
+        },
+        client: 0,
+    };
+    world.client = world.root(0x1000);
+    let client = world.client;
+    world.node.gpus.props.v100_cilp = true;
+
+    // GPU 0 (V100): device, subdevice, address space and a compute group.
+    world.populate(client);
+    world.compute_group(TSG, SHARE);
+
+    // GPU 1 (GV11B): its own device, subdevice, space and compute group.
+    const DEVICE_B: u32 = 0x5c00_0101;
+    const SUBDEVICE_B: u32 = 0x5c00_0102;
+    const SPACE_B: u32 = 0x5c00_0103;
+    const TSG_B: u32 = 0x5c00_0110;
+    const SHARE_B: u32 = 0x5c00_0111;
+    let mut device1 = [0u8; 56];
+    put(&mut device1, 0, 1);
+    put(&mut device1, 4, client);
+    device1[48] = 2;
+    assert_eq!(
+        world.alloc_in(client, client, DEVICE_B, 0x80, &device1).0,
+        0
+    );
+    assert_eq!(
+        world
+            .alloc_in(client, DEVICE_B, SUBDEVICE_B, 0x2080, &[0; 4])
+            .0,
+        0
+    );
+    let space = hex("0000000048000000000000000000000000000000000000000000000000000000000000000000000000100000000000000000000000000000");
+    assert_eq!(
+        world
+            .alloc_in(client, DEVICE_B, SPACE_B, vaspace::CLASS_VASPACE, &space)
+            .0,
+        0
+    );
+    assert_eq!(
+        world
+            .node
+            .classes
+            .set_page_directory(client, SPACE_B, Some(DIRECTORY)),
+        status::OK
+    );
+    let group = group_params(0, SPACE_B, channel::ENGINE_GR0);
+    assert_eq!(
+        world.alloc(DEVICE_B, TSG_B, channel::CLASS_GROUP, &group).0,
+        0
+    );
+    assert_eq!(
+        world
+            .alloc(
+                TSG_B,
+                SHARE_B,
+                channel::CLASS_SHARE,
+                &share_params(SPACE_B, 0, 0)
+            )
+            .0,
+        0
+    );
+    // A channel of GPU 1, so the GPU gate is tested without the handle question.
+    const CH_B: u32 = 0x5c00_0120;
+    let ch_params = ChannelParams {
+        error: 0,
+        gpfifo: 0x1_0000_0000,
+        flags: 0,
+        share: SHARE_B,
+        space: 0,
+        userd: USERD,
+        userd_offset: 0x2000,
+    }
+    .bytes();
+    assert_eq!(
+        world
+            .alloc(TSG_B, CH_B, channel::CLASS_CHANNEL, &ch_params)
+            .0,
+        0
+    );
+    let group_a = world.node.classes.channels.group(client, TSG).unwrap().id;
+    let cmd = gpu::CMD_GR_SET_CTXSW_PREEMPTION_MODE;
+    // The other GPU's channel and group through the GV100 Subdevice: the old reply,
+    // no write.
+    assert_eq!(
+        world
+            .control(SUBDEVICE, cmd, &preempt_params(1, CH_B, 0, 2))
+            .0,
+        0
+    );
+    assert!(world.engine.preempt_modes.is_empty());
+    assert_eq!(
+        world
+            .control(SUBDEVICE, cmd, &preempt_params(1, TSG_B, 0, 2))
+            .0,
+        0
+    );
+    assert_eq!(
+        world
+            .control(SUBDEVICE, cmd, &preempt_params(1, TSG_B, 0, 3))
+            .0,
+        status::INVALID_ARGUMENT.0
+    );
+    assert!(world.engine.preempt_modes.is_empty());
+    // The GV100 group still gets the write.
+    assert_eq!(
+        world
+            .control(SUBDEVICE, cmd, &preempt_params(1, TSG, 0, 2))
+            .0,
+        0
+    );
+    assert_eq!(world.engine.preempt_modes, vec![(group_a, 2)]);
 }
 
 #[test]

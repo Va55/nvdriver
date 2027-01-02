@@ -20,7 +20,11 @@ import unittest
 from contextlib import redirect_stdout
 from unittest import mock
 
-import stop_signals
+if __package__:
+    from . import fake_root, stop_signals
+else:
+    import fake_root
+    import stop_signals
 
 ROOT = Path(__file__).resolve().parents[2]
 
@@ -89,7 +93,8 @@ def drive_live_control(root, event):
 
     with (mock.patch.multiple(runner, R=root, SYS=sysfs, CONTROL_NODE=node, bindings=bindings),
           mock.patch.object(runner.gpu_binding, "HOST_LOCK", root / "lock"),
-          mock.patch.object(runner.os, "geteuid", return_value=0), mock.patch.object(runner.gpu_binding, "run_bounded", fake_run),
+          mock.patch.object(runner.os, "geteuid", return_value=0), mock.patch.object(runner.os, "fstat", fake_root.fstat),
+          mock.patch.object(runner.gpu_binding, "run_bounded", fake_run),
           mock.patch.object(runner.Path, "lstat", node_stat),
           mock.patch.object(runner.os, "mknod", lambda path, *_: path.touch())):
         try:
@@ -109,6 +114,9 @@ class LiveControlAndSummaryToolsTest(unittest.TestCase):
         self.addCleanup(folder.cleanup)
         lock = mock.patch.object(_load("run_live_control", "tools/run_live_control.py").gpu_binding, "HOST_LOCK", Path(folder.name) / "lock")
         self.host_lock = lock.start()
+        root = mock.patch.object(os, "fstat", fake_root.fstat)
+        root.start()
+        self.addCleanup(root.stop)
         self.addCleanup(lock.stop)
 
     def test_run_live_control_loads_nothing_while_another_tool_has_the_lock(self):

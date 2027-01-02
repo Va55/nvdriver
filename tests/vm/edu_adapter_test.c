@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT
+// SPDX-License-Identifier: LicenseRef-MITNC-1.1
 /* Guest-only exercise of production Linux adapters, not an NVIDIA HAL. */
 #include <linux/module.h>
 #include <linux/pci.h>

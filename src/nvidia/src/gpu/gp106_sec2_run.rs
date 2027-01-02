@@ -1,7 +1,9 @@
 //! GP106 mapped, synchronous HS runner (_nv028470rm, DMA index 1).
 //! The owner supplies real VM publication and retirement services. Reset,
 //! binding, loader transfer, CPU start and halt use the selected GP106 leaves.
-use super::{falcon_cpu, gp106_sec2_boot as boot, gp106_sec2_control as control};
+use super::{
+    bar0_poll::read32_checked, falcon_cpu, gp106_sec2_boot as boot, gp106_sec2_control as control,
+};
 use crate::mmu::gp106_sec2::Mapping;
 use nv_rs_abi::NvStatus;
 
@@ -133,14 +135,18 @@ impl Default for State {
 
 /// Selected MC+198 _nv043581rm -> GP106 MC+1a8 _nv043589rm.
 /// GPU+997 is zero on the admitted normal physical PF. Native diagnostics
-/// on an unexpected 20c value do not abort the void MC operation.
+/// on an unexpected valid 20c value do not abort the void MC operation;
+/// PRI fault words and bus-loss fail closed with `INVALID_STATE`.
 fn prepare_mc<I: control::Io>(io: &mut I) -> Result<(), NvStatus> {
-    if (io.read32(0x80)? ^ 0x70) & 0x70 == 0 {
-        let value = io.read32(0x20c)?;
+    // stock divergence SD-5357: fail closed on PRI fault / bus-loss words on the 0x80 branch read.
+    if (read32_checked(io, 0x80)? ^ 0x70) & 0x70 == 0 {
+        // stock divergence SD-5357: fail closed on PRI fault / bus-loss words before RMW of 0x20c.
+        let value = read32_checked(io, 0x20c)?;
         io.write32(0x20c, value | 0x2000_000c)?;
         io.delay_us(2)?;
     } else {
-        io.read32(0x20c)?;
+        // stock divergence SD-5357: fail closed on PRI fault / bus-loss words even in the else diagnostic read.
+        read32_checked(io, 0x20c)?;
     }
     Ok(())
 }
@@ -183,7 +189,8 @@ pub fn run<I: Services>(
     }
     io.delay_us(1)?;
     io.write32(boot::BASE + 0x14, u32::MAX)?;
-    state.saved_irq = Some(io.read32(boot::BASE + 4)?);
+    // stock divergence SD-5357: fail closed on PRI fault / bus-loss words before saving DMA-index IRQ mask.
+    state.saved_irq = Some(read32_checked(io, boot::BASE + 4)?);
     let outcome = (|| {
         io.write32(boot::BASE + 4, 0)?;
         let status = io.create_space()?;

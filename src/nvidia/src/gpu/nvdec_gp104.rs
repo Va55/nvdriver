@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT
+// SPDX-License-Identifier: LicenseRef-MITNC-1.1
 //! GP104 (`chip HAL 0x1f`) `OBJBSP` (`NVDEC0`) runtime Falcon engine state,
 //! LS image selection, scrub mailbox/halt checks, and `0xc2b0` channel-alloc lifecycle.
 //!
@@ -11,7 +11,9 @@
 //! - `_nv046476rm`: `MAILBOX0` `0xfeed_0000` (in progress) / `0xfeed_0001` (complete) / else `0x40`.
 //! - `_nv028782rm`: `CPUCTL` bit 4 (`HALTED`) poll (`TIMEOUT` `0x65`); `_nv028764rm`: `STARTCPU`
 //!   via `CPUCTL_ALIAS` (`0x130`) when `CPUCTL_ALIAS_EN` (`0x40`) is set, else `CPUCTL` (`0x100`).
-//! - `_nv046983rm`: `MC_ENGINE_IDX_NVDEC` (`0x41`) -> notifier `0x44`; `_nv046984rm`: BLCG+SLCG.
+//! - `_nv046983rm`: `MC_ENGINE_IDX_NVDEC` (`0x41`) -> RC error ID `0x44`
+//!   (`ROBUST_CHANNEL_NVDEC0_ERROR`, Xid 68, passed to `_nv028741rm` `flcnService`);
+//!   distinct from `NV2080_NOTIFIERS_NVDEC0` (`0x0e`). `_nv046984rm`: BLCG+SLCG.
 //! - `_nv046466rm`/`_nv046472rm`/`_nv046474rm`/`_nv046470rm`: channel alloc/free/count/unload.
 //!   Fail-closed hardening vs stock (stock divergences `SD-5158`, `SD-5158b`, `SD-5158c`, `SD-5158d`
 //!   in `docs/STOCK_DIVERGENCES.md`): `alloc_channel` validates `FALCON_MAILBOX0` ==
@@ -21,8 +23,10 @@
 //!   retry, `SD-5158c`); `unload` refuses active channels (`STATE_IN_USE`, `SD-5158d`), retries
 //!   pending rollback (`SD-5158c`), and clears `ITFEN`.
 
-use super::bar0_poll::{read32_checked, Wait, WaitError};
-use super::clock_gating::{self, Inputs as ClockGatingInputs, Services as ClockGatingServices};
+use super::bar0_poll::{is_masked_pending, read32_checked};
+use super::clock_gating::{
+    self, ChipTable, Inputs as ClockGatingInputs, Services as ClockGatingServices,
+};
 use super::nvdec_hs_inputs::{GP104_BUNDLE_260, GP104_NVDEC_BASE, GP104_NVDEC_BASE2};
 use super::nvdec_hs_run::{
     CPUCTL, CPUCTL_ALIAS, CPUCTL_ALIAS_EN, CPUCTL_HALTED, CPUCTL_STARTCPU, DMACTL, ITFEN,
@@ -30,8 +34,9 @@ use super::nvdec_hs_run::{
 };
 use super::registers::RegisterIo;
 use super::video_falcon::{
-    FALCON_BOOTVEC, FALCON_IDLESTATE, FALCON_IRQMCLR, FALCON_MAILBOX0, FALCON_SCTL,
-    FALCON_SCTL_LSMODE,
+    service_host_interrupt, set_interface_enable, wait_for_halt as falcon_wait_for_halt,
+    wait_idle as falcon_wait_idle, FalconInterruptError, FalconInterruptOutcome, FALCON_BOOTVEC,
+    FALCON_IDLESTATE, FALCON_IRQMCLR, FALCON_MAILBOX0, FALCON_SCTL, FALCON_SCTL_LSMODE,
 };
 use crate::rmapi::status::{
     INSUFFICIENT_RESOURCES, INVALID_ARGUMENT, INVALID_CLASS, INVALID_STATE, STATE_IN_USE, TIMEOUT,
@@ -39,12 +44,18 @@ use crate::rmapi::status::{
 use nv_rs_abi::NvStatus;
 
 pub const GP104_NVDEC_CLASS: u32 = 0xc2b0;
-pub const FALCON_ITFEN_READY_MASK: u32 = 0x03;
+pub use super::video_falcon::{
+    FALCON_IRQDEST, FALCON_IRQMASK, FALCON_IRQSCLR, FALCON_IRQSTAT, FALCON_IRQ_ERROR_MASK,
+    FALCON_IRQ_EXTERR, FALCON_IRQ_HALT, FALCON_IRQ_SWGEN0, FALCON_IRQ_SWGEN1,
+    FALCON_ITFEN_READY_MASK,
+};
 pub const FALCON_DMACTL_SCRUBBING_MASK: u32 = 0x06;
 pub const FALCON_DMACTL_REQUIRE_CTX: u32 = 0x01;
 pub const GP104_NVDEC_ENGINE_TAG: u32 = 0x0e;
 pub const GP104_NVDEC_MC_ENGINE_IDX: u16 = 0x41;
-pub const GP104_NVDEC_NOTIFIER_IDX: u32 = 0x44;
+/// `ROBUST_CHANNEL_NVDEC0_ERROR` (Xid 68) passed to `_nv028741rm` by `_nv046983rm`.
+/// Distinct from `NV2080_NOTIFIERS_NVDEC0` (`0x0e`).
+pub const GP104_NVDEC_RC_ERROR_ID: u32 = 0x44;
 pub const SCRUB_MAILBOX_IN_PROGRESS: u32 = 0xfeed_0000;
 pub const SCRUB_MAILBOX_COMPLETE: u32 = 0xfeed_0001;
 pub const GP104_NVDEC_LS_PRIMARY_IMAGE: u32 = 0x0114_7160;
@@ -124,48 +135,93 @@ pub fn check_scrub_mailbox<R: RegisterIo>(
     }
 }
 
+/// Structured outcome of servicing one GP104 `OBJBSP` interrupt (`_nv046983rm` -> `_nv028741rm`).
+pub type NvdecInterruptOutcome = FalconInterruptOutcome;
+
+/// Error returned by [`service_interrupt`], retaining any side effects already committed to
+/// hardware before the BAR0 failure.
+pub type NvdecInterruptError = FalconInterruptError;
+
+/// Polls `FALCON_IDLESTATE` (`0x8_404c`) until zero, failing closed on PRI faults.
+pub fn wait_idle<R: RegisterIo, D: FnMut(u32)>(
+    regs: Gp104NvdecRegisters,
+    io: &mut R,
+    max_polls: u32,
+    delay_us: u32,
+    delay: D,
+) -> Result<u32, NvStatus> {
+    falcon_wait_idle(io, regs.falcon, max_polls, delay_us, delay)
+}
+
+/// Returns `(IRQSTAT & IRQMASK) != 0` (`_nv028543rm`), failing closed on PRI faults.
+pub fn is_interrupt_pending<R: RegisterIo>(
+    regs: Gp104NvdecRegisters,
+    io: &mut R,
+) -> Result<bool, NvStatus> {
+    is_masked_pending(
+        io,
+        regs.falcon + FALCON_IRQSTAT,
+        regs.falcon + FALCON_IRQMASK,
+    )
+}
+
+/// Services host-routed Falcon interrupts for GP104 `OBJBSP` (`NVDEC0`,
+/// `_nv046983rm` -> `_nv028741rm` -> `_nv028663rm`).
+///
+/// Validates `mc_engine_idx` before touching BAR0, clears only host-routed pending bits
+/// (`IRQSTAT & IRQMASK & IRQDEST`) via `IRQSCLR`, returns early without re-reading when idle,
+/// populates `rc_error_id` with `ROBUST_CHANNEL_NVDEC0_ERROR` (`0x44`, Xid 68; distinct from
+/// `NV2080_NOTIFIERS_NVDEC0` `0x0e`) for the caller to report on `HALT` or `EXTERR`, and re-reads
+/// the remaining pending mask after clearing. On a mid-service BAR0 failure, returns
+/// [`NvdecInterruptError`] preserving any `initial_pending`, `acked`, and decoded flags already
+/// committed.
+pub fn service_interrupt<R: RegisterIo>(
+    regs: Gp104NvdecRegisters,
+    io: &mut R,
+    mc_engine_idx: u16,
+) -> Result<NvdecInterruptOutcome, NvdecInterruptError> {
+    let Some(error_id) = rc_error_id(mc_engine_idx) else {
+        return Err(NvdecInterruptError {
+            status: INVALID_ARGUMENT,
+            partial: NvdecInterruptOutcome::empty(),
+        });
+    };
+    service_host_interrupt(io, regs.falcon, error_id)
+}
+
 /// Polls `FALCON_CPUCTL` (`0x8_4100`) until `HALTED` (bit 4) is set (`_nv028782rm`).
 pub fn wait_for_halt<R: RegisterIo, D: FnMut(u32)>(
     regs: Gp104NvdecRegisters,
     io: &mut R,
     max_polls: u32,
     delay_us: u32,
-    mut delay: D,
+    delay: D,
 ) -> Result<u32, NvStatus> {
-    let reg = regs.falcon + CPUCTL;
-    Wait {
-        tries: max_polls,
-        step_us: delay_us,
-    }
-    .until(
-        io,
-        |io| Ok(read32_checked(io, reg)?),
-        |_, us| delay(us),
-        |w| (w & CPUCTL_HALTED) != 0,
-    )
-    .map_err(|error| match error {
-        WaitError::Status(status) => status,
-        WaitError::TimeOver(_) => TIMEOUT,
-        WaitError::ReadFailed(_) | WaitError::GpuGone => INVALID_STATE,
-    })
+    falcon_wait_for_halt(io, regs.falcon, max_polls, delay_us, delay)
 }
 
-/// Maps `MC_ENGINE_IDX_NVDEC` (`0x41`) to `NV2080_NOTIFIERS_NVDEC0` (`0x44`) (`_nv046983rm`).
-pub const fn notification_index(mc_engine_idx: u16) -> Option<u32> {
+/// Maps `MC_ENGINE_IDX_NVDEC` (`0x41`) to `ROBUST_CHANNEL_NVDEC0_ERROR` (`0x44`, Xid 68)
+/// (`_nv046983rm`). Distinct from `NV2080_NOTIFIERS_NVDEC0` (`0x0e`).
+pub const fn rc_error_id(mc_engine_idx: u16) -> Option<u32> {
     if mc_engine_idx == GP104_NVDEC_MC_ENGINE_IDX {
-        Some(GP104_NVDEC_NOTIFIER_IDX)
+        Some(GP104_NVDEC_RC_ERROR_ID)
     } else {
         None
     }
 }
 
-/// Loads BLCG then SLCG for GP104 `NVDEC0` (`0x8_4000`, `_nv046984rm`).
+/// Loads BLCG then SLCG for GP104 `NVDEC0` (`0x8_4000`, `_nv046984rm`) via `ChipTable::Gp104`.
+///
+/// Both BLCG and SLCG are attempted (matching stock `_nv046984rm`'s call sequence), and the
+/// first error (BLCG if it fails, otherwise SLCG) is propagated fail-closed instead of
+/// discarding both return values (matching `gp104_nvenc::load_clock_gating` and `SD-5470`).
 pub fn load_clock_gating<S: ClockGatingServices>(
     services: &mut S,
     inputs: ClockGatingInputs,
 ) -> Result<(), NvStatus> {
-    clock_gating::load_blcg(services, inputs, NVDEC_TABLE)?;
-    clock_gating::load_slcg(services, inputs, NVDEC_TABLE)
+    let blcg = clock_gating::load_blcg_for(services, ChipTable::Gp104, inputs, NVDEC_TABLE);
+    let slcg = clock_gating::load_slcg_for(services, ChipTable::Gp104, inputs, NVDEC_TABLE);
+    blcg.and(slcg)
 }
 
 /// Enables/disables `FALCON_ITFEN` (`CTXEN | MTHDEN`), suppressing no-op writes.
@@ -174,11 +230,7 @@ pub fn interface_enable<R: RegisterIo>(
     io: &mut R,
     enable: bool,
 ) -> Result<u32, NvStatus> {
-    let reg = regs.falcon + ITFEN;
-    let prev = read32_checked(io, reg)?;
-    let set = if enable { FALCON_ITFEN_READY_MASK } else { 0 };
-    write_masked(io, reg, prev, FALCON_ITFEN_READY_MASK, set)?;
-    Ok(prev)
+    set_interface_enable(io, regs.falcon, enable)
 }
 
 fn verify_ls_mode<R: RegisterIo>(regs: Gp104NvdecRegisters, io: &mut R) -> Result<(), NvStatus> {
@@ -189,20 +241,6 @@ fn verify_ls_mode<R: RegisterIo>(regs: Gp104NvdecRegisters, io: &mut R) -> Resul
 }
 
 /// Writes `(cur & !clear) | set` to `reg` only when it differs from `cur`.
-fn write_masked<R: RegisterIo>(
-    io: &mut R,
-    reg: u32,
-    cur: u32,
-    clear: u32,
-    set: u32,
-) -> Result<(), NvStatus> {
-    let next = (cur & !clear) | set;
-    if next != cur {
-        io.write32(reg, next)?;
-    }
-    Ok(())
-}
-
 fn restore_masked<R: RegisterIo>(
     io: &mut R,
     reg: u32,
@@ -210,7 +248,11 @@ fn restore_masked<R: RegisterIo>(
     set: u32,
 ) -> Result<(), NvStatus> {
     let cur = read32_checked(io, reg)?;
-    write_masked(io, reg, cur, clear, set)
+    let next = (cur & !clear) | set;
+    if next != cur {
+        io.write32(reg, next)?;
+    }
+    Ok(())
 }
 
 /// Runtime GP104 `OBJBSP` (`NVDEC0`, `0xc2b0`) engine and channel-allocation state machine.
@@ -484,8 +526,13 @@ mod tests {
         regs: BTreeMap<u32, u32>,
         seqs: BTreeMap<u32, Vec<u32>>,
         ops: Vec<(bool, u32, u32)>,
+        feature_state_val: u32,
+        feature_queries: Vec<(u32, u32)>,
+        feature_records: Vec<(u32, u32, bool)>,
         fail_w: Option<u32>,
         fail_w_skip: u32,
+        fail_w_status: Option<NvStatus>,
+        fail_query: Option<(u32, u32)>,
     }
 
     impl MockIo {
@@ -513,7 +560,7 @@ mod tests {
                 if self.fail_w_skip > 0 {
                     self.fail_w_skip -= 1;
                 } else {
-                    return Err(INVALID_STATE);
+                    return Err(self.fail_w_status.unwrap_or(INVALID_STATE));
                 }
             }
             self.ops.push((true, offset, value));
@@ -523,10 +570,20 @@ mod tests {
     }
 
     impl ClockGatingServices for MockIo {
-        fn feature_state(&mut self, _: u32, _: u32) -> Result<u32, NvStatus> {
-            Ok(0)
+        fn feature_state(&mut self, feature: u32, descriptor: u32) -> Result<u32, NvStatus> {
+            self.feature_queries.push((feature, descriptor));
+            if self.fail_query == Some((feature, descriptor)) {
+                return Err(INVALID_STATE);
+            }
+            Ok(self.feature_state_val)
         }
-        fn record_feature(&mut self, _: u32, _: u32, _: bool) -> Result<(), NvStatus> {
+        fn record_feature(
+            &mut self,
+            feature: u32,
+            descriptor: u32,
+            flag: bool,
+        ) -> Result<(), NvStatus> {
+            self.feature_records.push((feature, descriptor, flag));
             Ok(())
         }
         fn graphics_select(&mut self) -> Result<(), NvStatus> {
@@ -581,8 +638,8 @@ mod tests {
         assert_eq!((r.falcon, r.base2), (0x8_4000, 0x8_4600));
         assert_eq!((r.engine_desc, r.engine_tag), (0x8f99_e100, 0x0e));
         assert_eq!((r.class_id, r.hs_bundle), (0xc2b0, 0x114_6f18));
-        assert_eq!(notification_index(0x41), Some(0x44));
-        assert_eq!(notification_index(0x42), None);
+        assert_eq!(rc_error_id(0x41), Some(0x44));
+        assert_eq!(rc_error_id(0x42), None);
 
         // 0x2_1644 bit 0 clear -> alt (0x1147148/0x1147118); set -> primary (0x1147160/0x1147130).
         let mut io = MockIo::default();
@@ -615,17 +672,283 @@ mod tests {
             gpu_22c8: None,
             gpu_6d41: false,
         };
+        let writes = |io: &MockIo| -> Vec<(u32, u32)> {
+            io.ops.iter().filter(|o| o.0).map(|o| (o.1, o.2)).collect()
+        };
+        let (blcg_en, slcg_en) = (
+            [(0x8_5320, 0x42)],
+            [
+                (0x8_4134, 0x2_0008),
+                (0x8_5324, 0),
+                (0x8_5328, 0x3fff),
+                (0x8_532c, 0x80_0000),
+                (0x8_5330, 0xffff_000e),
+                (0x8_4674, 0),
+            ],
+        );
+        let desc = 0x8f99_e100;
+        let (f_blcg, f_slcg) = (clock_gating::FEATURE_BLCG, clock_gating::FEATURE_SLCG);
+
         let mut cg = MockIo::default();
         load_clock_gating(&mut cg, cg_in).unwrap();
-        let w: Vec<u32> = cg.ops.iter().filter(|o| o.0).map(|o| o.1).collect();
-        assert_eq!(w.first(), Some(&0x8_5320));
-        assert!(w.iter().skip(1).any(|&addr| addr == 0x8_4134));
+        assert_eq!(
+            writes(&cg),
+            [blcg_en.as_slice(), slcg_en.as_slice()].concat()
+        );
+        assert_eq!(cg.feature_queries, [(f_blcg, desc), (f_slcg, desc)]);
+        assert_eq!(
+            cg.feature_records,
+            [(f_blcg, desc, true), (f_slcg, desc, true)]
+        );
+
+        let mut cg_dis = MockIo {
+            feature_state_val: 1,
+            ..MockIo::default()
+        };
+        load_clock_gating(&mut cg_dis, cg_in).unwrap();
+        assert_eq!(
+            writes(&cg_dis),
+            [
+                (0x8_5320, 0),
+                (0x8_4134, 0x3_fffe),
+                (0x8_5324, 2),
+                (0x8_5328, u32::MAX),
+                (0x8_532c, u32::MAX),
+                (0x8_5330, u32::MAX),
+                (0x8_4674, 0xf),
+            ]
+        );
+        assert_eq!(cg_dis.feature_records, [(f_blcg, desc, false)]);
+
+        let suppressed = |byte_183, byte_184| ClockGatingInputs {
+            gpu_22c8: Some(clock_gating::Object22c8 {
+                ptr_11c0: false,
+                byte_269: false,
+                byte_280: false,
+                child_11d8: Some(clock_gating::Child11d8 {
+                    byte_183,
+                    byte_184,
+                    byte_189: false,
+                    byte_18b: false,
+                }),
+            }),
+            gpu_6d41: false,
+        };
+        let mut cg_no_blcg = MockIo::default();
+        load_clock_gating(&mut cg_no_blcg, suppressed(true, false)).unwrap();
+        assert_eq!(writes(&cg_no_blcg), slcg_en);
+        assert_eq!(cg_no_blcg.feature_queries, [(f_slcg, desc)]);
+        assert_eq!(cg_no_blcg.feature_records, [(f_slcg, desc, true)]);
+
+        let mut cg_no_slcg = MockIo::default();
+        load_clock_gating(&mut cg_no_slcg, suppressed(false, true)).unwrap();
+        assert_eq!(writes(&cg_no_slcg), blcg_en);
+        assert_eq!(cg_no_slcg.feature_queries, [(f_blcg, desc)]);
+        assert_eq!(cg_no_slcg.feature_records, [(f_blcg, desc, true)]);
+
+        // BLCG write error still runs SLCG (matching stock _nv046984rm), then fails closed.
         let mut cg_err = MockIo {
             fail_w: Some(0x8_5320),
             ..MockIo::default()
         };
         assert_eq!(load_clock_gating(&mut cg_err, cg_in), Err(INVALID_STATE));
-        assert!(!cg_err.ops.iter().any(|o| o.0));
+        assert_eq!(writes(&cg_err), slcg_en);
+        assert_eq!(cg_err.feature_queries, [(f_blcg, desc), (f_slcg, desc)]);
+        assert_eq!(
+            cg_err.feature_records,
+            [(f_blcg, desc, true), (f_slcg, desc, true)]
+        );
+
+        let mut cg_slcg_err = MockIo {
+            fail_w: Some(0x8_4134),
+            ..MockIo::default()
+        };
+        assert_eq!(
+            load_clock_gating(&mut cg_slcg_err, cg_in),
+            Err(INVALID_STATE)
+        );
+        assert_eq!(writes(&cg_slcg_err), blcg_en);
+        assert_eq!(
+            cg_slcg_err.feature_queries,
+            [(f_blcg, desc), (f_slcg, desc)]
+        );
+
+        let mut cg_both_err = MockIo {
+            fail_query: Some((f_blcg, desc)),
+            fail_w: Some(0x8_4134),
+            fail_w_status: Some(crate::rmapi::status::NOT_SUPPORTED),
+            ..MockIo::default()
+        };
+        assert_eq!(
+            load_clock_gating(&mut cg_both_err, cg_in),
+            Err(INVALID_STATE)
+        );
+        assert!(writes(&cg_both_err).is_empty());
+        assert_eq!(
+            cg_both_err.feature_queries,
+            [(f_blcg, desc), (f_slcg, desc)]
+        );
+    }
+
+    #[test]
+    fn wait_idle_irq_pending_and_service_interrupt_match_580() {
+        let r = Gp104NvdecRegisters::for_instance(0).unwrap();
+
+        // wait_idle: rejects 0 polls, delays between busy reads, times out, fails on PRI/bus-loss.
+        let (mut idle_io, mut ds) = (MockIo::default(), Vec::new());
+        assert_eq!(
+            wait_idle(r, &mut idle_io, 0, 7, |u| ds.push(u)),
+            Err(INVALID_ARGUMENT)
+        );
+        assert!(idle_io.ops.is_empty());
+        idle_io.seq(0x8_404c, &[1, 1, 0]);
+        assert_eq!(wait_idle(r, &mut idle_io, 4, 7, |u| ds.push(u)), Ok(0));
+        assert_eq!(ds, [7, 7]);
+        ds.clear();
+        idle_io.seq(0x8_404c, &[2]);
+        assert_eq!(
+            wait_idle(r, &mut idle_io, 2, 7, |u| ds.push(u)),
+            Err(TIMEOUT)
+        );
+        assert_eq!(ds, [7]);
+        for bad in [0xbadf_5040, u32::MAX] {
+            idle_io.seq(0x8_404c, &[bad]);
+            assert_eq!(wait_idle(r, &mut idle_io, 2, 7, noop), Err(INVALID_STATE));
+        }
+
+        // is_interrupt_pending (`_nv028543rm`): (IRQSTAT & IRQMASK) != 0 + PRI fault guards.
+        let mut p_io = MockIo::default();
+        p_io.set(0x8_4008, FALCON_IRQ_SWGEN1);
+        p_io.set(0x8_4018, FALCON_IRQ_SWGEN1);
+        assert_eq!(is_interrupt_pending(r, &mut p_io), Ok(true));
+        p_io.set(0x8_4018, FALCON_IRQ_HALT);
+        assert_eq!(is_interrupt_pending(r, &mut p_io), Ok(false));
+        p_io.set(0x8_4018, 0xbadf_0000);
+        assert_eq!(is_interrupt_pending(r, &mut p_io), Err(INVALID_STATE));
+        p_io.set(0x8_4008, u32::MAX);
+        p_io.set(0x8_4018, FALCON_IRQ_HALT);
+        assert_eq!(is_interrupt_pending(r, &mut p_io), Err(INVALID_STATE));
+
+        // service_interrupt rejects unknown mc_engine_idx before any BAR0 access.
+        let mut wrong_io = MockIo::default();
+        let err = service_interrupt(r, &mut wrong_io, 0x42).unwrap_err();
+        assert_eq!(err.status, INVALID_ARGUMENT);
+        assert_eq!(err.partial.acked, 0);
+        assert!(wrong_io.ops.is_empty());
+
+        // Non-host bits filtered out by IRQDEST are not cleared.
+        let mut filt_io = MockIo::default();
+        filt_io.set(0x8_4008, FALCON_IRQ_HALT | FALCON_IRQ_SWGEN1 | 0x01);
+        filt_io.set(0x8_4018, FALCON_IRQ_HALT | FALCON_IRQ_SWGEN1);
+        filt_io.set(0x8_401c, 0x01);
+        assert_eq!(
+            service_interrupt(r, &mut filt_io, GP104_NVDEC_MC_ENGINE_IDX).unwrap(),
+            NvdecInterruptOutcome {
+                initial_pending: 0,
+                acked: 0,
+                rc_error_id: None,
+                swgen0: false,
+                swgen1: false,
+                remaining_pending: Some(0),
+            }
+        );
+        assert!(!filt_io.ops.iter().any(|&(w, _, _)| w));
+        assert_eq!(filt_io.ops.len(), 3);
+
+        // SWGEN0/1 clear without setting error ID; IRQDEST-masked EXTERR is left set.
+        let mut sw_io = MockIo::default();
+        sw_io.seq(
+            0x8_4008,
+            &[
+                FALCON_IRQ_SWGEN0 | FALCON_IRQ_SWGEN1 | FALCON_IRQ_EXTERR,
+                FALCON_IRQ_EXTERR,
+            ],
+        );
+        sw_io.set(
+            0x8_4018,
+            FALCON_IRQ_SWGEN0 | FALCON_IRQ_SWGEN1 | FALCON_IRQ_EXTERR,
+        );
+        sw_io.set(0x8_401c, FALCON_IRQ_SWGEN0 | FALCON_IRQ_SWGEN1);
+        let sw = service_interrupt(r, &mut sw_io, GP104_NVDEC_MC_ENGINE_IDX).unwrap();
+        assert_eq!(
+            sw,
+            NvdecInterruptOutcome {
+                initial_pending: FALCON_IRQ_SWGEN0 | FALCON_IRQ_SWGEN1,
+                acked: FALCON_IRQ_SWGEN0 | FALCON_IRQ_SWGEN1,
+                rc_error_id: None,
+                swgen0: true,
+                swgen1: true,
+                remaining_pending: Some(0),
+            }
+        );
+        assert!(sw_io
+            .ops
+            .contains(&(true, 0x8_4004, FALCON_IRQ_SWGEN0 | FALCON_IRQ_SWGEN1)));
+
+        // HALT / EXTERR report ROBUST_CHANNEL_NVDEC0_ERROR (0x44); non-zero remaining_pending surfaced.
+        let mut err_io = MockIo::default();
+        err_io.seq(
+            0x8_4008,
+            &[FALCON_IRQ_HALT | FALCON_IRQ_EXTERR, FALCON_IRQ_SWGEN0],
+        );
+        err_io.set(0x8_4018, FALCON_IRQ_ERROR_MASK | FALCON_IRQ_SWGEN0);
+        err_io.set(0x8_401c, FALCON_IRQ_ERROR_MASK | FALCON_IRQ_SWGEN0);
+        let out = service_interrupt(r, &mut err_io, GP104_NVDEC_MC_ENGINE_IDX).unwrap();
+        assert_eq!(
+            out,
+            NvdecInterruptOutcome {
+                initial_pending: FALCON_IRQ_ERROR_MASK,
+                acked: FALCON_IRQ_ERROR_MASK,
+                rc_error_id: Some(GP104_NVDEC_RC_ERROR_ID),
+                swgen0: false,
+                swgen1: false,
+                remaining_pending: Some(FALCON_IRQ_SWGEN0),
+            }
+        );
+        assert!(err_io
+            .ops
+            .contains(&(true, 0x8_4004, FALCON_IRQ_ERROR_MASK)));
+
+        // Pre-write PRI fault on IRQSTAT, IRQMASK, or IRQDEST leaves IRQSCLR untouched.
+        for (stat, mask, dest) in [
+            (u32::MAX, u32::MAX, u32::MAX),
+            (FALCON_IRQ_HALT, 0xbadf_5000, FALCON_IRQ_HALT),
+            (FALCON_IRQ_HALT, FALCON_IRQ_HALT, u32::MAX),
+        ] {
+            let mut pre_fault = MockIo::default();
+            pre_fault.set(0x8_4008, stat);
+            pre_fault.set(0x8_4018, mask);
+            pre_fault.set(0x8_401c, dest);
+            let pre = service_interrupt(r, &mut pre_fault, GP104_NVDEC_MC_ENGINE_IDX).unwrap_err();
+            assert_eq!(pre.status, INVALID_STATE);
+            assert_eq!(pre.partial.acked, 0);
+            assert!(!pre_fault.ops.iter().any(|&(w, _, _)| w));
+        }
+
+        // Write error on IRQSCLR preserves initial_pending without claiming acked/rc_error_id.
+        let mut wr_fault = MockIo {
+            fail_w: Some(0x8_4004),
+            ..MockIo::default()
+        };
+        wr_fault.set(0x8_4008, FALCON_IRQ_HALT);
+        wr_fault.set(0x8_4018, FALCON_IRQ_HALT);
+        wr_fault.set(0x8_401c, FALCON_IRQ_HALT);
+        let wr_err = service_interrupt(r, &mut wr_fault, GP104_NVDEC_MC_ENGINE_IDX).unwrap_err();
+        assert_eq!(wr_err.status, INVALID_STATE);
+        assert_eq!(wr_err.partial.initial_pending, FALCON_IRQ_HALT);
+        assert_eq!(wr_err.partial.acked, 0);
+        assert_eq!(wr_err.partial.rc_error_id, None);
+        assert_eq!(wr_err.partial.remaining_pending, None);
+
+        let mut mid_fault = MockIo::default();
+        mid_fault.seq(0x8_4008, &[FALCON_IRQ_HALT, 0xbadf_5000]);
+        mid_fault.set(0x8_4018, FALCON_IRQ_HALT);
+        mid_fault.set(0x8_401c, FALCON_IRQ_HALT);
+        let mid = service_interrupt(r, &mut mid_fault, GP104_NVDEC_MC_ENGINE_IDX).unwrap_err();
+        assert_eq!(mid.status, INVALID_STATE);
+        assert_eq!(mid.partial.acked, FALCON_IRQ_HALT);
+        assert_eq!(mid.partial.rc_error_id, Some(GP104_NVDEC_RC_ERROR_ID));
+        assert_eq!(mid.partial.remaining_pending, None);
     }
 
     #[test]

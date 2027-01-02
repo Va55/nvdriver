@@ -36,6 +36,7 @@ from test_drm_master_lifecycle import DRM_SOURCE, cc_cmd, extract_function, run_
 from test_modeset_dp_dpms import extract_defines
 
 SURFACE_VALID_H = ROOT / "kernel-open/nvidia-modeset/nv_rs_surface_valid.h"
+KMS_ABI_H = ROOT / "kernel-open/nvidia-modeset/nv_rs_kms_abi.h"
 
 FUNCTIONS = (
     "static inline struct nv_rs_drm_device *to_nv_drm_dev(",
@@ -333,6 +334,7 @@ static u64 dma_fence_context_alloc(unsigned num) { (void)num; return 1ULL; }
 static void dma_fence_put(struct dma_fence *f) { (void)f; }
 static void __iomem *ioremap_wc(u64 phys, size_t sz) { (void)phys; (void)sz; return NULL; }
 static void *nv_rs_kms_pages_vmap(struct nv_rs_kms_memory *m) { (void)m; return NULL; }
+static int nv_rs_kms_mem_bar1(struct nv_rs_drm_device *d, struct nv_rs_kms_memory *m) { (void)d; (void)m; return 0; }
 static void nv_rs_gem_track(struct nv_rs_gem_object *g) { (void)g; }
 static void nv_rs_gem_attach_bar1_revoker(struct nv_rs_gem_object *g) { (void)g; }
 static void nv_rs_gem_attach_bar1_revoker_fn(struct nv_rs_gem_object *g, void *a, void *b, void *c)
@@ -666,6 +668,7 @@ class DrmModesetGateIoctlsTest(unittest.TestCase):
         source = DRM_SOURCE.read_text(encoding="utf-8")
         driver = "\n".join(extract_function(source, name) for name in FUNCTIONS)
         layouts = extract_defines(SURFACE_VALID_H.read_text(encoding="utf-8"), ("#define NV_RS_SURFACE_LAYOUT_",))
+        layouts += "\n" + extract_defines(KMS_ABI_H.read_text(encoding="utf-8"), ("#define NV_RS_KMS_ALLOC_",))
         uapi = extract_rs_drm_uapi_section(source)
         code = STUBS + layouts + "\n" + uapi + HARNESS.replace("@DRIVER@", driver)
         with tempfile.TemporaryDirectory() as tmp:

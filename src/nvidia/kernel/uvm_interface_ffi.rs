@@ -3492,13 +3492,13 @@ pub unsafe extern "C" fn nv_rs_uvm_iface_get_external_alloc_ptes(
                     if is_peer_vram {
                         // Peer VRAM (`NV_MMU_VER2_PTE_APERTURE_PEER_MEMORY`): always uncached in local L2 (`VOL=1`),
                         // even if the caller passes `caching_type=2` (`ForceCached`).
-                        // Preserve `ReadWriteAtomic` (`ATOMIC_DISABLE=0`) over NVLink 2.0 peers (`uvm_volta_mmu.c:178-251`),
-                        // and downgrade to `ReadWrite` (`ATOMIC_DISABLE=1`) only for PCIe P2P peers.
+                        // Preserve `ReadWriteAtomic` (`ATOMIC_DISABLE=0`) over NVLink 2.0 peers (`uvm_volta_mmu.c:178-251`)
+                        // and when opt-in PCIe P2P atomics (`force_p2p=0x211`) are enabled for this pair;
+                        // downgrade to `ReadWrite` (`ATOMIC_DISABLE=1`) otherwise.
                         cached = false;
-                        let has_nvlink =
-                            crate::rmapi_node::nvlink_link_count(vas_gpu_id, mem_gpu_id) > 0
-                                && crate::rmapi_node::nvlink_link_count(mem_gpu_id, vas_gpu_id) > 0;
-                        prot = mmu_v2::peer_protection(prot, has_nvlink);
+                        let allow_atomics =
+                            crate::rmapi_node::peer_atomics_allowed(vas_gpu_id, mem_gpu_id);
+                        prot = mmu_v2::peer_protection(prot, allow_atomics);
                     }
                     let kind = backing.external_pte_kind(vas_gpu_id, format_type);
                     if let Err(st) = write_external_pages(

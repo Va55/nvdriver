@@ -18,6 +18,7 @@ ROOT = Path(__file__).resolve().parents[2]
 SOURCE = ROOT / "kernel-open/nvidia/rmapi_node.c"
 
 FUNCTIONS = (
+    "nv_rs_idle_print",
     "nv_rs_idle_pstate_mode_str",
     "nv_rs_platform_supports_s0ix",
     "nv_rs_supported_str",
@@ -107,6 +108,21 @@ static void seq_printf(struct seq_file *m, const char *fmt, ...)
     m->len += (size_t)vsnprintf(m->buf + m->len, sizeof(m->buf) - m->len, fmt, ap);
     va_end(ap);
 }
+
+#define READ_ONCE(x) (x)
+#define ARRAY_SIZE(x) (sizeof(x) / sizeof((x)[0]))
+#define BIT(n) (1u << (n))
+struct nv_rs_idle_status { bool asleep, used; u32 blockers; u64 sleeps; }; /* idle_power.h */
+#define NV_RS_IDLE_BLOCK_UNSUPPORTED (1u << 4)
+static bool idle_armed;
+static struct nv_rs_idle_status idle_now;
+static bool nv_rs_idle_status(u32 gpu_id, struct nv_rs_idle_status *out)
+{
+    if (!idle_armed || gpu_id != 0x100)
+        return false;
+    *out = idle_now;
+    return true;
+}
 """
 
 MAIN = r"""
@@ -194,20 +210,28 @@ int main(void)
     /* 17: opt-in RTD3 enabled on live GPU */
     nv_rs_rmapi_set_rtd3_enabled(0x100, true);
     show(node);
+    /* 18-20: idle sleep armed: what blocks it, and asleep */
+    idle_armed = true;
+    idle_now = (struct nv_rs_idle_status){ .blockers = (1u << 0) | (1u << 5) };
+    show(node);
+    idle_now = (struct nv_rs_idle_status){ .used = true, .blockers = 1u << 7 };
+    show(node);
+    idle_now = (struct nv_rs_idle_status){ .asleep = true, .sleeps = 3 };
+    show(node);
     return 0;
 }
 """
 
 
-def stock(gc6, gcoff, s0ix_platform, dynamic_boost=False, rtd3=False):
+def stock(gc6, gcoff, s0ix_platform, dynamic_boost=False, rtd3=False, fine=False, asleep=False):
     """nv_procfs_read_power of 580.178.04, with rm_get_power_info's values for this driver: RTD3 only when opted in
-    ("Enabled (coarse-grained)", else "Not supported"), GC-OFF never entered ("Active"), s0ix_pm_enabled clear
+    ("Enabled (coarse-grained)", else "Not supported"), GC-OFF only in an idle sleep (else "Active"), s0ix_pm_enabled clear
     ("Disabled"), and Notebook Dynamic Boost reflecting ACPI \\_SB.NPCF presence."""
     supported = lambda b: "Supported" if b else "Not Supported"
-    rtd3_str = "Enabled (coarse-grained)" if rtd3 else "Not supported"
+    rtd3_str = "Enabled (fine-grained)" if fine else "Enabled (coarse-grained)" if rtd3 else "Not supported"
     return (
         "Runtime D3 status:          %s\n" % rtd3_str
-        + "Video Memory:               %s\n\n" % "Active"
+        + "Video Memory:               %s\n\n" % ("Off" if asleep else "Active")
         + "GPU Hardware Support:\n"
         + " Video Memory Self Refresh: %s\n" % supported(gc6)
         + " Video Memory Off:          %s\n\n" % supported(gcoff)
@@ -216,6 +240,10 @@ def stock(gc6, gcoff, s0ix_platform, dynamic_boost=False, rtd3=False):
         + " Status:                    %s\n\n" % "Disabled"
         + "Notebook Dynamic Boost:     %s\n" % supported(dynamic_boost)
     )
+
+
+def idle(sleeps, blocked_by):
+    return "\nIdle Sleeps:                %d\nIdle Sleep Blocked By:      %s\n" % (sleeps, blocked_by)
 
 
 def extras(governor, transitions, seconds, cap, laptop_tgp="Disabled"):
@@ -298,6 +326,15 @@ class ProcfsPowerTest(unittest.TestCase):
                 stock(True, False, False, dynamic_boost=True)
                 + extras("low-power", 7, 42, "35.250 W (35250 mW)", "Restore Pending (status 0x65)"),
                 stock(True, False, False, dynamic_boost=True, rtd3=True)
+                + extras("low-power", 7, 42, "35.250 W (35250 mW)", "Restore Pending (status 0x65)"),
+                stock(True, False, False, dynamic_boost=True, fine=True)
+                + idle(0, "[CUDA program] [video memory in use]")
+                + extras("low-power", 7, 42, "35.250 W (35250 mW)", "Restore Pending (status 0x65)"),
+                stock(True, False, False, dynamic_boost=True, fine=True)
+                + idle(0, "[runtime PM held] [recent use]")
+                + extras("low-power", 7, 42, "35.250 W (35250 mW)", "Restore Pending (status 0x65)"),
+                stock(True, False, False, dynamic_boost=True, fine=True, asleep=True)
+                + idle(3, "nothing")
                 + extras("low-power", 7, 42, "35.250 W (35250 mW)", "Restore Pending (status 0x65)"),
             ],
         )

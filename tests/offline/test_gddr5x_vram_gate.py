@@ -412,6 +412,22 @@ class HwmonTests(unittest.TestCase):
                 snap = gate._read_hwmon_snapshot("0000:0A:00.0", "auto")
             self.assertEqual(snap, {"temp1_input": 41000})
 
+    def test_auto_hwmon_does_not_substitute_another_gpu(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            hw = root / "hwmon0"
+            hw.mkdir()
+            other = root / "0000:02:00.0"
+            other.mkdir()
+            (hw / "device").symlink_to(other, target_is_directory=True)
+            (hw / "name").write_text("nvdriver\n", encoding="ascii")
+            (hw / "temp1_input").write_text("37000\n", encoding="ascii")
+            with mock.patch.object(Path, "glob", return_value=[hw]):
+                reading = {"temp1_input": 37000}
+                self.assertEqual(gate._read_hwmon_snapshot(other.name, "auto"), reading)
+                self.assertEqual(gate._read_hwmon_snapshot("0000:01:00.0", "auto"), {})
+                self.assertEqual(gate._read_hwmon_snapshot(None, "auto"), reading)
+
     def test_ambiguous_name_only_hwmon_does_not_mix_gpus(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
@@ -665,6 +681,19 @@ class GateTests(unittest.TestCase):
             self.assertIs(summary["passed"], False)
             self.assertGreaterEqual(summary["bit_flips_detected"], 1)
             self.assertEqual(summary["first_mismatch"]["chunk"], expected_chunk)
+
+    def test_multi_context_rejects_replay_of_first_readback(self):
+        class ReplayCuda(FakeCuda):
+            first_readback = None
+
+            def cuMemcpyDtoH_v2(self, dst_addr, src, nbytes):
+                if self.first_readback is None:
+                    self.first_readback = bytes(self.mem[src])
+                ctypes.memmove(dst_addr, self.first_readback, nbytes)
+                return 0
+
+        with self.assertRaisesRegex(gate.GateError, "multi-context check mismatch on context 1"):
+            gate._check_multi_context(ReplayCuda(), 0)
 
     def test_multi_context_detects_noop_dtoh_on_second_context(self):
         cu = NoopDtoHCuda({2})

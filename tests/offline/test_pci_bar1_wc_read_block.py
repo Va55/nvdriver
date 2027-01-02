@@ -1,8 +1,9 @@
 """Offline behavioral check for the BAR1 WC block read (`nv_rs_pci_bar1_wc_read_block`).
 
-Extracts the function from `kernel-open/nvidia/pci_adapter.c`, compiles it against instrumented `memcpy_fromio`
-and `readl` stubs (the kernel build and the `NV_RS_PCI_HOST_FIXTURE` build), and checks argument and bounds
-refusals, empty reads, the copied values at the end of the window, and that the kernel build makes one copy.
+Extracts the function and `nv_rs_pci_wc_at` from `kernel-open/nvidia/pci_adapter.c`, compiles them against
+instrumented `memcpy_fromio` and `readl` stubs (the kernel build and the `NV_RS_PCI_HOST_FIXTURE` build), and checks
+argument and bounds refusals, empty reads, the copied values at the end of the window, that the kernel build makes one
+copy, and that offsets from `bar2_wc_start` on are read through BAR2.
 """
 
 from pathlib import Path
@@ -35,6 +36,10 @@ typedef uint64_t u64;
 struct nv_rs_pci {
     void __iomem *bar1_wc;
     u64 bar1_wc_length;
+    u64 bar1_wc_start;
+    void __iomem *bar2_wc;
+    u64 bar2_wc_length;
+    u64 bar2_wc_start;
     bool removed;
 };
 
@@ -83,7 +88,7 @@ int main(void)
 {
     static u64 window[WORDS];
     u64 out[9];
-    struct nv_rs_pci p = { window, sizeof window, false };
+    struct nv_rs_pci p = { .bar1_wc = window, .bar1_wc_length = sizeof window };
     u32 i;
 
     for (i = 0; i < WORDS; i++)
@@ -122,6 +127,20 @@ int main(void)
 #else
     if (g_copies != 1 || g_copied_bytes != 64 || g_readl_calls) return fail("one copy");
 #endif
+
+    /* 5. From bar2_wc_start on the words come from BAR2, also without a BAR1 mapping. */
+    {
+        static u64 bar2[2] = { 0x2222000000000001ULL, 0x2222000000000002ULL };
+
+        p.bar2_wc = bar2;
+        p.bar2_wc_length = sizeof bar2;
+        p.bar2_wc_start = 256;
+        if (nv_rs_pci_bar1_wc_read_block(&p, 256, out, 2) != 0) return fail("bar2 read");
+        if (out[0] != bar2[0] || out[1] != bar2[1]) return fail("bar2 read value");
+        if (nv_rs_pci_bar1_wc_read_block(&p, 256, out, 3) != -ERANGE) return fail("bar2 past end");
+        p.bar1_wc = NULL;
+        if (nv_rs_pci_bar1_wc_read_block(&p, 264, out, 1) != 0 || out[0] != bar2[1]) return fail("bar2 only");
+    }
     return 0;
 }
 """
@@ -130,9 +149,12 @@ int main(void)
 class PciBar1WcReadBlockTests(unittest.TestCase):
     def _extract_production_slice(self) -> str:
         text = SOURCE.read_text(encoding="utf-8")
-        match = re.search(r"^int nv_rs_pci_bar1_wc_read_block\(.*?^\}", text, re.M | re.S)
-        self.assertIsNotNone(match, "failed to extract nv_rs_pci_bar1_wc_read_block")
-        return match.group(0)
+        functions = []
+        for start in (r"static int nv_rs_pci_wc_at", r"int nv_rs_pci_bar1_wc_read_block"):
+            match = re.search(rf"^{start}\(.*?^\}}", text, re.M | re.S)
+            self.assertIsNotNone(match, f"failed to extract {start}")
+            functions.append(match.group(0))
+        return "\n".join(functions)
 
     def test_production_bar1_wc_read_block_kernel_and_fixture(self):
         cc = shutil.which("cc") or shutil.which("gcc")

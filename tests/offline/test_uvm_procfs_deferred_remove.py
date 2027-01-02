@@ -214,9 +214,14 @@ static void flush_work(struct work_struct *work)
     pthread_mutex_unlock(&work_lock);
 }
 static void cancel_work_sync(struct work_struct *work) { assert(!work->queued && !work->running); }
+/* The delayed forms run at once: the fixture has no timers. */
+static bool queue_delayed_work(int wq, struct work_struct *work, unsigned long delay)
+{ (void)delay; return queue_work(wq, work); }
+static void flush_delayed_work(struct work_struct *work) { flush_work(work); }
+static void cancel_delayed_work_sync(struct work_struct *work) { cancel_work_sync(work); }
 static struct device the_device = { .node = 1 };
 static struct device *nv_rs_rmapi_gpu_device_get(u32 gpu_id) { (void)gpu_id; return &the_device; }
-static void put_device(struct device *dev) { (void)dev; }
+static void nv_rs_uvm_put_device(struct device *dev) { (void)dev; }
 static int dev_to_node(struct device *dev) { return dev->node; }
 static bool dev_is_pci(struct device *dev) { (void)dev; return true; }
 static int numa_mem_id(void) { return 0; }
@@ -696,7 +701,7 @@ def build_and_run(pieces, name):
         src.write_text("\n".join(pieces))
         subprocess.run(
             [os.environ.get("CC", "cc"), "-std=c11", "-pthread", "-Wall", "-Wextra", "-Werror",
-             "-Wno-unused-parameter", "-Wno-unused-function", src, "-o", binary],
+             "-Wno-unused-parameter", "-Wno-unused-function", "-Wno-unused-variable", src, "-o", binary],
             check=True,
         )
         subprocess.run([binary], check=True, timeout=10)
@@ -706,6 +711,13 @@ class DeferredRemoveTest(unittest.TestCase):
     def test_proc_remove_runs_without_driver_locks(self):
         source = SOURCE.read_text(encoding="utf-8")
         build_and_run(procfs_program(source) + (CHECKS,), "uvm-procfs-deferred-remove")
+
+    def test_every_device_release_goes_through_the_helper(self):
+        # The stub above replaces nv_rs_uvm_put_device, so it cannot see a bare put_device call. Only the helper
+        # itself may call put_device (AGENTS.md §4); every other release uses nv_rs_uvm_put_device.
+        source = SOURCE.read_text(encoding="utf-8")
+        self.assertRegex(source, r"static inline void nv_rs_uvm_put_device\(struct device \*dev\)")
+        self.assertEqual(len(re.findall(r"\bput_device\s*\(", source)), 1)
 
     def test_register_gpu_ioctl_does_not_wait_for_a_held_removal(self):
         source = SOURCE.read_text(encoding="utf-8")

@@ -85,56 +85,31 @@ struct LiveEngine {
     active: bool,
     pci: *mut Pci,
     gpu_id: u32,
-    runtime_gen: u64,
     arch_mode: EngineArchMode,
     pgraph_fifo_restore_pending: bool,
+    pgraph_unread_noted: u32,
 }
 
-#[derive(Default)]
-struct PgraphExceptionSummary {
-    exception: u32,
-    gpc_detail: u32,
+#[derive(PartialEq)]
+enum PgraphClearStatus {
+    Cleared,
+    CaptureRefused,
+    IoError,
 }
 
-impl PgraphExceptionSummary {
-    fn fatal_xid_code(&self) -> Option<u32> { None }
-    fn faulting_inst_ptr(&self) -> Option<u64> { None }
-    fn requested_warp_esr(&self) -> u32 { 0 }
-}
-
-mod nv_rs_core {
-    pub mod rmapi {
-        pub mod channel {
-            pub fn restarts() -> u64 { 0 }
-        }
-    }
-}
-
-unsafe fn nv_rs_rmapi_pgraph_rc_reserve_slot(_: u32, _: bool) -> u64 { 1 }
-unsafe fn nv_rs_rmapi_pgraph_rc_release_slots(_: u32, _: u64, _: u32) {}
-
-unsafe fn nv_rs_rmapi_schedule_pgraph_rc_fault(
-    _: u32,
-    _: u64,
-    _: u64,
-    _: u32,
-    _: u32,
-    _: u32,
-    _: u32,
-    _: u64,
-    _: u64,
-) {}
-
-fn clear_pgraph_exceptions_into(
-    _: &mut LiveEngine,
-    _: bool,
-    _: &mut PgraphExceptionSummary,
-) -> Result<(), NvStatus> {
-    panic!("fixture has no PGRAPH exception interrupt");
-}
+fn note_pgraph_unread(_: *mut Pci, _: u32) {}
 
 impl LiveEngine {
     fn adopt_irq_pgraph_fifo_restore_debt(&mut self) {}
+
+    fn sweep_pgraph_exceptions(
+        &mut self,
+        _: bool,
+        _: &dyn Fn(Option<Option<u64>>) -> bool,
+        _: &mut FatalFaultBatch,
+    ) -> (PgraphClearStatus, u32) {
+        panic!("fixture has no PGRAPH exception interrupt");
+    }
 
     fn clear_pfifo_pbdma_intrs_outcome(
         &mut self,
@@ -150,15 +125,15 @@ impl LiveEngine {
 
 fn service(status: Option<u32>) -> Vec<(char, u64, u32)> {
     let mut pci = Pci { status: [status, Some(0)].into(), fail_write_reg: None, accesses: Vec::new() };
-    LiveEngine {
+    let _ = LiveEngine {
         active: true,
         pci: &mut pci,
         gpu_id: 0,
-        runtime_gen: 1,
         arch_mode: EngineArchMode::VoltaGv100,
         pgraph_fifo_restore_pending: false,
+        pgraph_unread_noted: 0,
     }
-    .service_interrupts();
+    .service_interrupts_outcome(&mut FatalFaultBatch);
     pci.accesses
 }
 
@@ -199,11 +174,11 @@ fn sw_method_write_error_restores_fifo_and_returns_retryable() {
         active: true,
         pci: &mut pci,
         gpu_id: 0,
-        runtime_gen: 1,
         arch_mode: EngineArchMode::VoltaGv100,
         pgraph_fifo_restore_pending: false,
+        pgraph_unread_noted: 0,
     };
-    assert_eq!(eng.service_interrupts_outcome(None), PfifoPollOutcome::RetryableIoError);
+    assert_eq!(eng.service_interrupts_outcome(&mut FatalFaultBatch), PfifoPollOutcome::RetryableIoError);
     let writes: Vec<_> = pci.accesses.iter().copied().filter(|&(op, _, _)| op == 'w').collect();
     assert_eq!(writes, [('w', 0x40_0500, 0x1_0000), ('w', 0x40_7024, 0), ('w', 0x40_0500, 0)]);
 }
@@ -215,11 +190,11 @@ fn pending_fifo_restore_debt_retries_when_pgraph_intr_is_zero() {
         active: true,
         pci: &mut pci,
         gpu_id: 0,
-        runtime_gen: 1,
         arch_mode: EngineArchMode::VoltaGv100,
         pgraph_fifo_restore_pending: true,
+        pgraph_unread_noted: 0,
     };
-    assert_eq!(eng.service_interrupts_outcome(None), PfifoPollOutcome::Complete);
+    assert_eq!(eng.service_interrupts_outcome(&mut FatalFaultBatch), PfifoPollOutcome::Complete);
     assert!(!eng.pgraph_fifo_restore_pending);
     assert!(pci.accesses.contains(&('w', 0x40_0500, 1)));
 }
@@ -235,11 +210,11 @@ fn budget_exhaustion_returns_budget_exhausted() {
         active: true,
         pci: &mut pci,
         gpu_id: 0,
-        runtime_gen: 1,
         arch_mode: EngineArchMode::VoltaGv100,
         pgraph_fifo_restore_pending: false,
+        pgraph_unread_noted: 0,
     };
-    assert_eq!(eng.service_interrupts_outcome(None), PfifoPollOutcome::BudgetExhausted);
+    assert_eq!(eng.service_interrupts_outcome(&mut FatalFaultBatch), PfifoPollOutcome::BudgetExhausted);
 }
 """
 
@@ -251,7 +226,7 @@ class GrInterruptServiceTests(unittest.TestCase):
         methods = re.findall(
             r"^    (?:pub(?:\(crate\))? )?fn (?:pci_read32_checked|pci_write32_checked|"
             r"read_pci_checked|read_pri_register|restore_pgraph_fifo_access|"
-            r"service_interrupts_outcome|service_interrupts)\(.*?^    \}",
+            r"service_interrupts_outcome)\(.*?^    \}",
             live, re.MULTILINE | re.DOTALL,
         )
         reader = re.search(

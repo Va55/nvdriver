@@ -449,6 +449,61 @@ fn refusal_expected(kind: Kind, started_unload: bool, patches: &str) -> bool {
     }
 }
 
+/// Returns the expected event prefix through the first `read32_checked` read
+/// that replays a PRI-fault or bus-loss word (`SD-5356`, `SD-5326`, and
+/// `falcon_cpu::start`), or `None` when the row has no checked fault read.
+///
+/// When `objmc_reset` is true (SEC2 unload entering `reset_phase_with`), the
+/// `ITFEN` read runs through `nvdec_hs_run::irq_mask`'s unchecked `rd` rather
+/// than `falcon_ls_start::interface_enable`'s `read32_checked`, so it must not
+/// be classified as a checked read.
+fn checked_read_fault_prefix(kind: Kind, objmc_reset: bool, events: &str) -> Option<String> {
+    let base = kind.falcon().falcon.base;
+    let expected = expected_events(events);
+    let tokens: Vec<&str> = expected.split_whitespace().collect();
+    let mut pmc_seen = false;
+    let mut reset_before: Option<u32> = None;
+    for (index, token) in tokens.iter().enumerate() {
+        let mut parts = token.split(':');
+        if parts.next() != Some("r") {
+            continue;
+        }
+        let Some(offset) = parts.next().and_then(|s| u32::from_str_radix(s, 16).ok()) else {
+            continue;
+        };
+        let Some(value) = parts.next().and_then(|s| u32::from_str_radix(s, 16).ok()) else {
+            continue;
+        };
+        let is_reset = offset == base.wrapping_add(ENGINE_RESET);
+        let checked = if offset == flcn::PMC_ENABLE {
+            let first = !pmc_seen;
+            pmc_seen = true;
+            first
+        } else if offset == base.wrapping_add(flcn::ITFEN) {
+            !objmc_reset
+        } else {
+            offset == base.wrapping_add(flcn::CPUCTL)
+                || offset == base.wrapping_add(HWCFG)
+                || offset == base.wrapping_add(READY_STATE)
+                || is_reset
+        };
+        if checked && crate::gpu::bar0_poll::is_pri_fault_word(value) {
+            let mut prefix = tokens[..=index].join(" ");
+            if is_reset {
+                if let Some(before) = reset_before {
+                    // SD-5356: second ENGINE_RESET read fault writes back `before`.
+                    prefix.push_str(&format!(" w:{offset:x}:{before:x}"));
+                }
+            }
+            return Some(prefix);
+        }
+        if is_reset {
+            reset_before = Some(value);
+        }
+    }
+    None
+}
+
 fn compare(oracle: &str, descriptor: &[u8; BOOT_DESCRIPTOR_BYTES], os_word: u32) {
     let boot = Sec2Boot {
         descriptor,
@@ -480,6 +535,10 @@ fn compare(oracle: &str, descriptor: &[u8; BOOT_DESCRIPTOR_BYTES], os_word: u32)
             );
         }
         apply(&mut case, fields[2]);
+        let objmc_reset = unloading
+            && (case.falcon.falcon.byte_3a7 || case.falcon.falcon.byte_3a5)
+            && case.falcon.byte_544
+            && case.environment.mc_present;
         let mut model = Model::replaying(fields[7]);
         model.lsfm = inputs.get("lsfm").copied().unwrap_or(0);
         model.feature = inputs.get("fs").copied().unwrap_or(0);
@@ -496,6 +555,15 @@ fn compare(oracle: &str, descriptor: &[u8; BOOT_DESCRIPTOR_BYTES], os_word: u32)
                 "{context}: {result:?}"
             );
             refused += 1;
+            continue;
+        }
+        if let Some(prefix) = checked_read_fault_prefix(kind, objmc_reset, fields[7]) {
+            assert_eq!(
+                result,
+                Err(Error::Provider(crate::rmapi::status::INVALID_STATE)),
+                "{context}"
+            );
+            assert_eq!(model.trace.join(" "), prefix, "{context}");
             continue;
         }
         assert_eq!(status_text(&result), fields[4], "{context}");
@@ -775,4 +843,184 @@ fn descriptor_and_os_word_helpers() {
     record[0xc..].copy_from_slice(&TRACED_OS_WORD.to_le_bytes());
     assert_eq!(loader_os_word(&record), Some(TRACED_OS_WORD));
     assert_eq!(loader_os_word(&record[..0xf]), None);
+}
+
+#[test]
+fn control_reads_fail_closed_on_pri_fault_and_bus_loss() {
+    use crate::rmapi::status::INVALID_STATE;
+    const FAULTS: [u32; 5] = [0xbad0_0000, 0xbad0_0011, 0xbadf_5040, 0xbadf_5051, u32::MAX];
+    let descriptor = traced_descriptor();
+    let boot = Sec2Boot {
+        descriptor: &descriptor,
+        os_word: TRACED_OS_WORD,
+    };
+    let expected_err = Err(Error::Provider(INVALID_STATE));
+    let has_reg_write = |trace: &[String], reg: &str| {
+        let prefix = format!("w:{reg}:");
+        trace.iter().any(|tok| tok.starts_with(&prefix))
+    };
+
+    for bad in FAULTS {
+        // 1. interface_enable via disable (FECS unload).
+        let mut case = Case {
+            falcon: Kind::Fecs.falcon(),
+            sec2: Sec2Object::GV100,
+            environment: environment(),
+        };
+        let mut model = Kind::Fecs.default_reads();
+        assert_eq!(
+            start(Kind::Fecs, &mut model, &mut case, &boot),
+            Ok(NvStatus::OK)
+        );
+        let mut model = Model::with_reads(&[(0x40_9048, &[bad])]);
+        assert_eq!(unload(Kind::Fecs, &mut model, &mut case), expected_err);
+        assert_eq!(model.trace, vec![format!("r:409048:{bad:x}")]);
+        assert!(case.falcon.started());
+
+        // 2. interface_enable via bootstrap_os (GPCCS start after READY_STATE).
+        let mut case = Case {
+            falcon: Kind::Gpccs.falcon(),
+            sec2: Sec2Object::GV100,
+            environment: environment(),
+        };
+        let mut model = Model::with_reads(&[
+            (0x41_a100, &[0x50]),
+            (0x41_a294, &[0xff]),
+            (0x41_a048, &[bad]),
+        ]);
+        assert_eq!(
+            start(Kind::Gpccs, &mut model, &mut case, &boot),
+            expected_err
+        );
+        assert!(model
+            .trace
+            .iter()
+            .any(|tok| tok == &format!("r:41a048:{bad:x}")));
+        assert!(!has_reg_write(&model.trace, "41a048"));
+        assert!(!case.falcon.started());
+
+        // 3. READY_STATE in bootstrap_os (GPCCS start).
+        let mut case = Case {
+            falcon: Kind::Gpccs.falcon(),
+            sec2: Sec2Object::GV100,
+            environment: environment(),
+        };
+        let mut model = Model::with_reads(&[(0x41_a100, &[0x50]), (0x41_a294, &[bad])]);
+        assert_eq!(
+            start(Kind::Gpccs, &mut model, &mut case, &boot),
+            expected_err
+        );
+        assert!(!has_reg_write(&model.trace, "41a048"));
+        assert!(!case.falcon.started());
+
+        // 4. HWCFG in start_with_descriptor (SEC2 load): no DMEM/MAILBOX0/CPU start/OS writes.
+        let mut case = Case {
+            falcon: Kind::Sec2.falcon(),
+            sec2: Sec2Object::GV100,
+            environment: environment(),
+        };
+        let mut model = Model::with_reads(&[(0x8_7048, &[5, 4]), (0x8_7108, &[bad])]);
+        assert_eq!(
+            start(Kind::Sec2, &mut model, &mut case, &boot),
+            expected_err
+        );
+        for reg in ["871c0", "871c4", "87040", "87100", "87130", "87080"] {
+            assert!(
+                !has_reg_write(&model.trace, reg),
+                "unexpected write to {reg} for {bad:#x}"
+            );
+        }
+        assert!(!case.falcon.started() && !case.falcon.byte_584);
+
+        // 5. ENGINE_RESET first and second reads in Sec2Reset::slot_c8 (SEC2 unload).
+        for (reset_reads, expected_writes) in [
+            (&[bad][..], vec![]),
+            (&[0, bad][..], vec!["w:873c0:1", "w:873c0:0"]),
+        ] {
+            let mut case = Case {
+                falcon: Kind::Sec2.falcon(),
+                sec2: Sec2Object::GV100,
+                environment: environment(),
+            };
+            let mut model = Kind::Sec2.default_reads();
+            assert_eq!(
+                start(Kind::Sec2, &mut model, &mut case, &boot),
+                Ok(NvStatus::OK)
+            );
+            let mut model = Model::with_reads(&[
+                (0x8_7048, &[7]),
+                (0x200, &[0x1fec_dff1]),
+                (0x8_73c0, reset_reads),
+            ]);
+            assert_eq!(unload(Kind::Sec2, &mut model, &mut case), expected_err);
+            let reset_writes: Vec<&str> = model
+                .trace
+                .iter()
+                .map(String::as_str)
+                .filter(|tok| tok.starts_with("w:873c0:"))
+                .collect();
+            assert_eq!(reset_writes, expected_writes, "bad={bad:#x}");
+            assert_eq!(
+                model
+                    .trace
+                    .iter()
+                    .filter(|tok| tok.starts_with("r:200:"))
+                    .count(),
+                2,
+                "unexpected post-slot_c8 PMC_ENABLE read for {bad:#x}: {:?}",
+                model.trace
+            );
+            assert!(
+                !model
+                    .trace
+                    .iter()
+                    .any(|tok| tok.starts_with("r:87040:") || tok.starts_with("r:8710c:")),
+                "unexpected scrub_wait after ENGINE_RESET fault {bad:#x}: {:?}",
+                model.trace
+            );
+            assert!(case.falcon.started());
+        }
+
+        // 6. CPUCTL halt-wait loop in sec2_unload (byte_520 = false), first and second polls.
+        for (cpuctl_reads, expected_yields) in [(&[bad][..], 0usize), (&[0, bad][..], 1usize)] {
+            let mut case = Case {
+                falcon: Kind::Sec2.falcon(),
+                sec2: Sec2Object {
+                    byte_520: false,
+                    ..Sec2Object::GV100
+                },
+                environment: environment(),
+            };
+            let mut model = Kind::Sec2.default_reads();
+            assert_eq!(
+                start(Kind::Sec2, &mut model, &mut case, &boot),
+                Ok(NvStatus::OK)
+            );
+            let mut model = Model::with_reads(&[(0x8_7100, cpuctl_reads)]);
+            assert_eq!(unload(Kind::Sec2, &mut model, &mut case), expected_err);
+            assert_eq!(
+                model.trace.iter().filter(|tok| tok.as_str() == "y").count(),
+                expected_yields,
+                "bad={bad:#x}"
+            );
+            assert_eq!(
+                model
+                    .trace
+                    .iter()
+                    .filter(|tok| tok.starts_with("tc:"))
+                    .count(),
+                expected_yields,
+                "bad={bad:#x}"
+            );
+            assert!(
+                !model
+                    .trace
+                    .iter()
+                    .any(|tok| tok.starts_with("r:200:") || tok.starts_with("r:87048:")),
+                "unexpected falcon_unload after CPUCTL fault {bad:#x}: {:?}",
+                model.trace
+            );
+            assert!(case.falcon.started() && !case.falcon.falcon.byte_3a5);
+        }
+    }
 }

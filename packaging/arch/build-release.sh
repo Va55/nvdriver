@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# SPDX-License-Identifier: MIT
+# SPDX-License-Identifier: LicenseRef-MITNC-1.1
 # Build the native Arch linux modules in a checkout; write an archive only.
 set -euo pipefail
 

@@ -484,6 +484,12 @@ pub fn claim_allowed(device: u16, inventory: bool, named: bool) -> bool {
     !is_kepler_device(device) || (inventory && named)
 }
 
+/// Whether runtime/display bring-up may activate for `device` under the
+/// `experimental_kepler` opt-in gate (default `false`: fail-closed `-EOPNOTSUPP`).
+pub fn kepler_runtime_allowed(device: u16, experimental_kepler: bool) -> bool {
+    !is_kepler_device(device) || experimental_kepler
+}
+
 /// Original rm_is_supported_pci_device legacy blacklist. Unknown current IDs may pass.
 pub fn pci_admitted(
     class: u8,
@@ -1124,6 +1130,9 @@ mod tests {
             Some("NVIDIA GeForce GTX 770")
         );
         assert_eq!(KEPLER_PRODUCTS.len(), 131);
+        assert!(!kepler_runtime_allowed(0x11b4, false));
+        assert!(kepler_runtime_allowed(0x11b4, true));
+        assert!(kepler_runtime_allowed(0x1db6, false));
         // The 470 GK10x tuples are admitted, while unrelated Kepler tuples
         // (GK110/GK208) remain outside the GK10x profile set.
         for implementation in [0x04u32, 0x06, 0x07] {

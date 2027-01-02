@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT
+// SPDX-License-Identifier: LicenseRef-MITNC-1.1
 #if !defined(NV_RS_PCI_HOST_FIXTURE) && !defined(NV_RS_DMA_HOST_FIXTURE)
 #include <linux/device/bus.h>
 #include <linux/dma-mapping.h>
@@ -89,6 +89,7 @@ static void nv_rs_pci_free_claim(struct nv_rs_pci_claim *claim)
 
     if (claim->bar2) pci_iounmap(pdev, claim->bar2);
     if (claim->bar1_wc) iounmap(claim->bar1_wc);
+    if (claim->bar2_wc) iounmap(claim->bar2_wc);
     if (claim->bar1) pci_iounmap(pdev, claim->bar1);
     pci_iounmap(pdev, claim->bar0);
     if (pci_is_enabled(pdev))
@@ -122,7 +123,12 @@ static bool nv_rs_pci_claim_dma_config_matches(struct nv_rs_pci_claim *claim)
 {
     struct device *dev = &claim->pdev->dev;
     if (claim->dma_ops == get_dma_ops(dev) &&
+/* stock divergence SD-5223: non-GPL IOMMU domain and bus-notifier fallbacks. */
+#if defined(NV_RS_GPL_IOMMU) || !defined(__KERNEL__)
         claim->dma_domain == iommu_get_domain_for_dev(dev) &&
+#else
+        claim->dma_domain == NULL &&
+#endif
         claim->dma_ranges == dev->dma_range_map)
         return true;
     dev_warn(dev, "Retained DMA cleanup refused: original DMA configuration unavailable. "
@@ -235,15 +241,15 @@ static inline void nv_rs_pci_claim_bus_event(struct pci_dev *pdev, unsigned long
 }
 
 #if !defined(NV_RS_PCI_HOST_FIXTURE) && !defined(NV_RS_PCI_TEST_EDU)
-EXPORT_SYMBOL_GPL(nvdriver_pci_dma_reserve_slot);
-EXPORT_SYMBOL_GPL(nvdriver_pci_dma_return_slot);
-EXPORT_SYMBOL_GPL(nvdriver_pci_dma_reserved_count);
-EXPORT_SYMBOL_GPL(nvdriver_pci_drain_dma);
-EXPORT_SYMBOL_GPL(nvdriver_pci_reap_claim_dma);
-EXPORT_SYMBOL_GPL(nvdriver_pci_release_claim);
-EXPORT_SYMBOL_GPL(nvdriver_pci_recover_claim);
-EXPORT_SYMBOL_GPL(nvdriver_pci_has_retained_claim);
-EXPORT_SYMBOL_GPL(nvdriver_pci_release_retained_after_flr);
+EXPORT_SYMBOL(nvdriver_pci_dma_reserve_slot);
+EXPORT_SYMBOL(nvdriver_pci_dma_return_slot);
+EXPORT_SYMBOL(nvdriver_pci_dma_reserved_count);
+EXPORT_SYMBOL(nvdriver_pci_drain_dma);
+EXPORT_SYMBOL(nvdriver_pci_reap_claim_dma);
+EXPORT_SYMBOL(nvdriver_pci_release_claim);
+EXPORT_SYMBOL(nvdriver_pci_recover_claim);
+EXPORT_SYMBOL(nvdriver_pci_has_retained_claim);
+EXPORT_SYMBOL(nvdriver_pci_release_retained_after_flr);
 
 static int nv_rs_pci_claim_notify(struct notifier_block *notifier, unsigned long event, void *data)
 {
@@ -257,12 +263,18 @@ static struct notifier_block claim_notifier = {
 
 static int __init nv_rs_pci_claim_init(void)
 {
+#ifdef NV_RS_GPL_BUS_NOTIFIER
     return bus_register_notifier(&pci_bus_type, &claim_notifier);
+#else
+    return 0;
+#endif
 }
 
 static void __exit nv_rs_pci_claim_exit(void)
 {
+#ifdef NV_RS_GPL_BUS_NOTIFIER
     bus_unregister_notifier(&pci_bus_type, &claim_notifier);
+#endif
 }
 
 module_init(nv_rs_pci_claim_init);

@@ -17,6 +17,8 @@
 #include <time.h>
 #include <unistd.h>
 
+#include "pci_bdf.h"
+
 #define ESC(n,s) _IOC(_IOC_READ|_IOC_WRITE,'F',(n),(s))
 struct alloc { uint32_t root,parent,object,klass; uint64_t params,rights; uint32_t size,flags,status,pad; };
 struct ctrl { uint32_t client,object,cmd,flags; uint64_t params; uint32_t size,status; };
@@ -264,7 +266,7 @@ int main(int argc, char **argv)
 {
     if (argc == 2 && !strcmp(argv[1], "--self-test"))
         return self_test();
-    if (argc == 4 && !strcmp(argv[1], "--prepare-only")) {
+    if (argc == 4 && !strcmp(argv[1], "--prepare-only") && valid_bdf(argv[2])) {
         char *end;
         errno = 0;
         unsigned long instance = strtoul(argv[3], &end, 0);
@@ -279,6 +281,6 @@ int main(int argc, char **argv)
             return result;
         }
     }
-    fprintf(stderr, "usage: %s --self-test | --prepare-only BDF RM_DEVICE_INSTANCE\n", argv[0]);
+    fprintf(stderr, "usage: %s --self-test | --prepare-only DDDD:BB:DD.F RM_DEVICE_INSTANCE\n", argv[0]);
     return 2;
 }

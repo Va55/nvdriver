@@ -6,7 +6,7 @@ Version:        0.5.0
 Release:        1%{?dist}
 Summary:        Open-source Rust Linux kernel driver for NVIDIA GPUs (DKMS)
 
-License:        MIT
+License:        LicenseRef-MITNC-1.1
 URL:            https://github.com/nvdriver/nvdriver
 Source0:        nvdriver-%{version}.tar.gz
 Source1:        nvdriver.conf

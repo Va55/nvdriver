@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT
+// SPDX-License-Identifier: LicenseRef-MITNC-1.1
 /* The gate described in entry_gate.h, built as the block layer freezes a request queue (blk_queue_enter,
  * blk_mq_freeze_queue): a percpu_ref counts the tasks inside; killing it stops new ones, and resurrecting it undoes
  * that at any time, which an rwsem's writer or synchronize_srcu() cannot. */
@@ -17,7 +17,12 @@
 /* One slot per GPU (NV_RS_RMAPI_MAX_GPUS). */
 #define NV_RS_GATE_CLOSERS 32
 
+#if !defined(KBUILD_MODNAME) || defined(NV_RS_GPL_PERCPU_REF)
 static struct percpu_ref nv_rs_gate_ref;
+#else
+static DEFINE_SPINLOCK(nv_rs_gate_count_lock);
+static unsigned int nv_rs_gate_active;
+#endif
 static DECLARE_WAIT_QUEUE_HEAD(nv_rs_gate_open_wq);  /* entries wait for the gate */
 static DECLARE_WAIT_QUEUE_HEAD(nv_rs_gate_empty_wq); /* a closer waits for the tasks inside */
 static bool nv_rs_gate_closed;
@@ -31,6 +36,7 @@ static struct lock_class_key nv_rs_gate_key;
 static struct lockdep_map nv_rs_gate_map = STATIC_LOCKDEP_MAP_INIT("nv_rs_entry_gate", &nv_rs_gate_key);
 #endif
 
+#if !defined(KBUILD_MODNAME) || defined(NV_RS_GPL_PERCPU_REF)
 static void nv_rs_gate_empty(struct percpu_ref *ref)
 {
     (void)ref;
@@ -48,10 +54,113 @@ void nv_rs_gate_destroy(void)
     percpu_ref_exit(&nv_rs_gate_ref);
 }
 
+static bool nv_rs_gate_tryget(void)
+{
+    return percpu_ref_tryget_live(&nv_rs_gate_ref);
+}
+
+static void nv_rs_gate_put(void)
+{
+    percpu_ref_put(&nv_rs_gate_ref);
+}
+
+static void nv_rs_gate_kill(void)
+{
+    WRITE_ONCE(nv_rs_gate_closed, true);
+    percpu_ref_kill(&nv_rs_gate_ref);
+}
+
+static bool nv_rs_gate_is_zero(void)
+{
+    return percpu_ref_is_zero(&nv_rs_gate_ref);
+}
+
+static void nv_rs_gate_reopen(void)
+{
+    percpu_ref_resurrect(&nv_rs_gate_ref);
+    smp_store_release(&nv_rs_gate_closed, false);
+    wake_up_all(&nv_rs_gate_open_wq);
+}
+#else
+int nv_rs_gate_init(void)
+{
+    unsigned long flags;
+
+    spin_lock_irqsave(&nv_rs_gate_count_lock, flags);
+    nv_rs_gate_active = 0;
+    nv_rs_gate_closed = false;
+    spin_unlock_irqrestore(&nv_rs_gate_count_lock, flags);
+    return 0;
+}
+
+void nv_rs_gate_destroy(void)
+{
+}
+
+static bool nv_rs_gate_tryget(void)
+{
+    unsigned long flags;
+    bool ok = false;
+
+    spin_lock_irqsave(&nv_rs_gate_count_lock, flags);
+    if (!nv_rs_gate_closed) {
+        nv_rs_gate_active++;
+        ok = true;
+    }
+    spin_unlock_irqrestore(&nv_rs_gate_count_lock, flags);
+    return ok;
+}
+
+static void nv_rs_gate_put(void)
+{
+    unsigned long flags;
+    bool notify = false;
+
+    spin_lock_irqsave(&nv_rs_gate_count_lock, flags);
+    if (nv_rs_gate_active > 0)
+        nv_rs_gate_active--;
+    if (nv_rs_gate_active == 0 && nv_rs_gate_closed)
+        notify = true;
+    spin_unlock_irqrestore(&nv_rs_gate_count_lock, flags);
+    if (notify)
+        wake_up_all(&nv_rs_gate_empty_wq);
+}
+
+static void nv_rs_gate_kill(void)
+{
+    unsigned long flags;
+
+    spin_lock_irqsave(&nv_rs_gate_count_lock, flags);
+    WRITE_ONCE(nv_rs_gate_closed, true);
+    spin_unlock_irqrestore(&nv_rs_gate_count_lock, flags);
+}
+
+static bool nv_rs_gate_is_zero(void)
+{
+    unsigned long flags;
+    bool zero;
+
+    spin_lock_irqsave(&nv_rs_gate_count_lock, flags);
+    zero = (nv_rs_gate_active == 0);
+    spin_unlock_irqrestore(&nv_rs_gate_count_lock, flags);
+    return zero;
+}
+
+static void nv_rs_gate_reopen(void)
+{
+    unsigned long flags;
+
+    spin_lock_irqsave(&nv_rs_gate_count_lock, flags);
+    smp_store_release(&nv_rs_gate_closed, false);
+    spin_unlock_irqrestore(&nv_rs_gate_count_lock, flags);
+    wake_up_all(&nv_rs_gate_open_wq);
+}
+#endif
+
 int nv_rs_gate_enter(void)
 {
     might_sleep();
-    while (!percpu_ref_tryget_live(&nv_rs_gate_ref)) {
+    while (!nv_rs_gate_tryget()) {
         /* pairs with the release in nv_rs_gate_reopen(): once it reads false, the reference is live again */
         if (wait_event_interruptible(nv_rs_gate_open_wq, !smp_load_acquire(&nv_rs_gate_closed)))
             return -ERESTARTSYS;
@@ -62,7 +171,7 @@ int nv_rs_gate_enter(void)
 
 int nv_rs_gate_try_enter(void)
 {
-    if (!percpu_ref_tryget_live(&nv_rs_gate_ref))
+    if (!nv_rs_gate_tryget())
         return -EAGAIN;
     rwsem_acquire_read(&nv_rs_gate_map, 0, 1, _RET_IP_);
     return 0;
@@ -71,7 +180,7 @@ int nv_rs_gate_try_enter(void)
 void nv_rs_gate_enter_release(void)
 {
     might_sleep();
-    while (!percpu_ref_tryget_live(&nv_rs_gate_ref))
+    while (!nv_rs_gate_tryget())
         wait_event(nv_rs_gate_open_wq, !smp_load_acquire(&nv_rs_gate_closed));
     rwsem_acquire_read(&nv_rs_gate_map, 0, 0, _RET_IP_);
 }
@@ -79,14 +188,7 @@ void nv_rs_gate_enter_release(void)
 void nv_rs_gate_exit(void)
 {
     rwsem_release(&nv_rs_gate_map, _RET_IP_);
-    percpu_ref_put(&nv_rs_gate_ref);
-}
-
-static void nv_rs_gate_reopen(void)
-{
-    percpu_ref_resurrect(&nv_rs_gate_ref);
-    smp_store_release(&nv_rs_gate_closed, false);
-    wake_up_all(&nv_rs_gate_open_wq);
+    nv_rs_gate_put();
 }
 
 /* The slot of `closer`, else a free one (NULL when `closer` is NULL), else NV_RS_GATE_CLOSERS. */
@@ -120,10 +222,9 @@ int nv_rs_gate_close(const void *closer, unsigned int timeout_ms)
     }
     if (nv_rs_gate_closer_count == 0) {
         rwsem_acquire(&nv_rs_gate_map, 0, 0, _RET_IP_);
-        WRITE_ONCE(nv_rs_gate_closed, true);
-        percpu_ref_kill(&nv_rs_gate_ref);
+        nv_rs_gate_kill();
         now = jiffies;
-        if (!wait_event_timeout(nv_rs_gate_empty_wq, percpu_ref_is_zero(&nv_rs_gate_ref),
+        if (!wait_event_timeout(nv_rs_gate_empty_wq, nv_rs_gate_is_zero(),
                                 time_before(now, deadline) ? deadline - now : 0)) {
             nv_rs_gate_reopen();
             nv_rs_gate_timeout_count++;

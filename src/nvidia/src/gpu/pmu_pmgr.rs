@@ -708,9 +708,9 @@ impl BusyWatch {
     const COUNTS_PER_US: u32 = 540; // 540 MHz counter (112.2M counts in 208 ms on two Quadros).
     /// Microseconds worked (>= 1 if any). Failed reads return a full tick and drop the baseline.
     pub fn work_us_since_last<R: RegisterIo>(&mut self, regs: &mut R) -> u32 {
-        let now = match regs.read32(PMU_IDLE_COUNT_BASE + PMU_IDLE_STRIDE) {
-            Ok(raw) if !is_pri_fault_word(raw) => raw & PMU_IDLE_COUNT_MASK,
-            _ => {
+        let now = match read_busy_count(regs, 1) {
+            Some(now) => now,
+            None => {
                 self.0 = None;
                 return super::thermal_power::TickPace::NORMAL_TICK_US;
             }
@@ -727,6 +727,37 @@ impl BusyWatch {
             self.0 = Some(0);
         }
         extra
+    }
+}
+
+fn read_busy_count<R: RegisterIo>(regs: &mut R, counter: u32) -> Option<u32> {
+    let raw = regs
+        .read32(PMU_IDLE_COUNT_BASE + counter * PMU_IDLE_STRIDE)
+        .ok()?;
+    (!is_pri_fault_word(raw)).then_some(raw & PMU_IDLE_COUNT_MASK)
+}
+
+/// Detects local GR/CE activity and incoming NVLink memory traffic in P8.
+/// Counter advances capture even transfers that finish between polls.
+#[derive(Default)]
+pub struct IdleWakeWatch([Option<u32>; 2]);
+
+impl IdleWakeWatch {
+    fn sample<R: RegisterIo>(&mut self, regs: &mut R) -> [Option<u32>; 2] {
+        let counts = [read_busy_count(regs, 1), read_busy_count(regs, 2)];
+        core::mem::replace(&mut self.0, counts)
+    }
+
+    pub fn rebaseline<R: RegisterIo>(&mut self, regs: &mut R) {
+        self.sample(regs);
+    }
+
+    pub fn activity<R: RegisterIo>(&mut self, regs: &mut R) -> bool {
+        let previous = self.sample(regs);
+        previous
+            .into_iter()
+            .zip(self.0)
+            .any(|pair| matches!(pair, (Some(old), Some(new)) if new > old))
     }
 }
 
@@ -754,11 +785,9 @@ impl HwIdleSample {
 /// a read-to-reset blind window.
 pub fn peek_hw_idle_counters<R: RegisterIo>(regs: &mut R) -> Option<HwIdleSample> {
     let raw_total = regs.read32(PMU_IDLE_COUNT_BASE).ok()?;
-    let raw_gr = regs.read32(PMU_IDLE_COUNT_BASE + PMU_IDLE_STRIDE).ok()?;
-    let raw_fb = regs
-        .read32(PMU_IDLE_COUNT_BASE + 2 * PMU_IDLE_STRIDE)
-        .ok()?;
-    if is_pri_fault_word(raw_total) || is_pri_fault_word(raw_gr) || is_pri_fault_word(raw_fb) {
+    let raw_gr_busy = read_busy_count(regs, 1)?;
+    let raw_fb_busy = read_busy_count(regs, 2)?;
+    if is_pri_fault_word(raw_total) {
         return None;
     }
     let total = raw_total & PMU_IDLE_COUNT_MASK;
@@ -766,8 +795,6 @@ pub fn peek_hw_idle_counters<R: RegisterIo>(regs: &mut R) -> Option<HwIdleSample
     if denom == 0 {
         return None;
     }
-    let raw_gr_busy = raw_gr & PMU_IDLE_COUNT_MASK;
-    let raw_fb_busy = raw_fb & PMU_IDLE_COUNT_MASK;
     let gpu_pct = (raw_gr_busy / denom).min(100);
     let mem_pct = (raw_fb_busy / denom).min(100);
     Some(HwIdleSample {
@@ -805,16 +832,11 @@ pub fn sample_hw_idle_counters<R: RegisterIo>(regs: &mut R) -> Option<HwIdleSamp
 /// Non-destructive check that both live GR and FB/LTC hardware busy counters have recorded
 /// zero busy cycles since the last counter reset.
 pub fn hw_idle_counters_zero<R: RegisterIo>(regs: &mut R) -> bool {
-    let Ok(raw_gr) = regs.read32(PMU_IDLE_COUNT_BASE + PMU_IDLE_STRIDE) else {
+    let Some(gr) = read_busy_count(regs, 1) else {
         return false;
     };
-    let Ok(raw_fb) = regs.read32(PMU_IDLE_COUNT_BASE + 2 * PMU_IDLE_STRIDE) else {
-        return false;
-    };
-    if is_pri_fault_word(raw_gr) || is_pri_fault_word(raw_fb) {
-        return false;
-    }
-    (raw_gr & PMU_IDLE_COUNT_MASK) == 0 && (raw_fb & PMU_IDLE_COUNT_MASK) == 0
+    let fb = read_busy_count(regs, 2);
+    gr == 0 && fb == Some(0)
 }
 
 /// Samples GV100 hardware PMU idle counters and resets them for the next interval.
@@ -832,8 +854,43 @@ mod tests {
     use nv_rs_abi::NvStatus;
     use std::collections::BTreeMap;
 
+    #[derive(Default)]
     struct MockRegs {
         map: BTreeMap<u32, u32>,
+    }
+
+    #[test]
+    fn p8_wakes_on_copy_and_peer_memory_busy_counts_between_slow_ticks() {
+        for counter in [1, 2] {
+            let mut regs = MockRegs::default();
+            let mut gov = IdlePstateGovernor::new();
+            let mut watch = IdleWakeWatch::default();
+            let busy_reg = PMU_IDLE_COUNT_BASE + counter * PMU_IDLE_STRIDE;
+            regs.map.insert(busy_reg, 9);
+            assert_eq!(gov.tick(true, 1, 0), Some(IdlePstateMode::LowPower));
+            assert!(!watch.activity(&mut regs));
+            regs.map.insert(busy_reg, 10);
+            assert_eq!(
+                gov.tick_with_clock_paced(
+                    true,
+                    1,
+                    0,
+                    watch.activity(&mut regs),
+                    40,
+                    172,
+                    false,
+                    |mode, ndiv| (mode, ndiv) == (IdlePstateMode::Active, 172)
+                ),
+                Some(IdlePstateMode::Active),
+            );
+            assert!(!watch.activity(&mut regs));
+            regs.map.insert(busy_reg, 1);
+            assert!(!watch.activity(&mut regs));
+            regs.map.insert(busy_reg, PMU_IDLE_COUNT_RESET);
+            assert!(!watch.activity(&mut regs));
+            regs.map.insert(busy_reg, 0xbadf_1000);
+            assert!(!watch.activity(&mut regs));
+        }
     }
 
     impl RegisterIo for MockRegs {

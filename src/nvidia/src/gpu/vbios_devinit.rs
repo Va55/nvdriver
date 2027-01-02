@@ -27,7 +27,7 @@ impl PascalDevinitChip {
     /// Map the supported Pascal PMC_BOOT_0 architecture field, refusing bus faults.
     pub const fn from_boot0(boot0: Option<u32>) -> Option<Self> {
         let value = match boot0 {
-            Some(value) if value != u32::MAX && value >> 20 != 0xbad => value,
+            Some(value) if !super::bar0_poll::is_pri_fault_word(value) => value,
             _ => return None,
         };
         match (value >> 20) & 0x1ff {
@@ -176,7 +176,7 @@ pub struct PackedDevinit {
 /// Decodes `REG_DEVINIT_COMPLETED` (`0x2240c`), rejecting PRI/bus-error words
 /// (`0xffff_ffff` or `0xbadxxxxx`) that would otherwise look like a completed POST.
 pub const fn decode_devinit_posted_word(word: u32) -> Option<bool> {
-    if word == u32::MAX || word >> 20 == 0xbad {
+    if super::bar0_poll::is_pri_fault_word(word) {
         None
     } else {
         Some(word & DEVINIT_COMPLETED_BIT != 0)

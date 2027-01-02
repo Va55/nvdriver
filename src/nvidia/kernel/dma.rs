@@ -338,6 +338,23 @@ impl LinuxDma {
         self.context = None;
         Ok(())
     }
+    /// Unmaps and frees the one page this context holds, and closes it. The device may still master the bus, but nothing
+    /// may name the page any more, or be reading it. A call that failed can be made again.
+    pub fn close_page(
+        &mut self,
+        backing: &mut Option<Backing>,
+        mapping: &mut Option<DeviceMapping>,
+    ) -> Result<(), BackendError> {
+        if let Some(page) = *backing {
+            if let Some(mapped) = *mapping {
+                self.unmap(&page, &mapped)?;
+                *mapping = None;
+            }
+            self.release(&page)?;
+            *backing = None;
+        }
+        self.close_in_place()
+    }
     /// Quarantines a PCI-owned DMA context: keeps all live allocations mapped in
     /// physical memory while dropping the `nv_rs_pci` lease after verifying
     /// PCIe DMA quiescence so unbind/rmmod can release BAR0 cleanly (#739).

@@ -219,6 +219,36 @@ fn clock_domain_classifies_invalid_pll_and_alternate_mux_separately() {
 }
 
 #[test]
+fn clock_domain_rejects_pri_fault_and_bus_loss() {
+    for (bad, expected) in [(0xbadf_5000, INVALID_STATE), (u32::MAX, GPU_LOST)] {
+        for reg in [
+            CLOCK_MUX,
+            CLOCK_DIVIDER,
+            CLOCK_PLL_CONFIG,
+            CLOCK_PLL_COEFFICIENT,
+        ] {
+            let mut model = Model::with(&[
+                (CLOCK_MUX, 3),
+                (CLOCK_DIVIDER, 0x8710_0004),
+                (CLOCK_PLL_CONFIG, 0x202_0015),
+                (CLOCK_PLL_COEFFICIENT, 0x6_3c01),
+            ]);
+            model.reads.insert(reg, std::vec![bad]);
+            assert_eq!(
+                clock_domain_13_classified(&mut model, false, false),
+                Err(expected),
+                "classified reg={reg:#x} bad={bad:#x}"
+            );
+            assert_eq!(
+                clock_domain_13_khz(&mut model, false, false),
+                Err(expected),
+                "khz reg={reg:#x} bad={bad:#x}"
+            );
+        }
+    }
+}
+
+#[test]
 fn clock_and_fuse_reads_equal_the_transcript() {
     if !transcript_present() {
         return;
@@ -297,6 +327,57 @@ fn wait_passes_of_the_transcript_decide_as_the_original_did() {
     };
     assert_eq!(interrupt_pass(&mut resuming, &state, mask), Ok(false));
     assert_eq!(resuming.trace.len(), 1);
+}
+
+#[test]
+fn interrupt_pass_and_memory_system_reject_pri_fault_and_bus_loss() {
+    let gate = PassGate {
+        gpu_915: true,
+        gpu_917: false,
+        gpu_918: 0,
+        gpu_926: false,
+        gpu_69e4: 0,
+    };
+    let mask = 1 << 24;
+    for (bad, expected) in [(0xbadf_5000, INVALID_STATE), (u32::MAX, GPU_LOST)] {
+        // BOOT0 == 0xffff_ffff is only reported by `_nv013843rm` and ends via gpu_915.
+        let gone = PassGate {
+            gpu_915: false,
+            ..gate
+        };
+        let mut lost_boot0 = Model::with(&[(BOOT0, bad)]);
+        assert_eq!(interrupt_pass(&mut lost_boot0, &gone, mask), Ok(false));
+
+        // PMC_INTR_0 must fail closed on PRI fault and bus loss.
+        let mut bad_intr = Model::with(&[(BOOT0, 0x1400_00a1), (PMC_INTR_0, bad)]);
+        assert_eq!(interrupt_pass(&mut bad_intr, &gate, mask), Err(expected));
+
+        // LTC_COUNT must fail closed before writing LTC_BROADCAST + LTC_COMMAND.
+        let mut bad_count = Model::with(&[(LTC_COUNT, bad)]);
+        assert_eq!(
+            memory_system_044310(&mut bad_count, 0, false),
+            Err(expected)
+        );
+        assert_eq!(bad_count.trace.len(), 1);
+
+        // LTC_SLICES must fail closed before polling non-existent slices.
+        let mut bad_slices = Model::with(&[(LTC_COUNT, 1), (LTC_BASE + LTC_SLICES, bad)]);
+        assert_eq!(
+            memory_system_044310(&mut bad_slices, 0, false),
+            Err(expected)
+        );
+
+        // LTC_SLICE_STATUS must fail closed instead of treating 0xbadf_5000 as idle.
+        let mut bad_status = Model::with(&[
+            (LTC_COUNT, 1),
+            (LTC_BASE + LTC_SLICES, 1 << 28),
+            (LTC_BASE + LTC_SLICE_STATUS, bad),
+        ]);
+        assert_eq!(
+            memory_system_044310(&mut bad_status, 0, false),
+            Err(expected)
+        );
+    }
 }
 
 #[test]

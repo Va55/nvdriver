@@ -144,7 +144,7 @@ impl Composed {
 /// `_nv043197rm`: with the GPU not a guest device, a Falcon is managed only
 /// if the 32 signature bytes of the current mode are not all zero
 /// (production keys at +0, debug keys at +32).
-fn signed(signature: &Signature<'_>, debug_mode: bool) -> bool {
+pub(super) fn signed(signature: &Signature<'_>, debug_mode: bool) -> bool {
     let start = if debug_mode { 32 } else { 0 };
     signature.bytes()[start..start + 32]
         .iter()

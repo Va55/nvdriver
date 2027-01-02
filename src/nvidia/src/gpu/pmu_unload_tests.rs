@@ -28,6 +28,70 @@ fn unload_refuses_a_state_it_does_not_know() {
 }
 
 #[test]
+fn engine_reset_returns_0x1b_when_reset_status_bit4_clear() {
+    for status in [0u32, 0xef] {
+        let mut model = Model::new(0, 0);
+        let mut transport = Transport::default();
+        model.reads.insert(ENGINE_RESET_STATUS, std::vec![status]);
+        let inputs = Inputs {
+            kernel_state: STATE_STARTED,
+            pmu_9a2: false,
+            buffer_mapped: true,
+        };
+        assert_eq!(
+            unload(&mut model, &mut transport, &inputs),
+            Err(RESET_NOT_ALLOWED)
+        );
+        assert_eq!(RESET_NOT_ALLOWED, NvStatus(0x1b));
+        assert!(!model
+            .trace
+            .iter()
+            .any(|entry| entry.starts_with("w:10a3c0:")));
+        assert!(!model.trace.iter().any(|entry| entry.starts_with("vu:")));
+    }
+}
+
+#[test]
+fn engine_reset_runs_when_reset_status_bit4_set() {
+    let mut model = Model::new(0, 0);
+    let mut transport = Transport::default();
+    model.reads.insert(ENGINE_RESET_STATUS, std::vec![0x10]);
+    let inputs = Inputs {
+        kernel_state: STATE_STARTED,
+        pmu_9a2: false,
+        buffer_mapped: true,
+    };
+    let out = unload(&mut model, &mut transport, &inputs).unwrap();
+    assert_eq!(out.status, NvStatus::OK);
+    assert_eq!(out.kernel_state, STATE_NONE);
+    assert!(!out.detached && !out.reset);
+    assert_eq!(model.trace.iter().filter(|e| *e == "w:10a3c0:1").count(), 1);
+    assert_eq!(model.trace.iter().filter(|e| *e == "w:10a3c0:0").count(), 1);
+    assert_eq!(
+        model.trace.iter().filter(|e| *e == "r:10a3c0:0").count(),
+        20
+    );
+    assert!(model.trace.iter().any(|e| e.starts_with("vu:5000000:")));
+}
+
+#[test]
+fn unload_skips_buffer_unmap_when_buffer_not_mapped() {
+    let mut model = Model::new(0, 0);
+    let mut transport = Transport::default();
+    let inputs = Inputs {
+        kernel_state: STATE_STARTED,
+        pmu_9a2: true,
+        buffer_mapped: false,
+    };
+    let out = unload(&mut model, &mut transport, &inputs).unwrap();
+    assert_eq!(out.status, NvStatus::OK);
+    assert_eq!(out.kernel_state, STATE_STARTED);
+    assert!(model.trace.iter().any(|e| e.starts_with("u:")));
+    assert!(model.trace.iter().any(|e| e.starts_with("vu:4000000:")));
+    assert!(!model.trace.iter().any(|e| e.starts_with("vu:5000000:")));
+}
+
+#[test]
 fn cleanup_may_release_mappings_truth_table() {
     // Independent expected outcomes: confirmed `pmu_stopped` AND `!fan_stop_unconfirmed`
     // are both required; `!pmu_stopped` never authorizes `Space::release()`.

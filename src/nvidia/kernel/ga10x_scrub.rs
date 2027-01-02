@@ -456,7 +456,7 @@ fn drain_for(g: &mut Ga10xGpu, chunks: u32, limit: u32) -> Result<(), i32> {
 /// then goes through the BAR0 window (stock divergence SD-160).
 #[inline(never)]
 fn alloc_userd(g: &mut Ga10xGpu) -> Option<u64> {
-    if let Some(pa) = g.mem.alloc_pt() {
+    if let Some(pa) = g.mem.alloc_bar1_page() {
         return Some(pa);
     }
     let pa = g.mem.alloc(0x1000, 0x1000)?;

@@ -47,6 +47,8 @@ pub(crate) struct Model {
     pub(crate) ce_calls: Vec<(usize, usize, u64, u32)>,
     /// Optional status override for `copy_region_ce`.
     pub(crate) ce_status: Option<NvStatus>,
+    /// Optional status override for `store_words`.
+    pub(crate) store_words_error: Option<NvStatus>,
 }
 
 pub(crate) const CUT: NvStatus = NvStatus(0xffff);
@@ -362,6 +364,9 @@ impl Services for Model {
             self.at(descriptor) + offset,
             bytes.len()
         ));
+        if let Some(status) = self.store_words_error {
+            return Err(status);
+        }
         let start = offset as usize;
         self.allocations[descriptor].data[start..start + bytes.len()].copy_from_slice(bytes);
         Ok(())
@@ -1236,4 +1241,218 @@ fn gather_copy_engine_branch_matches_nv016753rm() {
     io.ce_status = Some(NvStatus(0x56));
     let st_err = gather(&mut io, &regions, props, &mut desc, &mut shadow_buf).unwrap();
     assert_eq!(st_err, NvStatus(0x56));
+}
+
+#[test]
+fn mc_gate_and_prepare_image_fail_closed_on_pri_faults_and_bus_loss() {
+    for bad in [0xbadf_5070, u32::MAX] {
+        let mut io = model("fail=", &format!("{PMC_DEVICE:x}={bad:x}"), "", &[]);
+        assert_eq!(
+            mc_gate(&mut io, false),
+            Err(Error::Provider(crate::rmapi::status::INVALID_STATE))
+        );
+        assert!(io.trace.iter().all(|entry| !entry.starts_with("w:")));
+    }
+    for bad in [0xbadf_5000, u32::MAX] {
+        let mut io = model(
+            "fail=",
+            &format!("{PMC_DEVICE:x}=70 {PMC_20C:x}={bad:x}"),
+            "",
+            &[],
+        );
+        assert_eq!(
+            mc_gate(&mut io, false),
+            Err(Error::Provider(crate::rmapi::status::INVALID_STATE))
+        );
+        assert!(io.trace.iter().all(|entry| !entry.starts_with("w:")));
+    }
+    let mut bytes = vec![0u8; 48 + 64];
+    bytes[..8].copy_from_slice(&crate::gpu::firmware_pack::MAGIC);
+    bytes[8..12].copy_from_slice(&1u32.to_le_bytes());
+    bytes[12..16].copy_from_slice(&1u32.to_le_bytes());
+    bytes[48..52].copy_from_slice(&1u32.to_le_bytes());
+    let end = bytes.len() as u32;
+    bytes[48 + 24..48 + 28].copy_from_slice(&end.to_le_bytes());
+    let pack = Pack::parse(&bytes).unwrap();
+    let mut workspace = Box::new(Workspace::new());
+    let mut scratch = vec![0u8; 0x2_0000];
+    for bad in [0xbadf_5000, u32::MAX] {
+        let mut io = model("fail=", &format!("{:x}={bad:x}", flcn::REG_10AC08), "", &[]);
+        assert_eq!(
+            prepare_image(&mut io, &pack, &mut workspace, &mut scratch).err(),
+            Some(Error::Provider(crate::rmapi::status::INVALID_STATE))
+        );
+    }
+}
+
+#[test]
+fn write_region_image_ends_transfer_on_pri_fault_and_preserves_error() {
+    let mut clients = [None; wpr_blob::MAX_CLIENTS];
+    clients[0] = Some(wpr_blob::Placed {
+        falcon_id: wpr_blob::FALCON_PMU,
+        image_bytes: 4,
+        boot_descriptor: false,
+        placement: crate::gpu::lsf_entry::Placement {
+            lsb_offset: 0x20,
+            image_offset: 0x120,
+            bootloader_data_offset: 0,
+            next_offset: 0x124,
+            span_bytes: 4,
+        },
+    });
+    let composed = Composed {
+        total_bytes: 0x1000,
+        request: crate::gpu::lsf_entry::AllocationRequest {
+            logical_bytes: 0x1000,
+            allocation_bytes: 0x1000,
+            alignment: 0x1000,
+            attributes: [0, 0],
+        },
+        count: 1,
+        clients,
+    };
+    let image = vec![0u8; 0x1000];
+    let hwcfg_reg = PMU_BASE + HWCFG;
+    for (fault_reg, reads) in [
+        (
+            flcn::REG_10AC08,
+            format!(
+                "{:x}=badf5000 {hwcfg_reg:x}={:x}",
+                flcn::REG_10AC08,
+                TRACED.pmu_hwcfg
+            ),
+        ),
+        (
+            hwcfg_reg,
+            format!(
+                "{:x}={:x} {hwcfg_reg:x}=badf5000",
+                flcn::REG_10AC08,
+                TRACED.pmu_debug_word
+            ),
+        ),
+        (
+            flcn::REG_10AC08,
+            format!(
+                "{:x}=ffffffff {hwcfg_reg:x}={:x}",
+                flcn::REG_10AC08,
+                TRACED.pmu_hwcfg
+            ),
+        ),
+    ] {
+        let mut io = model("fail=", &reads, "", &[]);
+        let region = io.add(0x1000, Some(TRACED.region_base));
+        let expected_end = format!("U:{:x}:{TRANSFER_FLAGS:x}", TRACED.region_base);
+        assert_eq!(
+            write_region_image(&mut io, region, &image, &composed, &TRACED),
+            Err(Error::Provider(crate::rmapi::status::INVALID_STATE)),
+            "fault_reg={fault_reg:#x}"
+        );
+        assert!(
+            io.trace.iter().any(|entry| entry == &expected_end),
+            "missing transfer_end entry {expected_end:?} in {:?}",
+            io.trace
+        );
+    }
+}
+
+#[test]
+fn write_region_image_balances_gpu_section_on_part_or_store_words_error() {
+    let mut clients = [None; wpr_blob::MAX_CLIENTS];
+    clients[0] = Some(wpr_blob::Placed {
+        falcon_id: wpr_blob::FALCON_PMU,
+        image_bytes: 4,
+        boot_descriptor: false,
+        placement: crate::gpu::lsf_entry::Placement {
+            lsb_offset: 0x20,
+            image_offset: 0x120,
+            bootloader_data_offset: 0,
+            next_offset: 0x124,
+            span_bytes: 4,
+        },
+    });
+    let composed = Composed {
+        total_bytes: 0x1000,
+        request: crate::gpu::lsf_entry::AllocationRequest {
+            logical_bytes: 0x1000,
+            allocation_bytes: 0x1000,
+            alignment: 0x1000,
+            attributes: [0, 0],
+        },
+        count: 1,
+        clients,
+    };
+    let hwcfg_reg = PMU_BASE + HWCFG;
+    let reads = format!(
+        "{:x}={:x} {hwcfg_reg:x}={:x}",
+        flcn::REG_10AC08,
+        TRACED.pmu_debug_word,
+        TRACED.pmu_hwcfg
+    );
+    let expected_end = format!("U:{:x}:{TRANSFER_FLAGS:x}", TRACED.region_base);
+
+    // Failed `part(...)` (image too short for image_offset + image_bytes) after gpu_section(true).
+    let short_image = vec![0u8; 0x120];
+    let mut io = model("fail=", &reads, "", &[]);
+    let region = io.add(0x1000, Some(TRACED.region_base));
+    assert_eq!(
+        write_region_image(&mut io, region, &short_image, &composed, &TRACED),
+        Err(Error::Layout)
+    );
+    let gs_begin = io.trace.iter().position(|e| e == "gs:1").unwrap();
+    let gs_end = io.trace.iter().position(|e| e == "gs:0").unwrap();
+    let tx_end = io.trace.iter().position(|e| e == &expected_end).unwrap();
+    assert!(gs_begin < gs_end && gs_end < tx_end, "trace={:?}", io.trace);
+
+    // Failed `store_words(...)` after gpu_section(true), preserving its error over a gpu_section(false) error.
+    let full_image = vec![0u8; 0x1000];
+    let store_err = NvStatus(0x55);
+    let mut io = model("fail=", &reads, "", &[]);
+    io.store_words_error = Some(store_err);
+    let region = io.add(0x1000, Some(TRACED.region_base));
+    assert_eq!(
+        write_region_image(&mut io, region, &full_image, &composed, &TRACED),
+        Err(Error::Provider(store_err))
+    );
+    let gs_begin = io.trace.iter().position(|e| e == "gs:1").unwrap();
+    let store_pos = io
+        .trace
+        .iter()
+        .position(|e| e.starts_with(&format!("s:{:x}+4", TRACED.region_base + 0x120)))
+        .unwrap();
+    let gs_end = io.trace.iter().position(|e| e == "gs:0").unwrap();
+    let tx_end = io.trace.iter().position(|e| e == &expected_end).unwrap();
+    assert!(
+        gs_begin < store_pos && store_pos < gs_end && gs_end < tx_end,
+        "trace={:?}",
+        io.trace
+    );
+
+    // Original `store_words` error is preserved even if `gpu_section(false)` also fails.
+    let mut io = model("fail=", &reads, "", &[]);
+    io.store_words_error = Some(store_err);
+    io.cut_at = Some(gs_end);
+    let region = io.add(0x1000, Some(TRACED.region_base));
+    assert_eq!(
+        write_region_image(&mut io, region, &full_image, &composed, &TRACED),
+        Err(Error::Provider(store_err))
+    );
+    assert!(
+        io.trace.iter().any(|e| e == &expected_end),
+        "missing transfer_end in {:?}",
+        io.trace
+    );
+
+    // When `store_words` succeeds, a `gpu_section(false)` error is returned.
+    let mut io = model("fail=", &reads, "", &[]);
+    io.cut_at = Some(gs_end);
+    let region = io.add(0x1000, Some(TRACED.region_base));
+    assert_eq!(
+        write_region_image(&mut io, region, &full_image, &composed, &TRACED),
+        Err(Error::Provider(CUT))
+    );
+    assert!(
+        io.trace.iter().any(|e| e == &expected_end),
+        "missing transfer_end in {:?}",
+        io.trace
+    );
 }

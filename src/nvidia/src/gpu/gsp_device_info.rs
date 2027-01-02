@@ -11,6 +11,7 @@ use crate::uvm::r620_nonreplay::{ENGINE_DATA_CHRAM_PRI_BASE, ENGINE_DATA_RUNLIST
 /// `pbdmaIds[2]` (8) + `pbdmaFaultIds[2]` (8) + `numPbdmas` (4) + `engineName[16]` (16).
 const DEVICE_INFO_TAIL_BYTES: usize = 36;
 const RUNLIST_PRI_BASE_OFFSET: usize = ENGINE_DATA_RUNLIST_PRI_BASE * 4;
+const IS_HOST_DRIVEN_OFFSET: usize = 48;
 const CHRAM_PRI_BASE_OFFSET: usize = ENGINE_DATA_CHRAM_PRI_BASE * 4;
 
 #[derive(Clone, Copy)]
@@ -122,15 +123,11 @@ pub fn gr0_chram_base(bytes: &[u8], layout: PageLayout, consumed: u32) -> Option
     word(gr0, 4 * ENGINE_DATA_CHRAM_PRI_BASE)
 }
 
-/// Decode `(runlist, runlist_pri_base, chram_pri_base)` from each complete
-/// entry in a `NV2080_CTRL_FIFO_GET_DEVICE_INFO_TABLE` page, verifying that
-/// `ENGINE_INFO_TYPE_RUNLIST`, `ENGINE_INFO_TYPE_RUNLIST_PRI_BASE` (44), and
-/// `ENGINE_INFO_TYPE_CHRAM_PRI_BASE` (56) all fit inside `engineData[]` (before
-/// the 36-byte tail) for the selected firmware layout.
-pub fn for_each_runlist_pri_base(
+fn for_each_runlist_pri_base_filtered(
     bytes: &[u8],
     layout: PageLayout,
     consumed: u32,
+    host_driven_only: bool,
     mut f: impl FnMut(u32, u32, u32),
 ) {
     let Some(engine_data_bytes) = layout.stride.checked_sub(DEVICE_INFO_TAIL_BYTES) else {
@@ -141,6 +138,7 @@ pub fn for_each_runlist_pri_base(
         .checked_add(4)
         .is_none_or(|end| end > engine_data_bytes)
         || RUNLIST_PRI_BASE_OFFSET + 4 > engine_data_bytes
+        || (host_driven_only && IS_HOST_DRIVEN_OFFSET + 4 > engine_data_bytes)
         || CHRAM_PRI_BASE_OFFSET + 4 > engine_data_bytes
     {
         return;
@@ -160,6 +158,9 @@ pub fn for_each_runlist_pri_base(
             break;
         };
         let engine_data = &entry[..engine_data_bytes];
+        if host_driven_only && get::u32(engine_data, IS_HOST_DRIVEN_OFFSET).unwrap_or(0) == 0 {
+            continue;
+        }
         if let (Some(rl), Some(pri), Some(chram)) = (
             get::u32(engine_data, layout.runlist_offset),
             get::u32(engine_data, RUNLIST_PRI_BASE_OFFSET),
@@ -168,6 +169,31 @@ pub fn for_each_runlist_pri_base(
             f(rl, pri, chram);
         }
     }
+}
+
+/// Decode `(runlist, runlist_pri_base, chram_pri_base)` from each complete
+/// entry in a `NV2080_CTRL_FIFO_GET_DEVICE_INFO_TABLE` page, verifying that
+/// `ENGINE_INFO_TYPE_RUNLIST`, `ENGINE_INFO_TYPE_RUNLIST_PRI_BASE` (44), and
+/// `ENGINE_INFO_TYPE_CHRAM_PRI_BASE` (56) all fit inside `engineData[]` (before
+/// the 36-byte tail) for the selected firmware layout.
+pub fn for_each_runlist_pri_base(
+    bytes: &[u8],
+    layout: PageLayout,
+    consumed: u32,
+    f: impl FnMut(u32, u32, u32),
+) {
+    for_each_runlist_pri_base_filtered(bytes, layout, consumed, false, f);
+}
+
+/// Like [`for_each_runlist_pri_base`], but yields only host-driven engines
+/// (`engineData[12] != 0`, byte offset 48).
+pub fn for_each_host_driven_runlist_pri_base(
+    bytes: &[u8],
+    layout: PageLayout,
+    consumed: u32,
+    f: impl FnMut(u32, u32, u32),
+) {
+    for_each_runlist_pri_base_filtered(bytes, layout, consumed, true, f);
 }
 
 #[cfg(test)]
@@ -386,6 +412,7 @@ mod tests {
             };
             fw::wr32(&mut bytes, 12 + 12, 3).unwrap();
             fw::wr32(&mut bytes, 12 + 44, 0x0044_0000).unwrap();
+            fw::wr32(&mut bytes, 12 + 48, 1).unwrap();
             fw::wr32(&mut bytes, 12 + 56, 0x0059_0000).unwrap();
             fw::wr32(&mut bytes, 12 + stride + 12, 7).unwrap();
             fw::wr32(&mut bytes, 12 + stride + 44, 0x0044_4000).unwrap();
@@ -399,6 +426,12 @@ mod tests {
                 out,
                 vec![(3, 0x0044_0000, 0x0059_0000), (7, 0x0044_4000, 0x0059_4000)]
             );
+
+            let mut host_driven = std::vec::Vec::new();
+            for_each_host_driven_runlist_pri_base(&bytes, layout, 2, |rl, pri, chram| {
+                host_driven.push((rl, pri, chram));
+            });
+            assert_eq!(host_driven, vec![(3, 0x0044_0000, 0x0059_0000)]);
 
             // Truncated second entry must be skipped rather than reading past the entry.
             let mut truncated = std::vec::Vec::new();
@@ -419,6 +452,9 @@ mod tests {
             };
             let mut out = std::vec::Vec::new();
             for_each_runlist_pri_base(&bytes, layout, 2, |rl, pri, chram| {
+                out.push((rl, pri, chram));
+            });
+            for_each_host_driven_runlist_pri_base(&bytes, layout, 2, |rl, pri, chram| {
                 out.push((rl, pri, chram));
             });
             assert!(out.is_empty(), "stride {bad_stride} should not decode");

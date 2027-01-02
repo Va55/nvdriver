@@ -51,7 +51,7 @@ static struct nv_rs_pci pci;
 static unsigned callback_delay, pending_owners;
 static void *cleanup_queue = (void *)1;
 
-static void destroy_workqueue(void *queue) { assert(queue && !timer_pending); }
+static void flush_workqueue(void *queue) { assert(queue); }
 static u32 nv_rs_pci_gpu_id(struct nv_rs_pci *lease) { assert(lease == &pci); return 7; }
 static void mutex_lock(bool *lock) { assert(!*lock); *lock = true; }
 static void mutex_unlock(bool *lock) { assert(*lock); *lock = false; }

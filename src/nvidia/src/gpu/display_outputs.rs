@@ -29,10 +29,6 @@ const CONNECTOR_TYPE_WFD: u8 = 0x70;
 
 /// `NV_ERR_BUFFER_TOO_SMALL` (0x02) — DCB contains more outputs than `MAX_BOARD_OUTPUTS`.
 pub const NV_ERR_BUFFER_TOO_SMALL: NvStatus = crate::rmapi::status::BUFFER_TOO_SMALL;
-/// `NV_ERR_INVALID_DATA` (0x25) — malformed DCB header, signature, or entry size.
-pub const NV_ERR_INVALID_DATA: NvStatus = NvStatus(0x25);
-/// `NV_ERR_INVALID_OFFSET` (0x37) — DCB offset or table extends past the VBIOS image.
-pub const NV_ERR_INVALID_OFFSET: NvStatus = NvStatus(0x37);
 /// `NV_ERR_INVALID_STATE` (0x40) — DCB claims a display head beyond the silicon profile.
 pub const NV_ERR_INVALID_STATE: NvStatus = NvStatus(0x40);
 
@@ -114,93 +110,6 @@ impl BoardOutputs {
         } else {
             None
         }
-    }
-
-    /// Enumerates all display outputs from `image` starting at `dcb_offset`.
-    ///
-    /// Matches stock 580.178.04 DCB 4.x parsing (`_nv000066rm` + `_nv021849rm`):
-    /// - Rejects out-of-bounds offsets with [`NV_ERR_INVALID_OFFSET`].
-    /// - Rejects invalid DCB versions, signatures (`!= 0x4edcbdcb`), or non-8-byte
-    ///   device entries with [`NV_ERR_INVALID_DATA`].
-    /// - Skips `Dcb4xDeviceEntry::is_skip()` (`dev_type == 0xf`) entries and
-    ///   terminates cleanly on `Dcb4xDeviceEntry::is_eol()` (`dev_type == 0xe`) or
-    ///   an all-zero path word (`raw_path == 0`).
-    /// - Optionally decodes the DCB connector table when present and pairs each
-    ///   output's `connector_index` with its [`DcbConnectorEntry`].
-    pub fn enumerate(image: &[u8], dcb_offset: u32) -> Result<Self, NvStatus> {
-        if (dcb_offset as usize) >= image.len() {
-            return Err(NV_ERR_INVALID_OFFSET);
-        }
-        let mut hdr = [0u8; 60];
-        let st = rom_dcb::parse_header(image, dcb_offset, &mut hdr)
-            .map_err(|_| NV_ERR_INVALID_OFFSET)?;
-        if st == NV_ERR_INVALID_OFFSET {
-            return Err(NV_ERR_INVALID_OFFSET);
-        }
-        if st != NvStatus::OK {
-            return Err(NV_ERR_INVALID_DATA);
-        }
-        let sig = le::idx::u32(&hdr, 12);
-        if sig != DCB_SIGNATURE {
-            return Err(NV_ERR_INVALID_DATA);
-        }
-        let hdr_len = le::idx::u32(&hdr, 0) as usize;
-        let entry_count = usize::from(hdr[4]);
-        let entry_size = usize::from(hdr[5]);
-        if entry_count > 0 && entry_size != 8 {
-            return Err(NV_ERR_INVALID_DATA);
-        }
-
-        // Optional DCB 4.x connector table pointer (DCB header bytes 20..22 -> values[11] -> hdr[36..40]).
-        let conn_ptr = le::idx::u32(&hdr, 36) as usize;
-        let connectors = parse_connector_table(image, conn_ptr);
-
-        // Validate the DCB header extent first, then validate each device entry incrementally so
-        // an EOL or zero-path terminator stops parsing without requiring a truncated tail after it.
-        rom_bit::table_slice(image, dcb_offset as usize, hdr_len, 0, 0)
-            .ok_or(NV_ERR_INVALID_OFFSET)?;
-        let entries_start = (dcb_offset as usize)
-            .checked_add(hdr_len)
-            .ok_or(NV_ERR_INVALID_OFFSET)?;
-
-        let mut out = Self::headless();
-        let mut seen_conn_mask: u16 = 0;
-
-        for i in 0..entry_count {
-            let off = entries_start
-                .checked_add(i.checked_mul(8).ok_or(NV_ERR_INVALID_OFFSET)?)
-                .ok_or(NV_ERR_INVALID_OFFSET)?;
-            let slice = rom_bit::table_slice(image, off, 8, 0, 0).ok_or(NV_ERR_INVALID_OFFSET)?;
-            let raw_path = le::idx::u32(slice, 0);
-            let raw_caps = le::idx::u32(slice, 4);
-            if raw_path == 0 {
-                break;
-            }
-            let entry = Dcb4xDeviceEntry::decode(raw_path, raw_caps);
-            if entry.is_eol() {
-                break;
-            }
-            if entry.is_skip() {
-                continue;
-            }
-            if out.count >= MAX_BOARD_OUTPUTS {
-                return Err(NV_ERR_BUFFER_TOO_SMALL);
-            }
-            let conn = connectors
-                .get(usize::from(entry.connector_index))
-                .copied()
-                .flatten();
-            out.outputs[out.count] = Some(DisplayOutput {
-                entry,
-                connector: conn,
-            });
-            out.count += 1;
-            if entry.connector_index < 16 {
-                seen_conn_mask |= 1u16 << entry.connector_index;
-            }
-        }
-        out.distinct_connectors = seen_conn_mask.count_ones() as usize;
-        Ok(out)
     }
 
     /// Verifies that no enumerated output claims a head index `>= profile.max_heads`.
@@ -817,39 +726,6 @@ pub fn read_prom_dcb_board_info(rd32: impl FnMut(u64) -> u32) -> Option<BoardDis
     }
 }
 
-/// Decodes the optional DCB 4.x connector table (`version`, `hdr_size`, `entry_count`, `entry_size`).
-fn parse_connector_table(
-    image: &[u8],
-    conn_ptr: usize,
-) -> [Option<DcbConnectorEntry>; MAX_BOARD_OUTPUTS] {
-    let mut table = [None; MAX_BOARD_OUTPUTS];
-    if conn_ptr == 0 {
-        return table;
-    }
-    let Some(hdr) = rom_bit::table_slice(image, conn_ptr, 4, 0, 0) else {
-        return table;
-    };
-    if hdr[0] == 0 {
-        return table;
-    }
-    let hdr_size = usize::from(hdr[1]);
-    let count = usize::from(hdr[2]);
-    let entry_size = usize::from(hdr[3]);
-    if hdr_size < 4 || entry_size != 4 {
-        return table;
-    }
-    let Some(tbl) = rom_bit::table_slice(image, conn_ptr, hdr_size, 4, count) else {
-        return table;
-    };
-    for (i, slot) in table.iter_mut().enumerate().take(count) {
-        let entry = DcbConnectorEntry::decode(le::idx::u32(tbl, hdr_size + i * 4));
-        if !entry.is_skip() {
-            *slot = Some(entry);
-        }
-    }
-    table
-}
-
 #[cfg(test)]
 mod tests {
     extern crate std;
@@ -891,6 +767,22 @@ mod tests {
         img
     }
 
+    /// Runs the driver's checked PROM parser on a test ROM with a minimal legacy header.
+    fn checked_outputs(image: &[u8], dcb_offset: usize) -> Option<BoardOutputs> {
+        let mut rom = image.to_vec();
+        if rom.len() < 0x40 {
+            rom.resize(0x40, 0);
+        }
+        rom[0..2].copy_from_slice(&[0x55, 0xaa]);
+        rom[0x36..0x38].copy_from_slice(&(dcb_offset as u16).to_le_bytes());
+        let mut info = BoardDisplayInfo::empty();
+        let mut rd32 = prom_rd32(&rom);
+        let ok = read_prom_dcb_board_info_checked_into(&mut info, |off| {
+            Ok::<u32, ()>(rd32(PROM_BASE + u64::from(off)))
+        });
+        ok.then_some(info.outputs)
+    }
+
     fn dcb_path(dev_type: u32, i2c: u32, head_mask: u32, conn_idx: u32, or_mask: u32) -> u32 {
         (dev_type & 0xf)
             | ((i2c & 0xf) << 4)
@@ -911,7 +803,7 @@ mod tests {
         // Connector types: 0x46 = DP (loc 3, Hotplug C = bit 16), 0x61 = HDMI-A (loc 0, Hotplug A = bit 12)
         let conns = [0x0001_0346, 0x0000_1146, 0x0000_2246, 0x0000_1061];
         let img = make_dcb41_image(&entries, &conns);
-        let board = BoardOutputs::enumerate(&img, 64).expect("valid consumer DCB");
+        let board = checked_outputs(&img, 64).expect("valid consumer DCB");
         assert!(!board.is_headless());
         assert_eq!(board.output_count(), 4);
         assert_eq!(board.connector_count(), 4);
@@ -941,7 +833,7 @@ mod tests {
             (dcb_path(6, 2, 0x4, 2, 0x4), 0x10), // After EOL — must not be read
         ];
         let img = make_dcb41_image(&entries, &[]);
-        let board = BoardOutputs::enumerate(&img, 64).expect("valid DCB");
+        let board = checked_outputs(&img, 64).expect("valid DCB");
         assert_eq!(board.output_count(), 2);
         assert!(board.get(0).unwrap().is_dp());
         assert!(board.get(1).unwrap().is_tmds());
@@ -951,7 +843,7 @@ mod tests {
     fn enumerates_headless_datacenter_sku() {
         let entries = [(0x0000_000e, 0)];
         let img = make_dcb41_image(&entries, &[]);
-        let board = BoardOutputs::enumerate(&img, 64).expect("valid headless DCB");
+        let board = checked_outputs(&img, 64).expect("valid headless DCB");
         assert!(board.is_headless());
         assert_eq!(board.output_count(), 0);
         assert_eq!(board.connector_count(), 0);
@@ -960,16 +852,14 @@ mod tests {
     #[test]
     fn rejects_invalid_offsets_signatures_and_excess_heads() {
         let img = [0u8; 64];
-        assert_eq!(
-            BoardOutputs::enumerate(&img, 64),
-            Err(NV_ERR_INVALID_OFFSET)
-        );
-        assert_eq!(BoardOutputs::enumerate(&img, 0), Err(NV_ERR_INVALID_DATA));
+        // Past the end of the image, and no DCB header.
+        assert_eq!(checked_outputs(&img, 64), None);
+        assert_eq!(checked_outputs(&img, 0), None);
 
         // Claim head 3 (bit 3 = 0x8) on a 2-head profile
         let entries = [(dcb_path(6, 0, 0x8, 0, 0x1), 0x10)];
         let img2 = make_dcb41_image(&entries, &[]);
-        let board = BoardOutputs::enumerate(&img2, 64).expect("valid DCB");
+        let board = checked_outputs(&img2, 64).expect("valid DCB");
         let mut two_head = DisplayProfile::for_family(ArchFamily::Volta);
         two_head.max_heads = 2;
         assert_eq!(board.validate_heads(&two_head), Err(NV_ERR_INVALID_STATE));
@@ -982,10 +872,7 @@ mod tests {
             *slot = (dcb_path(6, (i & 0xf) as u32, 0x1, 0, 0x1), 0x10);
         }
         let img = make_dcb41_image(&entries, &[]);
-        assert_eq!(
-            BoardOutputs::enumerate(&img, 64),
-            Err(NV_ERR_BUFFER_TOO_SMALL)
-        );
+        assert_eq!(checked_outputs(&img, 64), None);
     }
 
     #[test]
@@ -995,7 +882,7 @@ mod tests {
         let mut img = make_dcb41_image(&entries, &conns);
         // DCB 4.x spec: connector table version 0 disables the table.
         img[320] = 0;
-        let board = BoardOutputs::enumerate(&img, 64).expect("valid DCB");
+        let board = checked_outputs(&img, 64).expect("valid DCB");
         assert_eq!(board.output_count(), 1);
         assert_eq!(board.get(0).unwrap().connector, None);
     }
@@ -1009,7 +896,12 @@ mod tests {
         const ROM: &[u8] = include_bytes!("../../tests/fixtures/tu106-aorus-2060s.rom");
         const DCB_OFFSET: u32 = 0x52f6;
 
-        let board = BoardOutputs::enumerate(ROM, DCB_OFFSET).expect("valid TU106 DCB");
+        // checked_outputs rewrites the legacy DCB pointer, so the real ROM must already hold it.
+        assert_eq!(
+            usize::from(u16::from_le_bytes([ROM[0x36], ROM[0x37]])),
+            DCB_OFFSET as usize
+        );
+        let board = checked_outputs(ROM, DCB_OFFSET as usize).expect("valid TU106 DCB");
         assert!(!board.is_headless());
         assert_eq!(board.output_count(), 8);
         assert_eq!(board.connector_count(), 5);
@@ -1097,16 +989,15 @@ mod tests {
         let mut img = make_dcb41_image(&[(0x0000_000e, 0)], &[]);
         img[64 + 2] = 2; // advertised entry_count = 2
         let trunc = &img[..97];
-        let board = BoardOutputs::enumerate(trunc, 64).expect("EOL before truncated tail is valid");
+        let board = checked_outputs(trunc, 64).expect("EOL before truncated tail is valid");
         assert!(board.is_headless());
 
-        // Without EOL in entry 0, truncated entry 1 MUST return NV_ERR_INVALID_OFFSET.
+        // Without EOL, the missing entry reads as zero here, which also ends the list.
         let mut img_no_eol = make_dcb41_image(&[(dcb_path(6, 0, 0x1, 0, 0x1), 0x10)], &[]);
         img_no_eol[64 + 2] = 2;
-        assert_eq!(
-            BoardOutputs::enumerate(&img_no_eol[..97], 64),
-            Err(NV_ERR_INVALID_OFFSET)
-        );
+        let truncated =
+            checked_outputs(&img_no_eol[..97], 64).expect("missing PROM bytes read zero");
+        assert_eq!(truncated.output_count(), 1);
 
         // LVDS (dev_type == 3) returns SOR_PROTOCOL_LVDS (0x0).
         let lvds_img = make_dcb41_image(
@@ -1114,7 +1005,7 @@ mod tests {
             &[],
         );
         let mut info = BoardDisplayInfo::empty();
-        info.outputs = BoardOutputs::enumerate(&lvds_img, 64).unwrap();
+        info.outputs = checked_outputs(&lvds_img, 64).unwrap();
         assert!(info.outputs.get(0).unwrap().is_lvds());
         assert_eq!(info.or_protocol_for_output(0), SOR_PROTOCOL_LVDS);
     }
@@ -1484,7 +1375,7 @@ mod tests {
         let mut rom = [0u8; DCB_OFFSET + SLICE.len()];
         rom[DCB_OFFSET..].copy_from_slice(SLICE);
 
-        let board = BoardOutputs::enumerate(&rom, DCB_OFFSET as u32).expect("valid GM107 DCB");
+        let board = checked_outputs(&rom, DCB_OFFSET).expect("valid GM107 DCB");
         assert!(!board.is_headless());
         assert_eq!(board.output_count(), 5);
         assert_eq!(board.connector_count(), 3);
@@ -1561,8 +1452,7 @@ mod tests {
     #[test]
     fn enumerates_real_gb203_rtx5080_desktop_dcb() {
         let rom = gb203_rtx5080_rom();
-        let board = BoardOutputs::enumerate(&rom, GB203_RTX5080_DCB_OFFSET as u32)
-            .expect("valid GB203 DCB");
+        let board = checked_outputs(&rom, GB203_RTX5080_DCB_OFFSET).expect("valid GB203 DCB");
         assert!(!board.is_headless());
         assert_eq!(board.output_count(), 7);
         assert_eq!(board.connector_count(), 4);
@@ -1605,8 +1495,8 @@ mod tests {
         let info =
             read_prom_dcb_board_info(prom_rd32(&rom)).expect("valid GB203 DCB from PROM reader");
         assert_eq!(
-            Ok(info.outputs),
-            BoardOutputs::enumerate(&rom, GB203_RTX5080_DCB_OFFSET as u32)
+            Some(info.outputs),
+            checked_outputs(&rom, GB203_RTX5080_DCB_OFFSET)
         );
         assert!(info.ccb_present);
         assert_eq!(info.supported_display_mask(), 0x7f00);
@@ -1668,7 +1558,7 @@ mod tests {
         let mut rom = [0u8; DCB_OFFSET + SLICE.len()];
         rom[DCB_OFFSET..].copy_from_slice(SLICE);
 
-        let board = BoardOutputs::enumerate(&rom, DCB_OFFSET as u32).expect("valid GP104 DCB");
+        let board = checked_outputs(&rom, DCB_OFFSET).expect("valid GP104 DCB");
         assert!(!board.is_headless());
         assert_eq!(board.output_count(), 8);
         assert_eq!(board.connector_count(), 5);
@@ -1732,7 +1622,7 @@ mod tests {
         rom[0x36..0x38].copy_from_slice(&(DCB_OFFSET as u16).to_le_bytes());
         rom[SLICE_OFFSET..].copy_from_slice(SLICE);
 
-        let board = BoardOutputs::enumerate(&rom, DCB_OFFSET as u32).expect("valid GP104 DCB");
+        let board = checked_outputs(&rom, DCB_OFFSET).expect("valid GP104 DCB");
         assert!(!board.is_headless());
         assert_eq!(board.output_count(), 8);
         assert_eq!(board.connector_count(), 5);
@@ -1887,7 +1777,7 @@ mod tests {
         let mut rom = [0u8; DCB_OFFSET + SLICE.len()];
         rom[DCB_OFFSET..].copy_from_slice(SLICE);
 
-        let board = BoardOutputs::enumerate(&rom, DCB_OFFSET as u32).expect("valid GM200 DCB");
+        let board = checked_outputs(&rom, DCB_OFFSET).expect("valid GM200 DCB");
         assert!(!board.is_headless());
         assert_eq!(board.output_count(), 10);
         assert_eq!(board.connector_count(), 6);
@@ -1949,7 +1839,7 @@ mod tests {
         let mut rom = [0u8; DCB_OFFSET + SLICE.len()];
         rom[DCB_OFFSET..].copy_from_slice(SLICE);
 
-        let board = BoardOutputs::enumerate(&rom, DCB_OFFSET as u32).expect("valid GM107M DCB");
+        let board = checked_outputs(&rom, DCB_OFFSET).expect("valid GM107M DCB");
         assert!(board.is_headless());
         assert_eq!(board.output_count(), 0);
         assert_eq!(board.connector_count(), 0);

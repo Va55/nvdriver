@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT
+// SPDX-License-Identifier: LicenseRef-MITNC-1.1
 /* Linux services for the GA10x GSP-RM client (src/nvidia/kernel/ga10x_*.rs): log lines, a sleeping wait, PCI facts
  * and config space, a BAR0 fill, the CPU clocks, the caller's credentials, module parameters. No GPU logic lives here. */
 #include <linux/acpi.h>
@@ -18,9 +18,14 @@
 #include <linux/sched/task.h>
 #include <linux/slab.h>
 #include <linux/timekeeping.h>
+#ifdef KBUILD_MODNAME
+#include <generated/utsrelease.h>
+#else
 #include <linux/utsname.h>
-#include <linux/version.h>
 #include <linux/vgaarb.h>
+#endif
+#include <linux/version.h>
+#include "nv_rs_nongpl.h"
 #ifdef NV_RS_HAVE_VIDEO_IS_PRIMARY_DEVICE
 #include <asm/video.h>
 #endif
@@ -47,6 +52,9 @@ MODULE_PARM_DESC(uvm_kchan, "GA10x/AD10x on GSP-RM: build the UVM kernel channel
 static uint uvm_r620_faults;
 module_param(uvm_r620_faults, uint, 0444);
 MODULE_PARM_DESC(uvm_r620_faults, "GA10x/AD10x on GSP-RM: 2 registers the replayable fault buffer with GSP-RM and services it cancel-only on the UVM kernel channel (needs uvm_kchan=1); 3 also services faults on pageable (HMM) addresses once HMM is on; 0 off (default: 0)");
+static uint gsp_bar2_window;
+module_param(gsp_bar2_window, uint, 0444);
+MODULE_PARM_DESC(gsp_bar2_window, "Turing on GSP-RM: set up a 16 MiB BAR2 window onto the kernel-side video memory at boot, check it and log the result. 0 off (default), 1 on but unused, 2 on and time page table writes through BAR1, PRAMIN and BAR2 at boot, 3 write the GPU's page tables through it");
 static bool gsp_route_trace;
 module_param(gsp_route_trace, bool, 0644);
 MODULE_PARM_DESC(gsp_route_trace, "Log GA10x GSP-RM routing: controls, mirrored allocs and frees, and each cancel the UVM R620 servicer issues, with one representative fault for a cancel that covers several (default: 0)");
@@ -55,8 +63,7 @@ MODULE_PARM_DESC(gsp_route_trace, "Log GA10x GSP-RM routing: controls, mirrored 
 static bool gsp_strict;
 module_param(gsp_strict, bool, 0444);
 MODULE_PARM_DESC(gsp_strict,
-                 "GMCAPI GSP-RM: fail where stock only logs: an OOMRPT region that cannot be set up fails the boot "
-                 "(default: 0, as stock)");
+                 "GMCAPI GSP-RM: fail the boot if an OOMRPT region cannot be set up (default: 0)");
 
 bool nv_rs_gsp_strict_enabled(void);
 bool nv_rs_gsp_strict_enabled(void)
@@ -67,14 +74,20 @@ bool nv_rs_gsp_strict_enabled(void)
 static char *ga10x_gsp_rm = "580";
 module_param(ga10x_gsp_rm, charp, 0444);
 MODULE_PARM_DESC(ga10x_gsp_rm, "GA10x path: GSP-RM release to boot. 580 (580.178.04, default); a release with a "
-                 "compiled-in driver profile (e.g. 615.71.09, firmware nvidia/<release>/{gsp,ucodes}_ga10x.bin); "
-                 "its major (615: the newest profile of it); or auto (the newest profile whose firmware is "
-                 "installed). Also selects that release's userspace interface. See docs/DRIVER_PROFILES.md");
+                 "compiled-in driver profile (e.g. 615.71.09, firmware nvidia/<release>/{gsp,ucodes}_{ga10x,tu10x}.bin); "
+                 "its major (615: the newest profile of it); or auto (the newest profile whose GA10x pair is "
+                 "installed: a TU10x pair alone never selects one). Also selects that release's userspace interface. See docs/DRIVER_PROFILES.md");
 
 u32 nv_rs_uvm_r620_faults_param(void);
 u32 nv_rs_uvm_r620_faults_param(void)
 {
     return uvm_r620_faults;
+}
+
+u32 nv_rs_gsp_bar2_window_param(void);
+u32 nv_rs_gsp_bar2_window_param(void)
+{
+    return gsp_bar2_window;
 }
 
 bool nv_rs_uvm_kchan_enabled(void);
@@ -243,7 +256,11 @@ bool nv_rs_firmware_installed(const u8 *name)
         ".xz",
 #endif
     };
+#ifdef KBUILD_MODNAME
+    const char *release = UTS_RELEASE;
+#else
     const char *release = init_utsname()->release;
+#endif
     char *full, *custom;
     struct path root = {};
     bool found = false;
@@ -656,7 +673,7 @@ int nv_rs_ga10x_pci_info(struct nv_rs_pci *pci, struct nv_rs_ga10x_pci_info *out
         nv_rs_ga10x_upstream_ports(pdev, rp, out);
         if (rp) {
 #ifdef PCI_EXT_CAP_ID_L1SS
-            int l1ss = pci_find_ext_capability(rp, PCI_EXT_CAP_ID_L1SS);
+            int l1ss = nv_rs_pci_find_ext_capability(rp, PCI_EXT_CAP_ID_L1SS);
             if (l1ss > 0) {
                 u32 l1ss_ctl1 = 0;
                 if (pci_read_config_dword(rp, l1ss + PCI_L1SS_CTL1, &l1ss_ctl1) == 0)
@@ -735,8 +752,10 @@ static bool nv_rs_ga10x_is_primary(struct pci_dev *pdev)
 #ifdef NV_RS_HAVE_VIDEO_IS_PRIMARY_DEVICE
     return video_is_primary_device(&pdev->dev);
 #else
-    /* before 6.9 (asm/video.h): the VGA arbiter's default device (NULL without CONFIG_VGA_ARB) */
-    return vga_default_device() == pdev;
+    /* stock divergence SD-5220: vga_default_device() is EXPORT_SYMBOL_GPL, so the
+     * ROM-shadow flag stands in for the arbiter default. Not equivalent; the
+     * maintainer must confirm this trade-off or revert it. */
+    return nv_rs_pci_is_boot_vga(pdev);
 #endif
 }
 
@@ -976,13 +995,13 @@ u64 nv_rs_os_cpu_clock(u32 which)
 {
     switch (which) {
     case 1:
-        return ktime_get_real_ns() / 1000;
+        return nv_rs_ktime_real_ns() / 1000;
 #ifdef CONFIG_X86
     case 2:
         return rdtsc_ordered();
 #endif
     case 3:
-        return ktime_get_raw_ns();
+        return nv_rs_ktime_raw_ns();
     default:
         return 0;
     }

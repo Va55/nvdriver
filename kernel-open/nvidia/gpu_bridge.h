@@ -14,6 +14,7 @@ int nv_rs_gpu_registry_publish(void *storage,struct nv_rs_pci *,struct nv_rs_gpu
 int nv_rs_gpu_registry_retire(void *storage,const struct nv_rs_gpu_key *);
 int nv_rs_gpu_first_open(const struct nv_rs_gpu_key *);
 bool nv_rs_hardware_inventory(void);
+bool nv_rs_experimental_kepler(void);
 u32 nv_rs_bringup_level(void);
 bool nv_rs_bringup_bar1(void);
 void nv_rs_bringup_note(struct nv_rs_pci *pci, u32 code, u32 value);

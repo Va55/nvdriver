@@ -1,7 +1,7 @@
 //! GP106 SEC2 HS loader leaves of _nv028470rm.
 //! The caller owns reset, the bound VID instance and its visible page tables.
 //! Loading and CPU start are separate so a failed load cannot start the CPU.
-use super::{falcon_imem, registers::RegisterIo};
+use super::{bar0_poll::read32_checked, falcon_imem, registers::RegisterIo};
 use nv_rs_abi::NvStatus;
 
 pub const BASE: u32 = 0x87000;
@@ -51,7 +51,9 @@ impl<'a> Loader<'a> {
         for word in descriptor.as_chunks::<4>().0 {
             io.write32(BASE + 0x1c4, crate::le::idx::u32(word, 0))?;
         }
-        let hardware = io.read32(BASE + 0x108)?;
+        // stock divergence SD-5366: fail closed on PRI faults / bus loss in
+        // HWCFG before computing the transfer or loading IMEM.
+        let hardware = read32_checked(io, BASE + 0x108)?;
         let (transfer, entry) =
             falcon_imem::bootloader_transfer(&self.metadata, self.code, hardware)
                 .map_err(Error::Loader)?;

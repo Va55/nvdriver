@@ -341,6 +341,14 @@ pub const fn classify_pmu_fan_load_reply(
     }
 }
 
+/// Read a 32-bit register via `io`, failing closed with `INVALID_STATE` on
+/// PCIe bus loss (`0xffff_ffff`) or NVIDIA PRI error words
+/// (`0xbad0_0000..=0xbadf_ffff`).
+#[inline]
+fn read32_checked<S: Io>(io: &mut S, offset: u32) -> Result<u32, NvStatus> {
+    super::bar0_poll::checked_read(|| io.read32(offset))
+}
+
 pub trait Io {
     type Timeout;
     fn read32(&mut self, offset: u32) -> Result<u32, NvStatus>;
@@ -1109,7 +1117,8 @@ impl Transport {
         if self.ready || self.failed {
             return Err(INVALID_STATE);
         }
-        let tail = io.read32(MSGQ_TAIL)?;
+        // stock divergence SD-5392: fail closed with Err(INVALID_STATE) on PRI fault / bus-loss MSGQ_TAIL.
+        let tail = read32_checked(io, MSGQ_TAIL)?;
         if tail != 0 {
             return Ok(INVALID_STATE);
         }
@@ -1196,8 +1205,10 @@ impl Transport {
     ) -> Result<(), NvStatus> {
         let mut taken_messages = 0u32;
         loop {
-            let head = io.read32(MSGQ_HEAD)?;
-            let tail = io.read32(MSGQ_TAIL)?;
+            // stock divergence SD-5392: fail closed immediately on PRI fault / bus-loss MSGQ_HEAD (skipping MSGQ_TAIL read).
+            let head = read32_checked(io, MSGQ_HEAD)?;
+            // stock divergence SD-5392: fail closed immediately on PRI fault / bus-loss MSGQ_TAIL.
+            let tail = read32_checked(io, MSGQ_TAIL)?;
             if head >= ELEMENTS || tail >= ELEMENTS {
                 return Err(INVALID_STATE);
             }
@@ -1208,7 +1219,7 @@ impl Transport {
                 return Err(INVALID_STATE);
             }
             taken_messages += 1;
-            let position = io.read32(MSGQ_TAIL)?;
+            let position = read32_checked(io, MSGQ_TAIL)?;
             if position >= ELEMENTS || position != tail {
                 return Err(INVALID_STATE);
             }
@@ -1395,7 +1406,7 @@ impl Transport {
     }
 
     fn check_msgq_head_nonempty<S: Io>(io: &mut S, position: u32) -> Result<(), NvStatus> {
-        let head = io.read32(MSGQ_HEAD)?;
+        let head = read32_checked(io, MSGQ_HEAD)?;
         if head >= ELEMENTS || head == position {
             return Err(INVALID_STATE);
         }
@@ -1434,7 +1445,7 @@ impl Transport {
             None => Ok(()),
         };
         self.elements[slot.queue as usize].in_use &= !Elements::bit(slot.index);
-        let head = io.read32(self.command_head(slot.queue))?;
+        let head = read32_checked(io, self.command_head(slot.queue))?;
         self.elements[slot.queue as usize].advance(head);
         released
     }
@@ -1867,9 +1878,9 @@ impl Transport {
     ) -> Result<Option<Slot>, NvStatus> {
         let head_reg = self.command_head(queue);
         let heap_offset = u16::try_from(reserved).map_err(|_| INVALID_STATE)?;
-        let index = io.read32(head_reg)?;
-        let second = io.read32(head_reg)?;
-        let third = io.read32(head_reg)?;
+        let index = read32_checked(io, head_reg)?;
+        let second = read32_checked(io, head_reg)?;
+        let third = read32_checked(io, head_reg)?;
         if index >= ELEMENTS || second != index || third != index {
             return Err(INVALID_STATE);
         }

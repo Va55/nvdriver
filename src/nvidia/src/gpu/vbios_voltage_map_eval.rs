@@ -9,9 +9,10 @@
 //! - a chain: `_nv060919rm` (entry byte 1 links the next entry; the values are added);
 //! - the voltage-device step: `_nv016578rm` (round up to a device level).
 //!
-//! This module is pure computation on ROM bytes and caller-supplied inputs. It reads no register,
-//! programs nothing and does not choose which entry a clock or P-state uses. The caller supplies
-//! the fuse values (VBIOS fields 7 and 8), the temperature, the mode 2 gate and the device levels.
+//! This module is pure computation on map entries and caller-supplied inputs. It reads no
+//! register, programs nothing and does not choose which entry a clock or P-state uses
+//! ([`super::maxwell_rail`] does). The caller supplies the entries, the fuse values (VBIOS fields
+//! 7 and 8), the temperature, the mode 2 gate and the device levels.
 //!
 //! Not modelled: the registry overrides `RMHwSpeedoOverride`, `RmPmgrSpeedoCoefficient` and
 //! `RmPmgrSpeedoOffset` (`_nv060929rm`), and the case where stock's voltage object is not loaded
@@ -20,9 +21,7 @@
 //! REA record: `reports/vbios-voltage-map-rea/evaluation.md`. The test vectors are outputs of the
 //! original instructions (`tools/generate_vbios_voltage_map_oracle.py`).
 
-use super::vbios_voltage_map::{
-    voltage_map20_entry, VoltageMapEntry, VoltageMapHeader, VoltageMapMode,
-};
+use super::vbios_voltage_map::{VoltageMapEntry, VoltageMapHeader, VoltageMapMode};
 
 /// Entry byte 1 value that ends a chain.
 const NO_LINK: u8 = 0xff;
@@ -97,51 +96,54 @@ pub enum Temperature {
     None,
 }
 
-/// A version `0x20` voltage map that stock would load, with its calibration.
+/// A version `0x20` voltage map that stock would load, with its calibration. `R` gives entry
+/// `index` of the map.
 #[derive(Clone, Copy, Debug)]
-pub struct VoltageMap<'a> {
-    rom: &'a [u8],
-    table: u32,
-    header: VoltageMapHeader,
+pub struct VoltageMap<R> {
+    rows: R,
+    entry_count: u8,
     calibration: VoltageMapCalibration,
     mode2_enabled: bool,
 }
 
-impl<'a> VoltageMap<'a> {
-    /// `header` must be what [`super::vbios_voltage_map::voltage_map20_header`] returned for the
-    /// same `rom` and `table`. `mode2_enabled` is the gate a mode 2 entry needs to return its value
-    /// (stock: `volt+0x6ca` and `+0x6cb` set, `+0x153` clear); without it a mode 2 entry reads 0.
+impl<R: FnMut(u8) -> Option<VoltageMapEntry>> VoltageMap<R> {
+    /// `rows` must give the entries of the table that `header` belongs to. `mode2_enabled` is the
+    /// gate a mode 2 entry needs to return its value (stock: `volt+0x6ca` and `+0x6cb` set,
+    /// `+0x153` clear); without it a mode 2 entry reads 0.
     ///
     /// `None` when stock would refuse the table at load: a chain of more than five entries (which
     /// includes every cycle). Also `None`, by this module's rule, when a link names no entry.
     pub fn new(
-        rom: &'a [u8],
-        table: u32,
-        header: VoltageMapHeader,
+        header: &VoltageMapHeader,
         calibration: VoltageMapCalibration,
         mode2_enabled: bool,
+        rows: R,
     ) -> Option<Self> {
-        let map = Self {
-            rom,
-            table,
-            header,
+        let mut map = Self {
+            rows,
+            entry_count: header.entry_count,
             calibration,
             mode2_enabled,
         };
-        let mut index = 0;
-        while index < header.entry_count {
+        for index in 0..map.entry_count {
             map.chain_end(index)?;
-            index += 1;
         }
         Some(map)
     }
 
-    fn entry(&self, index: u8) -> Option<VoltageMapEntry> {
-        voltage_map20_entry(self.rom, self.table, &self.header, index)
+    /// Changes the gate of the mode 2 entries, see [`Self::new`].
+    pub fn set_mode2_enabled(&mut self, enabled: bool) {
+        self.mode2_enabled = enabled;
+    }
+
+    fn entry(&mut self, index: u8) -> Option<VoltageMapEntry> {
+        (index < self.entry_count)
+            .then(|| (self.rows)(index))
+            .flatten()
     }
 
     /// Walks the chain from `index`; `None` when it is longer than stock accepts or leaves the table.
-    fn chain_end(&self, mut index: u8) -> Option<()> {
+    fn chain_end(&mut self, mut index: u8) -> Option<()> {
         let mut length = 0;
         while index != NO_LINK {
             length += 1;
@@ -158,7 +160,7 @@ impl<'a> VoltageMap<'a> {
     /// evaluate or a mode 3 entry names no entry. `None` for an index at or above the entry count,
     /// and by this module's bounds when mode 3 entries nest deeper than [`MAX_NESTING`] or the
     /// evaluation needs more than [`MAX_EVALUATIONS`] entry evaluations.
-    pub fn entry_uv(&self, index: u8, temperature: Temperature) -> Option<i32> {
+    pub fn entry_uv(&mut self, index: u8, temperature: Temperature) -> Option<i32> {
         self.entry_value(index, temperature, 0, &mut { MAX_EVALUATIONS })
     }
 
@@ -166,20 +168,20 @@ impl<'a> VoltageMap<'a> {
     /// result): the sum of the entry values, 0 when the sum is negative, `u32::MAX` when it does
     /// not fit. Stock then rounds it to a level of the voltage device ([`round_up_to_level`]).
     /// `None` in the same cases as [`Self::entry_uv`]; the bounds apply to the whole chain.
-    pub fn chain_uv(&self, index: u8, temperature: Temperature) -> Option<u32> {
+    pub fn chain_uv(&mut self, index: u8, temperature: Temperature) -> Option<u32> {
         let sum = self.chain_sum(index, temperature, 0, &mut { MAX_EVALUATIONS })?;
         Some(u32::try_from(sum.max(0)).unwrap_or(u32::MAX))
     }
 
     /// `budget` is the number of entry evaluations still allowed in this public call.
     fn chain_sum(
-        &self,
+        &mut self,
         mut index: u8,
         temperature: Temperature,
         depth: u8,
         budget: &mut u16,
     ) -> Option<i64> {
-        if index >= self.header.entry_count {
+        if index >= self.entry_count {
             return None;
         }
         let mut sum = 0i64;
@@ -191,7 +193,7 @@ impl<'a> VoltageMap<'a> {
     }
 
     fn entry_value(
-        &self,
+        &mut self,
         index: u8,
         temperature: Temperature,
         depth: u8,
@@ -210,7 +212,7 @@ impl<'a> VoltageMap<'a> {
             VoltageMapMode::Mode1(coefficients) => self.mode1(coefficients, temperature),
             VoltageMapMode::Mode3(pair) => {
                 let (first, second) = (pair as u8, (pair >> 8) as u8);
-                if first >= self.header.entry_count || second >= self.header.entry_count {
+                if first >= self.entry_count || second >= self.entry_count {
                     midpoint
                 } else {
                     let depth = depth.checked_add(1).filter(|&depth| depth <= MAX_NESTING)?;
@@ -225,7 +227,7 @@ impl<'a> VoltageMap<'a> {
     /// `_nv060919rm` with a signed result (how a mode 3 entry reads the chains it names): the sum
     /// saturated to `i32`, not rounded to a device level.
     fn signed_chain(
-        &self,
+        &mut self,
         index: u8,
         temperature: Temperature,
         depth: u8,
@@ -284,24 +286,23 @@ impl<'a> VoltageMap<'a> {
     }
 }
 
-/// `_nv016578rm` as `_nv060919rm` calls it (round up): the first of `levels` at or above `uv`,
-/// else the last level. With `bound` clear a value below the first or above the last level is
+/// `_nv016578rm` as `_nv060919rm` calls it (round up): the lowest of `levels` at or above `uv`,
+/// else the highest one. With `bound` clear a value below the lowest or above the highest level is
 /// returned unchanged; with no levels the value is returned unchanged.
 ///
-/// `levels` are the device's voltages in its own order (for a PWM device, stock builds them from
-/// the voltage device table, duty 0 upwards). The search follows that order and assumes it rises.
-pub fn round_up_to_level(uv: u32, levels: &[u32], bound: bool) -> u32 {
-    let (Some(&first), Some(&last)) = (levels.first(), levels.last()) else {
-        return uv;
-    };
-    if !bound && (uv < first || uv > last) {
+/// `levels` are the device's voltages in any order. Stock searches them in rising order.
+pub fn round_up_to_level(uv: u32, levels: impl IntoIterator<Item = u32>, bound: bool) -> u32 {
+    let (mut low, mut high, mut next) = (u32::MAX, 0, None::<u32>);
+    for level in levels {
+        (low, high) = (low.min(level), high.max(level));
+        if level >= uv && next.is_none_or(|next| level < next) {
+            next = Some(level);
+        }
+    }
+    if low > high || !bound && (uv < low || uv > high) {
         return uv;
     }
-    levels
-        .iter()
-        .copied()
-        .find(|&level| uv <= level)
-        .unwrap_or(last)
+    next.unwrap_or(high)
 }
 
 #[cfg(test)]

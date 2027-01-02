@@ -380,7 +380,7 @@ impl RegisterIo for GrIo<'_> {
         if offset == IDLE_PENDING {
             self.observed.pending_reads += 1;
         }
-        if self.dry && value >> 20 == 0xbad {
+        if self.dry && nv_rs_core::gpu::bar0_poll::is_pri_error_word(value) {
             self.observed.rejected.get_or_insert(offset);
         }
         if let Some(index) = WATCHED.iter().position(|&watched| watched == offset) {

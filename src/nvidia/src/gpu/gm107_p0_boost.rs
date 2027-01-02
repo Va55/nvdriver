@@ -10,8 +10,8 @@
 //! retains its ownership until the saved state is restored or invalidated
 //! by reset, removal, or loss of exclusive access.
 
+use super::bar0_poll::{checked, is_pri_fault_word, Wait, WaitError};
 use super::clock_order::{set_rail, ClocksFit};
-use super::hbm_clock::is_bus_error;
 use super::registers::RegisterIo;
 use nv_rs_abi::NvStatus;
 
@@ -131,7 +131,7 @@ fn read(io: &mut impl RegisterIo, offset: u32) -> Result<u32, ClockError> {
     let value = io
         .read32(offset)
         .map_err(|status| ClockError::Register { offset, status })?;
-    if is_bus_error(value) {
+    if is_pri_fault_word(value) {
         return Err(ClockError::Readback { offset, value });
     }
     Ok(value)
@@ -163,17 +163,25 @@ fn poll(
     wait_us: u32,
     delay_us: &mut impl FnMut(u32),
 ) -> Result<(), ClockError> {
-    for _ in 0..wait_us {
-        if read(io, offset)? & mask == expected {
-            return Ok(());
-        }
-        delay_us(1);
+    Wait {
+        tries: wait_us.saturating_add(1),
+        step_us: 1,
     }
-    check(io, offset, mask, expected).map_err(|error| match error {
-        ClockError::Readback { value, .. } if !is_bus_error(value) => {
-            ClockError::Timeout { offset }
-        }
-        other => other,
+    .until(
+        io,
+        |io| checked(io.read32(offset)?),
+        |_, us| delay_us(us),
+        |value| value & mask == expected,
+    )
+    .map(|_| ())
+    .map_err(|error| match error {
+        WaitError::TimeOver(_) => ClockError::Timeout { offset },
+        WaitError::ReadFailed(value) => ClockError::Readback { offset, value },
+        WaitError::GpuGone => ClockError::Readback {
+            offset,
+            value: u32::MAX,
+        },
+        WaitError::Status(status) => ClockError::Register { offset, status },
     })
 }
 
@@ -292,6 +300,15 @@ fn set_detector_scale(io: &mut impl RegisterIo, scale: u32) -> Result<(), ClockE
 }
 
 fn enable_gpc(io: &mut impl RegisterIo, delay_us: &mut impl FnMut(u32)) -> Result<(), ClockError> {
+    enable_gpc_target(io, GPC_N, 0x08, delay_us)
+}
+
+fn enable_gpc_target(
+    io: &mut impl RegisterIo,
+    gpc_n: u32,
+    gpc_sdm: u8,
+    delay_us: &mut impl FnMut(u32),
+) -> Result<(), ClockError> {
     // The adaptive PLL starts from the latched N at P=2 (`_nv020801rm` writes P=2
     // whatever the latched P). The post-mux divider write changes P to 1 before the
     // N/SDM update.
@@ -330,12 +347,13 @@ fn enable_gpc(io: &mut impl RegisterIo, delay_us: &mut impl FnMut(u32)) -> Resul
     write(io, GPC_COEFF, (retained & !(0x3f << 16)) | (1 << 16))?;
     set_detector_scale(io, 25)?;
 
-    // Signed SDM +2048 is staged in the high byte and committed in the low
-    // byte. The completion bit is independent of PLL lock.
+    // Signed SDM byte is staged in the high byte and committed in the low byte.
+    // The completion bit is independent of PLL lock.
     let sdm = read(io, GPC_SDM)?;
+    let sdm_byte = u32::from(gpc_sdm);
     write(io, GPC_UPDATE, limits | UPDATE_SETUP)?;
-    write(io, GPC_SDM, (sdm & !0xff00) | 0x0800)?;
-    change(io, GPC_COEFF, 0xff00, GPC_N << 8)?;
+    write(io, GPC_SDM, (sdm & !0xff00) | (sdm_byte << 8))?;
+    change(io, GPC_COEFF, 0xff00, gpc_n << 8)?;
     write(io, GPC_UPDATE, limits | UPDATE_SETUP | UPDATE_TRIGGER)?;
     check(
         io,
@@ -350,11 +368,11 @@ fn enable_gpc(io: &mut impl RegisterIo, delay_us: &mut impl FnMut(u32)) -> Resul
         io,
         GPC_COMPLETION,
         UPDATE_DONE | 0xff,
-        UPDATE_DONE | GPC_N,
+        UPDATE_DONE | gpc_n,
         GPC_UPDATE_WAIT_US,
         delay_us,
     )?;
-    write(io, GPC_SDM, (sdm & !0xffff) | 0x0808)?;
+    write(io, GPC_SDM, (sdm & !0xffff) | (sdm_byte << 8) | sdm_byte)?;
     write(io, GPC_UPDATE, limits | UPDATE_SETUP)?;
     write(io, GPC_UPDATE, limits)
 }
@@ -498,7 +516,7 @@ pub fn restore_gm107_p0(
     mut saved: SavedGraphicsClock,
     mut delay_us: impl FnMut(u32),
 ) -> Result<(), RestoreError> {
-    restore_routes_and_voltage(io, &mut saved, &mut delay_us)
+    restore_routes_and_voltage(io, &mut saved, BOOT_DUTY, &mut delay_us)
         .map_err(|cause| RestoreError { cause, saved })
 }
 
@@ -592,6 +610,7 @@ fn slide_gpc_to_entry(
 fn restore_routes_and_voltage(
     io: &mut impl RegisterIo,
     saved: &mut SavedGraphicsClock,
+    restore_duty: u32,
     mut delay_us: impl FnMut(u32),
 ) -> Result<(), ClockError> {
     if saved.stage >= Stage::HubK06 {
@@ -636,7 +655,7 @@ fn restore_routes_and_voltage(
     let routes = check_boot_routes(io, saved);
     // The rail comes down only when every route reads back as it was at capture.
     set_rail(routes.is_ok(), |fit| {
-        set_voltage(io, BOOT_DUTY, &mut delay_us, fit)
+        set_voltage(io, restore_duty, &mut delay_us, fit)
     })
     .unwrap_or(routes)
 }
@@ -653,6 +672,244 @@ fn check_boot_routes(
     check(io, HUBK07_DIVIDER, u32::MAX, FALLBACK_DIVIDER)?;
     check(io, HUBK06_SOURCE, u32::MAX, saved.hubk06_source)?;
     check(io, HUBK06_DIVIDER, u32::MAX, saved.hubk06_divider)
+}
+
+/// PCI device ID for the Quadro K2200 (`GM107GL`).
+pub const K2200_PCI_DEVICE: u16 = 0x13ba;
+/// PCI subsystem ID for the NVIDIA Quadro K2200 (`10de:1097`), packed as
+/// `(subsystem_device << 16) | subsystem_vendor` to match `boost_gm107_p0`.
+pub const K2200_SUBSYSTEM_ID: u32 = 0x1097_10de;
+/// Quadro K2200 VBIOS `82.07.A4.00.01` `VOLT v50` PWM period = 96:
+/// `V(duty) = 600.0 mV + duty * 6.25 mV`.
+const K2200_MIN_ENTRY_DUTY: u32 = 0x38; // 950.0 mV
+const K2200_MAX_DUTY: u32 = 0x5c; // 1175.0 mV
+/// Stock Quadro K2200 P0 operating point:
+/// - `[O]` Observed on physical Quadro K2200 (`10de:13ba`, `10de:1097`), VBIOS `82.07.A4.00.01`
+/// - `[O]` GPC `N = 44` (`~1126.4 MHz`, stock boost `1124 MHz`), PWM duty `0x55` (`1131.2 mV`),
+///   XBAR (`HUBK07`) coeff `0x0001_4a1d` (`1026 MHz`), SYS (`HUBK06`) coeff `0x0001_481f` (`1026 MHz`).
+/// - No proprietary NVIDIA source or machine code is copied.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct K2200ClockPoint {
+    pub pwm_duty: u32,
+    pub gpc_n: u32,
+    pub gpc_sdm: u8,
+    pub xbar_coeff: u32,
+    pub sys_coeff: u32,
+}
+
+impl K2200ClockPoint {
+    /// Verified stock-spec P0 operating point for Quadro K2200 (`10de:13ba`, `10de:1097`).
+    pub const STOCK_P0: Self = Self {
+        pwm_duty: 0x55,
+        gpc_n: 44,
+        gpc_sdm: 0x00,
+        xbar_coeff: 0x0001_4a1d,
+        sys_coeff: 0x0001_481f,
+    };
+}
+
+/// Saved Quadro K2200 clock/voltage state to restore cleanly on teardown.
+#[derive(Debug, PartialEq, Eq)]
+pub struct SavedK2200Clock {
+    inner: SavedGraphicsClock,
+    entry_duty: u32,
+}
+
+impl SavedK2200Clock {
+    /// PWM duty captured before raising voltage (restored after PLL fallback).
+    pub const fn entry_duty(&self) -> u32 {
+        self.entry_duty
+    }
+}
+
+/// Error returned by [`boost_gm107_k2200_p0`].
+#[derive(Debug, PartialEq, Eq)]
+pub enum K2200BoostError {
+    /// Validation failed before any register write; hardware is untouched.
+    Preflight(ClockError),
+    /// A write or poll failed mid-transition; `recovery` carries the rollback result.
+    Transition {
+        cause: ClockError,
+        recovery: Result<(), K2200RestoreError>,
+    },
+}
+
+/// Error returned by [`restore_gm107_k2200_p0`], preserving `saved` (including `entry_duty`)
+/// so callers can retry recovery without losing the captured baseline voltage.
+#[derive(Debug, PartialEq, Eq)]
+pub struct K2200RestoreError {
+    pub cause: ClockError,
+    pub saved: SavedK2200Clock,
+}
+
+/// Raises a Quadro K2200 (`10de:13ba`, `10de:1097`) from its idle P8 bypass state to the
+/// verified Stock-P0 core/XBAR/SYS PLL operating point (`K2200ClockPoint::STOCK_P0`).
+///
+/// The caller must hold exclusive clock, voltage, and BAR0 register access from boost
+/// through [`restore_gm107_k2200_p0`].
+#[inline(never)]
+pub fn boost_gm107_k2200_p0(
+    io: &mut impl RegisterIo,
+    device_id: u16,
+    subsystem_id: u32,
+    mut delay_us: impl FnMut(u32),
+) -> Result<SavedK2200Clock, K2200BoostError> {
+    if device_id != K2200_PCI_DEVICE || subsystem_id != K2200_SUBSYSTEM_ID {
+        return Err(K2200BoostError::Preflight(ClockError::UnsupportedBoard));
+    }
+    let target = K2200ClockPoint::STOCK_P0;
+    let preflight = (|| -> Result<SavedK2200Clock, ClockError> {
+        check(io, BOOT0, 0xfff0_0000, 0x1170_0000)?;
+        let entry_coeff = read(io, GPC_COEFF)?;
+        // Validate the entire latched GPC_COEFF (M == 8, P == 2, qualified idle N, zero upper bits)
+        // before enabling P = 1 during boost_gm107_k2200_p0, matching boost_gm107_p0.
+        if !QUALIFIED_ENTRY_COEFF.contains(&entry_coeff) {
+            return Err(ClockError::Readback {
+                offset: GPC_COEFF,
+                value: entry_coeff,
+            });
+        }
+        let entry_duty = read(io, PWM_DUTY)?;
+        // Never accept an idle duty above the target P0 duty (would lower voltage before enabling PLLs).
+        let max_entry_duty = target.pwm_duty.min(K2200_MAX_DUTY);
+        if !(K2200_MIN_ENTRY_DUTY..=max_entry_duty).contains(&entry_duty) {
+            return Err(ClockError::Readback {
+                offset: PWM_DUTY,
+                value: entry_duty,
+            });
+        }
+        for (offset, mask, value) in [
+            (PWM_PERIOD, u32::MAX, PERIOD),
+            (MUX, GPC_MUX_BIT | HUBK07_MUX_BIT, 0),
+            (GPC_PLL, u32::MAX, PLL_IDLE),
+            (GPC_SDM, 0xffff_0000, 0x0200_0000),
+            (GPC_DETECTOR_CONTROL, u32::MAX, 0xe600_1e00),
+            (GPC_UPDATE, 0xffff_0000, 0x4100_0000),
+            (GPC_REF_SOURCE, u32::MAX, 3),
+            (GPC_REF_DIVIDER, u32::MAX, 0x8710_0606),
+            (GPC_SOURCE, u32::MAX, 3),
+            (GPC_DIVIDER, u32::MAX, FALLBACK_DIVIDER),
+            (HUBK07_PLL, u32::MAX, PLL_IDLE),
+            (HUBK07_REF_SOURCE, u32::MAX, 3),
+            (HUBK07_REF_DIVIDER, u32::MAX, FALLBACK_DIVIDER),
+            (HUBK07_SOURCE, u32::MAX, 0x2000_0003),
+            (HUBK07_DIVIDER, u32::MAX, FALLBACK_DIVIDER),
+            (HUBK06_PLL, u32::MAX, PLL_IDLE),
+            (HUBK06_REF_SOURCE, u32::MAX, 3),
+            (HUBK06_REF_DIVIDER, u32::MAX, FALLBACK_DIVIDER),
+        ] {
+            check(io, offset, mask, value)?;
+        }
+        let hubk06_source = read(io, HUBK06_SOURCE)?;
+        let hubk06_divider = match hubk06_source {
+            0x2000_0003 => FALLBACK_DIVIDER,
+            0x6000_0003 => 0x8120_0002,
+            value => {
+                return Err(ClockError::Readback {
+                    offset: HUBK06_SOURCE,
+                    value,
+                });
+            }
+        };
+        check(io, HUBK06_DIVIDER, u32::MAX, hubk06_divider)?;
+        let entry_scale = read(io, GPC_DETECTOR_SCALE)?;
+        Ok(SavedK2200Clock {
+            inner: SavedGraphicsClock {
+                hubk06_source,
+                hubk06_divider,
+                entry_coeff,
+                entry_scale,
+                slide: Slide::NotStarted,
+                stage: Stage::Voltage,
+            },
+            entry_duty,
+        })
+    })();
+    let mut saved = preflight.map_err(K2200BoostError::Preflight)?;
+    let run = (|| -> Result<(), ClockError> {
+        // The rail only rises here: preflight verified every clock is on its idle bypass route
+        // with entry_duty <= target.pwm_duty, and no stage has started since capture.
+        set_rail(saved.inner.stage == Stage::Voltage, |fit| {
+            set_voltage(io, target.pwm_duty, &mut delay_us, fit)
+        })
+        .unwrap_or(Err(ClockError::UnsupportedBoard))?;
+        saved.inner.stage = Stage::Gpc;
+        enable_gpc_target(io, target.gpc_n, target.gpc_sdm, &mut delay_us)?;
+        saved.inner.stage = Stage::HubK07;
+        enable_hub_pll(
+            io,
+            HUBK07_PLL,
+            HUBK07_REF_SOURCE,
+            HUBK07_REF_DIVIDER,
+            target.xbar_coeff,
+            &mut delay_us,
+        )?;
+        change(io, MUX, HUBK07_MUX_BIT, HUBK07_MUX_BIT)?;
+        check(io, MUX, HUBK07_MUX_BIT, HUBK07_MUX_BIT)?;
+        change(io, HUBK07_SOURCE, SOURCE_PLL, SOURCE_PLL)?;
+        saved.inner.stage = Stage::HubK06;
+        enable_hub_pll(
+            io,
+            HUBK06_PLL,
+            HUBK06_REF_SOURCE,
+            HUBK06_REF_DIVIDER,
+            target.sys_coeff,
+            &mut delay_us,
+        )?;
+        change(io, HUBK06_DIVIDER, 0x3f00, 0)?;
+        change(
+            io,
+            HUBK06_SOURCE,
+            HUBK06_SOURCE_DIVIDER,
+            HUBK06_SOURCE_DIVIDER,
+        )?;
+        change(io, HUBK06_SOURCE, HUBK06_SOURCE_PLL, HUBK06_SOURCE_PLL)?;
+
+        let expected_gpc_coeff =
+            (saved.inner.entry_coeff & !((0x3f << 16) | 0xff00)) | (1 << 16) | (target.gpc_n << 8);
+        let sdm_byte = u32::from(target.gpc_sdm);
+        let expected_sdm = 0x0200_0000 | (sdm_byte << 8) | sdm_byte;
+        for (offset, mask, value) in [
+            (GPC_COEFF, u32::MAX, expected_gpc_coeff),
+            (GPC_UPDATE, UPDATE_SETUP | UPDATE_TRIGGER, 0),
+            (GPC_SDM, u32::MAX, expected_sdm),
+            (GPC_PLL, PLL_ACTIVE, PLL_ACTIVE),
+            (GPC_SOURCE, u32::MAX, 0x1000_0003),
+            (HUBK07_PLL, PLL_ACTIVE, PLL_ENABLE | PLL_SYNC | PLL_LOCKED),
+            (HUBK07_PLL + 4, u32::MAX, target.xbar_coeff),
+            (HUBK07_SOURCE, u32::MAX, 0x3000_0003),
+            (HUBK06_PLL, PLL_ACTIVE, PLL_ENABLE | PLL_SYNC | PLL_LOCKED),
+            (HUBK06_PLL + 4, u32::MAX, target.sys_coeff),
+            (HUBK06_DIVIDER, u32::MAX, 0x8120_0002),
+            (HUBK06_SOURCE, u32::MAX, 0x6000_0103),
+            (
+                MUX,
+                GPC_MUX_BIT | HUBK07_MUX_BIT,
+                GPC_MUX_BIT | HUBK07_MUX_BIT,
+            ),
+            (PWM_DUTY, u32::MAX, target.pwm_duty),
+        ] {
+            check(io, offset, mask, value)?;
+        }
+        Ok(())
+    })();
+    if let Err(cause) = run {
+        let recovery = restore_gm107_k2200_p0(io, saved, &mut delay_us);
+        return Err(K2200BoostError::Transition { cause, recovery });
+    }
+    Ok(saved)
+}
+
+/// Restores Quadro K2200 fallback routes, disables PLLs, and restores the captured idle
+/// PWM duty strictly *after* all clock domains are confirmed back on bypass.
+#[inline(never)]
+pub fn restore_gm107_k2200_p0(
+    io: &mut impl RegisterIo,
+    mut saved: SavedK2200Clock,
+    mut delay_us: impl FnMut(u32),
+) -> Result<(), K2200RestoreError> {
+    restore_routes_and_voltage(io, &mut saved.inner, saved.entry_duty, &mut delay_us)
+        .map_err(|cause| K2200RestoreError { cause, saved })
 }
 
 #[cfg(test)]

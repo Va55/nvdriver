@@ -533,8 +533,9 @@ pub const fn r620_resized_control(cmd: u32) -> Option<u32> {
         0x2080_a612 => Some(54_352),
         0x2080_a618 => Some(20_512),
         0x2080_a61a => Some(13_876),
+        0x2080_e61b => Some(13_876),
         0x2081_0108 => Some(1_376),
-        _ => None,
+        _ => shared_fan_control_size(cmd),
     }
 }
 
@@ -569,11 +570,23 @@ pub const fn r595_resized_control(cmd: u32) -> Option<u32> {
         0x2080_019f => Some(400),
         0x2080_3002 => Some(13_864),
         0x2080_852e => Some(596),
-        0x2080_8530 => Some(980),
         0x2080_a618 => Some(8_632),
         0x2080_a61a => Some(6_356),
         0x2080_90b0 => Some(1_056),
         0x2080_a0a8 => Some(23_180),
+        _ => shared_fan_control_size(cmd),
+    }
+}
+
+const fn shared_fan_control_size(cmd: u32) -> Option<u32> {
+    use super::r620_translate::{
+        CMD_FAN_COOLER_GET_CONTROL, CMD_FAN_COOLER_SET_CONTROL, SIZE_595_FAN_COOLER_CONTROL,
+    };
+
+    match cmd {
+        CMD_FAN_COOLER_GET_CONTROL | CMD_FAN_COOLER_SET_CONTROL => {
+            Some(SIZE_595_FAN_COOLER_CONTROL as u32)
+        }
         _ => None,
     }
 }
@@ -739,6 +752,17 @@ const SYNTH_CMD_3D0F: ControlMethod = ControlMethod {
     flags: 0x48,
     access_right: 0,
     param_size: 4,
+    handler: 0,
+};
+/// `NV0000_CTRL_OS_UNIX_CMD_MEMACCT_GET_LIMITS` (`0x3d0e`, 1032 bytes): present in the 615/620 tables
+/// (`m(0x37a701, 0x3d0e, 0x10108, 0, 1032, 0)`). With `0x3d0f` reporting `MEMACCT_IMPL_NONE` (0), stock
+/// `cliresCtrlCmdOsUnixMemacctGetLimits_IMPL` zeroes `count` (+4) and returns `NV_ERR_NOT_SUPPORTED`.
+const SYNTH_CMD_3D0E: ControlMethod = ControlMethod {
+    class: CLIENT_CLASS_ID,
+    id: 0x0000_3d0e,
+    flags: 0x10108,
+    access_right: 0,
+    param_size: 1032,
     handler: 0,
 };
 /// `NV0000_CTRL_CMD_GPUACCT_GET_PROC_ACCOUNTING_INFO_V2` (`0xb06`, 64 bytes): new with the 615/620 interfaces
@@ -3492,7 +3516,7 @@ impl<const C: usize, const R: usize, A: RmAlloc> Server<C, R, A> {
     /// property the last of them reads, [`SystemView::test_only_code`]). `Err(status)` to answer with.
     /// [`Self::control_with_version`] runs it after the parameter checks that come first; [`Self::control_refusal`]
     /// alone, before any copy.
-    fn control_admission(
+    pub(super) fn control_admission(
         &self,
         caller: &Caller,
         request: &Control,
@@ -3507,6 +3531,11 @@ impl<const C: usize, const R: usize, A: RmAlloc> Server<C, R, A> {
         let internal = active_internal_class(object.class, object.internal_class);
         let method = if let Some(method) = object_method(&tables, internal, request.cmd) {
             method
+        } else if request.cmd == 0x0000_3d0e
+            && object.internal_class == CLIENT_CLASS_ID
+            && request.params_size == 1032
+        {
+            &SYNTH_CMD_3D0E
         } else if request.cmd == 0x0000_3d0f
             && object.internal_class == CLIENT_CLASS_ID
             && request.params_size == 4
@@ -3567,17 +3596,29 @@ impl<const C: usize, const R: usize, A: RmAlloc> Server<C, R, A> {
         let gsp_only_size = r610_resized_control(request.cmd) == Some(request.params_size)
             || (matches!(
                 request.cmd,
-                0x2080_852e | 0x2080_8530 | 0x2080_a618 | 0x2080_a61a | ctrl_ext4::CMD_CLK_90B0 | 0x2080_a0a8
+                0x2080_852e
+                    | 0x2080_8530
+                    | 0x2080_c531
+                    | 0x2080_a618
+                    | 0x2080_a61a
+                    | ctrl_ext4::CMD_CLK_90B0
+                    | 0x2080_a0a8
             ) && r595_resized_control(request.cmd) == Some(request.params_size))
-            // The 620 THERMAL_DEVICE_GET_INFO, THERMAL_CHANNEL_GET_INFO/GET_STATUS,
-            // PMGR_PWR_POLICY_GET_CONTROL, 0x2080_a0f1 and NVLINK_GET_NVLINK_CAPS layouts are
-            // translated only on the GSP route, like the R610 ones.
-            // only on the GSP route, like the R610 ones.
+            // The R595 check above covers the shared R620 fan control layouts.
+            // The 620 THERMAL_DEVICE_GET_INFO,
+            // THERMAL_CHANNEL_GET_INFO/GET_STATUS, PMGR_PWR_POLICY_GET/SET_CONTROL,
+            // 0x2080_a0f1 and NVLINK_GET_NVLINK_CAPS layouts are translated only on the GSP
+            // route, like the R610 ones.
             || (matches!(
                 request.cmd,
-                0x2080_8536 | 0x2080_a0f1 | 0x2080_853a | 0x2080_853b | 0x2080_a61a | 0x2080_3001
-            )
-                && r620_resized_control(request.cmd) == Some(request.params_size));
+                0x2080_8536
+                    | 0x2080_a0f1
+                    | 0x2080_853a
+                    | 0x2080_853b
+                    | 0x2080_a61a
+                    | 0x2080_e61b
+                    | 0x2080_3001
+            ) && r620_resized_control(request.cmd) == Some(request.params_size));
         if active == abi::Abi::R580
             && gsp_only_size
             && !control_info(request.cmd).is_some_and(|m| m.param_size == request.params_size)
@@ -3752,6 +3793,16 @@ impl<const C: usize, const R: usize, A: RmAlloc> Server<C, R, A> {
                         || left.iter().flatten().any(|c| c.handle == handle)
                         || right.iter().flatten().any(|c| c.handle == handle)
                 })
+            }
+            // R620 OS-Unix client control `NV0000_CTRL_OS_UNIX_CMD_MEMACCT_GET_LIMITS` (1032 bytes):
+            // with `0x3d0f` reporting `MEMACCT_IMPL_NONE` (0), match stock
+            // `cliresCtrlCmdOsUnixMemacctGetLimits_IMPL`: zero `count` (+4) and return `NOT_SUPPORTED`.
+            0x0000_3d0e => {
+                if params.len() < 8 {
+                    return status::INVALID_PARAM_STRUCT;
+                }
+                crate::le::idx::put_u32(params, 4, 0);
+                status::NOT_SUPPORTED
             }
             // R620 OS-Unix client control `NV0000_CTRL_CMD_OS_UNIX_MEMACCT_GET_IMPL` (4 bytes):
             // explicitly report `NV0000_CTRL_OS_UNIX_MEMACCT_IMPL_NONE` (0).

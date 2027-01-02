@@ -1372,6 +1372,13 @@ MOCK_SUPPORT_C = textwrap.dedent(
             M.active_rm_gpu_opens++;
         return M.open_gpu_rc;
     }
+    static int lendable_opens;
+    void nv_rs_rmapi_kernel_open_lendable(u32 gpu_id, bool lendable) {
+        (void)gpu_id;
+        assert(M.active_rm_gpu_opens > 0);
+        lendable_opens += lendable ? 1 : -1;
+        assert(lendable_opens >= 0);
+    }
     void nv_rs_modeset_close_gpu(u32 gpu_id, void *sp) {
         (void)gpu_id; (void)sp;
         assert(M.active_rm_gpu_opens > 0);
@@ -1684,9 +1691,9 @@ MOCK_SUPPORT_C = textwrap.dedent(
         if (M.owner_file_id == fid) { M.owner_file_id = 0; M.owner_dev_handle = 0; }
     }
     int nv_rs_nvkms_surface_register(u64 f, u32 d, u32 r, u8 u, s32 fd, u64 o, u32 p, u64 sz,
-                                     u32 w, u32 h, u32 l, u32 fm, u64 bt, u32 *out) {
+                                     u32 w, u32 h, u32 l, u32 fm, u32 it, u64 bt, u32 *out) {
         (void)f; (void)d; (void)r; (void)u; (void)fd; (void)o; (void)p; (void)sz;
-        (void)w; (void)h; (void)l; (void)fm; (void)bt; *out = 1; return 0;
+        (void)w; (void)h; (void)l; (void)fm; (void)it; (void)bt; *out = 1; return 0;
     }
     int nv_rs_nvkms_surface_unregister(u64 f, u32 d, u32 s, u8 sk) { (void)f; (void)d; (void)s; (void)sk; return 0; }
     int nv_rs_nvkms_surface_grant(u64 f, u32 d, u32 s, u64 g) { (void)f; (void)d; (void)s; (void)g; return 0; }
@@ -2038,14 +2045,17 @@ TEST_HARNESS_C = textwrap.dedent(
         M.vram_static_bar1_phys = 0;
         M.bar1_map_rc = 0;
         struct nv_rs_kms_memory *dynm = ops.alloc_memory(dev, PAGE_SIZE, 0, 0, 0);
-        assert(dynm != NULL && dynm->is_vidmem == 1 && dynm->bar1_cookie != 0 && dynm->bar1_phys != 0);
+        assert(dynm != NULL && dynm->is_vidmem == 1 && dynm->bar1_phys == 0);
+        assert(ops.map_bar1(dev, dynm) == 0); /* the first CPU mapping asks for it */
+        assert(dynm->bar1_cookie != 0 && dynm->bar1_phys != 0);
         struct test_bar1_revoker dyn_rev;
         register_bar1_revoker(dynm, &dyn_rev);
 
         /* 3. Static BAR1 vidmem allocation (vram_static_bar1_phys != 0 -> bar1_cookie == 0) */
         M.vram_static_bar1_phys = 0xe8000000ULL;
         struct nv_rs_kms_memory *statm = ops.alloc_memory(dev, PAGE_SIZE, 0, 0, 0);
-        assert(statm != NULL && statm->is_vidmem == 1 && statm->bar1_cookie == 0 && statm->bar1_phys == 0xe8000000ULL);
+        assert(statm != NULL && statm->is_vidmem == 1 && ops.map_bar1(dev, statm) == 0);
+        assert(statm->bar1_cookie == 0 && statm->bar1_phys == 0xe8000000ULL);
         struct test_bar1_revoker stat_rev;
         register_bar1_revoker(statm, &stat_rev);
 

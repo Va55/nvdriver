@@ -21,6 +21,7 @@ const ENODEV: i32 = -19;
 const EINVAL: i32 = -22;
 const EOPNOTSUPP: i32 = -95;
 const ETIMEDOUT: i32 = -110;
+const NS_PER_S: u64 = 1_000_000_000;
 #[derive(Clone, Copy)]
 enum Abi { R580 }
 const RPC_ABI: Abi = Abi::R580;
@@ -247,7 +248,7 @@ def main():
         "@QUEUES@": extract_item(core, r"^pub struct Queues\b"),
         "@IMPL_QUEUES@": extract_item(core, r"^impl Queues\b"),
         "@FW_ERRNO@": extract_item(kernel, r"^fn fw_errno\("),
-        "@PUSH@": "\n".join(extract_item(kernel, rf"^[ \t]*fn {name}\(") for name in ("push", "push_with")),
+        "@PUSH@": "\n".join(extract_item(kernel, rf"^[ \t]*fn {name}\(") for name in ("push", "push_with", "cmdq_room")),
     }.items():
         harness = harness.replace(marker, item)
     if args.emit_only:

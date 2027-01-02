@@ -1,7 +1,7 @@
 """Offline behavioral check for the BAR1 WC word read (`nv_rs_pci_bar1_wc_read64`).
 
-Extracts the function from `kernel-open/nvidia/pci_adapter.c`, compiles it against instrumented `readq` and `readl`
-stubs, and checks the argument and bounds refusals, the value read at both ends of the window, and the reads it takes:
+Extracts the function and `nv_rs_pci_wc_at` from `kernel-open/nvidia/pci_adapter.c`, compiles them against instrumented
+`readq` and `readl` stubs, and checks the argument and bounds refusals, the value read at both ends of the window, and the reads it takes:
 one 8-byte read on a 64-bit kernel (each read through BAR1 is an uncached round trip to the GPU, about 3 us over
 Thunderbolt), the two halves, low first, on a 32-bit kernel and in the `NV_RS_PCI_HOST_FIXTURE` build.
 """
@@ -31,6 +31,10 @@ typedef uint64_t u64;
 struct nv_rs_pci {
     void __iomem *bar1_wc;
     u64 bar1_wc_length;
+    u64 bar1_wc_start;
+    void __iomem *bar2_wc;
+    u64 bar2_wc_length;
+    u64 bar2_wc_start;
     bool removed;
 };
 
@@ -82,7 +86,7 @@ static int reads_ok(void)
 int main(void)
 {
     static u64 window[WORDS];
-    struct nv_rs_pci p = { window, sizeof window, false };
+    struct nv_rs_pci p = { .bar1_wc = window, .bar1_wc_length = sizeof window };
     u64 v = 0;
     u32 i;
 
@@ -115,6 +119,19 @@ int main(void)
     /* the high half last */
     if (g_last_readl != (size_t)&window[WORDS - 1] + 4) return fail("halves out of order");
 #endif
+
+    /* 3. From bar2_wc_start on the word comes from BAR2, in the same reads. */
+    {
+        static u64 bar2[1] = { 0x2222000000000001ULL };
+
+        p.bar2_wc = bar2;
+        p.bar2_wc_length = sizeof bar2;
+        p.bar2_wc_start = 32;
+        g_readq_calls = g_readl_calls = 0;
+        if (nv_rs_pci_bar1_wc_read64(&p, 32, &v) != 0 || v != bar2[0]) return fail("bar2 word");
+        if (!reads_ok()) return fail("bar2 word reads");
+        if (nv_rs_pci_bar1_wc_read64(&p, 40, &v) != -ERANGE) return fail("bar2 past end");
+    }
     return 0;
 }
 """
@@ -123,9 +140,12 @@ int main(void)
 class PciBar1WcRead64Tests(unittest.TestCase):
     def _extract_production_slice(self) -> str:
         text = SOURCE.read_text(encoding="utf-8")
-        match = re.search(r"^int nv_rs_pci_bar1_wc_read64\(.*?^\}", text, re.M | re.S)
-        self.assertIsNotNone(match, "failed to extract nv_rs_pci_bar1_wc_read64")
-        return match.group(0)
+        functions = []
+        for start in (r"static int nv_rs_pci_wc_at", r"int nv_rs_pci_bar1_wc_read64"):
+            match = re.search(rf"^{start}\(.*?^\}}", text, re.M | re.S)
+            self.assertIsNotNone(match, f"failed to extract {start}")
+            functions.append(match.group(0))
+        return "\n".join(functions)
 
     def test_production_bar1_wc_read64_kernel_and_fixture(self):
         cc = shutil.which("cc") or shutil.which("gcc")

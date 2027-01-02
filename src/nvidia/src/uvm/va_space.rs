@@ -258,10 +258,12 @@ impl GpuProperties {
         }
     }
 
-    /// Returns the streaming DMA address limit in bits (`40` for `GV11B`, `47` otherwise).
+    /// Returns the streaming DMA address limit in bits (`40` for 40-bit MMU V1
+    /// Kepler (`0x0e0`/`0x0f0`/`0x100`), Maxwell (`0x110`/`0x120`), and `GV11B`
+    /// (`0x150`); `47` otherwise).
     pub const fn dma_bits_for_arch(arch: u32) -> u8 {
         match arch {
-            0x110 | 0x120 | 0x150 => 40,
+            0x0e0 | 0x0f0 | 0x100 | 0x110 | 0x120 | 0x150 => 40,
             _ => 47,
         }
     }
@@ -1277,6 +1279,9 @@ pub struct VaSpace<const R: usize, const C: usize> {
     /// Latched at UVM file open when the calling process unambiguously negotiated R615+ on
     /// `/dev/nvidiactl`: selects the 16-byte `UVM_FREE_PARAMS` layout for this file only (#849).
     r615_uvm_free: bool,
+    /// Latched at `/dev/nvidia-uvm` open when the caller negotiated an R470 (`<= 470`)
+    /// driver version: selects the 32-GPU `UVM_MAP_EXTERNAL_ALLOCATION` (`0x4b0` B) layout.
+    r470_uvm: bool,
     /// The kernel side could not register the mm's MMU notifier (`uvm_va_space_mm_register`'s
     /// `__mmu_notifier_register`, which fails stock's `UVM_INITIALIZE`): no pageable access is advertised or serviced
     /// for this VA space ([`KernelFile::refuse_pageable`]).
@@ -1675,6 +1680,7 @@ impl<const R: usize, const C: usize> VaSpace<R, C> {
             user_channel_stops_are_immediate: false,
             unstopped_gpus: 0,
             r615_uvm_free: false,
+            r470_uvm: false,
             pageable_refused: false,
             init_flags_mask: ioctl::INIT_FLAGS_MASK,
         }
@@ -2666,17 +2672,28 @@ impl<const R: usize, const C: usize> VaSpace<R, C> {
         block: &[u8],
     ) -> Result<NvStatus, Unavailable> {
         let (base, length, offset) = (get64(block, 0), get64(block, 8), get64(block, 0x10));
-        let count = get64(block, 0x2418);
+        let (count_off, fd_off, client_off, obj_off, max_gpus) = if block.len() == 0x4b0 {
+            (0x498usize, 0x4a0usize, 0x4a4usize, 0x4a8usize, 32usize)
+        } else {
+            (
+                0x2418usize,
+                0x2420usize,
+                0x2424usize,
+                0x2428usize,
+                ioctl::MAX_GPUS,
+            )
+        };
+        let count = get64(block, count_off);
         let memory = RmUserObject {
-            control_fd: get32(block, 0x2420) as i32,
-            client: get32(block, 0x2424),
-            object: get32(block, 0x2428),
+            control_fd: get32(block, fd_off) as i32,
+            client: get32(block, client_off),
+            object: get32(block, obj_off),
             kernel_pin: false,
         };
         if range_invalid(base, length, PAGE_SIZE_4K) {
             return Ok(status::INVALID_ADDRESS);
         }
-        if count == 0 || count > ioctl::MAX_GPUS as u64 {
+        if count == 0 || count > max_gpus as u64 {
             return Ok(status::INVALID_ARGUMENT);
         }
         let end = base + length - 1;
@@ -5109,6 +5126,7 @@ pub enum File<const R: usize, const C: usize> {
     /// ([`File::latch_init_flags_mask`]), which `UVM_INITIALIZE` checks the flags against.
     Uninitialized {
         r615_uvm_free: bool,
+        r470_uvm: bool,
         init_flags_mask: u64,
     },
     VaSpace(VaSpace<R, C>),
@@ -5183,6 +5201,7 @@ impl<const R: usize, const C: usize> File<R, C> {
     pub const fn open() -> Self {
         Self::Uninitialized {
             r615_uvm_free: false,
+            r470_uvm: false,
             init_flags_mask: ioctl::INIT_FLAGS_MASK,
         }
     }
@@ -5223,6 +5242,22 @@ impl<const R: usize, const C: usize> File<R, C> {
         }
     }
 
+    pub fn r470_uvm(&self) -> bool {
+        match self {
+            Self::Uninitialized { r470_uvm, .. } => *r470_uvm,
+            Self::VaSpace(va_space) => va_space.r470_uvm,
+            Self::Mm => false,
+        }
+    }
+
+    pub fn set_r470_uvm(&mut self, enabled: bool) {
+        match self {
+            Self::Uninitialized { r470_uvm, .. } => *r470_uvm = enabled,
+            Self::VaSpace(va_space) => va_space.r470_uvm = enabled,
+            Self::Mm => {}
+        }
+    }
+
     /// The `UVM_INIT_FLAGS_MASK` that `UVM_INITIALIZE` checks on this file.
     pub fn init_flags_mask(&self) -> u64 {
         match self {
@@ -5252,15 +5287,18 @@ impl<const R: usize, const C: usize> File<R, C> {
         match self {
             Self::Uninitialized {
                 r615_uvm_free,
+                r470_uvm,
                 init_flags_mask,
             } => {
-                let (r615_uvm_free, init_flags_mask) = (*r615_uvm_free, *init_flags_mask);
+                let (r615_uvm_free, r470_uvm, init_flags_mask) =
+                    (*r615_uvm_free, *r470_uvm, *init_flags_mask);
                 // uvm_va_space_create.
                 if flags & !init_flags_mask != 0 {
                     return status::INVALID_ARGUMENT;
                 }
                 let mut va_space = VaSpace::new(flags);
                 va_space.r615_uvm_free = r615_uvm_free;
+                va_space.r470_uvm = r470_uvm;
                 va_space.init_flags_mask = init_flags_mask;
                 *self = Self::VaSpace(va_space);
                 status::OK
@@ -5313,7 +5351,9 @@ impl<const R: usize, const C: usize> File<R, C> {
         }
         let has_va_space = self.va_space().is_some();
         let r615 = self.r615_uvm_free();
-        let Some((route, mut result)) = admit(r615, has_va_space, environment, command, block)?
+        let r470 = self.r470_uvm();
+        let Some((route, mut result)) =
+            admit(r615, r470, has_va_space, environment, command, block)?
         else {
             return Ok(-errno::ENOSYS);
         };
@@ -5399,12 +5439,13 @@ impl<const R: usize, const C: usize> File<R, C> {
 /// the system call returns `-ENOSYS`. Otherwise the route and the status so far; the handler runs on `OK`.
 fn admit(
     r615_uvm_free: bool,
+    r470_uvm: bool,
     has_va_space: bool,
     environment: &Environment,
     command: u32,
     block: &[u8],
 ) -> Result<Option<(&'static ioctl::Route, NvStatus)>, Unavailable> {
-    let Some(route) = ioctl::route_for_file(r615_uvm_free, command) else {
+    let Some(route) = ioctl::route_for_file_ext(r615_uvm_free, r470_uvm, command) else {
         return Ok(None);
     };
     if block.len() != route.size {
@@ -5441,6 +5482,14 @@ impl<const R: usize, const C: usize> KernelFile<R, C> {
 
     pub fn set_r615_uvm_free(&mut self, enabled: bool) {
         self.va_space.r615_uvm_free = enabled;
+    }
+
+    pub fn r470_uvm(&self) -> bool {
+        self.va_space.r470_uvm
+    }
+
+    pub fn set_r470_uvm(&mut self, enabled: bool) {
+        self.va_space.r470_uvm = enabled;
     }
 
     /// See [`File::init_flags_mask`].
@@ -5617,12 +5666,13 @@ impl<const R: usize, const C: usize> KernelFile<R, C> {
             return None;
         }
         let r615 = self.r615_uvm_free();
-        let (route, mut result) = match admit(r615, self.is_va_space(), environment, command, block)
-        {
-            Ok(Some(admitted)) => admitted,
-            Ok(None) => return Some(Ok(Some(-errno::ENOSYS))),
-            Err(error) => return Some(Err(error)),
-        };
+        let r470 = self.r470_uvm();
+        let (route, mut result) =
+            match admit(r615, r470, self.is_va_space(), environment, command, block) {
+                Ok(Some(admitted)) => admitted,
+                Ok(None) => return Some(Ok(Some(-errno::ENOSYS))),
+                Err(error) => return Some(Err(error)),
+            };
         if result == status::OK {
             let fast = match command {
                 ioctl::UVM_FREE if self.va_space.has_615_blocks() => {
@@ -5657,8 +5707,9 @@ impl<const R: usize, const C: usize> KernelFile<R, C> {
             return Ok(0);
         }
         let r615 = self.r615_uvm_free();
+        let r470 = self.r470_uvm();
         let Some((route, mut result)) =
-            admit(r615, self.is_va_space(), environment, command, block)?
+            admit(r615, r470, self.is_va_space(), environment, command, block)?
         else {
             return Ok(-errno::ENOSYS);
         };

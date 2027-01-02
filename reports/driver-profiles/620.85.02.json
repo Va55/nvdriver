@@ -221,10 +221,10 @@
   {
    "section": "hardware",
    "id": "hardware:class-db-coverage",
-   "text": "Class database coverage: 615.71.09: AD102, AD103, AD104, AD106, AD107; 620.85.02: AD102, AD103, AD104, AD106, AD107, GB202, GB203, GB205, GB206, GB207. Only extracted chip definitions are compared; unlisted chips are unknown.",
+   "text": "Class database coverage: 615.71.09: AD102, AD103, AD104, AD106, AD107, TU102, TU104, TU106, TU116, TU117; 620.85.02: AD102, AD103, AD104, AD106, AD107, GB202, GB203, GB205, GB206, GB207, TU102, TU104, TU106, TU116, TU117. Only extracted chip definitions are compared; unlisted chips are unknown.",
    "blocking": false,
    "detail": "",
-   "evidence": "f912236c25cead32"
+   "evidence": "e9d1dc254a8fbadc"
   },
   {
    "section": "hardware",

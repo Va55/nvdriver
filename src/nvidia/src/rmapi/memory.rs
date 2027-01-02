@@ -4638,6 +4638,8 @@ pub struct Table<A: RmAlloc = DefaultAlloc> {
     video_use: DynVec<u64, A>,
     // Only displaced grants that have never been exposed through their host token.
     promotions: DynVec<(usize, OsToken, Backing), A>,
+    /// [`Table::watch`]: the memory, and whether it got another user since.
+    watched: Option<(u32, Backing, bool)>,
     /// Per-`objects`-slot count of live `dma_mappings` referencing that object (as `dma` or
     /// `memory`) and of the binds of it by memory mappers, allowing `remove()` to skip scanning `dma_mappings` when zero.
     dma_refs: DynVec<u32, A>,
@@ -4865,6 +4867,7 @@ impl<A: RmAlloc> Table<A> {
             video_clock: 0,
             video_use: DynVec::new(),
             promotions: DynVec::new(),
+            watched: None,
             dma_refs: DynVec::new(),
             dma_refs_disabled: false,
             virt_stamps: DynVec::new(),
@@ -5069,6 +5072,30 @@ impl<A: RmAlloc> Table<A> {
         Ok(self.scratch.as_slice())
     }
 
+    /// Video memory in the pieces `extents`, which no object has.
+    #[cfg(test)]
+    pub(super) fn test_video_of(&mut self, extents: &[Extent]) -> Backing {
+        let mut next = 0;
+        let mut logical_offset: u64 = extents.iter().map(|e| e.last - e.base + 1).sum();
+        let bytes = logical_offset;
+        for &extent in extents.iter().rev() {
+            logical_offset -= extent.last - extent.base + 1;
+            let segment = ScatterSegment {
+                logical_offset,
+                extent,
+                next,
+            };
+            next = self.scatter_segments.insert(segment).unwrap() as u32 + 1;
+        }
+        Backing::Video {
+            offset: extents[0].base,
+            bytes,
+            page: 4096,
+            pte_kind: 0,
+            scatter_id: next,
+        }
+    }
+
     /// Visits every physical extent of a video allocation in logical order.
     pub fn visit_video_extents(
         &self,
@@ -5105,8 +5132,29 @@ impl<A: RmAlloc> Table<A> {
             self.export_pin_index.insert(k0, k1, idx);
             self.export_pins_live += 1;
         }
+        self.note_user(gpu, backing);
         self.video_cache_on_change(gpu, backing, true);
         true
+    }
+
+    /// Notes from now on whether the memory `backing` on `gpu` gets another user: an object, pin or mapping, also one that
+    /// goes again. `None`: no longer.
+    pub(super) fn watch(&mut self, memory: Option<(u32, Backing)>) {
+        self.watched = memory.map(|(gpu, backing)| (gpu, backing, false));
+    }
+
+    fn note_user(&mut self, gpu: u32, backing: Backing) {
+        if let Some((on, memory, used)) = &mut self.watched {
+            *used |= backing_shares_resource(*on, *memory, gpu, backing);
+        }
+    }
+
+    /// The number of the RM API's mappings of `source`, unless it has changed or got another user since [`Self::watch`].
+    pub(super) fn watched_users(&self, source: &Object) -> Option<u32> {
+        let slot = self.obj_slot(source.client, source.handle)?;
+        let unused = self.watched.is_some_and(|(.., used)| !used);
+        (unused && self.objects[slot].as_ref() == Some(source) && !self.dma_refs_disabled)
+            .then(|| self.dma_refs.get(slot).copied().unwrap_or(0))
     }
 
     /// A free slot for a CPU map pin, taken before the OS makes the map: the OS record
@@ -5121,6 +5169,7 @@ impl<A: RmAlloc> Table<A> {
         if let Some(entry) = self.cpu_map_pins.get_mut(slot) {
             *entry = Some((owner, gpu, backing));
             self.end_return(backing);
+            self.note_user(gpu, backing);
             self.video_cache_on_change(gpu, backing, true);
         }
     }
@@ -9260,6 +9309,7 @@ impl<A: RmAlloc> Table<A> {
         if object.client != 0 {
             self.end_return(object.backing);
         }
+        self.note_user(object.gpu, object.backing);
         self.video_cache_on_change(object.gpu, object.backing, true);
         match object.backing {
             Backing::Virtual {
@@ -9986,6 +10036,11 @@ impl<A: RmAlloc> Table<A> {
     }
     pub fn add_mapping(&mut self, mapping: Mapping) -> Result<(), NvStatus> {
         // First: some callers have mapped the pages already and go on without the record.
+        if self.watched.is_some()
+            && let Some(object) = self.find(mapping.client, mapping.memory)
+        {
+            self.note_user(object.gpu, object.backing);
+        }
         if !self.video_use.is_empty() {
             if let Some(slot) = self.obj_slot(mapping.client, mapping.memory) {
                 self.touch_video(slot);

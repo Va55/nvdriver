@@ -40,7 +40,8 @@ class StartupBudgetTests(unittest.TestCase):
             between("        if self.steps & STEP_FILLS", "\n}\n") + "\n}",
             "fn run_runtime_engines(io: &mut PmuIo, nvdec_wpr_addr: Option<u64>,"
             " _: (), _: (), _: (), _: &mut ()) {",
-            runtime.split("let mut nvlink_ready", 1)[0],
+            # Start at NVDEC, after the independent V100 DBI admission check.
+            between("if let Some(nvdec_wpr_addr) = nvdec_wpr_addr {", "let mut nvlink_ready", runtime),
             between("let video_mask = runtime_video_mask", "\n    true\n}"),
             "    steady_state(io); }",
             "fn reset_budget(mut reset_io: &mut PmuIo, loaded: ()) -> bool {",

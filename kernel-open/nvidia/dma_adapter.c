@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT
+// SPDX-License-Identifier: LicenseRef-MITNC-1.1
 #ifdef NV_RS_DMA_HOST_FIXTURE
 #include "dma_mock.h"
 #else
@@ -19,6 +19,7 @@
 #include <linux/overflow.h>
 #include <linux/slab.h>
 #include "pci_adapter.h"
+#include "nv_rs_nongpl.h"
 #endif
 #include "dma_adapter.h"
 #include "dma_context_storage.h"
@@ -57,7 +58,11 @@ void nv_rs_retain(struct nv_rs_retained *r, struct device *dev,
 #endif
         return;
     }
+#ifdef NV_RS_DMA_HOST_FIXTURE
     r->dev = get_device(dev);
+#else
+    r->dev = nv_rs_dev_get(dev);
+#endif
     r->free = free;
     mutex_lock(&nv_rs_retained_lock);
     r->next = nv_rs_retained_list;
@@ -81,7 +86,11 @@ unsigned int nv_rs_free_retained(struct device *dev)
         if (r->dev != dev) { link = &r->next; continue; }
         *link = r->next;
         r->free(r);
+#ifdef NV_RS_DMA_HOST_FIXTURE
         put_device(dev);
+#else
+        nv_rs_dev_put(dev);
+#endif
         module_put(THIS_MODULE);
         ++count;
     }
@@ -111,7 +120,11 @@ static void context_release_owner(struct device *dev, struct nv_rs_pci *pci)
         nv_rs_pci_dma_release(pci);
         nv_rs_pci_put(pci);
     } else {
+#ifdef NV_RS_DMA_HOST_FIXTURE
         put_device(dev);
+#else
+        nv_rs_dev_put(dev);
+#endif
     }
 }
 static bool context_removed(const struct nv_rs_dma_context *ctx)
@@ -183,7 +196,11 @@ int nv_rs_dma_context_create_dev(struct device *dev, unsigned int bits,
     if (!result) return -EINVAL;
     *result = NULL;
     if (!dev) return -ENODEV;
+#ifdef NV_RS_DMA_HOST_FIXTURE
     return context_init(get_device(dev), NULL, bits, result);
+#else
+    return context_init(nv_rs_dev_get(dev), NULL, bits, result);
+#endif
 }
 int nv_rs_dma_context_close(struct nv_rs_dma_context *ctx)
 {

@@ -2,6 +2,7 @@
 #ifndef NV_RS_DMABUF_P2P_H
 #define NV_RS_DMABUF_P2P_H
 
+#include <linux/list.h>
 #include <linux/mm_types.h>
 #include <linux/types.h>
 
@@ -63,6 +64,9 @@ struct nv_rs_dmabuf_pin {
     u64 bytes;
     u64 dyn_bar1_cookie;
     u32 bar1_deferred; /* enum nv_rs_dmabuf_bar1 */
+    /* Non-zero when the export uses the pre-GSP runtime BAR1 identity window, which
+     * is retired when the runtime stops (revoked with dynamic BAR1 pins). */
+    u32 runtime_bar1;
 };
 
 /* NVreg_GrdmaPciTopoCheckOverride */

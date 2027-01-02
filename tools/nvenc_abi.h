@@ -6,6 +6,8 @@
 #include <string.h>
 #include <strings.h>
 
+#include "pci_bdf.h"
+
 /* ---------------- Minimal CUDA Driver API ---------------- */
 typedef int CUresult;
 typedef int CUdevice;
@@ -252,17 +254,6 @@ static inline NVENCSTATUS store_created_buffer(NVENCSTATUS status, void *buffer,
     if (!buffer) return NV_ENC_ERR_INVALID_PARAM;
     *slot = buffer;
     return 0;
-}
-
-/* Canonical PCI BDF, with a 16-bit domain and no shortened aliases. */
-static inline int valid_bdf(const char *s) {
-    if (!s || strlen(s) != 12 || s[4] != ':' || s[7] != ':' || s[10] != '.')
-        return 0;
-    for (size_t i = 0; i < 12; ++i) {
-        if (i == 4 || i == 7 || i == 10) continue;
-        if (!strchr("0123456789abcdefABCDEF", s[i])) return 0;
-    }
-    return s[8] <= '1' && s[8] >= '0' && s[11] >= '0' && s[11] <= '7';
 }
 
 /* The explicit-target path must never silently select CUDA ordinal zero. */

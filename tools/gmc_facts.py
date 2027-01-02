@@ -226,6 +226,16 @@ FACTS = {
     "hs.hsSigDmemAddr": "offsetof(GspLoadExecHsBinaryParams, hsSigDmemAddr)",
     "hs.engineIdMask": "offsetof(GspLoadExecHsBinaryParams, engineIdMask)",
     "hs.ucodeId": "offsetof(GspLoadExecHsBinaryParams, ucodeId)",
+    # GspLoadExecGenericBootloaderParams (rmgspseq.h), the request of GMCAPI EXEC_GENERIC_BOOTLOADER (Turing)
+    "genbl.sizeof": "sizeof(GspLoadExecGenericBootloaderParams)",
+    "genbl.dmemDesc": "offsetof(GspLoadExecGenericBootloaderParams, dmemDesc)",
+    "genbl.dmemDescSize": "offsetof(GspLoadExecGenericBootloaderParams, dmemDescSize)",
+    "genbl.addrSpace": "offsetof(GspLoadExecGenericBootloaderParams, addrSpace)",
+    "genbl.cpuCacheAttrib": "offsetof(GspLoadExecGenericBootloaderParams, cpuCacheAttrib)",
+    "bldesc.sizeof": "sizeof(RM_FLCN_BL_DMEM_DESC)",
+    "bldesc.ctxDma": "offsetof(RM_FLCN_BL_DMEM_DESC, ctxDma)",
+    "ADDR_SYSMEM": "ADDR_SYSMEM", "ADDR_FBMEM": "ADDR_FBMEM",
+    "NV_MEMORY_CACHED": "NV_MEMORY_CACHED", "NV_MEMORY_UNCACHED": "NV_MEMORY_UNCACHED",
     # kernel-side RM controls whose layout changed since 580.178.04 (tools/diff_rm_layouts.py)
     "kgr_get_info.sizeof": "sizeof(NV2080_CTRL_INTERNAL_STATIC_KGR_GET_INFO_PARAMS)",
     "NV0080_CTRL_GR_INFO_INDEX_MAX_SUBCONTEXT_COUNT": "NV0080_CTRL_GR_INFO_INDEX_MAX_SUBCONTEXT_COUNT",
@@ -331,6 +341,10 @@ INVARIANTS = {
     "GMCAPI_HEADER_COMMAND_FLAGS_RESPONSE": 0x1000000,  # shared: gsp_rpc.rs
     "GMCAPI_FLAGS_FIRE_AND_FORGET": 1,                 # profile/gmc_keys.rs gmcapi::FLAGS_FIRE_AND_FORGET
     "RM_PAGE_SIZE": 4096, "RM_PAGE_SHIFT": 12,         # gsp_gmc.rs RM_PAGE_SIZE / RM_PAGE_SHIFT
+    # gsp_gmc.rs generic_bl: GenericBlParams layout and the aperture selection of s_setupLoaderAperture
+    "genbl.sizeof": 112, "genbl.dmemDesc": 0, "genbl.dmemDescSize": 0x54, "genbl.addrSpace": 0x58,
+    "genbl.cpuCacheAttrib": 0x5c, "bldesc.sizeof": 0x54, "bldesc.ctxDma": 0x20,
+    "ADDR_SYSMEM": 1, "ADDR_FBMEM": 2, "NV_MEMORY_CACHED": 0, "NV_MEMORY_UNCACHED": 1,
     "wpr.sizeof": None, "wpr.revision": None, "wpr.pagingConfig": None, "wpr.flags": None,
     "GSP_FW_WPR_META_REVISION": None,
     "static.sizeof": None,

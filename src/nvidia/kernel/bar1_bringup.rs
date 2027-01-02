@@ -944,6 +944,22 @@ impl Drop for DeferredRuntimeHold {
     }
 }
 
+/// Turns bus mastering off. 0 only once that is read back and no transaction is pending.
+///
+/// # Safety
+/// `pci` must be null or a valid, live `nv_rs_pci` handle whose lease is held for the duration
+/// of the call.
+#[cfg(not(nv_rs_edu_guest))]
+pub(crate) unsafe fn disable_bus_master(pci: *mut c_void) -> i32 {
+    // SAFETY: caller guarantees `pci` is null or a live `nv_rs_pci` handle for this call.
+    let rc = unsafe { nv_rs_pci_bus_master(pci, false) };
+    #[cfg(all(test, not(nv_rs_edu_guest)))]
+    if rc == 0 && take_fail_bus_master_disable_after_clear() {
+        return -16;
+    }
+    rc
+}
+
 #[cfg(not(nv_rs_edu_guest))]
 pub(crate) struct RuntimeFlush {
     dma: LinuxDma,
@@ -1035,21 +1051,12 @@ impl RuntimeFlush {
         let _ = unsafe { self.dma.force_close() };
     }
 
-    fn disable_bus_master(pci: *mut c_void) -> i32 {
-        // SAFETY: `pci` is a live `nv_rs_pci` adapter token for the active deferred runtime hold.
-        let rc = unsafe { nv_rs_pci_bus_master(pci, false) };
-        #[cfg(all(test, not(nv_rs_edu_guest)))]
-        if rc == 0 && take_fail_bus_master_disable_after_clear() {
-            return -16;
-        }
-        rc
-    }
-
     #[inline(never)]
     fn retire(&mut self, pci: *mut c_void) -> Result<(), i32> {
         if self.programmed {
             self.retire_disabled_master = true;
-            let error = Self::disable_bus_master(pci);
+            // SAFETY: `self.dma` holds a live `nv_rs_pci` lease for `pci` until `close_page` below.
+            let error = unsafe { disable_bus_master(pci) };
             if error != 0 {
                 return Err(error);
             }
@@ -1069,15 +1076,7 @@ impl RuntimeFlush {
             self.retire_disabled_master = false;
             self.programmed = false;
         }
-        if let Some(backing) = self.backing {
-            if let Some(mapping) = self.mapping {
-                self.dma.unmap(&backing, &mapping).map_err(|e| e.0)?;
-                self.mapping = None;
-            }
-            self.dma.release(&backing).map_err(|e| e.0)?;
-            self.backing = None;
-        }
-        self.dma.close_in_place().map_err(|e| e.0)
+        self.dma.close_page(&mut self.backing, &mut self.mapping).map_err(|e| e.0)
     }
 }
 
@@ -1122,7 +1121,7 @@ impl PraminBar1Io<'_> {
 }
 
 fn validate_pri_read(value: u32) -> Result<u32, NvStatus> {
-    if value == u32::MAX || value >> 20 == 0xbad {
+    if nv_rs_core::gpu::bar0_poll::is_pri_fault_word(value) {
         return Err(nv_rs_core::rmapi::status::INVALID_STATE);
     }
     Ok(value)

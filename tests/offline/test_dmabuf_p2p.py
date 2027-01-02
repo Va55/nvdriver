@@ -1371,6 +1371,47 @@ static void test_deferred_bar1_and_scoped_revocation(void)
     assert(!nv_rs_dmabuf_any_live() && gpu.refcount == 1);
 }
 
+static void test_dmabuf_runtime_bar1_static_window(void)
+{
+    struct pci_dev gpu = make_gpu(0xe000000000ULL, 0x100000ULL);
+    struct device importer_dev = { .name = "0000:04:00.0", .is_pci = true };
+    struct nv_rs_dmabuf_extent rt_ext = { .bar1_phys = 0x20000000ULL, .size = 0x4000ULL };
+    struct nv_rs_dmabuf_extent st_ext = { .bar1_phys = 0xe000010000ULL, .size = 0x4000ULL };
+    struct nv_rs_dmabuf_pin rt_pin = { .gpu = 2, .offset = 0, .bytes = 0x4000ULL, .bar1_deferred = NV_RS_DMABUF_BAR1_PLACED, .runtime_bar1 = 1 };
+    struct nv_rs_dmabuf_pin st_pin = { .gpu = 2, .offset = 0, .bytes = 0x4000ULL, .bar1_deferred = NV_RS_DMABUF_BAR1_PLACED };
+    struct nv_rs_dmabuf_removal removal;
+
+    /* A runtime-window pin is refused while the static window is not live. */
+    mock_has_static_limit = false;
+    assert(IS_ERR(nv_rs_dmabuf_export_create(&gpu, 1, 2, 2, 1, 0x4000ULL, true, &rt_ext, 1, &rt_pin, 1)));
+
+    mock_has_static_limit = true;
+    mock_static_limit = 0x100000ULL;
+    struct dma_buf *db_rt = nv_rs_dmabuf_export_create(&gpu, 1, 2, 2, 1, 0x4000ULL, true, &rt_ext, 1, &rt_pin, 1);
+    struct dma_buf *db_st = nv_rs_dmabuf_export_create(&gpu, 1, 3, 2, 1, 0x4000ULL, true, &st_ext, 1, &st_pin, 1);
+    assert(!IS_ERR(db_rt) && !IS_ERR(db_st));
+
+    /* Retiring the dynamic BAR1 revokes the runtime-window export; the plain static export stays live. */
+    nv_rs_dmabuf_revoke_dyn_bar1(&gpu);
+    struct dma_buf_attachment att_rt = { .dmabuf = db_rt, .dev = &importer_dev, .peer2peer = true, .revocable = true };
+    struct dma_buf_attachment att_st = { .dmabuf = db_st, .dev = &importer_dev, .peer2peer = true, .revocable = true };
+    assert(db_rt->ops->attach(db_rt, &att_rt) == -ENODEV);
+    assert(db_st->ops->attach(db_st, &att_st) == 0);
+
+    mock_has_static_limit = false;
+    nv_rs_dmabuf_revoke_pdev(&gpu, &removal);
+    nv_rs_rmapi_node_lock();
+    nv_rs_dmabuf_drop_pdev_pins(&gpu);
+    nv_rs_rmapi_node_unlock();
+    nv_rs_dmabuf_removal_done(&removal);
+
+    dma_buf_put(db_rt);
+    dma_buf_put(db_st);
+    nv_rs_dmabuf_flush_unpins();
+    assert(!nv_rs_dmabuf_any_live() && gpu.refcount == 1);
+    mock_static_limit = 0;
+}
+
 static void test_p2p_page_tables(void)
 {
     struct pci_dev gpu = make_gpu(0xe000000000ULL, 0x100000ULL);
@@ -1410,6 +1451,7 @@ int main(void)
     test_raw_bar1_export_and_pm();
     test_multibatch_sg_coalesce_split_and_mmap();
     test_deferred_bar1_and_scoped_revocation();
+    test_dmabuf_runtime_bar1_static_window();
     test_p2p_page_tables();
     assert(mock_live_allocs == 0);
     assert(mock_mutex_depth == 0);
@@ -1511,6 +1553,7 @@ class DmabufP2pHostTests(unittest.TestCase):
                 "-Wstrict-prototypes",
                 "-Wno-unused-parameter",
                 "-DCONFIG_PCI_P2PDMA=1",
+                "-DNV_RS_GPL_DMABUF=1",
                 "-DNV_RS_HAVE_DMABUF_ATTACH_REVOCABLE=1",
                 "-DNV_RS_HAVE_DMABUF_INVALIDATE_MAPPINGS=1",
                 "-DNV_RS_HAVE_DMA_RESV_USAGE=1",
@@ -1526,6 +1569,45 @@ class DmabufP2pHostTests(unittest.TestCase):
             subprocess.run(cmd, check=True, timeout=SUBPROCESS_TIMEOUT)
             res = subprocess.run([str(binary)], check=True, capture_output=True, text=True, timeout=SUBPROCESS_TIMEOUT)
             self.assertEqual(res.stdout.strip(), "OK")
+
+    def test_dmabuf_p2p_default_backend_compiles(self) -> None:
+        # Without NV_RS_GPL_DMABUF the Linux dma-buf backend is replaced by -EOPNOTSUPP stubs.
+        # Compile only: the stubs must build with the same mocks and -Werror.
+        compiler = shutil.which("cc")
+        if not compiler:
+            self.skipTest("requires cc")
+        with tempfile.TemporaryDirectory() as tmp:
+            td = Path(tmp)
+            inc_dir = td / "include"
+            _write_mock_headers(inc_dir)
+            obj = td / "dmabuf_p2p_default.o"
+            cmd = [
+                compiler,
+                "-std=gnu11",
+                "-O2",
+                "-Wall",
+                "-Wextra",
+                "-Werror",
+                "-Wmissing-prototypes",
+                "-Wstrict-prototypes",
+                "-Wno-unused-parameter",
+                "-DCONFIG_PCI_P2PDMA=1",
+                "-I",
+                str(inc_dir),
+                "-I",
+                str(NVIDIA_DIR),
+                "-c",
+                str(DMABUF_C),
+                "-o",
+                str(obj),
+            ]
+            subprocess.run(cmd, check=True, timeout=SUBPROCESS_TIMEOUT)
+            # The stubs return -EOPNOTSUPP without any dma-buf call: no dma_buf_* symbol may be left undefined.
+            nm = shutil.which("nm")
+            if nm:
+                undefined = subprocess.run([nm, "-u", str(obj)], capture_output=True, text=True,
+                                           check=True, timeout=SUBPROCESS_TIMEOUT).stdout
+                self.assertNotIn("dma_buf_", undefined)
 
 
 if __name__ == "__main__":

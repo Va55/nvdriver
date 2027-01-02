@@ -58,7 +58,9 @@ static int work;
 #define NSEC_PER_SEC 1000000000U
 #define NSEC_PER_MSEC 1000000U
 #define ns_to_ktime(v) (v)
-#define ktime_get_ns() mock_now
+static inline u64 ktime_get_ns(void) { return mock_now; }
+/* A raw timestamp is not an absolute CLOCK_MONOTONIC expiry. */
+#define nv_rs_kms_ktime_get_ns() (mock_now - 14 * NSEC_PER_MSEC)
 #define hrtimer_start(t, at, mode) ((t)->expires = (at))
 #define atomic_read(v) (*(v))
 #define queue_delayed_work(wq, w, delay) ((void)(w), work = (delay))
@@ -314,10 +316,16 @@ class VblankPeriodTests(unittest.TestCase):
         enable = source.index("static int kms_enable_vblank(", end)
         # up to the closing brace of kms_disable_vblank, whatever follows it
         disable = source.index("\n}\n", source.index("static void kms_disable_vblank(", enable)) + 3
-        program = MOCK + source[start:end] + source[enable:disable] + WRAPPER
+        # Exercise the module's clock aliases too. The regular host build uses
+        # the mock monotonic clock directly and never sees those aliases.
+        aliases = source.index("#define ktime_get() ")
+        aliases_end = source.index("#define ktime_get_boottime_ns()", aliases)
+        clocks = "#ifdef KBUILD_MODNAME\n" + source[aliases:aliases_end] + "#endif\n"
+        program = MOCK + clocks + source[start:end] + source[enable:disable] + WRAPPER
         with tempfile.TemporaryDirectory() as tmp:
             probe = Path(tmp) / "period"
-            for flags in ([], ["-DNV_RS_HAVE_HRTIMER_SETUP"]):
+            for flags in ([], ["-DNV_RS_HAVE_HRTIMER_SETUP"],
+                          ["-DKBUILD_MODNAME=1", "-DNV_RS_GPL_HRTIMER=1", "-DNV_RS_HAVE_HRTIMER_SETUP"]):
                 subprocess.run([*cc_cmd(), "-Wall", "-Werror", *flags, "-x", "c", "-", "-o", str(probe)],
                                input=program, text=True, check=True)
                 case = f"modeset_vblank_period{''.join(flags)}"

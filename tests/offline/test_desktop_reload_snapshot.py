@@ -20,6 +20,7 @@ done
 modinfo() {
     case "$*" in
         *"-F nv_rs_profiles"*) echo 615.71.09 620.85.02 621.73.03 ;;
+        *"-F nv_rs_profile_chips"*) echo 615.71.09:ad10x,tu10x ;;
         *"-F version"*) echo 615.71.09 ;;
         *"-F depends"*) echo ;;
         *nvidia-modeset*) echo /work/stock/nvidia-modeset.ko ;;

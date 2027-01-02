@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT
+// SPDX-License-Identifier: LicenseRef-MITNC-1.1
 /* Guest-only GP100 profile: the production first open, flush page retirement and
  * removal of a Tesla P100, run on QEMU's EDU device behind a small register model.
  *

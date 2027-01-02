@@ -1091,6 +1091,7 @@ pub(crate) fn run(
             gpu_22c8: Some(providers::GV100_OBJECT_22C8),
             gpu_6d41: overrides.gpu_6d41,
         },
+        clock_table: clock_gating::ChipTable::Gv100,
         // _nv000790rm passes zero to _nv031502rm, and the base Load pass
         // hands its flags to each engine unchanged.
         load_flags: 0,

@@ -51,6 +51,42 @@ status record length) are checked offline only; a second 615 boot after suspend/
 The form on master (the driver-profile framework, #692 and later, with the CodeRabbit review changes made while
 upstreaming it) has not run on hardware: every trial above used a build of the `nv615` / `nv615-renew` branches.
 
+**GSP-RM 615.71.09 on Turing (TU10x/TU11x, `ga10x_gsp_rm=615`).** The `turing-615` branch admits Turing to the
+GMCAPI path when the profile's Turing Booters match a bundled set by content (615.71.09 → the 580.178.04 images in
+`ucode/`; 620.73.04 / 620.85.02 / 621.73.03 → the 580.196.07 set, next paragraph), and adds `EXEC_GENERIC_BOOTLOADER` (`kgspLoadAndExecuteGenericBootloader_TU102`,
+register trace equal to the compiled 615 reference in 16 cases), the TU10x/TU11x CPU-RM class databases and the
+LibOS2 log set. Replacement-driver hardware run on one RTX 2080 (TU104, workstation, kernel 7.4.0-rc7, built from
+`a1aef522`, 2026-12-15), against the stock 615.71.09 userspace: GSP-RM 615 boot (GSP_INIT answered 510 ms after
+Booter Load, one EXEC_GENERIC_BOOTLOADER round trip during it), `nvidia-smi` / `-L` / `-q`, `cuda_basic` round trip,
+and all 8 steps of `tools/vm/ga10x_cuda_smoke.py` (PTX JIT kernel, atomics, pinned async copies, managed memory,
+graphs, VMM, two processes). No stock 615 reference was recorded on this card, so nothing is digest-compared. The
+first attempt failed with ENOMEM on a 2 MiB GFP_DMA32 allocation (GR global buffers, fragmented DMA32 zone) and
+unloaded cleanly (Booter Unload, WPR2 down); it booted after memory compaction and a module reload. Not checked
+against 615: the class list against a stock capture, the kernel-side channel doorbell (615 moved
+`kfifoUpdateUsermodeDoorbell` from the `_TU102` HAL to a common `_IMPL`), the reserved heap (`fb_heap_gmc`) against
+a stock total, unload/reload cycles, and the CUDA parity suite.
+
+**GSP-RM 620.73.04 on Turing (TU10x/TU11x, `ga10x_gsp_rm=620.73.04`) — live on one RTX 2080 with earlier builds;
+this form offline only.** The `turing-620` branch
+admits TU10x/TU11x when the profile's OGKM Turing Booters match a bundled set by content (`Firmware::tu_booters`:
+620.73.04 / 620.85.02 / 621.73.03 → `V580_196_07`; image, signature and fuse-descriptor fields differ from
+580.178.04/615). GMCAPI Booter lookup uses that mapped set; GSP-RM still comes from the profile's tu10x container.
+Host falcon/booter HAL bodies (`kernel_gsp_falcon_tu102.c`, `kernel_gsp_booter_tu102.c`) are unchanged vs 615.
+FWSEC/FRTS: 620.73.04 moved prepare/execute from KernelGsp (`s_prepareForFwsec_TU102` /
+`kgspExecuteFwsec_TU102`) to KernelVbios (`kvbiosPrepareFwsecCmd_TU102` / `kvbiosExecuteFwsec{Frts,Sb}Cmd_TU102`)
+with identical bodies apart from taking `pFwsecUcode` from KernelGsp instead of an argument; FRTS is prepared
+right before execution (host-memory patching only) — closed by review, no host-path port needed for the move.
+`gsp_init_args.h` gains `ctxswDumpArgs` (profile `layout.rm_args.bytes` already 200).
+Replacement-driver hardware runs on one RTX 2080 (TU104, workstation, kernel 7.4.0-rc7), against the stock 620.73.04
+userspace, with builds that preceded the form on this branch: from `62652723c` (2026-12-16; this code on a local base,
+with the OOMRPT LibOS region now passed to every R620+ GSP-RM), GSP-RM 620.73.04 boot, `nvidia-smi` / `-q`, and a
+CUDA kernel loop (400 launches, no error); from `0567550e7` (2026-12-17; the same plus RPC layout changes that are not
+part of this code), the display manager's greeter at 3840×2160. The first boot without the OOMRPT region failed
+("status queue not linked within 4 s"). The stock 620.73.04 driver was run on the same card once (2026-12-16) for a boot-input dump
+(`gsp_boot_dump`, docs/GSP_BOOT_DUMP.md), which is how the missing OOMRPT region was found; no stock workload
+transcripts or output digests were recorded, so nothing else is compared with stock. Not run on hardware: the form on this branch (later capability gates, heap formula and refactors),
+unload/reload cycles, and the CUDA parity suite. 620.85.02 / 621.73.03 Turing is offline-only / untested.
+
 ---
 
 ## Verified Workloads & Subsystem Parity (GV100 Tesla V100)

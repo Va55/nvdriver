@@ -11,18 +11,18 @@ The GMCAPI procedure is written once (`gpu/gsp_gmc.rs`, `gpu/msgq_gmc.rs`, `gpu/
 `gpu/fb_heap_gmc.rs`, `rmapi/abi.rs` with `Abi::Gmc`, the kernel's GA10x path). What one release differs in while
 that procedure stays the same is a **driver profile** (`src/nvidia/src/profile.rs`, `DriverProfile`).
 
-580.178.04 stays the default. The kernel's GA10x path (`ga10x_gsp=1`) boots the GMCAPI generation on AD10x when
+580.178.04 stays the default. The kernel's GA10x path (`ga10x_gsp=1`) boots the GMCAPI generation on AD10x (and TU10x/TU11x, see below) when
 `ga10x_gsp_rm` selects a profile ([Selecting a profile](#selecting-a-profile)).
 
 
 | Part | Source in the release |
 |---|---|
 | version, build identity, changelists | `version.mk`, `nvBldVer.h` (open-kernel build: `changelistNumber` 0) |
-| firmware names | `nvidia/<release>/gsp_ga10x.bin`, `ucodes_ga10x.bin`; GB20x FMC and bootloader names from `analysis/driver-profiles/<release>/gb20x-firmware.json` when the release has one ([Adding a release](#adding-a-release)) |
+| firmware names | `nvidia/<release>/gsp_{tu10x,ga10x}.bin`, `ucodes_{tu10x,ga10x}.bin` (container of the GPU); GB20x FMC and bootloader names from `analysis/driver-profiles/<release>/gb20x-firmware.json` when the release has one ([Adding a release](#adding-a-release)) |
 | layouts: queue parameters, `GSP_ARGUMENTS_CACHED`, GMCAPI limits and errors, `GspLoadExecHsBinaryParams`, RM blocks the kernel side fills (`NV_CHANNEL_ALLOC_PARAMS`, KGR info, device info table, `GR_GET_INFO_V2`) | headers compiled with the tree's own Makefile flags (`tools/gmc_facts.py`) |
 | NVKV keys, engine map, GMCAPI command table | `interface/gmcapi/*.h`, `gpu_engine_type.c`, `gmcapi_table.h` (`tools/gmc_keys.py`) |
 | RM API tables (methods, NVOC ancestry, resources) | the open-kernel `nv-kernel.o_binary` (`tools/decode_rmapi_tables.py`) |
-| CPU-RM class database per AD10x chip | `generated/g_gpu_class_list.c` (`tools/gmc_class_db.py`) |
+| CPU-RM class database per AD10x / TU10x/TU11x chip (and GB20x when extracted) | `generated/g_gpu_class_list.c` (`tools/gmc_class_db.py`) |
 | UVM routes that differ from 580, removed ioctls | `uvm_ioctl.h`, `uvm.c` |
 | RUSD sizes, commands, poll intervals; registry defaults | `cl00de.h`, `ctrl2080*.h`, `nvrm_registry.h`, `nv-reg.h` |
 | oracle vectors | NVIDIA's own functions compiled from the tree (`tools/oracle_gmc_*.py`) |
@@ -44,18 +44,27 @@ Module parameter `ga10x_gsp_rm` (string; it needs `ga10x_gsp=1`, without which t
 - `580` (default): the 580.178.04 path, no profile.
 - `<release>`, e.g. `615.71.09`: that profile.
 - `<major>`, e.g. `615`: the newest compiled-in profile of that major.
-- `auto`: the newest compiled-in profile whose `nvidia/<release>/gsp_ga10x.bin` and `ucodes_ga10x.bin` are
-  installed (looked up where `request_firmware()` reads directly: `firmware_class.path` when set,
-  `/lib/firmware/updates[/<kernel release>]`, `/lib/firmware[/<kernel release>]`, as the loader opens them: absolute
-  paths from the root of userspace's init; from Linux 7.3 a relative `firmware_class.path` from init's working
-  directory; the files are not loaded).
+- `auto`: the newest compiled-in profile whose `nvidia/<release>/gsp_ga10x.bin` and `ucodes_ga10x.bin` are both
+  installed; without one, the 580 path. The files are looked up, not loaded, where `request_firmware()` reads them
+  directly: `firmware_class.path` when set, `/lib/firmware/updates[/<kernel release>]`,
+  `/lib/firmware[/<kernel release>]`, as the loader opens them: absolute paths from the root of userspace's init;
+  from Linux 7.3 a relative `firmware_class.path` from init's working directory. `auto` does not know the GPU: it is
+  chosen at module load, before any GPU is probed, and every GPU then boots the chosen release from its own
+  container. An installed TU10x pair (`gsp_tu10x.bin`, `ucodes_tu10x.bin`) never makes `auto` select a release, so it
+  cannot move an AD10x that boots on the 580 path to a release it has no firmware for. A Turing GPU boots the
+  release selected by any form (`<release>`, `<major>`, or `auto` by an installed GA10x pair) from that release's
+  TU10x container, and fails its first open if that pair is not installed; under `auto` with no GA10x pair installed
+  nothing is selected and it stays on 580.
 
 A release without a profile keeps the 580 path and logs the pipeline command. The selected profile is logged at
-load (`nvidia_rs: ga10x_gsp_rm=...: driver profile <release>`), with a warning when its report still has open items
-and, for an explicit `<release>` / `<major>`, when its firmware is not installed (the profile is selected anyway: the
-firmware is loaded at the first open). The GPU is not known at load, so a profile that names GB20x FMC and bootloader
+load (`nvidia_rs: ga10x_gsp_rm=...: driver profile <release> (firmware installed: GA10x pair yes|no, TU10x pair
+yes|no)`), with a warning when its report still has open items and, for an explicit `<release>` / `<major>`, when
+neither pair is installed (the profile is selected anyway: the firmware is loaded at the first open). The GPU is not known at load, so a profile that names GB20x FMC and bootloader
 files is selected without them too, with a warning that a GB20x GPU's first open fails until they are installed
-(under the names the profile gives, e.g. `nvidia/gb202/gsp/fmc-620.73.04.bin` and `bootloader-620.73.04.bin`). Under
+(under the names the profile gives, e.g. `nvidia/gb202/gsp/fmc-620.73.04.bin` and `bootloader-620.73.04.bin`). No driver
+package installs them: extract them from that release's open kernel module with `sudo python3
+tools/extract_gsp_boot_ucode.py --rm-object /usr/src/nvidia-<release>/nvidia/nv-kernel.o_binary --chip gb202 --suffix
+<release>`. Under
 a profile that names none, GB20x boots with the 580 files, `fmc-580.bin` and `bootloader-580.bin`.
 
 For RPC comparisons, use the exact release: `615.71.09`, `620.73.04`, `620.85.02`, and `621.73.03` each use
@@ -64,10 +73,16 @@ their own `analysis/driver-profiles/<release>/rpc.json` via the compiled profile
 Without an active profile, the RPC interface comes from `analysis/gsp-rpc/580.178.04.json`.
 
 The profile sets the RM API interface of the whole module, as a stock driver serves one release: every GPU it runs
-is then booted with that release's GSP-RM, which nvdriver's GMCAPI path does on AD10x and GB20x only. A machine with other GPUs
-keeps `ga10x_gsp_rm=580`.
-With a profile, `rmapi::abi::current()` is `Gmc`, and `/proc/driver/nvidia/version`, the `auto` driver version,
-the firmware names and the RM API all follow it.
+is then booted with that release's GSP-RM, which nvdriver's GMCAPI path does on AD10x and GB20x, and
+on TU10x/TU11x when the profile's OGKM Turing Booters match a bundled set (`Firmware::tu_booters`: 615.71.09 →
+`V580_178_04` in `ucode/`; 620.73.04 / 620.85.02 / 621.73.03 → `V580_196_07` in `ucode/580.196.07/`, by
+content match — no per-release Booter copy). Turing GSP-RM also asks for `EXEC_GENERIC_BOOTLOADER`. 615 Turing has
+run on one RTX 2080, and so has 620.73.04, with builds that preceded this code's final form, which is checked offline
+only: build `62652723c` (this code on a local base) booted it and ran `nvidia-smi` and CUDA; the display manager's
+greeter ran with `0567550e7`, which additionally carries RPC layout changes that are not part of this code.
+Turing under 620.85.02 / 621.73.03 is offline-only (see `docs/PARITY_AND_UNLOCKS.md`). A machine with other GPUs keeps `ga10x_gsp_rm=580`. With a profile,
+`rmapi::abi::current()` is `Gmc`, and `/proc/driver/nvidia/version`, the `auto` driver version, the firmware names
+and the RM API all follow it.
 
 ### Driver status in sysfs
 
@@ -191,7 +206,7 @@ The report lists, per section, what changed:
 2. **Invariants**: constants the GMCAPI code is written against (MCTP/NVDM framing, RPC function and event numbers,
    GMCAPI command IDs, the shared 620 constants) changed: code needed.
 3. **Oracle vectors**: NVIDIA's reference code behaves differently on the scripted inputs (msgq, element framing,
-   NVKV, static info, system info, GMCAPI dispatch, HS binary handler): compare, REA, port.
+   NVKV, static info, system info, GMCAPI dispatch, HS binary and generic bootloader handlers): compare, REA, port.
 4. **GMCAPI keys and commands**: keys nvdriver uses that were dropped or changed, new system-info keys (does stock
    send them?), changed GMCAPI commands.
 5. **RM controls nvdriver answers itself** whose table entry changed.
@@ -276,10 +291,17 @@ profile release until `generate` runs again. `make modeset-bridge` and
 them and not for the desktop scripts (rustc does not compile it). The registry says what a build of the checkout
 has; the module that is installed or loaded may come from another build. `generate` therefore also writes
 `kernel-open/nvidia/nv-rs-profiles.h`, which `nvidia_rs.ko` states as `modinfo -F nv_rs_profiles` (the compiled-in
-releases, oldest first), and install and reload refuse a staged `nvidia_rs.ko` that does not list the release before
-they change anything. Build the bridge for the release first
-(`make modeset-bridge NV_RS_MODESET_RELEASE=<release>`); the release's GSP-RM firmware
-(`/lib/firmware/nvidia/<release>/gsp_ga10x.bin` and `ucodes_ga10x.bin`) must be installed by its own driver.
+releases, oldest first), `modinfo -F nv_rs_profile_chips` (the chip families each of them accepts; an accepted
+family need not have booted on hardware yet: `docs/PARITY_AND_UNLOCKS.md` has the runs) and
+`modinfo -F nv_rs_profile_gb20x_fw` (the GB20x bootloader and FMC each of them requests; none: 580's). Install and
+reload refuse a staged `nvidia_rs.ko` that does not list the release, or not this GPU's family for it, or whose GB20x
+files are not installed, before they change anything. Set `NV_RS_PCI_TARGET` to the GPU's PCI address first: the
+default is `0000:01:00.0`, and when no device can be read there, the checks of the family and of the boot files are
+skipped. With `NV_RS_ALLOW_MISSING_FW=1` missing boot files only give a warning, and the GPU may then fail to start.
+Build the bridge for the release first
+(`make modeset-bridge NV_RS_MODESET_RELEASE=<release>`); the release's GSP-RM firmware in
+`/lib/firmware/nvidia/<release>/` must be installed by its own driver: `gsp_tu10x.bin` and `ucodes_tu10x.bin` for
+Turing and GA100, `gsp_ga10x.bin` and `ucodes_ga10x.bin` for later GPUs.
 
 ## Checklist: a new release, through to evidence
 

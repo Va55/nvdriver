@@ -396,8 +396,8 @@ impl DisplayProfile {
 
     /// Returns true if `rm_class` has a complete local display-allocation path.
     ///
-    /// The Kepler `0x9170`/`0x9171` and `0x9270`/`0x9271` object classes are
-    /// metadata only.  They stay out of this classifier until Kepler admission,
+    /// The Kepler `0x9170`/`0x9171`, `0x917c`/`0x917d` and `0x9270`/`0x9271` object
+    /// classes are metadata only.  They stay out of this classifier until Kepler admission,
     /// display qualification, and the complete local allocation path exist; a
     /// class table by itself is not runtime support.
     pub const fn is_display_rm_class(rm_class: u32) -> bool {
@@ -433,6 +433,10 @@ impl DisplayProfile {
                 | 0xcb73
         ) {
             return true;
+        }
+        // Kepler EVO Base/Core are recognized for numbering only, not admitted here.
+        if matches!(rm_class, 0x917c | 0x917d) {
+            return false;
         }
         display_channels::DispChannelClass::from_rm_class(rm_class).is_ok()
     }
@@ -1142,6 +1146,10 @@ mod tests {
         assert!(!DisplayProfile::is_display_rm_class(0x9171));
         assert!(!DisplayProfile::is_display_rm_class(0x9270));
         assert!(!DisplayProfile::is_display_rm_class(0x9271));
+        assert!(!DisplayProfile::is_display_rm_class(0x917c));
+        assert!(!DisplayProfile::is_display_rm_class(0x917d));
+        assert!(!gk208b.supports_rm_class(0x917c));
+        assert!(!gk208b.supports_rm_class(0x917d));
     }
 
     #[test]

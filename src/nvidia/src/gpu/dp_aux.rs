@@ -4,6 +4,7 @@
 //! transactions (`NV_PMGR_DP_AUXCTL`/`AUXSTAT`/`AUXDATA`), DPCD capability parsing,
 //! and DisplayPort Clock Recovery (CR) + Channel Equalization (EQ) link training.
 
+use crate::gpu::bar0_poll::{poll_register, read32_checked};
 use crate::gpu::registers::RegisterIo;
 use nv_rs_abi::NvStatus;
 
@@ -44,19 +45,22 @@ impl DpcdCaps {
 }
 
 fn dp_aux_wait_complete(io: &mut impl RegisterIo, base: u32) -> Result<(), NvStatus> {
-    for _ in 0..256 {
-        if (io.read32(base + DP_AUX_CTRL)? & DP_AUX_CTRL_TRANSACTREQ) == 0 {
-            let stat = io.read32(base + DP_AUX_STAT)?;
-            if (stat & DP_AUX_STAT_TIMEOUT) != 0 {
-                return Err(NvStatus(0x65)); // NV_ERR_TIMEOUT
-            }
-            if (stat & DP_AUX_STAT_REPLY_MASK) != DP_AUX_STAT_REPLY_ACK {
-                return Err(NvStatus(0x25)); // NV_ERR_INVALID_DATA
-            }
-            return Ok(());
-        }
+    poll_register(
+        io,
+        base + DP_AUX_CTRL,
+        256,
+        0,
+        |_| {},
+        |ctrl| (ctrl & DP_AUX_CTRL_TRANSACTREQ) == 0,
+    )?;
+    let stat = read32_checked(io, base + DP_AUX_STAT)?;
+    if (stat & DP_AUX_STAT_TIMEOUT) != 0 {
+        return Err(NvStatus(0x65)); // NV_ERR_TIMEOUT
     }
-    Err(NvStatus(0x65))
+    if (stat & DP_AUX_STAT_REPLY_MASK) != DP_AUX_STAT_REPLY_ACK {
+        return Err(NvStatus(0x25)); // NV_ERR_INVALID_DATA
+    }
+    Ok(())
 }
 
 /// Executes a bounded 1..=16 byte DisplayPort AUX native read on `port` (`0..4`).
@@ -76,6 +80,7 @@ pub fn dp_aux_read(
     dp_aux_wait_complete(io, base)?;
 
     for (idx, chunk) in out.chunks_mut(4).enumerate() {
+        // DPCD payload bytes may legitimately match any 32-bit word (including 0xffff_ffff / 0xbad0_xxxx).
         let w = io.read32(base + DP_AUX_DATA_IN_0 + (idx as u32) * 4)?;
         let mut b = [0u8; 4];
         crate::le::idx::put_u32(&mut b, 0, w);
@@ -264,5 +269,114 @@ mod tests {
             dp_aux_write(&mut regs, 0, 0x00100, &[]),
             Err(NvStatus(0x1f))
         );
+    }
+
+    #[test]
+    fn dp_aux_fails_closed_on_pri_fault_and_bus_loss_in_ctrl_and_stat() {
+        struct FaultDpAuxRegs {
+            ctrl: u32,
+            stat: u32,
+            data_in0: u32,
+            ctrl_reads: u32,
+            stat_reads: u32,
+            data_reads: u32,
+        }
+
+        impl RegisterIo for FaultDpAuxRegs {
+            fn read32(&mut self, offset: u32) -> Result<u32, NvStatus> {
+                match offset {
+                    x if x == NV_PMGR_DP_AUX_BASE + DP_AUX_CTRL => {
+                        self.ctrl_reads += 1;
+                        Ok(self.ctrl)
+                    }
+                    x if x == NV_PMGR_DP_AUX_BASE + DP_AUX_STAT => {
+                        self.stat_reads += 1;
+                        Ok(self.stat)
+                    }
+                    x if x == NV_PMGR_DP_AUX_BASE + DP_AUX_DATA_IN_0 => {
+                        self.data_reads += 1;
+                        Ok(self.data_in0)
+                    }
+                    _ => Ok(0),
+                }
+            }
+            fn write32(&mut self, _offset: u32, _value: u32) -> Result<(), NvStatus> {
+                Ok(())
+            }
+        }
+
+        // PRI fault or bus loss on DP_AUX_CTRL must fail on poll 1 with INVALID_STATE
+        // without spinning 256 iterations or touching DP_AUX_STAT / DP_AUX_DATA_IN_0.
+        for bad in [u32::MAX, 0xbad0_0000, 0xbadf_5000, 0xbadf_5040] {
+            let mut regs = FaultDpAuxRegs {
+                ctrl: bad,
+                stat: DP_AUX_STAT_REPLY_ACK,
+                data_in0: 0x1234_5678,
+                ctrl_reads: 0,
+                stat_reads: 0,
+                data_reads: 0,
+            };
+            let mut out = [0u8; 4];
+            assert_eq!(
+                dp_aux_read(&mut regs, 0, 0x00000, &mut out),
+                Err(crate::rmapi::status::INVALID_STATE)
+            );
+            assert_eq!(regs.ctrl_reads, 1);
+            assert_eq!(regs.stat_reads, 0);
+            assert_eq!(regs.data_reads, 0);
+
+            regs.ctrl_reads = 0;
+            assert_eq!(
+                dp_aux_write(&mut regs, 0, 0x00100, &[0x01]),
+                Err(crate::rmapi::status::INVALID_STATE)
+            );
+            assert_eq!(regs.ctrl_reads, 1);
+            assert_eq!(regs.stat_reads, 0);
+        }
+
+        // PRI fault or bus loss on DP_AUX_STAT must fail with INVALID_STATE
+        // (including 0xbad0_0000 and 0xbadf_5000 whose TIMEOUT and REPLY bits are 0).
+        for bad in [u32::MAX, 0xbad0_0000, 0xbadf_5000, 0xbadf_5040] {
+            let mut regs = FaultDpAuxRegs {
+                ctrl: 0,
+                stat: bad,
+                data_in0: 0x1234_5678,
+                ctrl_reads: 0,
+                stat_reads: 0,
+                data_reads: 0,
+            };
+            let mut out = [0u8; 4];
+            assert_eq!(
+                dp_aux_read(&mut regs, 0, 0x00000, &mut out),
+                Err(crate::rmapi::status::INVALID_STATE)
+            );
+            assert_eq!(regs.ctrl_reads, 1);
+            assert_eq!(regs.stat_reads, 1);
+            assert_eq!(regs.data_reads, 0);
+
+            regs.ctrl_reads = 0;
+            regs.stat_reads = 0;
+            assert_eq!(
+                dp_aux_write(&mut regs, 0, 0x00100, &[0x01]),
+                Err(crate::rmapi::status::INVALID_STATE)
+            );
+            assert_eq!(regs.ctrl_reads, 1);
+            assert_eq!(regs.stat_reads, 1);
+        }
+
+        // Legitimate DPCD payload bytes matching 0xffff_ffff or 0xbad0_xxxx / 0xbadf_xxxx must pass.
+        for payload in [u32::MAX, 0xbad0_0000, 0xbadf_5000] {
+            let mut regs = FaultDpAuxRegs {
+                ctrl: 0,
+                stat: DP_AUX_STAT_REPLY_ACK,
+                data_in0: payload,
+                ctrl_reads: 0,
+                stat_reads: 0,
+                data_reads: 0,
+            };
+            let mut out = [0u8; 4];
+            assert_eq!(dp_aux_read(&mut regs, 0, 0x00000, &mut out), Ok(4));
+            assert_eq!(out, payload.to_le_bytes());
+        }
     }
 }

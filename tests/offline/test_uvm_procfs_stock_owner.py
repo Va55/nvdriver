@@ -41,6 +41,8 @@ FIXTURE = r"""
 #define pr_info_once(...) ((void)0)
 #define pr_warn(...) ((void)0)
 #define NV_RS_UVM_PROCFS_DIR_MODE 040555
+/* Opt-in: stock detection walks module_kset, which needs the GPL-only kset_find_obj. */
+#define NV_RS_GPL_SYSFS
 
 enum module_state { MODULE_STATE_LIVE, MODULE_STATE_COMING, MODULE_STATE_GOING };
 struct kset;
@@ -83,6 +85,8 @@ struct work_struct { int queued; };
 static struct work_struct nv_rs_uvm_proc_reap_work;
 #define NV_RS_SYSTEM_DFL_WQ 0
 static bool queue_work(int wq, struct work_struct *work) { (void)wq; work->queued++; return true; }
+static bool queue_delayed_work(int wq, struct work_struct *work, unsigned long delay)
+{ (void)delay; return queue_work(wq, work); }
 static struct proc_dir_entry *nv_rs_uvm_proc_root, *nv_rs_uvm_proc_gpus, *nv_rs_uvm_proc_dying_root;
 static bool nv_rs_uvm_proc_exists, nv_rs_uvm_proc_yield;
 static unsigned int nv_rs_uvm_proc_gen;
@@ -188,6 +192,56 @@ class StockUvmOwnerTest(unittest.TestCase):
             )))
             subprocess.run(
                 [*cc_cmd(), "-UNDEBUG", "-std=c11", "-Wall", "-Wextra", "-Werror", src, "-o", binary],
+                check=True,
+                timeout=60,
+            )
+            subprocess.run([binary], check=True, timeout=5)
+
+    def test_default_build_detects_stock_uvm_in_coming_state(self):
+        # Without NV_RS_GPL_SYSFS the kset walk is gone: stock UVM is seen through its /sys/module entry instead.
+        source = SOURCE.read_text(encoding="utf-8")
+        fixture = FIXTURE.replace(
+            "/* Opt-in: stock detection walks module_kset, which needs the GPL-only kset_find_obj. */\n"
+            "#define NV_RS_GPL_SYSFS\n",
+            "",
+        )
+        assert "NV_RS_GPL_SYSFS" not in fixture
+        stubs = r"""
+struct path { int unused; };
+/* load_module creates /sys/module/nvidia_uvm before its init runs (COMING) and removes it on unload. */
+static bool sys_module_uvm;
+static int kern_path(const char *name, unsigned int flags, struct path *path)
+{
+    (void)flags; (void)path;
+    return sys_module_uvm && !strcmp(name, "/sys/module/nvidia_uvm") ? 0 : -2;
+}
+static void path_put(struct path *path) { (void)path; }
+"""
+        default_checks = CHECKS.split("\nint main(void)")[0] + r"""
+int main(void)
+{
+    assert(creates_tree());
+    sys_module_uvm = true;
+    assert(!creates_tree());
+    sys_module_uvm = false;
+    assert(creates_tree());
+    return 0;
+}
+"""
+        with tempfile.TemporaryDirectory() as tmp:
+            src = Path(tmp) / "uvm-procfs-stock-owner-default.c"
+            binary = Path(tmp) / "uvm-procfs-stock-owner-default"
+            src.write_text("\n".join((
+                fixture,
+                stubs,
+                function(source, "nv_rs_uvm_stock_uvm_present"),
+                function(source, "nv_rs_uvm_proc_root_remove"),
+                function(source, "nv_rs_uvm_proc_root_create"),
+                default_checks,
+            )), encoding="utf-8")
+            subprocess.run(
+                [*cc_cmd(), "-UNDEBUG", "-std=c11", "-Wall", "-Wextra", "-Werror", "-Wno-unused-function",
+                 "-Wno-unused-variable", src, "-o", binary],
                 check=True,
                 timeout=60,
             )

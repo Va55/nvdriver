@@ -315,3 +315,98 @@ fn protected_error_stops_at_first_middle_or_last_word() {
         assert_eq!(io.accesses.len(), 2 + failed_word * 2);
     }
 }
+
+#[test]
+fn extended_boundary_and_control_fail_closed_on_pri_fault_and_bus_loss() {
+    for bad in [u32::MAX, 0xbad0_0000, 0xbadf_5040] {
+        // 1. Boundary read (0x268) returning a PRI fault or bus loss must fail with
+        // outer Err(INVALID_STATE) before writing CONTROL or touching DATA.
+        let mut io = Mock {
+            reads: vec![bad],
+            ..Mock::default()
+        };
+        assert_eq!(
+            write(&mut io, port(Mode::Extended), 0x100, &[1, 2, 3, 4]),
+            Err(crate::rmapi::status::INVALID_STATE)
+        );
+        assert_eq!(io.accesses, vec![b()]);
+
+        let mut io = Mock {
+            reads: vec![bad],
+            ..Mock::default()
+        };
+        let mut out = [0u8; 4];
+        assert_eq!(
+            read(&mut io, port(Mode::Extended), 0x100, &mut out),
+            Err(crate::rmapi::status::INVALID_STATE)
+        );
+        assert_eq!(io.accesses, vec![b()]);
+
+        // 2. Protected CONTROL (0x1c0) read returning a PRI fault or bus loss must fail
+        // with outer Err(INVALID_STATE), not inner Ok(PORT_ERROR).
+        let mut io = Mock {
+            reads: vec![1, bad],
+            ..Mock::default()
+        };
+        assert_eq!(
+            write(&mut io, port(Mode::Extended), 0x100, &[1, 2, 3, 4]),
+            Err(crate::rmapi::status::INVALID_STATE)
+        );
+        assert_eq!(
+            io.accesses,
+            vec![b(), c(0x1100_0100), w(0x0403_0201), Access::Read(0x11c0)]
+        );
+
+        let mut io = Mock {
+            reads: vec![1, 0x1234_5678, bad],
+            ..Mock::default()
+        };
+        assert_eq!(
+            read(&mut io, port(Mode::Extended), 0x100, &mut out),
+            Err(crate::rmapi::status::INVALID_STATE)
+        );
+        assert_eq!(
+            io.accesses,
+            vec![
+                b(),
+                c(0x1200_0100),
+                Access::Read(0x11c4),
+                Access::Read(0x11c0)
+            ]
+        );
+
+        // 3. DATA (0x1c4) words matching 0xffff_ffff / 0xbad0_0000 / 0xbadf_5040 are valid
+        // DMEM payload and must be read and tail-preserved without error.
+        let mut io = Mock {
+            reads: vec![1, bad, 0],
+            ..Mock::default()
+        };
+        let mut out = [0u8; 4];
+        assert_eq!(
+            read(&mut io, port(Mode::Extended), 0x100, &mut out),
+            Ok(NvStatus::OK)
+        );
+        assert_eq!(out, bad.to_le_bytes());
+
+        let mut io = Mock {
+            reads: vec![1, bad, 0, 0],
+            ..Mock::default()
+        };
+        assert_eq!(
+            write(&mut io, port(Mode::Extended), 0x100, &[0xaa]),
+            Ok(NvStatus::OK)
+        );
+        let expected_word = (bad & 0xffff_ff00) | 0xaa;
+        assert_eq!(
+            io.accesses,
+            vec![
+                b(),
+                c(0x1100_0100),
+                Access::Read(0x11c4),
+                Access::Read(0x11c0),
+                w(expected_word),
+                Access::Read(0x11c0),
+            ]
+        );
+    }
+}

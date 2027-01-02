@@ -14,10 +14,20 @@
   "sha256": "9aaf241f14c184127dc5e03b72b788d20390a4f4644e181a5113ec799bd579e8",
   "body_sha256": "9aaf241f14c184127dc5e03b72b788d20390a4f4644e181a5113ec799bd579e8"
  },
+ "_kbusGetSizeOfBar2PageDir_GM107": {
+  "file": "src/nvidia/src/kernel/gpu/bus/arch/maxwell/kern_bus_gm107.c",
+  "sha256": "dbd64194aff64dfc67a323df780feaefa44a22b42abb8a06c53bc78300459fff",
+  "body_sha256": "dbd64194aff64dfc67a323df780feaefa44a22b42abb8a06c53bc78300459fff"
+ },
  "_kgspDecodeGspStaticInfo": {
   "file": "src/nvidia/src/kernel/gpu/gsp/kernel_gsp.c",
   "sha256": "8d1cabdae9792a85b61dd49d77ea159922220b50c2e060a36b8f7516a615a2c4",
   "body_sha256": "8d1cabdae9792a85b61dd49d77ea159922220b50c2e060a36b8f7516a615a2c4"
+ },
+ "_memUtilsAllocCe_GM107": {
+  "file": "src/nvidia/src/kernel/gpu/mem_mgr/arch/maxwell/mem_utils_gm107.c",
+  "sha256": "cac5ecfa060841661a669bb912eb38a0ea372a3ea55b80b23185a4a56ed839a9",
+  "body_sha256": "cac5ecfa060841661a669bb912eb38a0ea372a3ea55b80b23185a4a56ed839a9"
  },
  "_nv04ControlWithSecInfo": {
   "file": "src/nvidia/src/kernel/rmapi/entry_points.c",
@@ -49,15 +59,60 @@
   "sha256": "f4ad0b245b3a988beef4f932ce026d4961085a3b968cec49753ca51153eea889",
   "body_sha256": "f4ad0b245b3a988beef4f932ce026d4961085a3b968cec49753ca51153eea889"
  },
+ "ceIsCeGrce": {
+  "file": "src/nvidia/src/kernel/gpu/ce/kernel_ce_shared.c",
+  "sha256": "bab020e6d2e7c22f8f34fa0b8ee73a8742612e2c7a9571b6c5566df3ab7b7f9b",
+  "body_sha256": "bab020e6d2e7c22f8f34fa0b8ee73a8742612e2c7a9571b6c5566df3ab7b7f9b"
+ },
+ "channelAllocate": {
+  "file": "src/nvidia/src/kernel/rmapi/nv_gpu_ops.c",
+  "sha256": "c18bcad4338a558907f9f0341d104fc32e3fa8b7b3ed321ea7676b4cb46b35a5",
+  "body_sha256": "c18bcad4338a558907f9f0341d104fc32e3fa8b7b3ed321ea7676b4cb46b35a5"
+ },
+ "circularQueueInitCommon": {
+  "file": "src/nvidia/src/libraries/containers/queue.c",
+  "sha256": "4083839cd81dae27f866b59f76220b3994430b1109773757b0930fc37fc6b240",
+  "body_sha256": "4083839cd81dae27f866b59f76220b3994430b1109773757b0930fc37fc6b240"
+ },
+ "circularQueueInitNonManaged_IMPL": {
+  "file": "src/nvidia/src/libraries/containers/queue.c",
+  "sha256": "234460140550e5767de08fa3ae9aeaae4a3c116eaddcffee42d837fcce81558d",
+  "body_sha256": "234460140550e5767de08fa3ae9aeaae4a3c116eaddcffee42d837fcce81558d"
+ },
+ "circularQueueIsEmpty_IMPL": {
+  "file": "src/nvidia/src/libraries/containers/queue.c",
+  "sha256": "ad3587a64b3b4203fb6b82cf99165679f30730d0c8a2f3d6be7ac4ba35562777",
+  "body_sha256": "ad3587a64b3b4203fb6b82cf99165679f30730d0c8a2f3d6be7ac4ba35562777"
+ },
+ "circularQueuePopAndCopyNonManaged_IMPL": {
+  "file": "src/nvidia/src/libraries/containers/queue.c",
+  "sha256": "08f770c15796a16c5c82da976d7e0c330252d319284c7fdace9553ff8990b228",
+  "body_sha256": "08f770c15796a16c5c82da976d7e0c330252d319284c7fdace9553ff8990b228"
+ },
+ "ctrlparamAcquire": {
+  "file": "src/nvidia/interface/deprecated/rmapi_deprecated_control.c",
+  "sha256": "2740ad5f9fec1a3244fc485d8c18a39d875d9141ad639473e36f73ad2810e81c",
+  "body_sha256": "2740ad5f9fec1a3244fc485d8c18a39d875d9141ad639473e36f73ad2810e81c"
+ },
  "embeddedParamCopyIn": {
   "file": "src/nvidia/src/kernel/rmapi/embedded_param_copy.c",
   "sha256": "1cd5357d3c17d3c176dbebe0468a8918c36e238cbbcd3e8e20491562404e1d6b",
   "body_sha256": "ced7acb6dc117dbd9e5fc47f2aed4447b36dc3dd62076874ccdec68cae8e4298"
  },
+ "engineAllocate": {
+  "file": "src/nvidia/src/kernel/rmapi/nv_gpu_ops.c",
+  "sha256": "695b8a27ceaa439a8f420cc223580dcf583a80d9172234a4cd5d5f163afa2b72",
+  "body_sha256": "695b8a27ceaa439a8f420cc223580dcf583a80d9172234a4cd5d5f163afa2b72"
+ },
  "eventConstruct_IMPL": {
   "file": "src/nvidia/src/libraries/nvoc/src/event_runtime.c",
   "sha256": "d8a63ce24ca6192255ff7fbbddd027f2ba4a6ebf694563322ff4f3e56c0674e8",
   "body_sha256": "d8a63ce24ca6192255ff7fbbddd027f2ba4a6ebf694563322ff4f3e56c0674e8"
+ },
+ "getGpcTpcInfo": {
+  "file": "src/nvidia/src/kernel/rmapi/nv_gpu_ops.c",
+  "sha256": "4c3b077c0da35a94813ea2096c8abf1e70cf9ac922d3429a9a19e9ea81e009f8",
+  "body_sha256": "4c3b077c0da35a94813ea2096c8abf1e70cf9ac922d3429a9a19e9ea81e009f8"
  },
  "gkflcnServiceNotificationInterrupt_IMPL": {
   "file": "src/nvidia/src/kernel/gpu/falcon/kernel_falcon.c",
@@ -68,6 +123,11 @@
   "file": "src/nvidia/src/kernel/core/gmcapi_impl.c",
   "sha256": "d00c875cbd663624e765ac28629b79c63edd295792baa8b25b4389825becd7fe",
   "body_sha256": "d00c875cbd663624e765ac28629b79c63edd295792baa8b25b4389825becd7fe"
+ },
+ "gmcapiLoadAndExecGenericBootloader": {
+  "file": "src/nvidia/src/kernel/gpu/gsp/kernel_gsp.c",
+  "sha256": "64f280113d4d381dec37108dc7df4d0154249d751548a7f0721c7b1495ca78c8",
+  "body_sha256": "64f280113d4d381dec37108dc7df4d0154249d751548a7f0721c7b1495ca78c8"
  },
  "gmcapiLoadAndExecHsBinary": {
   "file": "src/nvidia/src/kernel/gpu/gsp/kernel_gsp.c",
@@ -99,6 +159,21 @@
   "sha256": "ec3bf80172eb691d2768b08d16b99378c0b0206beb84e99a6a8792aefa4c6a88",
   "body_sha256": "ec3bf80172eb691d2768b08d16b99378c0b0206beb84e99a6a8792aefa4c6a88"
  },
+ "kbusGetSizeOfBar2PageDirs_GM107": {
+  "file": "src/nvidia/src/kernel/gpu/bus/arch/maxwell/kern_bus_gm107.c",
+  "sha256": "e5d978abd7bb27918415f2cd7b9bc389636a3dc933f821f71a0a46d43171312f",
+  "body_sha256": "e5d978abd7bb27918415f2cd7b9bc389636a3dc933f821f71a0a46d43171312f"
+ },
+ "kbusSetBarsApertureSize_GM107": {
+  "file": "src/nvidia/src/kernel/gpu/bus/arch/maxwell/kern_bus_gm107.c",
+  "sha256": "fa4dfed7abfc8e62dcb5c77b2b040c25d4d8c644ed19d720cbce1f190c767767",
+  "body_sha256": "fa4dfed7abfc8e62dcb5c77b2b040c25d4d8c644ed19d720cbce1f190c767767"
+ },
+ "kceGetFaultMethodBufferSize_IMPL": {
+  "file": "src/nvidia/src/kernel/gpu/ce/kernel_ce.c",
+  "sha256": "404716f22bac7d5074d8a5b302aee040cb62af2f24e0826e527075e4318f9d60",
+  "body_sha256": "404716f22bac7d5074d8a5b302aee040cb62af2f24e0826e527075e4318f9d60"
+ },
  "kceStateLoad_GP100": {
   "file": "src/nvidia/src/kernel/gpu/ce/arch/pascal/kernel_ce_gp100.c",
   "sha256": "4ba92347c2929db2c61e869ace652b4bf5e3f4cd37a5eb12c4cbafb813a05fd7",
@@ -124,15 +199,30 @@
   "sha256": "93b54b5faebbd52f1dabc8f2ce4bafcd2593bf9623a4fe5bbee2d1ae35c45854",
   "body_sha256": "93b54b5faebbd52f1dabc8f2ce4bafcd2593bf9623a4fe5bbee2d1ae35c45854"
  },
+ "kdispIntrRetrigger_v05_01": {
+  "file": "src/nvidia/src/kernel/gpu/disp/arch/v05/kern_disp_0501.c",
+  "sha256": "73b970fc99770e40e2fb167f2acb664074042faf3755f26a9317691148f1d27f",
+  "body_sha256": "73b970fc99770e40e2fb167f2acb664074042faf3755f26a9317691148f1d27f"
+ },
  "kflcnAllocContext_IMPL": {
   "file": "src/nvidia/src/kernel/gpu/falcon/kernel_falcon.c",
   "sha256": "115c98b33848a7d119fafd7c983bf0a5b9883f27debe74fb987f24fada3c05a4",
   "body_sha256": "115c98b33848a7d119fafd7c983bf0a5b9883f27debe74fb987f24fada3c05a4"
  },
+ "kflcnSwitchToFalcon_GA102": {
+  "file": "src/nvidia/src/kernel/gpu/falcon/arch/ampere/kernel_falcon_ga102.c",
+  "sha256": "52ed5155f2bc381ccb058585f064e6851fb38faf0b4c373ccdd78ad6a2774291",
+  "body_sha256": "52ed5155f2bc381ccb058585f064e6851fb38faf0b4c373ccdd78ad6a2774291"
+ },
  "kgmmuFmtInitLevels_GH10X": {
   "file": "src/nvidia/src/kernel/gpu/mmu/arch/hopper/kern_gmmu_fmt_gh10x.c",
   "sha256": "ab7a328416397feb44e66332dbbc41ae4da9d98464db96b64708649b889a823b",
   "body_sha256": "ab7a328416397feb44e66332dbbc41ae4da9d98464db96b64708649b889a823b"
+ },
+ "kgmmuFmtInitLevels_GP10X": {
+  "file": "src/nvidia/src/kernel/gpu/mmu/arch/pascal/kern_gmmu_fmt_gp10x.c",
+  "sha256": "5bcfdb6c4156fb77b602ac58078425f25e0e9bb35e0945d86754213c12faf4a0",
+  "body_sha256": "5bcfdb6c4156fb77b602ac58078425f25e0e9bb35e0945d86754213c12faf4a0"
  },
  "kgspGetBinArchiveGspRmBoot_GA100": {
   "file": "src/nvidia/generated/g_bindata_kgspGetBinArchiveGspRmBoot_GA100.c",
@@ -149,6 +239,16 @@
   "sha256": "99320c9f8a2347c297a76d27eecdf81d7250c8706a170264f5ea70dd2b40af03",
   "body_sha256": "99320c9f8a2347c297a76d27eecdf81d7250c8706a170264f5ea70dd2b40af03"
  },
+ "kheadWriteVblankIntrEnable_KERNEL_v05_02": {
+  "file": "src/nvidia/src/kernel/gpu/disp/head/arch/v05/kernel_head_0502.c",
+  "sha256": "647c7c856e2c887ff4df6e42a6f1ffceeaebdbd86ccde9460ce0f9c50ac2bcb8",
+  "body_sha256": "647c7c856e2c887ff4df6e42a6f1ffceeaebdbd86ccde9460ce0f9c50ac2bcb8"
+ },
+ "krcErrorSetNotifier_IMPL": {
+  "file": "src/nvidia/src/kernel/gpu/rc/kernel_rc_notification.c",
+  "sha256": "926c64a21ebc6e9abeb2839dfed8a0e5c91d090440d2c1925440236831baf504",
+  "body_sha256": "926c64a21ebc6e9abeb2839dfed8a0e5c91d090440d2c1925440236831baf504"
+ },
  "ksec2GetBinArchiveBlUcode_TU102": {
   "file": "src/nvidia/generated/g_bindata_ksec2GetBinArchiveBlUcode_TU102.c",
   "sha256": "33cef2a0315c56402c4df9bfb54b47d817b66cb9b49b041f6b528251d21de5ad",
@@ -163,6 +263,11 @@
   "file": "src/nvidia/src/kernel/gpu/mem_mgr/mem_desc.c",
   "sha256": "19861b9a73da15f86969440c40f0422f836fc3fd85ef6c307b38c104ee73b488",
   "body_sha256": "19861b9a73da15f86969440c40f0422f836fc3fd85ef6c307b38c104ee73b488"
+ },
+ "memmgrReserveZeroFbAddressAsRegion": {
+  "file": "src/nvidia/src/kernel/gpu/mem_mgr/mem_mgr.c",
+  "sha256": "0c08660cded6be26c8d4e1ce551065c1f3ba6a921a765c94aa5a995fc712667a",
+  "body_sha256": "0c08660cded6be26c8d4e1ce551065c1f3ba6a921a765c94aa5a995fc712667a"
  },
  "msgqInit": {
   "file": "src/nvidia/src/libraries/msgq/msgq.c",
@@ -179,6 +284,26 @@
   "sha256": "481489ee5aac7665782e0fef295239935fece2df38e7818f8c826eac3bf721fe",
   "body_sha256": "481489ee5aac7665782e0fef295239935fece2df38e7818f8c826eac3bf721fe"
  },
+ "nvGpuOpsDupAddressSpace": {
+  "file": "src/nvidia/src/kernel/rmapi/nv_gpu_ops.c",
+  "sha256": "4fd76396c68b4f225f0e15c1bbb379d44fd5c07d574307f854fc0c427213ca49",
+  "body_sha256": "4fd76396c68b4f225f0e15c1bbb379d44fd5c07d574307f854fc0c427213ca49"
+ },
+ "nvGpuOpsGetChannelResourcePtes": {
+  "file": "src/nvidia/src/kernel/rmapi/nv_gpu_ops.c",
+  "sha256": "1b161908e67c07bb06cf44c4366ff2d0efee4147dcd039b2512aebc09ed44fbb",
+  "body_sha256": "1b161908e67c07bb06cf44c4366ff2d0efee4147dcd039b2512aebc09ed44fbb"
+ },
+ "nvGpuOpsGetNonReplayableFaults": {
+  "file": "src/nvidia/src/kernel/rmapi/nv_gpu_ops.c",
+  "sha256": "d4280dbb71a9a7f3e098f1b088d2beafe3bca2e8e0b29b68429ac9b79c8df478",
+  "body_sha256": "d4280dbb71a9a7f3e098f1b088d2beafe3bca2e8e0b29b68429ac9b79c8df478"
+ },
+ "nvGpuOpsHasPendingNonReplayableFaults": {
+  "file": "src/nvidia/src/kernel/rmapi/nv_gpu_ops.c",
+  "sha256": "4a81fb2216786c3b4d6f4e319767dad61acf4e76252e420e15c5cd773d376612",
+  "body_sha256": "4a81fb2216786c3b4d6f4e319767dad61acf4e76252e420e15c5cd773d376612"
+ },
  "nvGpuOpsRetainChannel": {
   "file": "src/nvidia/src/kernel/rmapi/nv_gpu_ops.c",
   "sha256": "50164c548217c5089ed501f704a79e2ca55da2c2e5cb2389eb256b5ea7ce142f",
@@ -188,6 +313,11 @@
   "file": "src/nvidia/src/kernel/rmapi/nv_gpu_ops.c",
   "sha256": "22a38d0bd252ddee6f863694f8bb3ca2e00b917d5cdf254c14950da0be6e9a0d",
   "body_sha256": "22a38d0bd252ddee6f863694f8bb3ca2e00b917d5cdf254c14950da0be6e9a0d"
+ },
+ "nvGpuOpsVerifyChannel": {
+  "file": "src/nvidia/src/kernel/rmapi/nv_gpu_ops.c",
+  "sha256": "041fb6df9d3c9a97c6e8f0787fcea93cbabae86cdd82ab869edb84bb94e31e68",
+  "body_sha256": "041fb6df9d3c9a97c6e8f0787fcea93cbabae86cdd82ab869edb84bb94e31e68"
  },
  "nvUvmInterfaceAccessBitsBufAlloc": {
   "file": "kernel-open/nvidia/nv_uvm_interface.c",
@@ -599,6 +729,16 @@
   "sha256": "83255166c1680ede18866dde37ef265d48f951abcda60eee0d2c49a007264892",
   "body_sha256": "83255166c1680ede18866dde37ef265d48f951abcda60eee0d2c49a007264892"
  },
+ "osFlushCpuWriteCombineBuffer": {
+  "file": "src/nvidia/arch/nvalloc/unix/src/os.c",
+  "sha256": "5c078f6ec9f56f6211c6137f70f86b149359c8a1a664896761e0b9257fad76c2",
+  "body_sha256": "5c078f6ec9f56f6211c6137f70f86b149359c8a1a664896761e0b9257fad76c2"
+ },
+ "osGetCurrentProcessName": {
+  "file": "src/nvidia/arch/nvalloc/unix/src/os.c",
+  "sha256": "439aaec9f78139f2418c38db00b2e4c55818dc4c88183b51e6c561e1edd65d5e",
+  "body_sha256": "439aaec9f78139f2418c38db00b2e4c55818dc4c88183b51e6c561e1edd65d5e"
+ },
  "osGpuReadReg032": {
   "file": "src/nvidia/src/kernel/os/os_init.c",
   "sha256": "872c74405f682f5ea2724bfd34c9118442dbdb172e0134858c2f3eca30b72570",
@@ -608,6 +748,21 @@
   "file": "src/nvidia/src/kernel/os/os_init.c",
   "sha256": "30b82c94c9360e9dcd80e0d78dd0f34d2f02ed65e4f721ece421aec1e304d6a2",
   "body_sha256": "30b82c94c9360e9dcd80e0d78dd0f34d2f02ed65e4f721ece421aec1e304d6a2"
+ },
+ "osIsr": {
+  "file": "src/nvidia/arch/nvalloc/unix/src/unix_intr.c",
+  "sha256": "7697547b5e455e740fedf1e865fdc6a6f606e4dbb83a754ef86cbd85012a18ab",
+  "body_sha256": "7697547b5e455e740fedf1e865fdc6a6f606e4dbb83a754ef86cbd85012a18ab"
+ },
+ "osSpinLoop": {
+  "file": "src/nvidia/arch/nvalloc/unix/src/os.c",
+  "sha256": "f0636766ed5989db1662edd3a00b57831b573e25698951f1dd7b75d1cea22a0d",
+  "body_sha256": "f0636766ed5989db1662edd3a00b57831b573e25698951f1dd7b75d1cea22a0d"
+ },
+ "queueGetCount": {
+  "file": "src/nvidia/src/libraries/containers/queue.c",
+  "sha256": "564bba20f42f712bd4f63569bfa9228f0cf52dba065013c64d70381e20cc4bfc",
+  "body_sha256": "564bba20f42f712bd4f63569bfa9228f0cf52dba065013c64d70381e20cc4bfc"
  },
  "rmControlValidateClientPrivilegeAccess": {
   "file": "src/nvidia/src/kernel/rmapi/control.c",
@@ -633,6 +788,16 @@
   "file": "src/nvidia/src/kernel/rmapi/rmapi_cache.c",
   "sha256": "28e428cfdcd7bd3881d8c99cb1eb6089eae1071b130762abc83b31f7bf8823d4",
   "body_sha256": "28e428cfdcd7bd3881d8c99cb1eb6089eae1071b130762abc83b31f7bf8823d4"
+ },
+ "rmapiParamsCopyIn": {
+  "file": "src/nvidia/src/kernel/rmapi/param_copy.c",
+  "sha256": "2c43eea6690740074c6f0c68c57d3d0f9b53e4a81886c8747da9fd424981b306",
+  "body_sha256": "d589785ccc496e8793a27a18f886c94674b8ba7ace55368c3ef69df895fe2a6c"
+ },
+ "rpcGetGspStaticInfo_v14_00": {
+  "file": "src/nvidia/src/kernel/vgpu/rpc.c",
+  "sha256": "0b6c026118dcef221cd29a19f7026176c2e092378d87214537ce69e25d40f25d",
+  "body_sha256": "0b6c026118dcef221cd29a19f7026176c2e092378d87214537ce69e25d40f25d"
  },
  "rpcRmApiAlloc_GSP": {
   "file": "src/nvidia/src/kernel/vgpu/rpc.c",
@@ -664,10 +829,20 @@
   "sha256": "5c0b15ee3aeb13d5c1e9506618d4703a07c1585b1bf5c2c6967a4eac1be1d863",
   "body_sha256": "edb78a4f925d9b575e6d8903b9f131fbe01051eb33745bcabc3b2671cbe9f6f5"
  },
+ "scrubSubmitPages": {
+  "file": "src/nvidia/src/kernel/gpu/mem_mgr/phys_mem_allocator/phys_mem_allocator_util.c",
+  "sha256": "7c7dae21f4aa3081ce318f75dafce2064808d9d7af7558d411e4f4f7df5b8c9f",
+  "body_sha256": "7c7dae21f4aa3081ce318f75dafce2064808d9d7af7558d411e4f4f7df5b8c9f"
+ },
  "serverControl_ValidateCookie": {
   "file": "src/nvidia/src/kernel/rmapi/control.c",
   "sha256": "4f42a376252b55e5c3c3912df51cd278613049456ab889aacf3c42fa38ac9680",
   "body_sha256": "4f42a376252b55e5c3c3912df51cd278613049456ab889aacf3c42fa38ac9680"
+ },
+ "serverFreeResourceRpcUnderLock": {
+  "file": "src/nvidia/src/libraries/resserv/src/rs_server.c",
+  "sha256": "767a846d48df5414e8103f459f80dcfe2093ce0b0760cf36e1bcb761f8bb43ea",
+  "body_sha256": "767a846d48df5414e8103f459f80dcfe2093ce0b0760cf36e1bcb761f8bb43ea"
  },
  "stdmemValidateParams": {
   "file": "src/nvidia/src/kernel/mem_mgr/standard_mem.c",

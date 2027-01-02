@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT
+// SPDX-License-Identifier: LicenseRef-MITNC-1.1
 /* Standalone RM<->Modeset symbol bridge module (`nvidia_rs_modeset_bridge.ko`).
  *
  * Exports `nvidia_get_rm_ops` with the exact C prototype and Linux

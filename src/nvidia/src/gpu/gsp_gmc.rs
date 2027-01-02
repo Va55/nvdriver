@@ -6,7 +6,10 @@
 //! sent as a struct on the native path), and `GSP_ARGUMENTS_CACHED` has a new layout. Every layout constant here is checked by
 //! `tools/oracle_gsp_615.py` against NVIDIA's open kernel modules at tag 615.71.09, compiled with that tree's own
 //! include paths and defines; the procedures cite the reference function they follow.
+use crate::gpu::falcon_imem;
 use crate::gpu::ga10x_gsp::{wr16, wr32, wr64, Result};
+use crate::gpu::gsp_hs_falcon::{flcn_off, loader_aperture_target};
+use nv_rs_abi::NvStatus;
 
 /// `RM_PAGE_SIZE` / `RM_PAGE_SHIFT` (`rm_page_size.h`).
 pub const RM_PAGE_SIZE: u64 = 4096;
@@ -41,6 +44,10 @@ pub mod queue {
     }
     pub fn status_queue_bytes() -> u64 {
         p().status_queue_bytes as u64
+    }
+    /// [`super::queue_page_table`] of this profile's queues: `(numPtes, pageTableSize)`.
+    pub fn page_table() -> (u32, u64) {
+        super::queue_page_table(command_queue_bytes(), status_queue_bytes())
     }
 }
 
@@ -237,10 +244,7 @@ mod tests {
     #[test]
     fn default_queue_page_table_matches_get_msg_queue_params() {
         // 2 x 256 KiB = 128 pages -> 128 PTEs + ceil(128 * 8 / 4096) = 1 page of PTEs = 129; table 1032 B -> 4 KiB
-        assert_eq!(
-            queue_page_table(queue::command_queue_bytes(), queue::status_queue_bytes()),
-            (129, 0x1000)
-        );
+        assert_eq!(queue::page_table(), (129, 0x1000));
         // a 1 MiB + 256 KiB layout: 320 pages + 1 PTE page = 321 PTEs, 2568 B -> 4 KiB
         assert_eq!(queue_page_table(0x10_0000, 0x4_0000), (321, 0x1000));
         // 4 MiB + 4 MiB: 2048 pages + 4 PTE pages = 2052 PTEs, 16416 B -> 20 KiB
@@ -250,8 +254,7 @@ mod tests {
     #[test]
     fn rm_args_layout_follows_populate_gsp_rm_init_args() {
         let mut page = [0xa5u8; 0x1000];
-        let (ptes, table) =
-            queue_page_table(queue::command_queue_bytes(), queue::status_queue_bytes());
+        let (ptes, table) = queue::page_table();
         let a = RmArgs {
             shared_mem_pa: 0x1_2345_6000,
             pte_count: ptes,
@@ -1588,7 +1591,7 @@ pub enum StaticInfoError {
 impl StaticInfoError {
     pub const fn nv_status(&self) -> u32 {
         match self {
-            Self::BadKey { .. } => 0x1f,
+            Self::BadKey { .. } => NvStatus::INVALID_ARGUMENT.0,
             Self::Nvkv(crate::gpu::nvkv::DecodeError::OutOfRange { .. }) => 0x5b,
             Self::Nvkv(crate::gpu::nvkv::DecodeError::InvalidCommand { .. }) => 0x24,
         }
@@ -2187,6 +2190,23 @@ pub trait HsFalconIo {
     fn core_resume(&mut self) -> core::result::Result<(), u32>;
 }
 
+/// The status of `kgspExecuteCoreResume_TU102` (580.178.04 `kernel_gsp_tu102.c` sequencer `CORE_RESUME`, 620.73.04
+/// `kernel_gsp_falcon_tu102.c`) from what it observed: SEC2 mailbox0 is read even when the reload wait timed out,
+/// and either failure is `NV_ERR_TIMEOUT`; RISC-V not active afterwards is `NV_ERR_NOT_READY`.
+pub const fn core_resume_status(
+    reload_completed: bool,
+    sec2_mailbox0: u32,
+    riscv_active: bool,
+) -> core::result::Result<(), u32> {
+    if !reload_completed || sec2_mailbox0 != 0 {
+        Err(crate::rmapi::status::TIMEOUT.0)
+    } else if !riscv_active {
+        Err(crate::rmapi::status::NOT_READY.0)
+    } else {
+        Ok(())
+    }
+}
+
 /// The largest IMEM or DMEM transfer `exec_hs_binary` accepts. Not in the reference: falcon memories are far
 /// smaller, the sizes come from GSP-RM, and a larger one would loop for minutes (or wrap `bytesXfered`).
 const HS_DMA_MAX: u32 = 16 << 20;
@@ -2203,7 +2223,7 @@ fn hs_dma_transfer(
 ) -> core::result::Result<(), u32> {
     use hs_regs::*;
     if size > HS_DMA_MAX {
-        return Err(0x1f);
+        return Err(NvStatus::INVALID_ARGUMENT.0);
     }
     io.poll(DMATRFCMD, DMATRFCMD_FULL, 0)?;
     io.wr(DMATRFBASE, (src >> 8) as u32);
@@ -2232,17 +2252,14 @@ pub fn exec_hs_binary(
 ) -> core::result::Result<(), u32> {
     use hs_regs::*;
     if p.ucode_imem_size > HS_DMA_MAX || p.ucode_dmem_size > HS_DMA_MAX {
-        return Err(0x1f);
+        return Err(NvStatus::INVALID_ARGUMENT.0);
     }
     if let Err(s) = io.wait_processor_suspend() {
         let _ = io.rd(MAILBOX0); // printed by the reference
         return Err(s);
     }
     io.falcon_reset()?;
-    // kflcnDisableCtxReq_TU102
-    let ctl = io.rd(FBIF_CTL);
-    io.wr(FBIF_CTL, ctl | (1 << 7)); // ALLOW_PHYS_NO_CTX
-    io.wr(DMACTL, 0);
+    disable_ctx_req_tu102(&mut GspFalcon(io));
     // TRANSCFG(0): TARGET LOCAL_FB, MEM_TYPE PHYSICAL, ENGINE_ID_FLAG BAR2_FN0
     let cfg = io.rd(FBIF_TRANSCFG0);
     io.wr(FBIF_TRANSCFG0, (cfg & !0x0001_0007) | (1 << 2));
@@ -2283,12 +2300,244 @@ pub fn exec_hs_binary(
     io.core_resume()
 }
 
+/// Register access relative to one falcon's base (`NV_PGSP`, `NV_PSEC`): the TU102 falcon HAL steps that run on
+/// either engine.
+pub trait FalconRegs {
+    fn frd(&mut self, off: u32) -> u32;
+    fn fwr(&mut self, off: u32, value: u32);
+}
+
+/// An [`HsFalconIo`] seen from the GSP falcon's base.
+struct GspFalcon<'a, I>(&'a mut I);
+
+impl<I: HsFalconIo> FalconRegs for GspFalcon<'_, I> {
+    fn frd(&mut self, off: u32) -> u32 {
+        self.0.rd(hs_regs::FALCON + off)
+    }
+    fn fwr(&mut self, off: u32, value: u32) {
+        self.0.wr(hs_regs::FALCON + off, value)
+    }
+}
+
+/// `kflcnDisableCtxReq_TU102` (the HAL of TU10x through AD10x): `FBIF_CTL.ALLOW_PHYS_NO_CTX`, `DMACTL` 0.
+pub fn disable_ctx_req_tu102(f: &mut impl FalconRegs) {
+    const FBIF_CTL: u32 = hs_regs::FBIF_CTL - hs_regs::FALCON;
+    let ctl = f.frd(FBIF_CTL);
+    f.fwr(FBIF_CTL, ctl | (1 << 7));
+    f.fwr(flcn_off::DMACTL, 0);
+}
+
+/// `s_dmemCopyTo_TU102` (`kernel_gsp_falcon_tu102.c`): `src` into DMEM at `dst` through port 0 with auto-increment.
+/// `wr` takes the falcon-relative register offset. Nothing is written for an empty `src`; a `dst` or length that is
+/// not a word multiple is `NV_ERR_INVALID_ARGUMENT`.
+pub fn dmem_copy_tu102(
+    wr: &mut impl FnMut(u32, u32),
+    dst: u32,
+    src: &[u8],
+) -> core::result::Result<(), u32> {
+    if src.is_empty() {
+        return Ok(());
+    }
+    if dst & 3 != 0 || src.len() & 3 != 0 {
+        return Err(NvStatus::INVALID_ARGUMENT.0);
+    }
+    // kflcnMaskDmemAddr_TU102 (OFFS 7:2 | BLK 15:8), AINCW
+    wr(flcn_off::DMEMC_0, (dst & 0xfffc) | flcn_off::MEMC_AINCW);
+    for i in (0..src.len()).step_by(4) {
+        wr(flcn_off::DMEMD_0, crate::le::idx::u32(src, i));
+    }
+    Ok(())
+}
+
+/// `s_imemCopyTo_TU102`: `src` into IMEM at `dst` through port 0 with auto-increment, each 256-byte block tagged
+/// from `tag >> 8` on. `dst` must be block aligned and the length a word multiple (`NV_ERR_INVALID_ARGUMENT`);
+/// nothing is written for an empty `src`.
+pub fn imem_copy_tu102(
+    wr: &mut impl FnMut(u32, u32),
+    dst: u32,
+    src: &[u8],
+    secure: bool,
+    tag: u32,
+) -> core::result::Result<(), u32> {
+    if src.is_empty() {
+        return Ok(());
+    }
+    if dst & 0xff != 0 || src.len() & 3 != 0 {
+        return Err(NvStatus::INVALID_ARGUMENT.0);
+    }
+    // kflcnMaskImemAddr_TU102 (OFFS 7:2 | BLK 15:8), AINCW, SECURE; the sequence is the GV100 loader's
+    let Ok(()) = falcon_imem::write_words(
+        &mut |o, v| {
+            wr(o, v);
+            Ok::<(), core::convert::Infallible>(())
+        },
+        flcn_off::IMEMC_0,
+        secure,
+        dst,
+        tag,
+        src.as_chunks::<4>()
+            .0
+            .iter()
+            .map(|word| crate::le::idx::u32(word, 0)),
+    );
+    Ok(())
+}
+
+/// The generic falcon bootloader (`ksec2GetGenericBlUcode_TU102`): its image and `RM_FLCN_BL_DESC`.
+#[derive(Clone, Copy)]
+pub struct GenericBl<'a> {
+    pub image: &'a [u8],
+    pub start_tag: u32,
+    pub code_size: u32,
+}
+
+impl GenericBl<'static> {
+    /// The bootloader bundled from `g_bindata_ksec2GetBinArchiveBlUcode_TU102.c` (identical in 580.178.04 and in
+    /// every GMCAPI release, image and descriptor).
+    pub const TU102: Self = Self {
+        image: crate::gpu::gsp_ucode::FALCON_BL_TU102,
+        start_tag: crate::gpu::gsp_ucode::FALCON_BL_START_TAG,
+        code_size: crate::gpu::gsp_ucode::FALCON_BL_CODE_SIZE,
+    };
+}
+
+/// `GspLoadExecGenericBootloaderParams` (`rmgspseq.h`), the request of `GMCAPI_CMD_EXEC_GENERIC_BOOTLOADER`: the
+/// same layout in every GMCAPI release (`tools/gmc_facts.py` INVARIANTS `genbl.*`, `bldesc.*`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct GenericBlParams {
+    /// `RM_FLCN_BL_DMEM_DESC`, written to DMEM as GSP-RM sent it
+    pub dmem_desc: [u8; crate::gpu::ga10x_gsp::BL_DMEM_DESC_BYTES],
+    pub dmem_desc_size: u32,
+    /// `kchan::ADDR_SYSMEM` or `kchan::ADDR_FBMEM`
+    pub addr_space: u32,
+    /// `kchan::MEMORY_CACHED` or `kchan::MEMORY_UNCACHED`
+    pub cpu_cache_attrib: u32,
+}
+
+impl GenericBlParams {
+    /// `sizeof(GspLoadExecGenericBootloaderParams)`
+    pub const BYTES: usize = 112;
+    /// `offsetof(RM_FLCN_BL_DMEM_DESC, ctxDma)`
+    const CTX_DMA: usize = 0x20;
+
+    pub fn decode(b: &[u8]) -> Option<Self> {
+        use crate::gpu::ga10x_gsp::BL_DMEM_DESC_BYTES as D;
+        if b.len() < Self::BYTES {
+            return None;
+        }
+        // Filled in place: moving the finished array can become a `memcpy` call, which the kernel object must not have.
+        let mut params = Some(Self {
+            dmem_desc: [0; D],
+            dmem_desc_size: crate::le::idx::u32(b, D),
+            addr_space: crate::le::idx::u32(b, D + 4),
+            cpu_cache_attrib: crate::le::idx::u32(b, D + 8),
+        });
+        if let Some(params) = &mut params {
+            crate::le::idx::copy(&mut params.dmem_desc, &b[..D]);
+        }
+        params
+    }
+
+    pub fn ctx_dma(&self) -> u32 {
+        crate::le::idx::u32(&self.dmem_desc, Self::CTX_DMA)
+    }
+}
+
+/// `s_setupLoader` (`kernel_gsp_falcon_tu102.c`) on the GSP falcon: `DisableCtxReq`, the aperture of `ctx_dma`
+/// for the address space (`s_setupLoaderAperture`: FB -> LOCAL_FB, cached system memory -> COHERENT_SYSMEM,
+/// uncached -> NONCOHERENT_SYSMEM, MEM_TYPE PHYSICAL; any other pair is `NV_ERR_INVALID_ARGUMENT`), the DMEM
+/// descriptor at DMEM 0, the bootloader's code at the top of IMEM tagged from its start tag, `BOOTVEC` there.
+/// 580's `s_prepareHsFalconWithLoader` (FWSEC on Turing) is this with cached system memory.
+pub fn setup_loader(
+    io: &mut impl HsFalconIo,
+    desc: &[u8],
+    ctx_dma: u32,
+    addr_space: u32,
+    cpu_cache_attrib: u32,
+    bl: &GenericBl,
+    wrap_imem: bool,
+) -> core::result::Result<(), u32> {
+    use hs_regs::*;
+    let bl_size = bl.code_size.next_multiple_of(BLK);
+    // the reference reads blSize bytes of its bindata image, which always holds them
+    let code = bl
+        .image
+        .get(..bl_size as usize)
+        .ok_or(NvStatus::INVALID_ARGUMENT.0)?;
+    disable_ctx_req_tu102(&mut GspFalcon(io));
+    let target =
+        loader_aperture_target(addr_space, cpu_cache_attrib).ok_or(NvStatus::INVALID_ARGUMENT.0)?;
+    let cfg = FBIF_TRANSCFG0 + 4 * ctx_dma;
+    let v = io.rd(cfg);
+    io.wr(cfg, (v & !0x7) | target | 1 << 2);
+    dmem_copy_tu102(&mut |o, v| io.wr(FALCON + o, v), 0, desc)?;
+    // HWCFG.IMEM_SIZE (8:0, blocks); the reference's NvU32 arithmetic wraps. Not `falcon_imem::bootloader_transfer`
+    // (GV100 SEC2, `_nv028470rm`): that derives the tag and size from a 16-byte metadata record and refuses an image
+    // larger than IMEM, where this follows `s_setupLoader`, which wraps; the register stream is shared
+    // (`falcon_imem::write_words`).
+    let imem_blocks = io.rd(FALCON + crate::gpu::falcon_ls_start::HWCFG) & 0x1ff;
+    // FWSEC requires the whole image to fit before any IMEM write.
+    let blocks = bl_size / BLK;
+    if !wrap_imem && imem_blocks < blocks {
+        return Err(NvStatus::INVALID_ARGUMENT.0);
+    }
+    let dst = imem_blocks.wrapping_sub(blocks) << 8;
+    let tag = bl.start_tag << 8;
+    imem_copy_tu102(&mut |o, v| io.wr(FALCON + o, v), dst, code, false, tag)?;
+    io.wr(BOOTVEC, tag);
+    Ok(())
+}
+
+/// `kgspLoadAndExecuteGenericBootloader_TU102` (615+ `kernel_gsp_falcon_tu102.c`), the CPU side of GMCAPI
+/// `EXEC_GENERIC_BOOTLOADER` on TU10x/TU11x/GA100: check `ctxDma` (`< TRANSCFG__SIZE_1`, 8) and the descriptor
+/// size, wait for the GSP core to suspend, reset the falcon, `DisableCtxReq`, keep `TRANSCFG(ctxDma)`,
+/// [`setup_loader`], `MAILBOX0 = FLCN_ERR_BINARY_NOT_STARTED`, start, wait for halt, put `TRANSCFG(ctxDma)` back,
+/// resume the GSP core. A failure returns the reference's `NV_STATUS` and leaves `TRANSCFG` as it is, as the
+/// reference does.
+pub fn exec_generic_bootloader(
+    io: &mut impl HsFalconIo,
+    p: &GenericBlParams,
+    bl: &GenericBl,
+) -> core::result::Result<(), u32> {
+    use hs_regs::*;
+    let ctx_dma = p.ctx_dma();
+    if ctx_dma >= flcn_off::FBIF_TRANSCFG_SIZE_1
+        || p.dmem_desc_size as usize != crate::gpu::ga10x_gsp::BL_DMEM_DESC_BYTES
+    {
+        return Err(NvStatus::INVALID_ARGUMENT.0);
+    }
+    if let Err(s) = io.wait_processor_suspend() {
+        let _ = io.rd(MAILBOX0); // printed by the reference
+        return Err(s);
+    }
+    io.falcon_reset()?;
+    disable_ctx_req_tu102(&mut GspFalcon(io));
+    let cfg = FBIF_TRANSCFG0 + 4 * ctx_dma;
+    let saved = io.rd(cfg);
+    setup_loader(
+        io,
+        &p.dmem_desc,
+        ctx_dma,
+        p.addr_space,
+        p.cpu_cache_attrib,
+        bl,
+        true,
+    )?;
+    io.wr(MAILBOX0, ERR_BINARY_NOT_STARTED);
+    io.start_cpu();
+    io.wait_for_halt()?;
+    io.wr(cfg, saved);
+    io.core_resume()
+}
+
 /// A GMCAPI event after the checks of `gmcapiDispatch` (called with no output buffer).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum GmcEvent {
     /// `gmcapiLoadAndExecHsBinary` -> `kgspLoadAndExecuteHsBinary_GA102`.
     ExecHsBinary(HsBinaryParams),
-    /// Another `GMCAPI_KERNEL` command (generic bootloader, resume done, vGPU, MMU fault queued).
+    /// `gmcapiLoadAndExecGenericBootloader` -> `kgspLoadAndExecuteGenericBootloader_TU102`.
+    ExecGenericBootloader(GenericBlParams),
+    /// Another `GMCAPI_KERNEL` command (resume done, vGPU, MMU fault queued).
     Kernel(&'static crate::profile::gmc_keys::gmcapi::Entry),
     /// A `GMCAPI_PHYSICAL` command: the reference would forward it to GSP-RM again.
     Physical(&'static crate::profile::gmc_keys::gmcapi::Entry),
@@ -2319,6 +2568,12 @@ pub fn check_gmc_event(command: u32, data: &[u8]) -> core::result::Result<GmcEve
         // request_size (80) was checked above
         return HsBinaryParams::decode(data)
             .map(GmcEvent::ExecHsBinary)
+            .ok_or(gmc::err_request_size_too_small());
+    }
+    if e.id == crate::gpu::gsp_rpc::gmcapi_cmd::EXEC_GENERIC_BOOTLOADER {
+        // request_size (112) was checked above
+        return GenericBlParams::decode(data)
+            .map(GmcEvent::ExecGenericBootloader)
             .ok_or(gmc::err_request_size_too_small());
     }
     Ok(GmcEvent::Kernel(e))

@@ -110,6 +110,9 @@ void nv_rs_hwmon_invalidate_mem_clk(u32 gpu_id);
 /* The same for the core voltage, when the telemetry tick finds no valid reading. */
 void nv_rs_hwmon_invalidate_volt(u32 gpu_id);
 
+/* The same for the live GPU die temperature, when a telemetry sample is rejected. */
+void nv_rs_hwmon_invalidate_temp(u32 gpu_id);
+
 /* Prepare/retire the PCIe GV100 worker's cache-only channels. Samples are visible
  * after worker_ready. For each channel the worker reserves a one-shot acquisition
  * ID (0 if retired) and records CLOCK_MONOTONIC time before reading. A new

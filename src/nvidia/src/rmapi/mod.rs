@@ -56,6 +56,7 @@ pub mod pid_info;
 pub mod power_log;
 pub mod prom_copy;
 pub mod providers;
+pub mod r470_compat;
 pub mod r620_translate;
 pub(crate) mod resource_lookup;
 pub mod rusd;

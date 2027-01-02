@@ -22,7 +22,7 @@ class LegacySensorProvenanceTests(unittest.TestCase):
         fan_start = update.index("        if !f.is_gv100() {")
         fan_end = update.index("        let cur_gpc_khz", fan_start)
         util_start = update.index("        f.live_video_util =")
-        util_end = update.index("        let power_mw =", util_start)
+        util_end = update.index("        let power =", util_start)
         sample_start = update.index("nv_rs_core::gpu::hwmon_telemetry::HwmonSample::from_optional_readings(")
         sample_end = update.index(";", sample_start)
         fixture = Path(__file__).with_suffix(".rs").read_text(encoding="utf-8")
@@ -34,7 +34,7 @@ class LegacySensorProvenanceTests(unittest.TestCase):
     def test_hwmon_adapter(self):
         fixture = ROOT / "tests/hwmon-mock"
         run_c_harness("hwmon", (fixture / "fixture.c").read_text(),
-                      ("-std=gnu11", "-O2", "-I", str(fixture)))
+                      ("-std=gnu11", "-O2", "-DNV_RS_GPL_HWMON", "-I", str(fixture)))
 
 
 if __name__ == "__main__":

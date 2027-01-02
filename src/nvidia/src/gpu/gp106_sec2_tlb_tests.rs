@@ -190,3 +190,197 @@ fn run(bus: &mut Bus, mapping: &Mapping, publication: bool) -> Result<NvStatus, 
         invalidate(bus, mapping).map(|()| NvStatus::OK)
     }
 }
+
+struct FaultBus {
+    reads: Vec<(u32, u32)>,
+    read_idx: usize,
+    writes: Vec<(u32, u32)>,
+    timeout_status: NvStatus,
+    diagnostics: u32,
+}
+
+impl FaultBus {
+    fn new(reads: &[(u32, u32)], timeout_status: NvStatus) -> Self {
+        Self {
+            reads: reads.to_vec(),
+            read_idx: 0,
+            writes: Vec::new(),
+            timeout_status,
+            diagnostics: 0,
+        }
+    }
+}
+
+impl RegisterIo for FaultBus {
+    fn read32(&mut self, address: u32) -> Result<u32, NvStatus> {
+        let &(expected, value) = self
+            .reads
+            .get(self.read_idx)
+            .expect("unexpected extra read32");
+        assert_eq!(address, expected);
+        self.read_idx += 1;
+        Ok(value)
+    }
+
+    fn write32(&mut self, address: u32, value: u32) -> Result<(), NvStatus> {
+        self.writes.push((address, value));
+        Ok(())
+    }
+}
+
+impl Io for FaultBus {
+    type Timer = ();
+    fn timeout_start(&mut self, _flags: u32) -> Result<(), NvStatus> {
+        Ok(())
+    }
+    fn timeout_check(&mut self, _: &mut (), _line: u32) -> Result<NvStatus, NvStatus> {
+        Ok(self.timeout_status)
+    }
+    fn reset_thread_timeout(&mut self) -> Result<NvStatus, NvStatus> {
+        Ok(NvStatus::OK)
+    }
+    fn flush_timeout_diagnostic(&mut self) -> Result<(), NvStatus> {
+        self.diagnostics += 1;
+        Ok(())
+    }
+}
+
+fn sample_mapping() -> Mapping {
+    Mapping::new(
+        [0x200000, 0x12345000, 0x201000, 0x202000, 0x203000, 0x204000],
+        0x100000,
+        4096,
+    )
+    .unwrap()
+}
+
+#[test]
+fn invalidate_and_publish_reject_pri_faults_and_bus_loss() {
+    let mapping = sample_mapping();
+    let invalid_state = crate::rmapi::status::INVALID_STATE;
+
+    // 1. Happy path for both invalidate() and publish().
+    {
+        let mut bus = FaultBus::new(
+            &[(0x100c80, 0x10000), (0x100c80, 0x8000), (0x70000, 0)],
+            NvStatus::OK,
+        );
+        assert_eq!(invalidate(&mut bus, &mapping), Ok(()));
+        assert_eq!(
+            bus.writes,
+            [
+                (0x100cb8, (0x12345000u32 >> 12) << 4),
+                (0x100cec, 0),
+                (0x100cbc, 0x8000_0081),
+                (0x70000, 1),
+            ]
+        );
+    }
+    {
+        let mut bus = FaultBus::new(
+            &[
+                (0x70000, 0),
+                (0x100c80, 0x10000),
+                (0x100c80, 0x8000),
+                (0x70000, 0),
+            ],
+            NvStatus::OK,
+        );
+        assert_eq!(
+            publish(&mut bus, &mapping),
+            Ok(Publication {
+                pre_flush: NvStatus::OK
+            })
+        );
+    }
+
+    // 2. PRI fault or bus loss during Space wait (0x100c80): fails closed with zero writes.
+    //    Notably 0xffff_ffff and 0xbadf_5000 have bits in 0xff0000 set.
+    for bad in [0xffff_ffffu32, 0xbadf_5000, 0xbad0_0001] {
+        let mut bus = FaultBus::new(&[(0x100c80, bad)], NvStatus::OK);
+        assert_eq!(
+            invalidate(&mut bus, &mapping),
+            Err(Error::Service(invalid_state))
+        );
+        assert!(bus.writes.is_empty());
+    }
+
+    // 3. PRI fault or bus loss during Ack wait (0x100c80): fails closed without starting flush.
+    //    Notably 0xffff_ffff and 0xbadf_8000 have bit 15 (0x8000) set.
+    for bad in [0xffff_ffffu32, 0xbadf_8000, 0xbad0_0002] {
+        let mut bus = FaultBus::new(&[(0x100c80, 0x10000), (0x100c80, bad)], NvStatus::OK);
+        assert_eq!(
+            invalidate(&mut bus, &mapping),
+            Err(Error::Service(invalid_state))
+        );
+        assert_eq!(
+            bus.writes,
+            [
+                (0x100cb8, (0x12345000u32 >> 12) << 4),
+                (0x100cec, 0),
+                (0x100cbc, 0x8000_0081),
+            ]
+        );
+    }
+
+    // 4. PRI fault or bus loss during post-invalidate flush poll (0x70000):
+    //    0xbadf_5000 has low bits 1:0 clear and must NOT report Ok(()).
+    for bad in [0xffff_ffffu32, 0xbadf_5000, 0xbad0_0003] {
+        let mut bus = FaultBus::new(
+            &[(0x100c80, 0x10000), (0x100c80, 0x8000), (0x70000, bad)],
+            NvStatus::OK,
+        );
+        assert_eq!(
+            invalidate(&mut bus, &mapping),
+            Err(Error::Service(invalid_state))
+        );
+        assert_eq!(bus.diagnostics, 0);
+    }
+
+    // 5. PRI fault or bus loss during publish() pre-flush stops before invalidate().
+    for bad in [0xffff_ffffu32, 0xbadf_5000, 0xbad0_0000] {
+        let mut bus = FaultBus::new(&[(0x70000, bad)], NvStatus::OK);
+        assert_eq!(
+            publish(&mut bus, &mapping),
+            Err(Error::Service(invalid_state))
+        );
+        assert_eq!(bus.writes, [(0x70000, 1)]);
+    }
+
+    // 6. PRI fault or bus loss on either timeout-diagnostic read of 0x70000 fails closed without
+    //    calling flush_timeout_diagnostic().
+    for bad in [0xffff_ffffu32, 0xbadf_5000, 0xbad0_0000] {
+        let mut bus1 = FaultBus::new(
+            &[
+                (0x100c80, 0x10000),
+                (0x100c80, 0x8000),
+                (0x70000, 3),
+                (0x70000, 3),
+                (0x70000, bad),
+            ],
+            NvStatus(0x65),
+        );
+        assert_eq!(
+            invalidate(&mut bus1, &mapping),
+            Err(Error::Service(invalid_state))
+        );
+        assert_eq!(bus1.diagnostics, 0);
+
+        let mut bus2 = FaultBus::new(
+            &[
+                (0x100c80, 0x10000),
+                (0x100c80, 0x8000),
+                (0x70000, 3),
+                (0x70000, 3),
+                (0x70000, 3),
+                (0x70000, bad),
+            ],
+            NvStatus(0x65),
+        );
+        assert_eq!(
+            invalidate(&mut bus2, &mapping),
+            Err(Error::Service(invalid_state))
+        );
+        assert_eq!(bus2.diagnostics, 0);
+    }
+}

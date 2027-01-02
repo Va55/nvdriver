@@ -22,24 +22,30 @@ Enforces all AGENTS.md safety rules:
 from __future__ import annotations
 
 import argparse
+import contextlib
 import json
 import os
 import re
+import select
+import signal
+import socket
+import struct
 import subprocess
 import sys
+import tempfile
 import time
 import uuid
 from pathlib import Path
-from typing import NamedTuple
+from typing import IO, Callable, Iterator, NamedTuple
 
 if __package__:
     from . import dma_retention
-    from .gpu_binding import (HOST_LOCK, TAINT_DIE_BIT, TIMED_OUT, dirty_marks, dirty_sentinel, kernel_health,
-                              no_interrupt, normalize_bdf, refuse_override, stops_like_ctrl_c)
+    from .gpu_binding import (HOST_LOCK, KILL_TIMEOUT, LOCK_MARKER, TAINT_DIE_BIT, TIMED_OUT, TIMEOUTS, dirty_marks,
+                              dirty_sentinel, kernel_health, lock_run, no_interrupt, normalize_bdf, refuse_override, stops_like_ctrl_c, waiting_stops)
 else:
     import dma_retention
-    from gpu_binding import (HOST_LOCK, TAINT_DIE_BIT, TIMED_OUT, dirty_marks, dirty_sentinel, kernel_health,
-                             no_interrupt, normalize_bdf, refuse_override, stops_like_ctrl_c)
+    from gpu_binding import (HOST_LOCK, KILL_TIMEOUT, LOCK_MARKER, TAINT_DIE_BIT, TIMED_OUT, TIMEOUTS, dirty_marks,
+                             dirty_sentinel, kernel_health, lock_run, no_interrupt, normalize_bdf, refuse_override, stops_like_ctrl_c, waiting_stops)
 
 ROOT = Path(__file__).resolve().parents[1]
 SUITE_SRC = ROOT / "tools/cuda_parity_suite.c"
@@ -71,24 +77,119 @@ PROFILES = {
 
 
 LOCK_BUSY = (f"ABORT: cannot lock {HOST_LOCK}: another tool that loads nvidia_rs or gives a GPU back is running, "
-             "or sudo or flock failed!")
+             "or sudo or python3 failed!")
 
 
-def host_lock() -> subprocess.Popen:
-    """Start a root process that says "locked" once it has HOST_LOCK, and holds it until its stdin is closed.
-
-    The file is only for root, so that no other user can hold it. Ctrl-C must not end the lock before the teardown.
-    Each command of sh_to_end() inherits our end of that stdin: killing this tool does not free the lock meanwhile."""
-    holder = subprocess.Popen(
-        ["sudo", "sh", "-c", 'trap "" INT TERM HUP; umask 077; exec flock -n "$0" sh -c "echo locked; cat"', str(HOST_LOCK)],
-        stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True)
-    os.set_inheritable(holder.stdin.fileno(), True)
-    return holder
+SUDO_TIMEOUT = 600  # seconds for take_host_lock.py: sudo can ask for a password first
+FD_SIZE = struct.calcsize("i")  # of an open file in a message
+NO_FILE = -1
 
 
-def has_lock(holder: subprocess.Popen) -> bool:
-    """Wait for the answer of host_lock()."""
-    return holder.stdout.readline() == "locked\n"
+def files_in(records: list[tuple[int, int, bytes]]) -> Iterator[int]:
+    """Each open file that came with a message."""
+    for level, kind, content in records:
+        if (level, kind) == (socket.SOL_SOCKET, socket.SCM_RIGHTS):
+            for start in range(0, len(content) - FD_SIZE + 1, FD_SIZE):
+                yield int.from_bytes(content[start:start + FD_SIZE], sys.byteorder)
+
+
+def receive_lock(sock: socket.socket, files: list[int]) -> bool:
+    """Put all open files that came with the message of take_host_lock.py into `files`. Is it what it has to be?
+
+    files[0] is there already, because there is room for one only. Whoever has the list closes what is in it."""
+    data, records, flags, _ = sock.recvmsg(len(LOCK_MARKER) + 1, socket.CMSG_LEN(FD_SIZE), socket.MSG_CMSG_CLOEXEC)
+    try:
+        for place, file in enumerate(files_in(records)):
+            files[place:place + 1] = [file]
+    except BaseException:
+        for file in files_in(records):
+            if file not in files:
+                quietly(os.close, file)
+        raise
+    cut = flags & (socket.MSG_CTRUNC | socket.MSG_TRUNC)
+    return (data == LOCK_MARKER and not cut and len(records) == 1 and records[0][:2] == (socket.SOL_SOCKET, socket.SCM_RIGHTS)
+            and len(records[0][2]) == FD_SIZE)
+
+
+def quietly(step: Callable, *arguments, **options) -> None:
+    """One step of a cleanup: its failure neither stops the next step nor replaces the exception that led here."""
+    with contextlib.suppress(Exception):
+        step(*arguments, **options)
+
+
+def show(said: IO[bytes]) -> None:
+    said.seek(0)
+    print(said.read().decode(errors="replace").strip(), file=sys.stderr)
+
+
+def fetch_lock(files: list[int], mask: set[signal.Signals], said: IO[bytes]) -> bool:
+    """Let take_host_lock.py put the open lock file into `files`. True when it did that and nothing else.
+
+    For a no_interrupt() block. A stop signal ends the wait for sudo and is left waiting. `mask` is for sudo, and what it
+    says goes into `said`."""
+    helper, ends = None, ()
+    try:
+        ends = ours, theirs = socket.socketpair()
+        helper = subprocess.Popen(["sudo", "python3", str(ROOT / "tools/take_host_lock.py"), str(HOST_LOCK)], stdin=theirs, stdout=said,
+                                  stderr=said, preexec_fn=lambda: signal.pthread_sigmask(signal.SIG_SETMASK, mask))
+        theirs.close()
+        give_up = time.monotonic() + SUDO_TIMEOUT
+        while not select.select([ours], [], [], 0.1)[0]:
+            if waiting_stops():
+                return False
+            if time.monotonic() >= give_up:
+                raise TimeoutError(f"no answer after {SUDO_TIMEOUT} s")
+        right = receive_lock(ours, files)
+        ours.settimeout(KILL_TIMEOUT)
+        return helper.wait(timeout=KILL_TIMEOUT) == 0 and right and not ours.recv(1)  # and that was all
+    except TIMEOUTS as error:
+        quietly(print, error, file=sys.stderr)
+        return False
+    finally:
+        for end in ends:  # take_host_lock.py cannot pass the lock on any more, and ends
+            quietly(end.close)
+        if helper is not None:  # nothing happens to one that is over
+            quietly(helper.kill)  # not allowed for a real sudo, which can end by itself now
+            quietly(helper.wait, timeout=KILL_TIMEOUT)
+
+
+def give_up_lock(files: list[int], said: IO[bytes]) -> None:
+    """Close all files that came, and show what sudo said."""
+    for file in files:
+        if file != NO_FILE:
+            quietly(os.close, file)
+    quietly(show, said)
+
+
+def host_lock() -> int | None:
+    """Take HOST_LOCK and return its open file, or None after the reason was printed.
+
+    The file is only for root, so that no other user can hold it. take_host_lock.py opens and locks it and passes it on.
+    This process has the lock then, and so has each command of sh_to_end(): killing this tool does not free it meanwhile.
+    A stop signal has its effect after the cleanup here, whatever the caller does with it."""
+    if signal.getsignal(signal.SIGCHLD) == signal.SIG_IGN:
+        quietly(print, "SIGCHLD is ignored here, so a command that fails would look like one that worked", file=sys.stderr)
+        return None
+    lock, files = None, [NO_FILE]
+    # Not our output: a sudo that hangs can go on after us, and whoever reads our output would wait for its end.
+    said = tempfile.TemporaryFile()
+    try:
+        with no_interrupt() as mask:
+            try:
+                if fetch_lock(files, mask, said):
+                    os.set_inheritable(files[0], True)
+                    if not waiting_stops():  # the last look: one that comes later ends this process, or the except below
+                        lock = files[0]
+            finally:
+                if lock is None:
+                    give_up_lock(files, said)
+        return lock
+    except BaseException:
+        if lock is not None:
+            give_up_lock(files, said)
+        raise
+    finally:
+        quietly(said.close)
 
 
 def pci_device_id(bdf: str) -> str | None:
@@ -291,14 +392,19 @@ def main() -> int:
         if stock_id != rust_id:
             print(f"ABORT: {stock_bdf} ({stock_id}) and {rust_bdf} ({rust_id}) are not two GPUs of the same model!")
             return 1
-    with stops_like_ctrl_c(), host_lock() as lock:
-        if not has_lock(lock):
+    with stops_like_ctrl_c():
+        lock = host_lock()
+        if lock is None:
             print(LOCK_BUSY)
             return 1
-        return run_parity(args, profile, stock_bdf, rust_bdf)
+        try:
+            return run_parity(args, profile, stock_bdf, rust_bdf, lock_run(lock))
+        finally:
+            os.close(lock)
 
 
-def run_parity(args: argparse.Namespace, profile: Profile, stock_bdf: str, rust_bdf: str) -> int:
+def run_parity(args: argparse.Namespace, profile: Profile, stock_bdf: str, rust_bdf: str, run: str) -> int:
+    """`run`: the token of the lock of this host, for each gpu_binding.py that runs under it."""
     cubin = profile.cubin
     sentinel = dirty_sentinel(rust_bdf)
     # The report of the default pair is tracked in Git, another pair must not replace it.
@@ -359,13 +465,13 @@ def run_parity(args: argparse.Namespace, profile: Profile, stock_bdf: str, rust_
     # The GPU counts as dirty from here until the kernel log confirms a clean unload. So a run that raises or
     # is killed on the way leaves the mark, also when insmod fails: that can happen after the probe.
     token = uuid.uuid4()  # unmark and the restore refuse the mark of any other run
-    mark, unmark = (f"sudo python3 {ROOT}/tools/gpu_binding.py {action} {rust_bdf} --lock-held --token {token}"
+    mark, unmark = (f"sudo python3 {ROOT}/tools/gpu_binding.py {action} {rust_bdf} --lock-held {run} --token {token}"
                     for action in ("mark", "unmark"))
     try:
         if sentinel not in already_dirty:
             sh_to_end(mark)  # fails when there is a mark
         if Path(f"/sys/bus/pci/devices/{rust_bdf}/driver").exists():
-            sh_to_end(f"sudo python3 {ROOT}/tools/gpu_binding.py release {rust_bdf} --lock-held")
+            sh_to_end(f"sudo python3 {ROOT}/tools/gpu_binding.py release {rust_bdf} --lock-held {run}")
     except BaseException:
         if not already_dirty:  # nvidia_rs was not loaded
             sh_to_end(unmark, check=False)
@@ -429,7 +535,7 @@ def run_parity(args: argparse.Namespace, profile: Profile, stock_bdf: str, rust_
                 print(f"UNSAFE TO REBIND STOCK NVIDIA: the suite timed out on nvidia_rs (rc={rust_proc.returncode}). Stop all GPU work!")
             print(f"Marked {sentinel}; reboot before rebinding stock nvidia. See {dmesg_out}")
             return 2
-        sh_to_end(f"sudo python3 {ROOT}/tools/gpu_binding.py restore {rust_bdf} --lock-held --after-teardown {token}")
+        sh_to_end(f"sudo python3 {ROOT}/tools/gpu_binding.py restore {rust_bdf} --lock-held {run} --after-teardown {token}")
         healthy_before_baseline = check_health()[1]
         post_base_out = "skipped (this host is not healthy)"
         if healthy_before_baseline:

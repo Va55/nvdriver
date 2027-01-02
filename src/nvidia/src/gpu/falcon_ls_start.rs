@@ -32,7 +32,10 @@
 //! `tools/check_gpu_falcon_ls_start_binary.py`; the original run with the
 //! traced register values equals transcript lines 164966-165083 (SEC2),
 //! 166382-166428 (FECS) and 167022-167028 (GPCCS) on every access of the
-//! Falcon register blocks.
+//! Falcon register blocks. Control reads fail closed with `INVALID_STATE`
+//! on PRI faults (`0xbad0_0000..=0xbadf_ffff`) and PCIe bus loss
+//! (`0xffff_ffff`) via `bar0_poll::read32_checked` (stock divergence SD-5356,
+//! matching `falcon_cpu::start` and `SD-5326` for shared `reset_phase_with`).
 //!
 //! Register offsets of the Graphics register object are BAR0 offsets on a
 //! GV100, so its writes are plain register writes here.
@@ -44,7 +47,9 @@
 //! such a refusal or a provider failure; the inner status is what the
 //! original returns.
 use super::{
-    acr_inputs, clock_gating, falcon_dmem,
+    acr_inputs,
+    bar0_poll::read32_checked,
+    clock_gating, falcon_dmem,
     nvdec_hs_run::{self as flcn, GpuFlags},
     wpr_blob,
 };
@@ -352,7 +357,7 @@ fn interface_enable<S: Io>(
     first: bool,
     second: bool,
 ) -> Result<(), NvStatus> {
-    let old = io.read32(falcon.base.wrapping_add(flcn::ITFEN))?;
+    let old = read32_checked(io, falcon.base.wrapping_add(flcn::ITFEN))?;
     let mut new = old;
     if falcon.byte_3a6 {
         new = if first { new | 1 } else { new & !1 };
@@ -375,9 +380,16 @@ impl<S: Io> flcn::Engine<S> for Sec2Reset {
         falcon: &flcn::Falcon,
         inputs: &flcn::Inputs,
     ) -> Result<(), flcn::Error> {
-        let value = io.read32(falcon.base.wrapping_add(ENGINE_RESET))?;
-        io.write32(falcon.base.wrapping_add(ENGINE_RESET), value | 1)?;
-        let value = io.read32(falcon.base.wrapping_add(ENGINE_RESET))?;
+        let before = read32_checked(io, falcon.base.wrapping_add(ENGINE_RESET))?;
+        io.write32(falcon.base.wrapping_add(ENGINE_RESET), before | 1)?;
+        let value = match read32_checked(io, falcon.base.wrapping_add(ENGINE_RESET)) {
+            Ok(value) => value,
+            Err(status) => {
+                // SD-5356: restore the pre-pulse word so bit 0 is not left asserted.
+                let _ = io.write32(falcon.base.wrapping_add(ENGINE_RESET), before);
+                return Err(status.into());
+            }
+        };
         io.write32(falcon.base.wrapping_add(ENGINE_RESET), value & !1)?;
         flcn::scrub_wait(io, falcon, inputs.gpu)
     }
@@ -412,6 +424,7 @@ fn disable<S: Io>(
                 gpu_22c8: None,
                 gpu_6d41: false,
             },
+            clock_table: clock_gating::ChipTable::Gv100,
             load_flags: 0,
             max_imem_words: 0,
             max_vpr_index_writes: 0,
@@ -486,7 +499,7 @@ fn start_with_descriptor<S: Io>(
     // _nv028530rm: interface +20 is a constant zero for SEC2; interface +70
     // builds the descriptor, whose argument address is interface +40
     // (_nv028810rm): the DMEM size of Falcon+198 less interface +28.
-    let dmem = wpr_blob::dmem_bytes(io.read32(base.wrapping_add(HWCFG))?);
+    let dmem = wpr_blob::dmem_bytes(read32_checked(io, base.wrapping_add(HWCFG))?);
     let mut descriptor = [0u8; BOOT_DESCRIPTOR_BYTES];
     crate::le::idx::copy(&mut descriptor, boot.descriptor);
     crate::le::idx::put_u32(&mut descriptor, DESCRIPTOR_ARGC, 1);
@@ -555,7 +568,8 @@ fn bootstrap_os<S: Io>(
         _ => return Err(Error::Unsupported("Falcon+d0 start")),
     }
     // Falcon+120 (_nv028554rm) and _nv028539rm(.., true, true).
-    if !falcon.falcon.byte_3b4 && io.read32(base.wrapping_add(READY_STATE))? & 0x11 == 0x11 {
+    if !falcon.falcon.byte_3b4 && read32_checked(io, base.wrapping_add(READY_STATE))? & 0x11 == 0x11
+    {
         interface_enable(io, &falcon.falcon, true, true)?;
     }
     io.gpu_section(true)?;
@@ -797,7 +811,7 @@ pub fn sec2_unload<S: Io>(
             let mut timeout = io.timeout_start(0, 0)?;
             let mut status = NvStatus::OK;
             loop {
-                let control = io.read32(falcon.falcon.base.wrapping_add(flcn::CPUCTL))?;
+                let control = read32_checked(io, falcon.falcon.base.wrapping_add(flcn::CPUCTL))?;
                 if control & flcn::CPUCTL_HALTED != 0 || status == TIMEOUT {
                     break;
                 }

@@ -6,7 +6,7 @@
  * mirror publication racing a failed poll, and preservation of static
  * limit attributes.
  *
- * Build (host):  cc -std=gnu11 -Wall -Wextra -Werror -Itests/hwmon-mock tests/hwmon-mock/fixture.c -o hwmon-fixture
+ * Build (host):  cc -std=gnu11 -Wall -Wextra -Werror -DNV_RS_GPL_HWMON -Itests/hwmon-mock tests/hwmon-mock/fixture.c -o hwmon-fixture
  * Run:           ./hwmon-fixture
  * The gate builds and runs it in tools/test_pci_bridge.sh.
  */
@@ -326,6 +326,46 @@ static void test_invalidated_memory_clock_is_gone_at_once(void)
     CHECK(mem_clock_mhz_show(&mock_dev, &dev_attr_mem_clock_mhz, buf) == -ENODATA,
           "invalidated memory clock is gone without waiting");
     CHECK(read_volt(&mock_dev, &volt) == 0 && volt == 825, "the voltage stays");
+    nv_rs_hwmon_unregister_dev(&mock_dev);
+    mock_set_hwmon_poll_ms(500);
+}
+
+static void test_invalidated_temp_is_gone_at_once(void)
+{
+    struct nv_rs_hwmon_sample m = {
+        .temp_mc = 65000,
+        .volt_mv = 825,
+        .valid_mask = NV_RS_HWMON_VALID_TEMP | NV_RS_HWMON_VALID_VOLT,
+    };
+    struct nv_rs_hwmon_sample zero_c = {
+        .temp_mc = 0,
+        .valid_mask = NV_RS_HWMON_VALID_TEMP,
+    };
+    struct nv_rs_hwmon_sample subzero_c = {
+        .temp_mc = -12000,
+        .valid_mask = NV_RS_HWMON_VALID_TEMP,
+    };
+    struct nv_rs_hwmon_sample volt_only = {
+        .volt_mv = 900,
+        .valid_mask = NV_RS_HWMON_VALID_VOLT,
+    };
+    long volt = 0;
+
+    reset_slot();
+    mock_set_hwmon_poll_ms(0);
+    CHECK(nv_rs_hwmon_register_dev(&mock_dev, 6) == 0, "register");
+    nv_rs_hwmon_update_sample(6, &zero_c);
+    CHECK(read_temp() == 0, "0 C publishes valid 0 mC");
+    nv_rs_hwmon_update_sample(6, &subzero_c);
+    CHECK(read_temp() == -12000, "-12 C publishes valid -12000 mC");
+    nv_rs_hwmon_update_sample(6, &m);
+    CHECK(read_temp() == 65000, "published temperature");
+    nv_rs_hwmon_invalidate_temp(6);
+    CHECK(read_temp() == -ENODATA, "invalidated temperature is gone without waiting");
+    CHECK(read_volt(&mock_dev, &volt) == 0 && volt == 825, "unrelated voltage stays");
+    nv_rs_hwmon_update_sample(6, &volt_only);
+    CHECK(read_temp() == -ENODATA, "later non-temp update keeps invalidated temp -ENODATA");
+    CHECK(read_volt(&mock_dev, &volt) == 0 && volt == 900, "later non-temp update refreshes voltage");
     nv_rs_hwmon_unregister_dev(&mock_dev);
     mock_set_hwmon_poll_ms(500);
 }
@@ -3071,6 +3111,7 @@ static void test_disabled_hwmon_stubs(void)
     nv_rs_hwmon_update_sample(77, &m);
     nv_rs_hwmon_mark_polled(77);
     nv_rs_hwmon_invalidate_volt(77);
+    nv_rs_hwmon_invalidate_temp(77);
     nv_rs_hwmon_set_limits(77, 15000, 85, 95);
     nv_rs_hwmon_invalidate_temp_limits(77);
     nv_rs_hwmon_unregister_dev(&mock_dev);
@@ -3096,6 +3137,7 @@ int main(void)
     test_partial_sample_without_temperature();
     test_invalidated_voltage_is_gone_at_once();
     test_invalidated_memory_clock_is_gone_at_once();
+    test_invalidated_temp_is_gone_at_once();
     test_poll_does_not_restore_an_invalidated_voltage();
     test_passive_mirror_expiry();
     test_cold_retry_throttling();

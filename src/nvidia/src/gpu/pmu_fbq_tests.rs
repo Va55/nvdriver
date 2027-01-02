@@ -5338,6 +5338,92 @@ fn receive_rejects_invalid_queue_index_without_advancing_tail_or_replaying() {
 }
 
 #[test]
+fn pri_fault_and_bus_loss_reads_fail_closed_across_msgq_and_command_head() {
+    // receive_init: PRI fault and bus loss return Err(INVALID_STATE), while a
+    // valid non-zero tail still returns Ok(INVALID_STATE).
+    for fault in [u32::MAX, 0xbad0_0001, 0xbadf_ffff] {
+        let mut model = Model::new(fault);
+        let mut transport = Transport::default();
+        assert_eq!(transport.receive_init(&mut model), Err(INVALID_STATE));
+        assert!(!transport.is_ready());
+        assert!(!transport.has_failed());
+    }
+    {
+        let mut model = Model::new(1);
+        let mut transport = Transport::default();
+        assert_eq!(transport.receive_init(&mut model), Ok(INVALID_STATE));
+        assert!(!transport.is_ready());
+    }
+
+    // receive: PRI error words on MSGQ_HEAD and MSGQ_TAIL fail closed without
+    // advancing tail; a faulted MSGQ_HEAD skips the subsequent MSGQ_TAIL read.
+    for (overrides, expect_tail_read) in [
+        (vec![(MSGQ_HEAD, Ok(0xbadf_ffff))], false),
+        (vec![(MSGQ_TAIL, Ok(0xbad0_0000))], true),
+    ] {
+        let (model, mut transport) = ready();
+        let mut io = EventModel::new(model);
+        let head = io.inner.registers[&MSGQ_HEAD];
+        let tail = io.inner.registers[&MSGQ_TAIL];
+        let trace_start = io.inner.trace.len();
+        io.inner.read_overrides.extend(overrides);
+        assert_eq!(transport.receive(&mut io, &mut []), Err(INVALID_STATE));
+        assert_eq!(io.inner.registers[&MSGQ_TAIL], tail);
+        assert_eq!(io.events.len(), 0);
+        let expected_trace = if expect_tail_read {
+            vec![
+                format!("r:{MSGQ_HEAD:x}:{head:x}"),
+                format!("r:{MSGQ_TAIL:x}:bad00000"),
+            ]
+        } else {
+            vec![format!("r:{MSGQ_HEAD:x}:badfffff")]
+        };
+        assert_eq!(&io.inner.trace[trace_start..], expected_trace.as_slice());
+    }
+
+    // retire: PRI fault or bus loss on command head fails closed without
+    // calling Elements::advance with the fault word.
+    for fault in [u32::MAX, 0xbad0_5040] {
+        let (mut model, mut transport) = ready();
+        model.registers.insert(LPQ_HEAD, 0);
+        let slot = Slot {
+            queue: Queue::Low,
+            index: 0,
+            heap_offset: 0,
+        };
+        transport.elements[Queue::Low as usize] = Elements {
+            in_use: Elements::bit(0) | Elements::bit(2),
+            tail: 0,
+        };
+        model.read_overrides.push_back((LPQ_HEAD, Ok(fault)));
+        assert_eq!(transport.retire(&mut model, slot), Err(INVALID_STATE));
+        assert_eq!(transport.elements[Queue::Low as usize].tail, 0);
+    }
+
+    // publish: fails closed on the first or second faulted head read without
+    // issuing subsequent redundant reads.
+    for fault in [u32::MAX, 0xbad0_0001] {
+        for (overrides, expected_reads) in [
+            (vec![(LPQ_HEAD, Ok(fault))], 1usize),
+            (vec![(LPQ_HEAD, Ok(0)), (LPQ_HEAD, Ok(fault))], 2usize),
+        ] {
+            let (mut model, mut transport) = ready();
+            model.read_overrides.extend(overrides);
+            let mut rpc = [0u8; 0x18];
+            rpc[1] = pmu_volt::UNIT_VOLT;
+            rpc[2] = pmu_volt::FUNC_VOLT_SET_VOLTAGE;
+            assert_eq!(transport.execute(&mut model, &mut rpc), Err(INVALID_STATE));
+            let head_reads = model
+                .trace
+                .iter()
+                .filter(|line| line.starts_with(&format!("r:{LPQ_HEAD:x}:")))
+                .count();
+            assert_eq!(head_reads, expected_reads);
+        }
+    }
+}
+
+#[test]
 fn failed_third_head_read_or_tail_store_preserves_sequence_bookkeeping() {
     for (fault, want) in [
         (Some(Ok(u32::MAX)), INVALID_STATE),

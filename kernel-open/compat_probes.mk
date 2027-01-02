@@ -196,6 +196,11 @@ NV_RS_DMABUF_H := $(srctree)/include/linux/dma-buf.h
 ifeq ($(shell grep -q 'dma_buf_invalidate_mappings' $(NV_RS_DMABUF_H) 2>/dev/null && echo y),y)
 ccflags-y += -DNV_RS_HAVE_DMABUF_INVALIDATE_MAPPINGS
 endif
+ifeq ($(shell printf '%s\n' 'extern typeof(((struct dma_buf_attach_ops *)0)->invalidate_mappings) callback;' | \
+    $(CC) $(NOSTDINC_FLAGS) $(LINUXINCLUDE) $(KBUILD_CPPFLAGS) $(KBUILD_CFLAGS) \
+    -include linux/dma-buf.h -fsyntax-only -x c - >/dev/null 2>&1 && echo y),y)
+ccflags-y += -DNV_RS_HAVE_DMABUF_OPS_INVALIDATE_MAPPINGS
+endif
 ifeq ($(shell grep -q 'dma_buf_attach_revocable' $(NV_RS_DMABUF_H) 2>/dev/null && echo y),y)
 ccflags-y += -DNV_RS_HAVE_DMABUF_ATTACH_REVOCABLE
 endif

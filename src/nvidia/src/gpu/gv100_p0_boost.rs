@@ -116,6 +116,33 @@ pub const fn resolve_auto_open_loop_gpc_ndiv(vbios_boost_ndiv: Option<u16>) -> u
     }
 }
 
+/// The highest GPC NDIV that the driver writes while it picks the rail without the V/F curve of this die
+/// ([`CardRail`], `curve == false`): the boost clock of the card's own VBIOS (`vbios_boost_mhz`, from
+/// `extract_vbios_vf_profile`: the `VPSTATE` boost entry, else its rated entry, else the P0 maximum of the
+/// `PSTATE` table), rounded down to a whole NDIV, and never below `1290 MHz`, the automatic clock. Without a
+/// VBIOS boost clock it is `1290 MHz`. `curve`: the rail comes from the curve of the die, or
+/// `v100_p0_volt_uv` fixes it; then there is no limit (`u16::MAX`). Stock divergence SD-5479.
+///
+/// Without the curve the rail comes from constants made on V100-SXM2 boards, whose VBIOS boost is
+/// `1530 MHz`, so this changes nothing there. A Tesla V100 PCIe VBIOS boosts to `1380 MHz` and asks
+/// up to `937.5 mV` at `1425 MHz` for its slowest die where the constants give `837.5 mV`: above its
+/// boost clock only the curve of the die shows that the rail is within the card's voltage table.
+#[inline]
+pub const fn no_curve_gpc_limit(curve: bool, vbios_boost_mhz: Option<u32>) -> u16 {
+    if curve {
+        return u16::MAX;
+    }
+    let ndiv = match vbios_boost_mhz {
+        Some(mhz) => clamp_gpc_ndiv(mhz.saturating_mul(2) / 15),
+        None => AUTO_OPEN_LOOP_MAX_GPC_NDIV,
+    };
+    if ndiv < AUTO_OPEN_LOOP_MAX_GPC_NDIV {
+        AUTO_OPEN_LOOP_MAX_GPC_NDIV
+    } else {
+        ndiv
+    }
+}
+
 /// Clamps a raw NDIV value into `[MIN_IDLE_GPC_NDIV, MAX_SAFE_GPC_NDIV]` (`135.0..=1530.0 MHz`).
 #[inline]
 const fn clamp_gpc_ndiv(ndiv: u32) -> u16 {
@@ -5703,6 +5730,42 @@ mod tests {
         assert_eq!(resolve_auto_open_loop_gpc_ndiv(None), 172);
         // A lower VBIOS boost clock is preserved unchanged.
         assert_eq!(resolve_auto_open_loop_gpc_ndiv(Some(160)), 160);
+    }
+
+    #[test]
+    fn without_the_curve_of_the_die_a_request_stays_at_the_vbios_boost_clock() {
+        let pcie = no_curve_gpc_limit(false, Some(1_380));
+        let sxm2 = no_curve_gpc_limit(false, Some(1_530));
+        // Tesla V100 PCIe (10de:1db4/1db6): 190 (1425 MHz) and 204 (1530 MHz) run at 184 (1380 MHz).
+        assert_eq!(pcie, 184);
+        assert_eq!(ndiv_to_khz(pcie), 1_380_000);
+        assert_eq!(
+            [180, 184, 190, 204].map(|ndiv: u16| ndiv.min(pcie)),
+            [180, 184, 184, 184]
+        );
+        // V100-SXM2: its VBIOS boost is the highest clock the driver writes, so nothing changes.
+        assert_eq!(sxm2, MAX_SAFE_GPC_NDIV);
+        // With the curve of the die, or a fixed voltage, the request is left to the rail checks (SD-5031).
+        assert_eq!(no_curve_gpc_limit(true, Some(1_380)), u16::MAX);
+        assert_eq!(no_curve_gpc_limit(true, None), u16::MAX);
+        // Never below 1290 MHz, so a request up to it, and 0 (leave the clock), passes unchanged.
+        for boost in [None, Some(0), Some(1_000), Some(1_380)] {
+            let limit = no_curve_gpc_limit(false, boost);
+            assert!(limit >= AUTO_OPEN_LOOP_MAX_GPC_NDIV, "{boost:?}");
+            for requested in [0, MIN_SAFE_GPC_NDIV, 160, AUTO_OPEN_LOOP_MAX_GPC_NDIV] {
+                assert_eq!(requested.min(limit), requested, "{boost:?}");
+            }
+        }
+        // No boost clock: 1290 MHz. One between two NDIVs rounds down; one above 1530 MHz stays at 1530.
+        assert_eq!(no_curve_gpc_limit(false, None), AUTO_OPEN_LOOP_MAX_GPC_NDIV);
+        assert_eq!(
+            no_curve_gpc_limit(false, Some(1_000)),
+            AUTO_OPEN_LOOP_MAX_GPC_NDIV
+        );
+        assert_eq!(no_curve_gpc_limit(false, Some(1_455)), 194);
+        assert_eq!(no_curve_gpc_limit(false, Some(1_387)), 184);
+        assert_eq!(no_curve_gpc_limit(false, Some(2_000)), MAX_SAFE_GPC_NDIV);
+        assert_eq!(no_curve_gpc_limit(false, Some(u32::MAX)), MAX_SAFE_GPC_NDIV);
     }
 
     #[test]

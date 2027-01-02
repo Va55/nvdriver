@@ -221,10 +221,10 @@
   {
    "section": "hardware",
    "id": "hardware:class-db-coverage",
-   "text": "Class database coverage: 615.71.09: AD102, AD103, AD104, AD106, AD107; 620.73.04: AD102, AD103, AD104, AD106, AD107, GB202, GB203, GB205, GB206, GB207. Only extracted chip definitions are compared; unlisted chips are unknown.",
+   "text": "Class database coverage: 615.71.09: AD102, AD103, AD104, AD106, AD107, TU102, TU104, TU106, TU116, TU117; 620.73.04: AD102, AD103, AD104, AD106, AD107, GB202, GB203, GB205, GB206, GB207, TU102, TU104, TU106, TU116, TU117. Only extracted chip definitions are compared; unlisted chips are unknown.",
    "blocking": false,
    "detail": "",
-   "evidence": "005c3a41addabdce"
+   "evidence": "bdfd1d8f293a8025"
   },
   {
    "section": "hardware",
@@ -265,6 +265,46 @@
    "blocking": true,
    "detail": "analysis/driver-profiles/615.71.09/class-db.json -> analysis/driver-profiles/620.73.04/class-db.json",
    "evidence": "c29098c31e68baf3"
+  },
+  {
+   "section": "hardware",
+   "id": "hardware:chip-id:GB202",
+   "text": "Chip identity `GB202`: None -> 434; review admission and routing.",
+   "blocking": true,
+   "detail": "",
+   "evidence": "1076dfd143eeaab5"
+  },
+  {
+   "section": "hardware",
+   "id": "hardware:chip-id:GB203",
+   "text": "Chip identity `GB203`: None -> 435; review admission and routing.",
+   "blocking": true,
+   "detail": "",
+   "evidence": "45098e7686b627a3"
+  },
+  {
+   "section": "hardware",
+   "id": "hardware:chip-id:GB205",
+   "text": "Chip identity `GB205`: None -> 437; review admission and routing.",
+   "blocking": true,
+   "detail": "",
+   "evidence": "e738f18bf2b9ebd1"
+  },
+  {
+   "section": "hardware",
+   "id": "hardware:chip-id:GB206",
+   "text": "Chip identity `GB206`: None -> 438; review admission and routing.",
+   "blocking": true,
+   "detail": "",
+   "evidence": "1cb3269ed96a0ea0"
+  },
+  {
+   "section": "hardware",
+   "id": "hardware:chip-id:GB207",
+   "text": "Chip identity `GB207`: None -> 439; review admission and routing.",
+   "blocking": true,
+   "detail": "",
+   "evidence": "85f3fc69490bed7e"
   },
   {
    "section": "vectors",
@@ -548,11 +588,99 @@
   },
   {
    "section": "functions",
+   "id": "function:_kbusGetSizeOfBar2PageDir_GM107",
+   "text": "`_kbusGetSizeOfBar2PageDir_GM107` new; cited in src/nvidia/src/gpu/fb_heap_gmc.rs",
+   "blocking": true,
+   "detail": "",
+   "evidence": "abcc1577bc84945c"
+  },
+  {
+   "section": "functions",
+   "id": "function:_memUtilsAllocCe_GM107",
+   "text": "`_memUtilsAllocCe_GM107` new; cited in src/nvidia/kernel/ga10x_kchan.rs, src/nvidia/src/gpu/kchan.rs",
+   "blocking": true,
+   "detail": "",
+   "evidence": "5655860d826a9113"
+  },
+  {
+   "section": "functions",
+   "id": "function:ceIsCeGrce",
+   "text": "`ceIsCeGrce` new; cited in src/nvidia/src/gpu/kchan.rs",
+   "blocking": true,
+   "detail": "",
+   "evidence": "b650778454df0a04"
+  },
+  {
+   "section": "functions",
+   "id": "function:channelAllocate",
+   "text": "`channelAllocate` new; cited in src/nvidia/src/gpu/kchan.rs",
+   "blocking": true,
+   "detail": "",
+   "evidence": "c73a8b3bd37644b6"
+  },
+  {
+   "section": "functions",
+   "id": "function:circularQueueInitCommon",
+   "text": "`circularQueueInitCommon` new; cited in src/nvidia/src/uvm/r620_nonreplay.rs",
+   "blocking": true,
+   "detail": "",
+   "evidence": "2eadb6491db80a77"
+  },
+  {
+   "section": "functions",
+   "id": "function:circularQueueInitNonManaged_IMPL",
+   "text": "`circularQueueInitNonManaged_IMPL` new; cited in src/nvidia/src/uvm/r620_nonreplay.rs",
+   "blocking": true,
+   "detail": "",
+   "evidence": "920db112826a5711"
+  },
+  {
+   "section": "functions",
+   "id": "function:circularQueueIsEmpty_IMPL",
+   "text": "`circularQueueIsEmpty_IMPL` new; cited in src/nvidia/src/uvm/r620_nonreplay.rs",
+   "blocking": true,
+   "detail": "",
+   "evidence": "221246a2435e94f8"
+  },
+  {
+   "section": "functions",
+   "id": "function:circularQueuePopAndCopyNonManaged_IMPL",
+   "text": "`circularQueuePopAndCopyNonManaged_IMPL` new; cited in src/nvidia/src/uvm/r620_nonreplay.rs",
+   "blocking": true,
+   "detail": "",
+   "evidence": "53aaefd39cf3dba9"
+  },
+  {
+   "section": "functions",
+   "id": "function:ctrlparamAcquire",
+   "text": "`ctrlparamAcquire` new; cited in src/nvidia/kernel/gsp_route.rs, src/nvidia/src/rmapi/gpu.rs, src/nvidia/src/rmapi/gpu_tests.rs",
+   "blocking": true,
+   "detail": "",
+   "evidence": "7830341407f9958d"
+  },
+  {
+   "section": "functions",
    "id": "function:embeddedParamCopyIn",
    "text": "`embeddedParamCopyIn` body changed (src/nvidia/src/kernel/rmapi/embedded_param_copy.c); cited in src/nvidia/src/gpu/gsp_pointer_controls.rs, src/nvidia/src/rmapi/gpu_tests.rs, src/nvidia/src/rmapi/node.rs, src/nvidia/src/rmapi/server.rs",
    "blocking": true,
    "detail": "",
    "evidence": "613819df306d95fe"
+  },
+  {
+   "section": "functions",
+   "id": "function:engineAllocate",
+   "text": "`engineAllocate` new; cited in src/nvidia/src/gpu/kchan.rs",
+   "blocking": true,
+   "detail": "",
+   "evidence": "2de866e0e52159da"
+  },
+  {
+   "section": "functions",
+   "id": "function:getGpcTpcInfo",
+   "text": "`getGpcTpcInfo` new; cited in src/nvidia/src/uvm/r620_service.rs",
+   "blocking": true,
+   "detail": "",
+   "evidence": "7274abc92572cb32"
   },
   {
    "section": "functions",
@@ -564,11 +692,131 @@
   },
   {
    "section": "functions",
+   "id": "function:gmcapiLoadAndExecGenericBootloader",
+   "text": "`gmcapiLoadAndExecGenericBootloader` new; cited in src/nvidia/src/gpu/gsp_gmc.rs",
+   "blocking": true,
+   "detail": "",
+   "evidence": "48920c46a468e46d"
+  },
+  {
+   "section": "functions",
+   "id": "function:kbusGetSizeOfBar2PageDirs_GM107",
+   "text": "`kbusGetSizeOfBar2PageDirs_GM107` new; cited in src/nvidia/src/gpu/fb_heap_gmc.rs",
+   "blocking": true,
+   "detail": "",
+   "evidence": "d57b38c835243049"
+  },
+  {
+   "section": "functions",
+   "id": "function:kbusSetBarsApertureSize_GM107",
+   "text": "`kbusSetBarsApertureSize_GM107` new; cited in src/nvidia/src/gpu/fb_heap_gmc.rs",
+   "blocking": true,
+   "detail": "",
+   "evidence": "510e2a1e3b7ca33c"
+  },
+  {
+   "section": "functions",
+   "id": "function:kceGetFaultMethodBufferSize_IMPL",
+   "text": "`kceGetFaultMethodBufferSize_IMPL` new; cited in src/nvidia/src/gpu/kchan.rs",
+   "blocking": true,
+   "detail": "",
+   "evidence": "4a1510b8b9dd2b01"
+  },
+  {
+   "section": "functions",
+   "id": "function:kdispIntrRetrigger_v05_01",
+   "text": "`kdispIntrRetrigger_v05_01` new; cited in src/nvidia/kernel/ga10x_events.rs, src/nvidia/src/gpu/chip_arch.rs",
+   "blocking": true,
+   "detail": "",
+   "evidence": "422643cec5f667cf"
+  },
+  {
+   "section": "functions",
+   "id": "function:kflcnSwitchToFalcon_GA102",
+   "text": "`kflcnSwitchToFalcon_GA102` new; cited in src/nvidia/src/gpu/gsp_hs_falcon.rs",
+   "blocking": true,
+   "detail": "",
+   "evidence": "24b10c2bf8ee5310"
+  },
+  {
+   "section": "functions",
+   "id": "function:kgmmuFmtInitLevels_GP10X",
+   "text": "`kgmmuFmtInitLevels_GP10X` new; cited in src/nvidia/src/gpu/fb_heap_gmc.rs",
+   "blocking": true,
+   "detail": "",
+   "evidence": "06321c51c4e80060"
+  },
+  {
+   "section": "functions",
+   "id": "function:kheadWriteVblankIntrEnable_KERNEL_v05_02",
+   "text": "`kheadWriteVblankIntrEnable_KERNEL_v05_02` new; cited in src/nvidia/kernel/ga10x_events.rs, src/nvidia/src/gpu/chip_arch.rs",
+   "blocking": true,
+   "detail": "",
+   "evidence": "726422002691189a"
+  },
+  {
+   "section": "functions",
+   "id": "function:krcErrorSetNotifier_IMPL",
+   "text": "`krcErrorSetNotifier_IMPL` new; cited in src/nvidia/kernel/ga10x_objects.rs, src/nvidia/kernel/gsp_route.rs, src/nvidia/src/gpu/ga10x_gsp.rs",
+   "blocking": true,
+   "detail": "",
+   "evidence": "f5e556e05d053f47"
+  },
+  {
+   "section": "functions",
+   "id": "function:memmgrReserveZeroFbAddressAsRegion",
+   "text": "`memmgrReserveZeroFbAddressAsRegion` new; cited in src/nvidia/src/gpu/gsp_gmc.rs",
+   "blocking": true,
+   "detail": "",
+   "evidence": "e39c73f879145e38"
+  },
+  {
+   "section": "functions",
+   "id": "function:nvGpuOpsDupAddressSpace",
+   "text": "`nvGpuOpsDupAddressSpace` new; cited in src/nvidia/src/rmapi/gpu.rs, src/nvidia/src/rmapi/gpu_tests.rs, src/nvidia/src/rmapi/node.rs",
+   "blocking": true,
+   "detail": "",
+   "evidence": "9dc435df65006ed9"
+  },
+  {
+   "section": "functions",
+   "id": "function:nvGpuOpsGetChannelResourcePtes",
+   "text": "`nvGpuOpsGetChannelResourcePtes` new; cited in src/nvidia/src/uvm/mmu_v2.rs",
+   "blocking": true,
+   "detail": "",
+   "evidence": "fff86404bf33f4b9"
+  },
+  {
+   "section": "functions",
+   "id": "function:nvGpuOpsGetNonReplayableFaults",
+   "text": "`nvGpuOpsGetNonReplayableFaults` new; cited in src/nvidia/src/uvm/r620_nonreplay.rs",
+   "blocking": true,
+   "detail": "",
+   "evidence": "de0799ab7418f1f3"
+  },
+  {
+   "section": "functions",
+   "id": "function:nvGpuOpsHasPendingNonReplayableFaults",
+   "text": "`nvGpuOpsHasPendingNonReplayableFaults` new; cited in src/nvidia/src/uvm/r620_nonreplay.rs",
+   "blocking": true,
+   "detail": "",
+   "evidence": "8f531460736b3770"
+  },
+  {
+   "section": "functions",
    "id": "function:nvGpuOpsRetainChannel",
    "text": "`nvGpuOpsRetainChannel` body changed (src/nvidia/src/kernel/rmapi/nv_gpu_ops.c); cited in src/nvidia/kernel/ga10x_objects.rs, src/nvidia/src/rmapi/channel.rs",
    "blocking": true,
    "detail": "",
    "evidence": "4185a9dc1a0b6879"
+  },
+  {
+   "section": "functions",
+   "id": "function:nvGpuOpsVerifyChannel",
+   "text": "`nvGpuOpsVerifyChannel` new; cited in src/nvidia/kernel/gsp_route.rs, src/nvidia/src/rmapi/gpu_tests.rs, src/nvidia/src/rmapi/node.rs, src/nvidia/src/uvm/va_space.rs",
+   "blocking": true,
+   "detail": "",
+   "evidence": "a0b7feb6a515f939"
   },
   {
    "section": "functions",
@@ -580,11 +828,83 @@
   },
   {
    "section": "functions",
+   "id": "function:osFlushCpuWriteCombineBuffer",
+   "text": "`osFlushCpuWriteCombineBuffer` new; cited in src/nvidia/kernel/ga10x_mem.rs, src/nvidia/kernel/ga10x_scrub.rs, src/nvidia/src/gpu/ga10x_gsp.rs",
+   "blocking": true,
+   "detail": "",
+   "evidence": "2a453f2f3bb3d2de"
+  },
+  {
+   "section": "functions",
+   "id": "function:osGetCurrentProcessName",
+   "text": "`osGetCurrentProcessName` new; cited in src/nvidia/src/gpu/gsp_xid.rs",
+   "blocking": true,
+   "detail": "",
+   "evidence": "07f71eebe312e274"
+  },
+  {
+   "section": "functions",
+   "id": "function:osIsr",
+   "text": "`osIsr` new; cited in src/nvidia/src/gpu/chip_arch.rs",
+   "blocking": true,
+   "detail": "",
+   "evidence": "3e372b2709c5ee16"
+  },
+  {
+   "section": "functions",
+   "id": "function:osSpinLoop",
+   "text": "`osSpinLoop` new; cited in src/nvidia/kernel/ga10x_gsp.rs, src/nvidia/kernel/gsp_bringup/ga102_boot.rs, src/nvidia/src/gpu/gsp_transport.rs",
+   "blocking": true,
+   "detail": "",
+   "evidence": "66da1872bc42a228"
+  },
+  {
+   "section": "functions",
+   "id": "function:queueGetCount",
+   "text": "`queueGetCount` new; cited in src/nvidia/src/uvm/r620_nonreplay.rs",
+   "blocking": true,
+   "detail": "",
+   "evidence": "fe11394a6420eb6b"
+  },
+  {
+   "section": "functions",
+   "id": "function:rmapiParamsCopyIn",
+   "text": "`rmapiParamsCopyIn` new; cited in src/nvidia/src/rmapi/gpu.rs",
+   "blocking": true,
+   "detail": "",
+   "evidence": "a5ae32a8b474c30b"
+  },
+  {
+   "section": "functions",
+   "id": "function:rpcGetGspStaticInfo_v14_00",
+   "text": "`rpcGetGspStaticInfo_v14_00` new; cited in src/nvidia/src/gpu/gsp_msgq.rs",
+   "blocking": true,
+   "detail": "",
+   "evidence": "483e08c981069133"
+  },
+  {
+   "section": "functions",
    "id": "function:rpcRmApiControl_GSP",
    "text": "`rpcRmApiControl_GSP` body changed (src/nvidia/src/kernel/vgpu/rpc.c); cited in src/nvidia/kernel/gsp_bringup.rs, src/nvidia/src/gpu/gsp_pointer_controls.rs, src/nvidia/src/vgpu_mediator.rs",
    "blocking": true,
    "detail": "",
    "evidence": "0573e784e00b6d0f"
+  },
+  {
+   "section": "functions",
+   "id": "function:scrubSubmitPages",
+   "text": "`scrubSubmitPages` new; cited in src/nvidia/kernel/ga10x_scrub.rs, src/nvidia/src/rmapi/channel.rs",
+   "blocking": true,
+   "detail": "",
+   "evidence": "27cd79fb59f1047b"
+  },
+  {
+   "section": "functions",
+   "id": "function:serverFreeResourceRpcUnderLock",
+   "text": "`serverFreeResourceRpcUnderLock` new; cited in src/nvidia/kernel/gsp_route.rs",
+   "blocking": true,
+   "detail": "",
+   "evidence": "a74a3d10c46262ab"
   },
   {
    "section": "functions",

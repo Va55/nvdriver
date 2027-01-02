@@ -8,7 +8,8 @@
 //! `gr_intr_gv11b_fusa.c:~900-926` (SM ESR report masks), `ecc_gp10b.c`
 //! (`fuse_opt_ecc_en`). Nothing here has run on GV11B silicon.
 
-use super::gr_golden::{is_pri_error, Io, GENERIC, GR_CUR_CTX, MAX_POLLS, TIMEOUT};
+use super::bar0_poll::{checked, Wait};
+use super::gr_golden::{Io, GENERIC, GR_CUR_CTX, MAX_POLLS, TIMEOUT};
 use super::gr_golden::{FECS_MAILBOX0, FECS_MAILBOX0_CLEAR, FECS_METHOD_DATA, FECS_METHOD_PUSH};
 use super::gr_golden::{GPC_UNICAST_BASE, TPC_IN_GPC_BASE, TPC_STRIDE};
 use nv_rs_abi::NvStatus;
@@ -114,11 +115,7 @@ pub struct EsrReportMasks {
 }
 
 fn read<I: Io>(io: &mut I, reg: u32) -> Result<u32, NvStatus> {
-    let v = io.read32(reg);
-    if is_pri_error(v) {
-        return Err(TIMEOUT);
-    }
-    Ok(v)
+    checked(io.read32(reg)).map_err(|_| TIMEOUT)
 }
 
 fn rmw<I: Io>(io: &mut I, reg: u32, clear: u32, set: u32) -> Result<(), NvStatus> {
@@ -142,14 +139,17 @@ fn status(r: Result<(), NvStatus>) -> NvStatus {
 
 /// Polls `reg` until `done(value)`; PRI errors and exhausted polls are `TIMEOUT`.
 fn poll<I: Io>(io: &mut I, reg: u32, done: impl Fn(u32) -> bool) -> Result<u32, NvStatus> {
-    for _ in 0..MAX_POLLS {
-        let v = read(io, reg)?;
-        if done(v) {
-            return Ok(v);
-        }
-        io.delay_us(1);
+    Wait {
+        tries: MAX_POLLS,
+        step_us: 1,
     }
-    Err(TIMEOUT)
+    .until(
+        io,
+        |io| checked(io.read32(reg)),
+        |io, us| io.delay_us(us),
+        done,
+    )
+    .map_err(|_| TIMEOUT)
 }
 
 /// Waits for ctxsw mailbox 0 to report pass (1) or fail (2).

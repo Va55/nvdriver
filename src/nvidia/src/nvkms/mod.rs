@@ -4,6 +4,7 @@
 //! Reference table verified directly from `target/stock-580-kmods/nvidia-modeset.ko`
 //! (`nvKmsIoctl` `.rodata+0x25ee0`, 66 entries, stride 72, `paramsSize` at `+0x18`).
 
+pub mod fliplock;
 pub mod modes;
 pub mod state;
 
@@ -15,6 +16,10 @@ pub const EOPNOTSUPP: i32 = -95;
 
 /// Stock `NV_MAX_DEVICES` upper bound on `rm_device_id`.
 pub const MAX_RM_DEVICES: u32 = 32;
+/// `NvKmsMemoryIsoType` (nvkms-api-types.h): memory the display scans out (ISO) or only
+/// reads through non-isochronous paths (NISO).
+pub const NVKMS_MEMORY_ISO: u32 = 0;
+pub const NVKMS_MEMORY_NISO: u32 = 1;
 
 /// Minimum `ALLOC_DEVICE` size covering the reply header (`offset 624 + 52 bytes`).
 pub const ALLOC_DEVICE_MIN_SIZE: u32 = 624 + 52;
@@ -591,6 +596,7 @@ impl SurfaceRegistry {
         height: u32,
         layout: u32,
         format: u32,
+        iso_type: u32,
         backing_token: u64,
     ) -> Result<u32, i32> {
         if file_id == 0 || device_handle == 0 || rm_device_id >= MAX_RM_DEVICES {
@@ -602,6 +608,13 @@ impl SurfaceRegistry {
         // Stock `ValidatePlaneProperties` has no upper bound: Vulkan registers its
         // 512 KiB semaphore buffer as a 524288x1 surface.
         if (width == 0) != (height == 0) {
+            return Err(EINVAL);
+        }
+        if iso_type > NVKMS_MEMORY_NISO {
+            return Err(EINVAL);
+        }
+        // Stock `ValidatePlaneProperties`: display (ISO) surfaces need both dimensions.
+        if iso_type == NVKMS_MEMORY_ISO && (width == 0 || height == 0) {
             return Err(EINVAL);
         }
         if layout > 1 {
@@ -710,6 +723,7 @@ impl SurfaceRegistry {
             height,
             layout,
             format,
+            NVKMS_MEMORY_NISO,
             0,
         )
     }
@@ -2138,10 +2152,73 @@ mod tests {
     }
 
     #[test]
+    fn test_iso_surface_needs_dimensions() {
+        let mut reg = SurfaceRegistry::new();
+        // Stock ValidatePlaneProperties: a 0x0 surface is refused for ISO, accepted for NISO.
+        assert_eq!(
+            reg.register_with_backing(
+                1,
+                10,
+                0,
+                true,
+                3,
+                0,
+                256,
+                16384,
+                0,
+                0,
+                1,
+                4,
+                NVKMS_MEMORY_ISO,
+                0
+            ),
+            Err(EINVAL)
+        );
+        assert!(reg
+            .register_with_backing(
+                1,
+                10,
+                0,
+                true,
+                3,
+                0,
+                256,
+                16384,
+                0,
+                0,
+                1,
+                4,
+                NVKMS_MEMORY_NISO,
+                0
+            )
+            .is_ok());
+        // Only NvKmsMemoryIsoType 0 (ISO) and 1 (NISO) exist.
+        assert_eq!(
+            reg.register_with_backing(1, 10, 0, true, 3, 0, 256, 16384, 0, 0, 1, 4, 2, 0),
+            Err(EINVAL)
+        );
+    }
+
+    #[test]
     fn test_release_surface() {
         let mut reg = SurfaceRegistry::new();
         let h = reg
-            .register_with_backing(1, 10, 0, true, 3, 0, 256, 16384, 64, 64, 1, 4, 0xdead_beef)
+            .register_with_backing(
+                1,
+                10,
+                0,
+                true,
+                3,
+                0,
+                256,
+                16384,
+                64,
+                64,
+                1,
+                4,
+                NVKMS_MEMORY_ISO,
+                0xdead_beef,
+            )
             .unwrap();
         reg.grant(1, 10, h, 99).unwrap();
         let ah = reg.acquire(2, 20, 0, 99).unwrap();

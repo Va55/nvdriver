@@ -30,6 +30,10 @@ use super::pmu_volt::{
 use super::rom_bit::{BitDirHeader, BitTokenId};
 use super::rom_dcb::{self, DcbGpioEntry, DcbI2cEntry};
 use crate::gpu::registers::RegisterIo;
+use crate::gpu::vfe_table::{
+    branch_offsets, EQU_COMPARE, EQU_MINMAX, EQU_QUADRATIC, NO_EQUATION, VAR_DISABLED, VAR_PRODUCT,
+    VAR_SENSED_FUSE, VAR_SENSED_TEMP, VAR_SUM, VAR_VOLTAGE,
+};
 use crate::le;
 use nv_rs_abi::NvStatus;
 
@@ -1641,7 +1645,7 @@ fn var_dependents(vb: &Vbios<'_>, f: &Vfe, x: usize) -> Option<u32> {
         while i < f.var_n {
             let v = f.var(i);
             let t = vb.b(v)?;
-            if s & (1 << i) == 0 && (t == 5 || t == 6) {
+            if s & (1 << i) == 0 && (t == VAR_PRODUCT || t == VAR_SUM) {
                 let (a, b) = (u32::from(vb.b(v + 9)?), u32::from(vb.b(v + 10)?));
                 if (a < 32 && s & (1 << a) != 0) || (b < 32 && s & (1 << b) != 0) {
                     s |= 1 << i;
@@ -1661,7 +1665,7 @@ fn eq_chain(vb: &Vbios<'_>, f: &Vfe, mut i: usize) -> Option<u64> {
         m |= 1 << i;
         let e = f.equ(i);
         let next = vb.b(e + 2)?;
-        if vb.b(e)? == 1 && next != 0xff {
+        if vb.b(e)? == EQU_QUADRATIC && next != NO_EQUATION {
             i = usize::from(next);
         } else {
             break;
@@ -1679,7 +1683,7 @@ fn eq_dependents(vb: &Vbios<'_>, f: &Vfe, vars: u32) -> Option<u64> {
         let e = f.equ(i);
         let t = vb.b(e)?;
         let var = u32::from(vb.b(e + 1)?);
-        if (t == 1 || t == 3) && var < 32 && vars & (1 << var) != 0 {
+        if (t == EQU_QUADRATIC || t == EQU_COMPARE) && var < 32 && vars & (1 << var) != 0 {
             d |= 1 << i;
         }
         i += 1;
@@ -1690,15 +1694,11 @@ fn eq_dependents(vb: &Vbios<'_>, f: &Vfe, vars: u32) -> Option<u64> {
         let mut i = 0;
         while i < f.ne {
             let e = f.equ(i);
-            let refs = match vb.b(e)? {
-                2 => Some((vb.b(e + 11)?, vb.b(e + 12)?)),
-                3 => Some((vb.b(e + 15)?, vb.b(e + 16)?)),
-                _ => None,
-            };
             if d & (1 << i) == 0 {
-                if let Some((a, b)) = refs {
+                if let Some(offsets) = branch_offsets(vb.b(e)?) {
                     let mut hit = false;
-                    for r in [usize::from(a), usize::from(b)] {
+                    for at in offsets {
+                        let r = usize::from(vb.b(e + at)?);
                         if r < f.ne && eq_chain(vb, f, r)? & d != 0 {
                             hit = true;
                         }
@@ -1742,7 +1742,7 @@ fn vfe_var_header<S: FnMut(u32, u8)>(vb: &Vbios<'_>, o: &mut Out<'_, S>, f: &Vfe
     let mut n = 0usize;
     let mut i = 0;
     while i < f.var_n {
-        if vb.b(f.var(i))? != 0 {
+        if vb.b(f.var(i))? != VAR_DISABLED {
             n += 1;
         }
         i += 1;
@@ -1762,38 +1762,38 @@ fn vfe_var<S: FnMut(u32, u8)>(vb: &Vbios<'_>, o: &mut Out<'_, S>) -> Option<()> 
     while i < f.var_n {
         let v = f.var(i);
         let t = vb.b(v)?;
-        if t == 0 {
+        if t == VAR_DISABLED {
             i += 1;
             continue;
         }
         let e = HDR + i * STRIDE;
         let pmu_type = match t {
-            0x02 => 9,
-            0x03 => 8,
-            0x04 => 7,
-            0x05 => 2,
-            0x06 => 3,
+            VAR_VOLTAGE => 9,
+            VAR_SENSED_TEMP => 8,
+            VAR_SENSED_FUSE => 7,
+            VAR_PRODUCT => 2,
+            VAR_SUM => 3,
             _ => 0,
         };
         o.u32(e, pmu_type)?;
         o.copy(e + 4, vb, v + 1, 8)?;
-        if t != 5 && t != 6 {
+        if t != VAR_PRODUCT && t != VAR_SUM {
             let deps = var_dependents(vb, &f, i)?;
             o.u16(e + 0x0c, deps as u16)?;
             o.u64(e + 0x2c, eq_dependents(vb, &f, deps)?)?;
         }
-        if t == 0x03 {
+        if t == VAR_SENSED_TEMP {
             o.u8(e + 0x13c, vb.b(v + 9)?)?;
             o.u32(e + 0x140, u32::from(vb.b(v + 10)?) << 5)?;
             o.u32(e + 0x144, u32::from(vb.b(v + 11)?) << 5)?;
             o.u32(e + 0x14c, 0x9600)?; // [O] constant, unexplained
         }
-        if t == 0x05 || t == 0x06 {
+        if t == VAR_PRODUCT || t == VAR_SUM {
             o.u8(e + 0x130, vb.b(v + 9)?)?;
             o.u8(e + 0x131, vb.b(v + 10)?)?;
         }
-        if t == 0x04 {
-            o.u16(e + 0x148, vb.u16(v + 13)?)?;
+        if t == VAR_SENSED_FUSE {
+            o.u32(e + 0x148, vb.u32(v + 13)?)?; // the PMU reads 32 bits (0x1b918)
             o.u8(e + 0x14d, vb.b(v + 11)?)?;
             if vb.b(v + 12)? & 0x02 != 0 {
                 o.u8(e + 0x144, 1)?;
@@ -1829,9 +1829,9 @@ fn vfe_equ<S: FnMut(u32, u8)>(vb: &Vbios<'_>, o: &mut Out<'_, S>) -> Option<()> 
         let v = f.equ(i);
         let t = vb.b(v)?;
         let pmu_type = match t {
-            0x01 => 3,
-            0x02 => 2,
-            0x03 => 1,
+            EQU_QUADRATIC => 3,
+            EQU_MINMAX => 2,
+            EQU_COMPARE => 1,
             _ => {
                 i += 1;
                 continue;
@@ -1844,7 +1844,7 @@ fn vfe_equ<S: FnMut(u32, u8)>(vb: &Vbios<'_>, o: &mut Out<'_, S>) -> Option<()> 
         let next = vb.b(v + 2)?;
         o.u16(
             e + 6,
-            if next == 0xff {
+            if next == NO_EQUATION {
                 0xffff
             } else {
                 u16::from(next)
@@ -1853,7 +1853,7 @@ fn vfe_equ<S: FnMut(u32, u8)>(vb: &Vbios<'_>, o: &mut Out<'_, S>) -> Option<()> 
         o.u8(e + 8, vb.b(v + 23)?)?;
         o.copy(e + 0x0c, vb, v + 3, 8)?;
         match t {
-            0x01 => {
+            EQU_QUADRATIC => {
                 o.copy(e + 0x18, vb, v + 11, 12)?;
                 // [A] `_nv051031rm` 0x8f4530: -75000.0 as the lowest output and -25000.0 as the
                 // linear coefficient, both exact, become 0 on the board named above.
@@ -1866,7 +1866,7 @@ fn vfe_equ<S: FnMut(u32, u8)>(vb: &Vbios<'_>, o: &mut Out<'_, S>) -> Option<()> 
                     o.u32(e + 0x1c, 0)?;
                 }
             }
-            0x02 => {
+            EQU_MINMAX => {
                 o.u8(e + 0x18, vb.b(v + 13)? & 1)?;
                 o.u16(e + 0x1a, u16::from(vb.b(v + 11)?))?;
                 o.u16(e + 0x1c, u16::from(vb.b(v + 12)?))?;
@@ -2143,11 +2143,6 @@ impl<'a> RomRows<'a> {
     }
 }
 
-/// _nv060134rm skips these DCB rows before insertion into PMGR+0x2e0.
-fn i2c_host_slot(row: &[u8]) -> bool {
-    !matches!(row[0], 0xa1 | 0xd0 | 0xd2 | 0xd3 | 0xff)
-}
-
 /// _nv051508rm subclasses that set object +0x5d. _nv015177rm copies
 /// these host slot bits into PMGR+0x580 for _nv036642rm.
 fn i2c_pmu_device(device_type: u8) -> bool {
@@ -2190,7 +2185,7 @@ fn i2c_dev<S: FnMut(u32, u8)>(vb: &Vbios<'_>, o: &mut Out<'_, S>) -> Option<()> 
     let secondary = ccb_table[5];
     let (mut slots, mut mask) = (0, 0u32);
     for (i, row) in devices.iter().enumerate() {
-        if !i2c_host_slot(row) {
+        if !rom_dcb::has_i2c_device(row[0]) {
             continue;
         }
         if i >= 32 {
@@ -2350,7 +2345,10 @@ fn pwr_sensor<S: FnMut(u32, u8)>(
                 let device_type = device[0];
                 // _nv013043rm resolves the original host slot, then
                 // _nv051512rm requires the PMU object and its feature byte.
-                if index >= 32 || !i2c_host_slot(device) || !support.allows(device_type) {
+                if index >= 32
+                    || !rom_dcb::has_i2c_device(device_type)
+                    || !support.allows(device_type)
+                {
                     return None;
                 }
                 let event_mask = if device_type == 0x4e {

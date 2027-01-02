@@ -1,7 +1,9 @@
 //! Linux GP104 PF notification services selected by `Intr.PreInitLocked` on the Tesla P4.
 use crate::gpu::{
+    bar0_poll::read32_checked,
     gv100::stall_routes::{Engine, Route, StallRoutes},
     registers::RegisterIo,
+    video_falcon::{FALCON_IRQSCLR, FALCON_IRQSTAT, FALCON_IRQ_SWGEN1},
 };
 use crate::mmu::engine_cache::Published;
 use nv_rs_abi::NvStatus;
@@ -13,9 +15,6 @@ const PGRAPH_NONSTALL_INTR: u32 = 0x40_0120;
 const CE_INTR_STATUS_BASE: u32 = 0x10_4410;
 const CE_INTR_STRIDE: u32 = 0x80;
 const NONSTALL_BIT: u32 = 2;
-const FALCON_IRQSCLR_OFFSET: u32 = 4;
-const FALCON_IRQSTAT_OFFSET: u32 = 8;
-const FALCON_SWGEN1_BIT: u32 = 0x80;
 const NVENC0_BASE: u32 = 0x1c_8000;
 const NVENC1_BASE: u32 = 0x1c_c000;
 const SEC2_BASE: u32 = 0x8_7000;
@@ -82,6 +81,8 @@ pub fn event_slot(index: u32) -> Option<u32> {
 
 /// `_nv037736rm` through each P4 `IntrService+0x30`. The engine notification follows
 /// the leaf callback even when another consumer has already cleared the status.
+/// Fails closed with `INVALID_STATE` on PRI-fault or bus-loss BAR0 readbacks without
+/// issuing ack writes or setting notification bits.
 pub fn dispatch(
     io: &mut impl RegisterIo,
     engine: Engine,
@@ -91,7 +92,7 @@ pub fn dispatch(
     let slot = match index {
         4 => {
             // `_nv028247rm`: GP104 has no per-runlist notification (`+0x93b == 0`).
-            if io.read32(PFIFO_INTR_0)? & PFIFO_RUNLIST_EVENT_BIT == 0 {
+            if read32_checked(io, PFIFO_INTR_0)? & PFIFO_RUNLIST_EVENT_BIT == 0 {
                 return Ok(());
             }
             io.write32(PFIFO_INTR_0, PFIFO_RUNLIST_EVENT_BIT)?;
@@ -99,7 +100,7 @@ pub fn dispatch(
         }
         46 => return Ok(()), // `_nv040918rm`
         84 => {
-            if io.read32(PGRAPH_NONSTALL_INTR)? & NONSTALL_BIT != 0 {
+            if read32_checked(io, PGRAPH_NONSTALL_INTR)? & NONSTALL_BIT != 0 {
                 io.write32(PGRAPH_NONSTALL_INTR, NONSTALL_BIT)?;
             }
             0
@@ -107,12 +108,12 @@ pub fn dispatch(
         15..=18 => {
             let instance = u32::from(index - 15);
             let status_reg = CE_INTR_STATUS_BASE + CE_INTR_STRIDE * instance;
-            let status = io.read32(status_reg)?;
-            let enable = io.read32(status_reg - 4)?;
+            let status = read32_checked(io, status_reg)?;
+            let enable = read32_checked(io, status_reg - 4)?;
             if status & enable & NONSTALL_BIT != 0 {
                 io.write32(status_reg, NONSTALL_BIT)?;
             } else {
-                io.read32(PMC_INTR_NONSTALL)?; // original's diagnostic includes PMC1
+                read32_checked(io, PMC_INTR_NONSTALL)?; // original's diagnostic includes PMC1
             }
             1 + instance
         }
@@ -123,8 +124,8 @@ pub fn dispatch(
                 47 => (SEC2_BASE, 14),
                 _ => (NVDEC0_BASE, 15),
             };
-            if io.read32(base + FALCON_IRQSTAT_OFFSET)? & FALCON_SWGEN1_BIT != 0 {
-                io.write32(base + FALCON_IRQSCLR_OFFSET, FALCON_SWGEN1_BIT)?;
+            if read32_checked(io, base + FALCON_IRQSTAT)? & FALCON_IRQ_SWGEN1 != 0 {
+                io.write32(base + FALCON_IRQSCLR, FALCON_IRQ_SWGEN1)?;
             }
             slot
         }
@@ -208,7 +209,7 @@ mod tests {
                 }
                 0x10_4410 | 0x10_4490 | 0x10_4510 | 0x10_4590 => Ok(NONSTALL_BIT),
                 0x10_440c | 0x10_448c | 0x10_450c | 0x10_458c => Ok(self.ce_enable),
-                0x1c_8008 | 0x1c_c008 | 0x8_7008 | 0x8_4008 => Ok(FALCON_SWGEN1_BIT),
+                0x1c_8008 | 0x1c_c008 | 0x8_7008 | 0x8_4008 => Ok(FALCON_IRQ_SWGEN1),
                 _ => Ok(0),
             }
         }
@@ -263,7 +264,7 @@ mod tests {
             assert_eq!(dispatch(&mut io, eng(id), &mut ev), Ok(()));
             assert_eq!(
                 io.last_write,
-                Some((base + FALCON_IRQSCLR_OFFSET, FALCON_SWGEN1_BIT))
+                Some((base + FALCON_IRQSCLR, FALCON_IRQ_SWGEN1))
             );
             assert_ne!(ev & (1 << slot), 0);
         }
@@ -294,5 +295,65 @@ mod tests {
             Ok(NvStatus(0xffff))
         );
         assert_eq!(ev, 1 << 0);
+    }
+
+    #[test]
+    fn dispatch_fails_closed_on_pri_faults_and_bus_loss_without_acking() {
+        struct FaultIo {
+            fault_reg: u32,
+            fault_val: u32,
+            ce_enable: u32,
+            last_write: Option<(u32, u32)>,
+        }
+        impl RegisterIo for FaultIo {
+            fn read32(&mut self, offset: u32) -> Result<u32, NvStatus> {
+                if offset == self.fault_reg {
+                    return Ok(self.fault_val);
+                }
+                Ok(match offset {
+                    PMC_INTR_NONSTALL => (1 << 12) | (1 << 16),
+                    PFIFO_INTR_0 => PFIFO_RUNLIST_EVENT_BIT,
+                    PGRAPH_NONSTALL_INTR => NONSTALL_BIT,
+                    0x10_4410 => NONSTALL_BIT,
+                    0x10_440c => self.ce_enable,
+                    0x1c_8008 | 0x1c_c008 | 0x8_7008 | 0x8_4008 => FALCON_IRQ_SWGEN1,
+                    _ => 0,
+                })
+            }
+            fn write32(&mut self, offset: u32, value: u32) -> Result<(), NvStatus> {
+                self.last_write = Some((offset, value));
+                Ok(())
+            }
+        }
+
+        let cases = [
+            (4, PFIFO_INTR_0, NONSTALL_BIT),
+            (84, PGRAPH_NONSTALL_INTR, NONSTALL_BIT),
+            (15, CE_INTR_STATUS_BASE, NONSTALL_BIT),
+            (15, CE_INTR_STATUS_BASE - 4, NONSTALL_BIT),
+            (15, PMC_INTR_NONSTALL, 0),
+            (38, NVENC0_BASE + FALCON_IRQSTAT, NONSTALL_BIT),
+            (39, NVENC1_BASE + FALCON_IRQSTAT, NONSTALL_BIT),
+            (47, SEC2_BASE + FALCON_IRQSTAT, NONSTALL_BIT),
+            (65, NVDEC0_BASE + FALCON_IRQSTAT, NONSTALL_BIT),
+        ];
+        for (engine_id, fault_reg, ce_enable) in cases {
+            for fault_val in [0xbadf_5000, u32::MAX] {
+                let mut io = FaultIo {
+                    fault_reg,
+                    fault_val,
+                    ce_enable,
+                    last_write: None,
+                };
+                let mut ev = 0u32;
+                assert_eq!(
+                    dispatch(&mut io, Engine::new(engine_id).unwrap(), &mut ev),
+                    Err(crate::rmapi::status::INVALID_STATE),
+                    "engine={engine_id} reg={fault_reg:#x} val={fault_val:#x}"
+                );
+                assert_eq!(io.last_write, None);
+                assert_eq!(ev, 0);
+            }
+        }
     }
 }

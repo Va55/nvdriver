@@ -796,7 +796,9 @@ struct nv_rs_modeset_dma_buf { void *cpu_va; };
 struct nv_rs_kms_memory {
     u64 handle_id, size, vram_offset;
     u8 block_linear, is_vidmem, has_surface_params;
-    u32 surface_layout, log2_gobs_per_block_y, pitch_in_blocks, rm_ctxdma_handle;
+    bool no_scanout;
+    void *pages;
+    u32 surface_layout, log2_gobs_per_block_y, pitch_in_blocks, rm_ctxdma_handle, rm_mem_handle;
 };
 #include "nv_rs_surface_valid.h"
 struct nv_rs_kms_mode_timings {

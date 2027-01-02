@@ -1,14 +1,19 @@
 //! GP107 voltage-frequency equations and variables for the legacy PERF unit.
 
-use super::{gp107_clock_thermal::ClockThermal, gp107_voltage, rom_bit};
+use super::{
+    gp107_clock_thermal::ClockThermal,
+    gp107_vfe_boards::BoardEquations,
+    gp107_voltage, rom_bit,
+    vfe_table::{
+        self, Equation, Fault, Variable, EQU_COMPARE, EQU_MINMAX, EQU_QUADRATIC, NO_EQUATION,
+        VAR_DISABLED, VAR_FREQUENCY, VAR_PRODUCT, VAR_SENSED_FUSE, VAR_SENSED_TEMP, VAR_SUM,
+        VAR_VOLTAGE,
+    },
+};
 use crate::le;
 use nv_rs_abi::NvStatus;
 
-const VFE_HEADER_BYTES: usize = 7;
-const VBIOS_VARIABLE_BYTES: usize = 0x19;
-const VBIOS_EQUATION_BYTES: usize = 0x18;
-// Bit 15 of the u16 dependency mask is RESOLVED, leaving 15 variable slots
-// (nvgpu@1ae0167 vfe_var.c:75 allows up to 32; GP102 VBIOS uses 10).
+// nvgpu@1ae0167 vfe_var.c:75 allows up to 32; GP102 VBIOS uses 10. The masks here are u16.
 const MAX_VARIABLES: usize = 15;
 const MAX_EQUATIONS: usize = 0x96;
 const CVB_POINTER: usize = 0x20;
@@ -20,26 +25,11 @@ const EQUATION_HEADER_BYTES: usize = 0x110;
 const EQUATION_BYTES: usize = 0x90;
 pub const EQUATION_GROUP_BYTES: usize = EQUATION_HEADER_BYTES + 2048 * EQUATION_BYTES;
 
-const DISABLED: u8 = 0;
-const FREQUENCY: u8 = 1;
-const VOLTAGE: u8 = 2;
-const TEMPERATURE: u8 = 3;
-const FUSE: u8 = 4;
-const PRODUCT: u8 = 5;
-const SUM: u8 = 6;
-
-const QUADRATIC: u8 = 1;
-const MINMAX: u8 = 2;
-const COMPARE: u8 = 3;
-const INVALID_INDEX: u8 = u8::MAX;
-const RESOLVED: u16 = 1 << 15;
-
-type Variable = [u8; VBIOS_VARIABLE_BYTES];
-type Equation = [u8; VBIOS_EQUATION_BYTES];
-
 pub struct ClockVfe<'a> {
     variables: &'a [Variable],
-    equations: &'a [Equation],
+    /// The rows of the VBIOS. Use [`Self::equation`]: stock changes some of them for some boards.
+    vbios_equations: &'a [Equation],
+    board: BoardEquations,
     fields: &'a [[u8; 3]],
     field_registers: &'a [[u8; 13]],
     polling_period_ms: u8,
@@ -69,52 +59,35 @@ fn field_rows<const ROW_BYTES: usize>(
 }
 
 fn equation_active(equation: &Equation) -> bool {
-    matches!(equation[0], QUADRATIC | MINMAX | COMPARE)
+    matches!(equation[0], EQU_QUADRATIC | EQU_MINMAX | EQU_COMPARE)
 }
 
-fn has_active_equation(equations: &[Equation], index: u8) -> bool {
-    equations
-        .get(usize::from(index))
-        .is_some_and(equation_active)
-}
-
-fn branch_equations(equation: &Equation) -> Option<[u8; 2]> {
-    match equation[0] {
-        MINMAX => Some([equation[0x0b], equation[0x0c]]),
-        COMPARE => Some([equation[0x0f], equation[0x10]]),
-        _ => None,
+/// The variables that an active equation and its branches depend on, without its chain.
+fn dependencies(equation: &Equation, leaves: &[u16], chains: &[u16]) -> Option<u16> {
+    let set = |sets: &[u16], at: u8| sets.get(usize::from(at)).copied();
+    let mut mask = match vfe_table::equation_variable(equation) {
+        Some(variable) => set(leaves, variable).filter(|&mask| mask != 0)?,
+        None => 0,
+    };
+    for branch in vfe_table::branch_equations(equation).into_iter().flatten() {
+        mask |= set(chains, branch)?;
     }
+    Some(mask)
 }
 
 impl<'a> ClockVfe<'a> {
     pub fn from_rom(rom: &'a [u8]) -> Result<Self, NvStatus> {
         let performance = gp107_voltage::locate_token_v2(rom, rom_bit::BitTokenId::Perf)?;
         let table = gp107_voltage::table_slice(rom, performance, CVB_POINTER)?;
-        let &[0x30, 7, 0x19, variables, 0x18, equations, polling_period_ms, ..] = table else {
-            return Err(unsupported());
-        };
-        let variables = usize::from(variables);
-        let equations = usize::from(equations);
-        if variables == 0
-            || variables > MAX_VARIABLES
-            || equations == 0
-            || equations > MAX_EQUATIONS
-        {
-            return Err(unsupported());
-        }
-        let equation_start = VFE_HEADER_BYTES + variables * VBIOS_VARIABLE_BYTES;
-        let end = equation_start + equations * VBIOS_EQUATION_BYTES;
-        let variables = table
-            .get(VFE_HEADER_BYTES..equation_start)
-            .ok_or(NvStatus::INVALID_ARGUMENT)?
-            .as_chunks::<VBIOS_VARIABLE_BYTES>()
-            .0;
-        let equations = table
-            .get(equation_start..end)
-            .ok_or(NvStatus::INVALID_ARGUMENT)?
-            .as_chunks::<VBIOS_EQUATION_BYTES>()
-            .0;
-        if variables.iter().any(|row| row[0] > SUM) || equations.iter().any(|row| row[0] > 5) {
+        let vfe_table::Table {
+            variables,
+            equations,
+            polling_period_ms,
+        } = vfe_table::split(table, MAX_VARIABLES, MAX_EQUATIONS).map_err(|fault| match fault {
+            Fault::Header => unsupported(),
+            Fault::Truncated => NvStatus::INVALID_ARGUMENT,
+        })?;
+        if variables.iter().any(|row| row[0] > VAR_SUM) || equations.iter().any(|row| row[0] > 5) {
             return Err(unsupported());
         }
         let virtual_tables =
@@ -124,14 +97,15 @@ impl<'a> ClockVfe<'a> {
         }
         let vfe = Self {
             variables,
-            equations,
+            vbios_equations: equations,
+            board: BoardEquations::of(rom, equations).ok_or_else(unsupported)?,
             fields: field_rows(rom, le::idx::u16(virtual_tables, 0))?,
             field_registers: field_rows(rom, le::idx::u16(virtual_tables, 2))?,
             polling_period_ms,
         };
-        if vfe.variables.iter().any(|row| row[0] == TEMPERATURE) {
+        if vfe.variables.iter().any(|row| row[0] == VAR_SENSED_TEMP) {
             let thermal = ClockThermal::from_rom(rom)?;
-            for row in vfe.variables.iter().filter(|row| row[0] == TEMPERATURE) {
+            for row in vfe.variables.iter().filter(|row| row[0] == VAR_SENSED_TEMP) {
                 if !thermal.has_channel(row[9]) {
                     return Err(unsupported());
                 }
@@ -141,8 +115,20 @@ impl<'a> ClockVfe<'a> {
         Ok(vfe)
     }
 
+    /// Equation `index` as the PMU gets it.
+    fn equation(&self, index: u8) -> Option<Equation> {
+        let mut row = *self.vbios_equations.get(usize::from(index))?;
+        self.board.apply(index, &mut row);
+        Some(row)
+    }
+
+    fn equations(&self) -> impl Iterator<Item = (usize, Equation)> + '_ {
+        (0..=u8::MAX).map_while(|index| Some((usize::from(index), self.equation(index)?)))
+    }
+
     pub(super) fn has_equation(&self, index: u8) -> bool {
-        has_active_equation(self.equations, index)
+        self.equation(index)
+            .is_some_and(|row| equation_active(&row))
     }
 
     pub fn serialize_equations(&self, out: &mut [u8]) -> Result<(), NvStatus> {
@@ -150,17 +136,18 @@ impl<'a> ClockVfe<'a> {
             return Err(NvStatus::INVALID_ARGUMENT);
         }
         let slots = self
-            .equations
-            .iter()
-            .rposition(equation_active)
+            .equations()
+            .filter(|(_, row)| equation_active(row))
+            .last()
             .ok_or_else(unsupported)?
+            .0
             + 1;
         gp107_voltage::init_boardobj_header(out, 5, u8::MAX, 0x1a, slots as u16);
-        for (index, equation) in self.equations.iter().enumerate() {
+        for (index, equation) in self.equations() {
             let kind = match equation[0] {
-                QUADRATIC => 3,
-                MINMAX => 2,
-                COMPARE => 1,
+                EQU_QUADRATIC => 3,
+                EQU_MINMAX => 2,
+                EQU_COMPARE => 1,
                 _ => continue,
             };
             out[8 + index / 8] |= 1 << (index % 8);
@@ -169,17 +156,17 @@ impl<'a> ClockVfe<'a> {
             row[0] = kind;
             row[4] = equation[1];
             row[6] = equation[2];
-            row[7] = if equation[2] == INVALID_INDEX {
+            row[7] = if equation[2] == NO_EQUATION {
                 u8::MAX
             } else {
                 0
             };
             row[8] = equation[0x17] & 0xf;
             le::idx::copy(&mut row[0x0c..0x14], &equation[3..0x0b]);
-            if let Some([first, second]) = branch_equations(equation) {
+            if let Some([first, second]) = vfe_table::branch_equations(&equation) {
                 row[0x1a] = first;
                 row[0x1c] = second;
-                if equation[0] == MINMAX {
+                if equation[0] == EQU_MINMAX {
                     row[0x18] = equation[0x0d] & 1;
                 } else {
                     row[0x18] = equation[0x11] & 7;
@@ -199,19 +186,19 @@ impl<'a> ClockVfe<'a> {
         let slots = self
             .variables
             .iter()
-            .rposition(|row| row[0] != DISABLED)
+            .rposition(|row| row[0] != VAR_DISABLED)
             .ok_or_else(unsupported)?
             + 1;
         gp107_voltage::init_boardobj_header(out, 2, u8::MAX, 0x19, slots as u16);
         out[0x28] = self.polling_period_ms;
         for (index, variable) in self.variables.iter().enumerate() {
             let kind = match variable[0] {
-                FREQUENCY => 5,
-                VOLTAGE => 9,
-                TEMPERATURE => 8,
-                FUSE => 7,
-                PRODUCT => 2,
-                SUM => 3,
+                VAR_FREQUENCY => 5,
+                VAR_VOLTAGE => 9,
+                VAR_SENSED_TEMP => 8,
+                VAR_SENSED_FUSE => 7,
+                VAR_PRODUCT => 2,
+                VAR_SUM => 3,
                 _ => continue,
             };
             out[8 + index / 8] |= 1 << (index % 8);
@@ -219,7 +206,7 @@ impl<'a> ClockVfe<'a> {
             row[0] = kind;
             le::idx::copy(&mut row[4..12], &variable[1..9]);
             match variable[0] {
-                TEMPERATURE => {
+                VAR_SENSED_TEMP => {
                     row[0x13c] = variable[9];
                     let hysteresis_positive = u32::from(variable[10]) << 5;
                     let hysteresis_negative = u32::from(variable[11]) << 5;
@@ -227,8 +214,8 @@ impl<'a> ClockVfe<'a> {
                     le::idx::put_u32(row, 0x144, hysteresis_negative);
                     le::idx::put_u32(row, 0x14c, 0x9600);
                 }
-                FUSE => self.serialize_fuse(variable, row)?,
-                PRODUCT | SUM => {
+                VAR_SENSED_FUSE => self.serialize_fuse(variable, row)?,
+                VAR_PRODUCT | VAR_SUM => {
                     row[0x130] = variable[9];
                     row[0x131] = variable[10];
                 }
@@ -291,65 +278,35 @@ impl<'a> ClockVfe<'a> {
     fn resolve_graph(&self) -> Result<([u16; MAX_VARIABLES], [u16; MAX_EQUATIONS]), NvStatus> {
         let mut leaves = [0u16; MAX_VARIABLES];
         for (index, variable) in self.variables.iter().enumerate() {
-            let mask = match variable[0] {
-                DISABLED => continue,
-                PRODUCT | SUM => {
-                    let earlier = &leaves[..index];
-                    let first = *earlier
-                        .get(usize::from(variable[9]))
-                        .ok_or_else(unsupported)?;
-                    let second = *earlier
-                        .get(usize::from(variable[10]))
-                        .ok_or_else(unsupported)?;
-                    if first == 0 || second == 0 {
-                        return Err(unsupported());
-                    }
-                    first | second
-                }
-                _ => 1 << index,
+            let mask = if variable[0] == VAR_DISABLED {
+                continue;
+            } else if let Some(operands) = vfe_table::variable_operands(variable) {
+                // Both are earlier variables that are in use.
+                let earlier = &leaves[..index];
+                operands.into_iter().try_fold(0, |mask, operand| {
+                    let set = *earlier.get(usize::from(operand)).filter(|&&set| set != 0)?;
+                    Some(mask | set)
+                })
+            } else {
+                Some(1 << index)
             };
-            leaves[index] = mask;
+            leaves[index] = mask.ok_or_else(unsupported)?;
         }
 
-        // Resolve each complete equation chain before using it as a branch.
-        // A pass with pending nodes and no changes indicates a bad reference
-        // or a cycle. The ROM table limits keep this storage off the heap.
+        // The ROM table limits keep this storage off the heap.
         let mut chains = [0u16; MAX_EQUATIONS];
-        loop {
-            let mut pending = false;
-            let mut progress = false;
-            for (index, equation) in self.equations.iter().enumerate() {
-                if !equation_active(equation) || chains[index] != 0 {
-                    continue;
-                }
-                if let Some(mut mask) =
-                    equation_dependencies(equation, self.equations, &leaves, &chains)?
-                {
-                    if equation[2] != INVALID_INDEX {
-                        if !self.has_equation(equation[2]) {
-                            return Err(unsupported());
-                        }
-                        let next = chains[usize::from(equation[2])];
-                        if next == 0 {
-                            pending = true;
-                            continue;
-                        }
-                        mask |= next;
-                    }
-                    chains[index] = mask | RESOLVED;
-                    progress = true;
-                } else {
-                    pending = true;
-                }
-            }
-            if !pending {
-                break;
-            }
-            if !progress {
-                return Err(unsupported());
-            }
-        }
-        Ok((leaves, chains))
+        let resolved = vfe_table::resolve(
+            |index| self.equation(index),
+            equation_active,
+            |index, equation| {
+                // No next equation: past the end of `chains`.
+                let next = chains.get(usize::from(equation[2])).copied().unwrap_or(0);
+                let mask = dependencies(equation, &leaves, &chains);
+                let slot = chains.get_mut(index).zip(mask);
+                slot.map(|(chain, mask)| *chain = mask | next).is_some()
+            },
+        );
+        resolved.then_some((leaves, chains)).ok_or_else(unsupported)
     }
 
     fn validate_graph(&self) -> Result<(), NvStatus> {
@@ -360,7 +317,7 @@ impl<'a> ClockVfe<'a> {
     fn write_dependency_masks(&self, out: &mut [u8]) -> Result<(), NvStatus> {
         let (leaves, chains) = self.resolve_graph()?;
         for (index, variable) in self.variables.iter().enumerate() {
-            if variable[0] == DISABLED {
+            if variable[0] == VAR_DISABLED {
                 continue;
             }
             let mask = leaves[index];
@@ -370,14 +327,13 @@ impl<'a> ClockVfe<'a> {
                 }
             }
         }
-        for (index, equation) in self.equations.iter().enumerate() {
-            if !equation_active(equation) {
+        for (index, equation) in self.equations() {
+            if !equation_active(&equation) {
                 continue;
             }
             // The root's next equation tracks its own dependencies. Compare
             // and min/max nodes include complete chains for both branches.
-            let mask = equation_dependencies(equation, self.equations, &leaves, &chains)?
-                .ok_or_else(unsupported)?;
+            let mask = dependencies(&equation, &leaves, &chains).ok_or_else(unsupported)?;
             for leaf in 0..self.variables.len() {
                 if mask & (1 << leaf) != 0 {
                     variable_row(out, leaf)[0x2c + index / 8] |= 1 << (index % 8);
@@ -386,41 +342,6 @@ impl<'a> ClockVfe<'a> {
         }
         Ok(())
     }
-}
-
-fn equation_dependencies(
-    equation: &Equation,
-    equations: &[Equation],
-    leaves: &[u16; MAX_VARIABLES],
-    chains: &[u16; MAX_EQUATIONS],
-) -> Result<Option<u16>, NvStatus> {
-    if equation[2] != INVALID_INDEX && usize::from(equation[2]) >= equations.len() {
-        return Err(unsupported());
-    }
-    let mut mask = 0;
-    if equation[0] != MINMAX {
-        mask = *leaves
-            .get(usize::from(equation[1]))
-            .ok_or_else(unsupported)?;
-        if mask == 0 {
-            return Err(unsupported());
-        }
-    }
-    if let Some([first, second]) = branch_equations(equation) {
-        if [first, second]
-            .into_iter()
-            .any(|branch| !has_active_equation(equations, branch))
-        {
-            return Err(unsupported());
-        }
-        let first = chains[usize::from(first)];
-        let second = chains[usize::from(second)];
-        if first == 0 || second == 0 {
-            return Ok(None);
-        }
-        mask |= first | second;
-    }
-    Ok(Some(mask & !RESOLVED))
 }
 
 fn variable_row(out: &mut [u8], index: usize) -> &mut [u8] {
@@ -434,6 +355,10 @@ mod tests {
 
     use super::*;
     use crate::gpu::gp107_clock_programs::ClockPrograms;
+    use crate::gpu::vfe_table::{
+        EQUATION_BYTES as VBIOS_EQUATION_BYTES, HEADER_BYTES as VFE_HEADER_BYTES,
+        VARIABLE_BYTES as VBIOS_VARIABLE_BYTES,
+    };
 
     #[test]
     #[ignore = "requires the GP107 board ROM and a PMU capture from NVIDIA's drivers"]
@@ -493,19 +418,19 @@ mod tests {
             for i in 0..usize::from(var_count) {
                 let off = 0x307 + i * VBIOS_VARIABLE_BYTES;
                 rom[off] = if i == usize::from(var_count) - 1 {
-                    SUM
+                    VAR_SUM
                 } else {
-                    FREQUENCY
+                    VAR_FREQUENCY
                 };
-                if rom[off] == SUM {
+                if rom[off] == VAR_SUM {
                     rom[off + 9] = 0;
                     rom[off + 10] = 1;
                 }
             }
             let eq = 0x307 + usize::from(var_count) * VBIOS_VARIABLE_BYTES;
-            rom[eq] = QUADRATIC;
+            rom[eq] = EQU_QUADRATIC;
             rom[eq + 1] = var_count - 1;
-            rom[eq + 2] = INVALID_INDEX;
+            rom[eq + 2] = NO_EQUATION;
             rom
         };
 
@@ -540,7 +465,7 @@ mod tests {
             rom[0x320..0x323].copy_from_slice(&[0x10, 13, 0]);
             rom[0x220..0x224].copy_from_slice(&0x0400u32.to_le_bytes());
             rom[0x400..0x407].copy_from_slice(&[0x30, 7, 0x19, 1, 0x18, eqs.len() as u8, 50]);
-            rom[0x407] = FREQUENCY;
+            rom[0x407] = VAR_FREQUENCY;
             let eq_base = 0x407 + VBIOS_VARIABLE_BYTES;
             for (i, eq) in eqs.iter().enumerate() {
                 rom[eq_base + i * VBIOS_EQUATION_BYTES..eq_base + (i + 1) * VBIOS_EQUATION_BYTES]
@@ -549,9 +474,9 @@ mod tests {
             rom
         };
         let mut valid_eq = [0u8; VBIOS_EQUATION_BYTES];
-        valid_eq[0] = QUADRATIC;
+        valid_eq[0] = EQU_QUADRATIC;
         valid_eq[1] = 0;
-        valid_eq[2] = INVALID_INDEX;
+        valid_eq[2] = NO_EQUATION;
         let rom_ok = build_vfe_rom(&[valid_eq]);
         let vfe = ClockVfe::from_rom(&rom_ok).expect("valid single-equation VFE");
         let mut eq_out = std::vec![0u8; EQUATION_GROUP_BYTES];
@@ -621,17 +546,17 @@ mod tests {
         };
 
         let mut freq = [0u8; VBIOS_VARIABLE_BYTES];
-        freq[0] = FREQUENCY;
+        freq[0] = VAR_FREQUENCY;
         let mut temp0 = [0u8; VBIOS_VARIABLE_BYTES];
-        temp0[0] = TEMPERATURE;
+        temp0[0] = VAR_SENSED_TEMP;
         temp0[9] = 0; // channel 0
         let mut temp1 = temp0;
         temp1[9] = 1; // channel 1
 
         let mut q0 = [0u8; VBIOS_EQUATION_BYTES];
-        q0[0] = QUADRATIC;
+        q0[0] = EQU_QUADRATIC;
         q0[1] = 0;
-        q0[2] = INVALID_INDEX;
+        q0[2] = NO_EQUATION;
         let mut q1 = q0;
         q1[1] = 1;
 
@@ -658,19 +583,19 @@ mod tests {
         // MINMAX (eq 2 -> branches eq 0 & eq 1) and COMPARE (eq 3 -> branches eq 2 & eq 0):
         // verify serialized dependency masks for both variables (var 0 -> eqs 0,2,3; var 1 -> eqs 1,2,3).
         let mut mm = [0u8; VBIOS_EQUATION_BYTES];
-        mm[0] = MINMAX;
+        mm[0] = EQU_MINMAX;
         mm[1] = 0;
-        mm[2] = INVALID_INDEX;
+        mm[2] = NO_EQUATION;
         mm[0x0b] = 0;
         mm[0x0c] = 1;
         let mut cmp = [0u8; VBIOS_EQUATION_BYTES];
-        cmp[0] = COMPARE;
+        cmp[0] = EQU_COMPARE;
         cmp[1] = 0;
-        cmp[2] = INVALID_INDEX;
+        cmp[2] = NO_EQUATION;
         cmp[0x0f] = 2;
         cmp[0x10] = 0;
         let rom_branch = build_rom(&[freq, temp0], &[q0, q1, mm, cmp], Some(&chans));
-        let vfe = ClockVfe::from_rom(&rom_branch).expect("valid MINMAX/COMPARE VFE graph");
+        let vfe = ClockVfe::from_rom(&rom_branch).expect("valid EQU_MINMAX/COMPARE VFE graph");
         let mut var_out = std::vec![0u8; VARIABLE_GROUP_BYTES];
         vfe.serialize_variables(&mut var_out).unwrap();
         // Variable 0 feeds eq 0 (bit 0), eq 2 (bit 2), eq 3 (bit 3) => 0b1101 = 0x0d.

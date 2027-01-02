@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT
+// SPDX-License-Identifier: LicenseRef-MITNC-1.1
 //! GP104 (Tesla P4, GDDR5) 4-FBP memory-clock geometry, P8/P0 PLL targets, and
 //! expansion-ROM-aware VBIOS Memory Clock Table 1.1 shadow-script planner.
 //!
@@ -390,7 +390,10 @@ pub fn parse_gp104_clock_table<R: FnMut(u32) -> Option<u32>>(
         cmd: false,
         priv_index: 0,
     }; MAX_SHADOW_OPS];
-    let mut staged_ranges = [Gp104MemClockRange::EMPTY; MAX_MEM_CLOCK_RANGES];
+    // A zeroed staging array lowers to `memset` in the kernel object; an opaque fill value does not.
+    // hygiene-allow: prevents LLVM from lowering the staged-range fill to memset
+    let fill = core::hint::black_box(Gp104MemClockRange::EMPTY);
+    let mut staged_ranges = [fill; MAX_MEM_CLOCK_RANGES];
     let mut at = add(table, hdr_sz)?;
     for _ in 0..entry_cnt {
         let (min_mhz, max_mhz) = (r16(img, at, 0)? & 0x3fff, r16(img, at, 2)? & 0x3fff);

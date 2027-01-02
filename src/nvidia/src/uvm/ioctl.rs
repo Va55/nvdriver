@@ -418,6 +418,18 @@ pub const UVM_UNREGISTER_CHANNEL_ROUTE_615: Route =
 /// R615+/R620+ `UVM_FREE_PARAMS` (`{ base: u64, rmStatus: u32 }`, 16 bytes, `length` removed).
 pub const UVM_FREE_ROUTE_615: Route = route(0x22, "UVM_FREE", 0x10, 0x08, true, false);
 
+/// R470 (`470.256.02`) `UVM_MAP_EXTERNAL_ALLOCATION_PARAMS`: `UVM_MAX_GPUS = 32`
+/// (`perGpuAttributes[32]` = `0x480` B at `+0x18`, `gpuAttributesCount` at `+0x498`,
+/// `rmCtrlFd`/`hClient`/`hMemory` at `+0x4a0..+0x4ac`, `rmStatus` at `+0x4ac`, total `0x4b0` B).
+pub const UVM_MAP_EXTERNAL_ALLOCATION_ROUTE_R470: Route = route(
+    0x21,
+    "UVM_MAP_EXTERNAL_ALLOCATION",
+    crate::rmapi::r470_compat::UVM_MAP_EXTERNAL_ALLOCATION_SIZE,
+    crate::rmapi::r470_compat::UVM_MAP_EXTERNAL_ALLOCATION_STATUS_OFFSET,
+    true,
+    true,
+);
+
 /// [`route_in`] for the interface the driver presents.
 pub fn route_active(command: u32) -> Option<&'static Route> {
     route_in(crate::rmapi::abi::current(), command)
@@ -425,12 +437,26 @@ pub fn route_active(command: u32) -> Option<&'static Route> {
 
 /// [`route_active`] with per-file R615+/R620+ layout selection latched at open (#849).
 pub fn route_for_file(r615_uvm_free: bool, command: u32) -> Option<&'static Route> {
+    route_for_file_ext(r615_uvm_free, false, command)
+}
+
+/// [`route_for_file`] extended with R470 32-GPU `UVM_MAP_EXTERNAL_ALLOCATION` (`0x4b0` B) selection.
+pub fn route_for_file_ext(
+    r615_uvm_free: bool,
+    r470_uvm: bool,
+    command: u32,
+) -> Option<&'static Route> {
     let abi = crate::rmapi::abi::current();
-    if abi == crate::rmapi::abi::Abi::R580 && r615_uvm_free {
-        match command {
-            UVM_FREE => return Some(&UVM_FREE_ROUTE_615),
-            UVM_UNREGISTER_CHANNEL => return Some(&UVM_UNREGISTER_CHANNEL_ROUTE_615),
-            _ => {}
+    if abi == crate::rmapi::abi::Abi::R580 {
+        if r470_uvm && command == UVM_MAP_EXTERNAL_ALLOCATION {
+            return Some(&UVM_MAP_EXTERNAL_ALLOCATION_ROUTE_R470);
+        }
+        if r615_uvm_free {
+            match command {
+                UVM_FREE => return Some(&UVM_FREE_ROUTE_615),
+                UVM_UNREGISTER_CHANNEL => return Some(&UVM_UNREGISTER_CHANNEL_ROUTE_615),
+                _ => {}
+            }
         }
     }
     route_in(abi, command)
@@ -591,5 +617,19 @@ mod tests {
             route_in(crate::rmapi::abi::Abi::R580, UVM_IS_8_SUPPORTED),
             None
         );
+    }
+
+    #[test]
+    fn r470_uvm_map_external_allocation_uses_32_gpu_layout() {
+        let r470 = route_for_file_ext(false, true, UVM_MAP_EXTERNAL_ALLOCATION)
+            .expect("R470 UVM_MAP_EXTERNAL_ALLOCATION route");
+        assert_eq!(r470.size, 0x4b0);
+        assert_eq!(r470.status, 0x4ac);
+        assert!(r470.needs_va_space);
+        assert!(r470.heap);
+
+        let default = route_for_file_ext(false, false, UVM_MAP_EXTERNAL_ALLOCATION)
+            .expect("default UVM_MAP_EXTERNAL_ALLOCATION route");
+        assert_ne!(default.size, 0x4b0);
     }
 }

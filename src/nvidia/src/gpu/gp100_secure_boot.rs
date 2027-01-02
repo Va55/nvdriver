@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT
+// SPDX-License-Identifier: LicenseRef-MITNC-1.1
 //! Starts FECS and GPCCS on a GP100 with the signed firmware of driver 580.178.04, and takes
 //! everything back.
 //!

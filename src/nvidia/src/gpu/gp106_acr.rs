@@ -5,8 +5,8 @@
 //! places its signature. These bodies need neither GR topology nor a context
 //! descriptor. A prepared image grants no WPR/authentication or PMU-ready token.
 use super::{
-    acr_load, firmware_pack::Pack, firmware_signature, firmware_unpack::Workspace,
-    nvdec_hs_run as hs, registers::RegisterIo,
+    acr_load, bar0_poll::read32_checked, firmware_pack::Pack, firmware_signature,
+    firmware_unpack::Workspace, nvdec_hs_run as hs, registers::RegisterIo,
 };
 use nv_rs_abi::NvStatus;
 
@@ -155,8 +155,10 @@ pub fn scratch_bytes(pack: &Pack<'_>) -> Result<usize, hs::Error> {
 }
 
 /// The caller owns the PMU register aperture. Preserve the two original fuse
-/// reads: one selects the image, the later one selects its signature. Errors
-/// propagate before a prepared image can escape. No reset or DMA is performed.
+/// reads: one selects the image, the later one selects its signature. Fails
+/// closed with `hs::Error::Provider(INVALID_STATE)` on PRI-fault or bus-loss
+/// readbacks. Errors propagate before a prepared image can escape. No reset or
+/// DMA is performed.
 #[inline(never)]
 pub fn prepare<'a, R: RegisterIo>(
     io: &mut R,
@@ -164,7 +166,9 @@ pub fn prepare<'a, R: RegisterIo>(
     workspace: &mut Workspace,
     scratch: &'a mut [u8],
 ) -> Result<Result<Image<'a>, NvStatus>, hs::Error> {
-    let selection_debug = io.read32(hs::REG_10AC08)? >> 20 & 1 != 0;
+    // stock divergence SD-5325: both fuse reads fail closed on PRI-fault or
+    // bus-loss values instead of selecting the debug image or signature.
+    let selection_debug = read32_checked(io, hs::REG_10AC08)? >> 20 & 1 != 0;
     let prepared = match hs::prepare_tagged(
         pack,
         BUNDLE,
@@ -177,7 +181,7 @@ pub fn prepare<'a, R: RegisterIo>(
         Ok(prepared) => prepared,
         Err(status) => return Ok(Err(status)),
     };
-    let signature_debug = io.read32(hs::REG_10AC08)? >> 20 & 1 != 0;
+    let signature_debug = read32_checked(io, hs::REG_10AC08)? >> 20 & 1 != 0;
     firmware_signature::apply(
         prepared.image,
         &prepared.production_signature[..prepared.signature_bytes as usize],
@@ -398,5 +402,37 @@ mod tests {
             prepare_loader(&pack, &mut workspace, &mut scratch[..size - 1], u32::MAX),
             Err(hs::Error::Buffer)
         ));
+    }
+
+    #[test]
+    fn prepare_fails_closed_on_debug_fuse_pri_fault_and_bus_loss() {
+        let mut bytes = [0u8; 48 + 64];
+        crate::le::idx::copy(&mut bytes[..8], &super::super::firmware_pack::MAGIC);
+        crate::le::idx::put_u32(&mut bytes, 8, super::super::firmware_pack::VERSION);
+        crate::le::idx::put_u32(&mut bytes, 12, 1);
+        // Record 0: descriptor=1, offset=112, stored=0, decoded=0, flags=0.
+        crate::le::idx::put_u32(&mut bytes, 48, 1);
+        crate::le::idx::put_u32(&mut bytes, 48 + 24, 112);
+        let pack = Pack::parse(&bytes).expect("minimal pack");
+        let mut workspace = Box::new(Workspace::new());
+        let mut scratch = [0u8; 64];
+
+        // This minimal pack has no bundle records, so only the first fuse read
+        // is reachable; the second read uses the same `read32_checked` path.
+        for bad in [0xbadf_5000, u32::MAX] {
+            let mut fuse = Fuse {
+                values: [bad, 0],
+                reads: 0,
+                fail: None,
+            };
+            let res = prepare(&mut fuse, &pack, &mut workspace, &mut scratch);
+            assert!(matches!(
+                res,
+                Err(hs::Error::Provider(crate::rmapi::status::INVALID_STATE))
+            ));
+            assert_eq!(fuse.reads, 1);
+        }
+        // The first read aborts before any scratch write.
+        assert!(scratch.iter().all(|&b| b == 0));
     }
 }

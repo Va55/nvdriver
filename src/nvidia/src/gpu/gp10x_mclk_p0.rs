@@ -424,9 +424,14 @@ fn decode_pll_mnp(coeff: u32) -> Option<(u64, u64, u64)> {
 }
 
 pub fn refmpll_khz(coeff: u32, sdm: u32) -> Option<u32> {
+    refpll_khz(27_000, coeff, sdm)
+}
+
+/// [`refmpll_khz`] for any reference clock, as the PLL Info Table gives one.
+pub fn refpll_khz(input_khz: u32, coeff: u32, sdm: u32) -> Option<u32> {
     let (m, n, pl) = decode_pll_mnp(coeff)?;
     let fn_raw = (sdm & 0xffff) as i16 as i64;
-    let num = 27_000i64.checked_mul((n as i64) * 8192 + 4096 + fn_raw)?;
+    let num = i64::from(input_khz).checked_mul((n as i64) * 8192 + 4096 + fn_raw)?;
     let den = (m * pl * 8192) as i64;
     if num <= 0 || den <= 0 {
         return None;
@@ -2688,15 +2693,14 @@ pub const THERMAL_STEPDOWN_SAMPLES: u32 = 3;
 pub const THERMAL_COOLDOWN_SAMPLES: u32 = 30;
 pub const THERMAL_SAMPLE_INTERVAL_NS: u64 = 1_000_000_000;
 
-/// Decodes `0x020460` integer temperature in degrees C (`None` on bus error, cleared valid bit,
-/// or out-of-range/uninitialized 0 C reading), delegating to the canonical `thermal_power`
-/// Pascal TSENSE decoder (`stock divergence SD-3840b`).
-pub fn decode_gp100_temp_c(raw: u32) -> Option<u32> {
+/// Decodes `0x020460` signed integer temperature in degrees C (`None` on PRI/bus fault,
+/// cleared validity bits `[30:29]`, or outside `-40.0..=125.0` °C), delegating to the canonical
+/// `thermal_power` Pascal TSENSE decoder (`stock divergence SD-3840b`).
+pub fn decode_gp100_temp_c(raw: u32) -> Option<i32> {
     super::thermal_power::die_temperature_celsius(
         Some(super::thermal_power::DieSensor::Indexed),
         |_| raw,
     )
-    .and_then(|c| u32::try_from(c).ok())
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -2762,7 +2766,7 @@ impl ThermalGuard {
     /// latch refuses every transition.
     pub fn sample(
         &mut self,
-        temp_c: Option<u32>,
+        temp_c: Option<i32>,
         mclk_p0_active: bool,
         mclk_latched: bool,
         trip_override_c: u32,
@@ -2830,7 +2834,7 @@ impl ThermalGuard {
     /// The denial and the hard latch do not.
     pub fn step(
         &mut self,
-        temp_c: Option<u32>,
+        temp_c: Option<i32>,
         mclk_p0_active: bool,
         trip_override_c: u32,
     ) -> ThermalAction {
@@ -2839,7 +2843,9 @@ impl ThermalGuard {
             self.default_over_limit_streak = 0;
             return ThermalAction::None;
         }
-        let Some(c) = temp_c.filter(|&c| c < THERMAL_HARD_LATCH_C) else {
+        let Some(c) = temp_c.filter(|&c| {
+            (super::thermal_power::DIE_TEMP_MIN_C..THERMAL_HARD_LATCH_C as i32).contains(&c)
+        }) else {
             self.latched = true;
             self.p0_denied = true;
             self.over_limit_streak = 0;
@@ -2858,7 +2864,7 @@ impl ThermalGuard {
         if self.p0_denied && !mclk_p0_active {
             self.over_limit_streak = 0;
             self.default_over_limit_streak = 0;
-            if !self.latched && !self.retire && c <= cooldown_c {
+            if !self.latched && !self.retire && c <= cooldown_c as i32 {
                 self.cooldown_streak = self.cooldown_streak.saturating_add(1);
                 if self.cooldown_streak >= THERMAL_COOLDOWN_SAMPLES {
                     self.p0_denied = false;
@@ -2883,11 +2889,11 @@ impl ThermalGuard {
         };
         update_streak(
             &mut self.default_over_limit_streak,
-            mclk_p0_active && c >= THERMAL_STEPDOWN_DEFAULT_C,
+            mclk_p0_active && c >= THERMAL_STEPDOWN_DEFAULT_C as i32,
         );
         update_streak(
             &mut self.over_limit_streak,
-            mclk_p0_active && c >= stepdown_c,
+            mclk_p0_active && c >= stepdown_c as i32,
         );
         if self.over_limit_streak >= THERMAL_STEPDOWN_SAMPLES
             || self.default_over_limit_streak >= THERMAL_STEPDOWN_SAMPLES
@@ -3079,6 +3085,10 @@ mod tests {
         );
         assert_eq!(mclk_khz(0, 0x0004_3b01, 0x0667_1000, 0x0001_1401), None);
         assert_eq!(refmpll_khz(0, 0), None);
+        // M 2, N 53, P 1 without a fraction (0x1000 + 0xf000 is 0 in 16 bits): 53 / 2 of the reference.
+        for (reference, khz) in [(27_000, 715_500), (25_000, 662_500), (100_000, 2_650_000)] {
+            assert_eq!(refpll_khz(reference, 0x0001_3502, 0xf000), Some(khz));
+        }
         assert_eq!(drampll_khz(275_400, 0), None);
     }
 
@@ -5730,11 +5740,59 @@ mod tests {
         assert_eq!(decode_gp100_temp_c(0x2000_2ce8), Some(44));
         assert_eq!(decode_gp100_temp_c(0x2000_5a00), Some(90));
         assert_eq!(decode_gp100_temp_c(0x2000_5b00), Some(91));
-        assert_eq!(decode_gp100_temp_c(0x0000_2ce8), None); // valid bit clear
+        assert_eq!(decode_gp100_temp_c(0x2000_7d00), Some(125));
+        assert_eq!(decode_gp100_temp_c(0x2000_0000), Some(0)); // 0.0 C valid
+        assert_eq!(decode_gp100_temp_c(0x2000_00e0), Some(0)); // +0.875 C rounds down to 0 C
+        assert_eq!(decode_gp100_temp_c(0x4000_0000), Some(0)); // bit 30 validity also accepted
+        assert_eq!(decode_gp100_temp_c(0x2001_ff00), Some(-1)); // -1.0 C signed S9.5
+        assert_eq!(decode_gp100_temp_c(0x2001_f5c0), Some(-11)); // -10.25 C rounds down to -11 C
+        assert_eq!(decode_gp100_temp_c(0x2001_d800), Some(-40)); // -40.0 C lower bound
+        assert_eq!(decode_gp100_temp_c(0x2001_d7f8), None); // -40.03125 C below -40.0 C bound
+        assert_eq!(decode_gp100_temp_c(0x2001_d700), None); // -41.0 C out of range
+        assert_eq!(decode_gp100_temp_c(0x2000_7d08), None); // +125.03125 C above +125.0 C bound
+        assert_eq!(decode_gp100_temp_c(0x2000_8000), None); // 128 C out of range
+        assert_eq!(decode_gp100_temp_c(0x0000_2ce8), None); // valid bits [30:29] clear
+        assert_eq!(decode_gp100_temp_c(0x0000_0000), None); // uninitialized zero word
         assert_eq!(decode_gp100_temp_c(0xbadf_0000), None);
         assert_eq!(decode_gp100_temp_c(u32::MAX), None);
-        assert_eq!(decode_gp100_temp_c(0x2000_0000), None); // 0 C out of range
-        assert_eq!(decode_gp100_temp_c(0x2000_8000), None); // 128 C out of range
+    }
+
+    #[test]
+    fn thermal_guard_allows_cold_zero_and_subzero_readings() {
+        let mut g = ThermalGuard::new();
+        for temp in [Some(0), Some(-1), Some(-15), Some(-40)] {
+            assert_eq!(g.step(temp, true, 0), ThermalAction::None);
+            assert!(!g.is_latched());
+            assert!(!g.p0_denied());
+        }
+        // Cold readings also satisfy cooldown after a soft step-down.
+        for _ in 0..2 {
+            assert_eq!(g.step(Some(90), true, 0), ThermalAction::None);
+        }
+        assert_eq!(g.step(Some(90), true, 0), ThermalAction::StepDownMclkP8);
+        assert!(g.p0_denied());
+        for _ in 0..29 {
+            assert_eq!(g.step(Some(-5), false, 0), ThermalAction::None);
+        }
+        assert_eq!(g.step(Some(0), false, 0), ThermalAction::CooldownCleared);
+        assert!(!g.p0_denied());
+        assert!(!g.is_latched());
+
+        // Out-of-range negative reading (< -40 C) passed directly to ThermalGuard must hard-latch
+        // both during normal operation and during cooldown (never clearing P0 denial).
+        let mut g_cold = ThermalGuard::new();
+        assert_eq!(g_cold.step(Some(-41), true, 0), ThermalAction::HardLatch);
+        assert!(g_cold.is_latched());
+        assert!(g_cold.p0_denied());
+
+        let mut g_cool = ThermalGuard::new();
+        for _ in 0..3 {
+            let _ = g_cool.step(Some(90), true, 0);
+        }
+        assert!(g_cool.p0_denied() && !g_cool.is_latched());
+        assert_eq!(g_cool.step(Some(-41), false, 0), ThermalAction::HardLatch);
+        assert!(g_cool.is_latched());
+        assert!(g_cool.p0_denied());
     }
 
     #[test]
@@ -5825,12 +5883,12 @@ mod tests {
         let (old_stepdown, old_cooldown) = ThermalGuard::thresholds(old_override);
         for _ in 0..2 {
             assert_eq!(
-                g.step(Some(old_stepdown), true, old_override),
+                g.step(Some(old_stepdown as i32), true, old_override),
                 ThermalAction::None
             );
         }
         assert_eq!(
-            g.step(Some(old_stepdown), true, old_override),
+            g.step(Some(old_stepdown as i32), true, old_override),
             ThermalAction::StepDownMclkP8
         );
         assert!(g.p0_denied() && !g.is_latched());
@@ -5838,7 +5896,7 @@ mod tests {
         // 29 samples at the old cooldown. The 30th at that pair would clear.
         for _ in 0..29 {
             assert_eq!(
-                g.step(Some(old_cooldown), false, old_override),
+                g.step(Some(old_cooldown as i32), false, old_override),
                 ThermalAction::None
             );
         }
@@ -5850,7 +5908,7 @@ mod tests {
         let (_, new_cooldown) = ThermalGuard::thresholds(new_override);
         assert!(old_cooldown <= new_cooldown);
         assert_eq!(
-            g.step(Some(old_cooldown), false, new_override),
+            g.step(Some(old_cooldown as i32), false, new_override),
             ThermalAction::None
         );
         assert!(g.p0_denied());
@@ -5883,7 +5941,7 @@ mod tests {
     /// latched, as `ClockHardware::restore_mclk_p8` and `restore` do.
     fn thermal_tick(
         g: &mut ThermalGuard,
-        temp_c: Option<u32>,
+        temp_c: Option<i32>,
         mclk_p0_active: bool,
         mclk_latched: &mut bool,
         step_down: Result<(), NvStatus>,

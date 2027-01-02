@@ -527,3 +527,154 @@ fn retire_resources_success_then_restore_irq_failure_retries_to_ok() {
     assert!(state.irq_restored);
     assert_eq!(bus.registers[&(boot::BASE + 4)], 0x200);
 }
+
+#[test]
+fn prepare_mc_pri_fault_and_bus_loss_fail_closed_without_writes() {
+    let invalid = Error::Service(crate::rmapi::status::INVALID_STATE);
+    let loader = boot::Loader::new(&[0; 256], 0, 64).unwrap();
+
+    let assert_prepare_mc_fault = |case: Case,
+                                   reg: u32,
+                                   bad: u32,
+                                   expected_events: &[(String, u32, u32)],
+                                   check_reg_unchanged: bool| {
+        let mut bus = Bus::new(case);
+        bus.registers.insert(reg, bad);
+        let mut state = State::new();
+        assert_eq!(
+            run(
+                &mut bus,
+                &mut state,
+                &mut control::ResetFields::default(),
+                inputs(),
+                &mapping(),
+                &descriptor(),
+                &loader
+            ),
+            Err(invalid)
+        );
+        assert_eq!(bus.events.as_slice(), expected_events);
+        if check_reg_unchanged {
+            assert_eq!(bus.registers[&reg], bad);
+        }
+        assert!(state.submitted);
+        assert!(state.saved_irq.is_none());
+        assert!(!state.irq_restored);
+        assert_eq!(state.reset, [None; 3]);
+        assert_eq!(state.finish(&mut bus), Err(Error::State));
+        assert_eq!(bus.events.len(), expected_events.len());
+    };
+
+    // `0x80` branch decision: `0xbadf_5070` passes `(v ^ 0x70) & 0x70 == 0` raw.
+    for bad in [0xbadf_5070, 0xbad0_0000, u32::MAX] {
+        assert_prepare_mc_fault(
+            CASES[0],
+            0x80,
+            bad,
+            &[(String::from("r"), 0x80, bad)],
+            false,
+        );
+    }
+
+    // `0x20c` RMW branch (`0x80 = 0x70`): must never write fault word | 0x2000_000c.
+    for bad in [0xbadf_5040, 0xbad0_0001, u32::MAX] {
+        assert_prepare_mc_fault(
+            CASES[0],
+            0x20c,
+            bad,
+            &[
+                (String::from("r"), 0x80, 0x70),
+                (String::from("r"), 0x20c, bad),
+            ],
+            true,
+        );
+    }
+
+    // `0x20c` else/diagnostic branch (`0x80 = 0`): PRI fault and bus-loss fail closed.
+    for bad in [0xbadf_5040, 0xbad0_0002, u32::MAX] {
+        assert_prepare_mc_fault(
+            CASES[1],
+            0x20c,
+            bad,
+            &[
+                (String::from("r"), 0x80, 0),
+                (String::from("r"), 0x20c, bad),
+            ],
+            false,
+        );
+    }
+
+    // Unexpected valid `0x20c` value in the else branch does not abort `prepare_mc`.
+    let mut bus = Bus::new(CASES[1]);
+    bus.registers.insert(0x20c, 0xdead_beef);
+    let mut state = State::new();
+    assert_eq!(
+        run(
+            &mut bus,
+            &mut state,
+            &mut control::ResetFields::default(),
+            inputs(),
+            &mapping(),
+            &descriptor(),
+            &loader
+        ),
+        Ok(NvStatus::OK)
+    );
+    assert_eq!(
+        bus.events[..3],
+        [
+            (String::from("r"), 0x80, 0),
+            (String::from("r"), 0x20c, 0xdead_beef),
+            (String::from("r"), 0x200, 0x100),
+        ]
+    );
+    assert!(state.irq_restored);
+}
+
+#[test]
+fn saved_irq_pri_fault_and_bus_loss_leave_saved_irq_none_and_skip_restore() {
+    let invalid = Error::Service(crate::rmapi::status::INVALID_STATE);
+    let loader = boot::Loader::new(&[0; 256], 0, 64).unwrap();
+    for bad in [0xbadf_5040, 0xbad0_0000, u32::MAX] {
+        let mut bus = Bus::new(CASES[0]);
+        bus.registers.insert(boot::BASE + 4, bad);
+        let mut state = State::new();
+        assert_eq!(
+            run(
+                &mut bus,
+                &mut state,
+                &mut control::ResetFields::default(),
+                inputs(),
+                &mapping(),
+                &descriptor(),
+                &loader
+            ),
+            Err(invalid)
+        );
+        assert_eq!(
+            bus.events.last(),
+            Some(&(String::from("r"), boot::BASE + 4, bad))
+        );
+        assert!(state.submitted);
+        assert!(state.saved_irq.is_none());
+        assert!(!state.irq_restored);
+        assert!(state.binding.is_none());
+        assert!(state.completion.is_none());
+        assert!(!state.resources.running);
+        assert!(!state.resources.mapped);
+        assert!(!state.resources.pinned);
+        assert!(!state.resources.space);
+        assert!(!state.resources.instance);
+        assert_eq!(bus.registers[&(boot::BASE + 4)], bad);
+        assert!(!bus.events.iter().any(|e| e.0 == "create" || e.0 == "map"));
+        assert!(!bus
+            .events
+            .iter()
+            .any(|e| e.0 == "w" && e.1 == boot::BASE + 4));
+
+        let before = bus.events.len();
+        assert_eq!(state.finish(&mut bus), Err(Error::State));
+        assert_eq!(state.restore_irq(&mut bus), Ok(()));
+        assert_eq!(bus.events.len(), before);
+    }
+}

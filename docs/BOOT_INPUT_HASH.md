@@ -13,10 +13,8 @@ with `-EINVAL`, before checking context. It reuses
 Callers must also obey their normal sleeping/lock constraints.
 
 The existing private `provenance_hash` remains the only hashing implementation.
-It uses the kernel crypto shash API for SHA-256. Crypto unavailable at build
-time returns `-EOPNOTSUPP`; transform allocation/lookup errors are propagated;
-descriptor allocation failure returns `-ENOMEM`; digest errors are propagated.
-Allocated descriptors/transforms are freed on their existing paths.
+It is a self-contained FIPS 180-4 SHA-256 that needs no crypto API, so it
+cannot fail for lack of a transform or allocation.
 
 The wrapper computes into a private 32-byte scratch buffer and copies all 32
 bytes to the output only on success. Every error leaves the caller's output
@@ -37,19 +35,17 @@ and their headers; no new Rust export root or guest staging change is needed.
 
 ## Focused fixture and dependencies
 
-`tools/test_boot_input_hash.py` extracts the actual option/getter, private
-helper and public wrapper into the original ordinary-RAM C fixture. It shares
-T19's `test_bar_resources.function` parser, extended only to recognize an
-optional `static` prefix on `int` functions. Existing public function extraction
-remains byte-for-byte unchanged; the production hash wrapper does not depend
-on BAR collection.
+`tools/test_boot_input_hash.py` extracts the actual option/getter, hash helpers
+and public wrapper into the original ordinary-RAM C fixture. It shares
+T19's `test_bar_resources.function` parser, extended to recognize optional
+`static`/`inline` prefixes and `int`, `u32` and `void` return types. Existing
+public function extraction remains unchanged; the production hash wrapper does
+not depend on BAR collection.
 
-The fixture retains enabled and disabled crypto branches, argument/context
-ordering, exact error status, partial-output preservation, allocation/free
-accounting, the inclusive 64 MiB limit and the default-off/read-only option
-checks. Crypto, allocator and process context are modeled endpoints. They do
-not validate hash mathematics, actual kernel crypto availability, kernel
-locking or firmware/hardware behavior.
+The fixture checks argument/context ordering, exact error status, output
+preservation, the inclusive 64 MiB limit, the FIPS 180-4 "abc" known answer and
+the default-off/read-only option checks. Process context is a modeled endpoint.
+It does not validate kernel locking or firmware/hardware behavior.
 
 Focused commands:
 

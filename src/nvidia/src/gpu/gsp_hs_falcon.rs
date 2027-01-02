@@ -11,7 +11,11 @@
 //! - `kvbiosRomImgFindPciHeader_TU102` & FWSEC patching (`kern_vbios_tu102.c`)
 //! - `ksec2GetGenericBlUcode_TU102` (`kernel_sec2_tu102.c`)
 
-use crate::gpu::{falcon_cpu, registers::RegisterIo};
+use crate::gpu::{
+    bar0_poll::{poll_register, read32_checked},
+    falcon_cpu,
+    registers::RegisterIo,
+};
 use crate::le::idx;
 use nv_rs_abi::NvStatus;
 
@@ -99,6 +103,8 @@ impl FalconRegs {
 pub mod flcn_off {
     pub const MAILBOX0: u32 = 0x040;
     pub const MAILBOX1: u32 = 0x044;
+    /// `NV_PFALCON_FALCON_DEBUGINFO` (`dev_falcon_v4.h`); CrashCat's report register on the GSP.
+    pub const DEBUGINFO: u32 = 0x094;
     pub const FALCON_OS: u32 = 0x080;
     pub const FALCON_RM: u32 = 0x084;
     pub const HWCFG2: u32 = 0x0f4;
@@ -130,6 +136,8 @@ pub mod flcn_off {
     // `fbif_base` offsets:
     pub const FBIF_TRANSCFG0: u32 = 0x000;
     pub const FBIF_CTL: u32 = 0x024;
+    /// `NV_PFALCON_FBIF_TRANSCFG__SIZE_1` (`dev_fbif_v4.h`): the number of `ctxDma` apertures.
+    pub const FBIF_TRANSCFG_SIZE_1: u32 = 8;
 
     // Bits:
     pub const CPUCTL_STARTCPU: u32 = 1 << 1;
@@ -138,6 +146,8 @@ pub mod flcn_off {
     pub const HWCFG2_RISCV: u32 = 1 << 10;
     pub const HWCFG2_MEM_SCRUBBING: u32 = 1 << 12;
     pub const HWCFG2_RESET_READY: u32 = 1 << 31;
+    /// `NV_PFALCON_FALCON_IMEMC_AINCW` / `_DMEMC_AINCW` (`dev_falcon_v4.h`, bit 24): auto-increment on write.
+    pub const MEMC_AINCW: u32 = 1 << 24;
     pub const DMATRFCMD_FULL: u32 = 1 << 0;
     pub const DMATRFCMD_IDLE: u32 = 1 << 1;
     pub const DMATRFCMD_IMEM_SEC_256B: u32 = 0x0000_0614;
@@ -149,6 +159,19 @@ pub mod flcn_off {
     pub const RISCV_BCR_CTRL_CORE_SELECT_RISCV: u32 = 1 << 4;
     pub const RISCV_BCR_CTRL_BRFETCH: u32 = 1 << 8;
     pub const FLCN_ERR_BINARY_NOT_STARTED: u32 = 0x5555_5555;
+}
+
+/// `s_setupLoaderAperture` (`kernel_gsp_falcon_tu102.c`): the `NV_PFALCON_FBIF_TRANSCFG_TARGET` for an address
+/// space and CPU cache attribute. Framebuffer is LOCAL_FB (0), cached system memory COHERENT_SYSMEM (1), uncached
+/// system memory NONCOHERENT_SYSMEM (2); any other pair is `None` (`NV_ERR_INVALID_ARGUMENT`).
+pub const fn loader_aperture_target(addr_space: u32, cpu_cache_attrib: u32) -> Option<u32> {
+    use crate::gpu::kchan::{ADDR_FBMEM, ADDR_SYSMEM, MEMORY_CACHED, MEMORY_UNCACHED};
+    match (addr_space, cpu_cache_attrib) {
+        (ADDR_FBMEM, _) => Some(0),
+        (ADDR_SYSMEM, MEMORY_CACHED) => Some(1),
+        (ADDR_SYSMEM, MEMORY_UNCACHED) => Some(2),
+        _ => None,
+    }
 }
 
 /// Zero-allocation parser for an `NVRSGB01` GSP boot firmware pack.
@@ -326,7 +349,7 @@ impl GenericBlDesc {
 
 /// Returns `true` when GA100/GA102/GA106 debug-fused silicon is detected (`kgspIsDebugModeEnabled_GA100`).
 pub fn is_debug_mode_ga100(io: &mut impl RegisterIo) -> Result<bool, NvStatus> {
-    let v = io.read32(NV_FUSE_OPT_SECURE_GSP_DEBUG_DIS)?;
+    let v = read32_checked(io, NV_FUSE_OPT_SECURE_GSP_DEBUG_DIS)?;
     Ok((v & 1) == 0)
 }
 
@@ -348,9 +371,10 @@ pub fn read_gsp_ucode_fuse_version_ga100(
     if !(1..=16).contains(&ucode_id) {
         return Ok(0);
     }
-    Ok(decode_fpf_fuse_version(
-        io.read32(NV_FUSE_OPT_FPF_GSP_UCODE_BASE + ucode_id * 4)?,
-    ))
+    Ok(decode_fpf_fuse_version(read32_checked(
+        io,
+        NV_FUSE_OPT_FPF_GSP_UCODE_BASE + ucode_id * 4,
+    )?))
 }
 
 /// Reads SEC2 HS ucode fuse version for `ucode_id` in `1..=16` (`ksec2ReadUcodeFuseVersion_GA100`:
@@ -362,9 +386,10 @@ pub fn read_sec2_ucode_fuse_version_ga100(
     if !(1..=16).contains(&ucode_id) {
         return Ok(0);
     }
-    Ok(decode_fpf_fuse_version(
-        io.read32(NV_FUSE_OPT_FPF_SEC2_UCODE_BASE + ucode_id * 4)?,
-    ))
+    Ok(decode_fpf_fuse_version(read32_checked(
+        io,
+        NV_FUSE_OPT_FPF_SEC2_UCODE_BASE + ucode_id * 4,
+    )?))
 }
 
 /// Backwards-compatible alias for `read_gsp_ucode_fuse_version_ga100`.
@@ -551,7 +576,7 @@ fn reset_falcon_hw_common_ga102(
     delay_us: &mut impl FnMut(u32),
 ) -> Result<(), NvStatus> {
     for _ in 0..150u32 {
-        let hwcfg2 = io.read32(regs.reg_base + flcn_off::HWCFG2)?;
+        let hwcfg2 = read32_checked(io, regs.reg_base + flcn_off::HWCFG2)?;
         if (hwcfg2 & flcn_off::HWCFG2_RESET_READY) != 0 {
             break;
         }
@@ -559,11 +584,11 @@ fn reset_falcon_hw_common_ga102(
     }
 
     let eng_reg = regs.reg_base + flcn_off::ENGINE;
-    let eng = io.read32(eng_reg)?;
+    let eng = read32_checked(io, eng_reg)?;
     io.write32(eng_reg, eng | 1)?;
     let mut last_eng = eng;
     for _ in 0..10u32 {
-        match io.read32(eng_reg) {
+        match read32_checked(io, eng_reg) {
             Ok(v) => last_eng = v,
             Err(err) => {
                 let _ = io.write32(eng_reg, last_eng & !1);
@@ -571,7 +596,7 @@ fn reset_falcon_hw_common_ga102(
             }
         }
     }
-    let eng2 = match io.read32(eng_reg) {
+    let eng2 = match read32_checked(io, eng_reg) {
         Ok(v) => v,
         Err(err) => {
             let _ = io.write32(eng_reg, last_eng & !1);
@@ -580,18 +605,18 @@ fn reset_falcon_hw_common_ga102(
     };
     io.write32(eng_reg, eng2 & !1)?;
     for _ in 0..10u32 {
-        let _ = io.read32(eng_reg)?;
+        let _ = read32_checked(io, eng_reg)?;
     }
 
-    let polls = max_polls.max(1);
-    for _ in 0..polls {
-        let hwcfg2 = io.read32(regs.reg_base + flcn_off::HWCFG2)?;
-        if (hwcfg2 & flcn_off::HWCFG2_MEM_SCRUBBING) == 0 {
-            return Ok(());
-        }
-        delay_us(1);
-    }
-    Err(NvStatus(0x65))
+    poll_register(
+        io,
+        regs.reg_base + flcn_off::HWCFG2,
+        max_polls.max(1),
+        1,
+        delay_us,
+        |hwcfg2| (hwcfg2 & flcn_off::HWCFG2_MEM_SCRUBBING) == 0,
+    )
+    .map(|_| ())
 }
 
 /// Resets a GA102/GA106 Falcon engine into **Falcon core mode**, matching `kflcnReset_TU102`
@@ -604,28 +629,19 @@ pub fn reset_falcon_ga102(
     mut delay_us: impl FnMut(u32),
 ) -> Result<(), NvStatus> {
     reset_falcon_hw_common_ga102(io, regs, max_polls, &mut delay_us)?;
-    let hwcfg2 = io.read32(regs.reg_base + flcn_off::HWCFG2)?;
+    let hwcfg2 = read32_checked(io, regs.reg_base + flcn_off::HWCFG2)?;
     if (hwcfg2 & flcn_off::HWCFG2_RISCV) != 0 {
         let bcr_reg = regs.reg_base2 + flcn_off::RISCV_BCR_CTRL;
-        let bcr = io.read32(bcr_reg)?;
+        let bcr = read32_checked(io, bcr_reg)?;
         if (bcr & flcn_off::RISCV_BCR_CTRL_CORE_SELECT_RISCV) != 0 {
             io.write32(bcr_reg, 0)?;
-            let polls = max_polls.max(1);
-            let mut valid = false;
-            for _ in 0..polls {
-                if (io.read32(bcr_reg)? & flcn_off::RISCV_BCR_CTRL_VALID) != 0 {
-                    valid = true;
-                    break;
-                }
-                delay_us(1);
-            }
-            if !valid {
-                return Err(NvStatus(0x65));
-            }
+            poll_register(io, bcr_reg, max_polls.max(1), 1, &mut delay_us, |v| {
+                (v & flcn_off::RISCV_BCR_CTRL_VALID) != 0
+            })?;
         }
     }
     // `kflcnReset_TU102` writes `NV_PFALCON_FALCON_RM = chipId0` (`NV_PMC_BOOT_0`).
-    let chip_id0 = io.read32(0)?;
+    let chip_id0 = read32_checked(io, 0)?;
     io.write32(regs.reg_base + flcn_off::FALCON_RM, chip_id0)?;
     Ok(())
 }
@@ -648,7 +664,7 @@ pub fn reset_into_riscv_ga102(
 
 /// Returns `true` when the GA102/GA106 RISC-V core is active (`kflcnIsRiscvActive_GA102`).
 pub fn is_riscv_active_ga102(io: &mut impl RegisterIo, regs: FalconRegs) -> Result<bool, NvStatus> {
-    let ctl = io.read32(regs.reg_base2 + flcn_off::RISCV_CPUCTL)?;
+    let ctl = read32_checked(io, regs.reg_base2 + flcn_off::RISCV_CPUCTL)?;
     Ok((ctl & flcn_off::RISCV_CPUCTL_ACTIVE_STAT) != 0)
 }
 
@@ -660,19 +676,21 @@ fn wait_dmatrf(
     max_polls: u32,
     delay_us: &mut impl FnMut(u32),
 ) -> Result<(), NvStatus> {
-    let polls = max_polls.max(1);
-    for _ in 0..polls {
-        let v = io.read32(regs.reg_base + flcn_off::DMATRFCMD)?;
-        if wait_idle {
-            if (v & flcn_off::DMATRFCMD_IDLE) != 0 {
-                return Ok(());
+    poll_register(
+        io,
+        regs.reg_base + flcn_off::DMATRFCMD,
+        max_polls.max(1),
+        1,
+        delay_us,
+        |v| {
+            if wait_idle {
+                (v & flcn_off::DMATRFCMD_IDLE) != 0
+            } else {
+                (v & flcn_off::DMATRFCMD_FULL) == 0
             }
-        } else if (v & flcn_off::DMATRFCMD_FULL) == 0 {
-            return Ok(());
-        }
-        delay_us(1);
-    }
-    Err(NvStatus(0x65))
+        },
+    )
+    .map(|_| ())
 }
 
 /// Exact `s_dmaTransfer_GA102` (`kernel_gsp_falcon_ga102.c`).
@@ -727,17 +745,17 @@ pub fn wait_falcon_halt(
     io: &mut impl RegisterIo,
     regs: FalconRegs,
     max_polls: u32,
-    mut delay_us: impl FnMut(u32),
+    delay_us: impl FnMut(u32),
 ) -> Result<(), NvStatus> {
-    let polls = max_polls.max(1);
-    for _ in 0..polls {
-        let cpuctl = io.read32(regs.reg_base + flcn_off::CPUCTL)?;
-        if (cpuctl & flcn_off::CPUCTL_HALTED) != 0 {
-            return Ok(());
-        }
-        delay_us(10);
-    }
-    Err(NvStatus(0x65))
+    poll_register(
+        io,
+        regs.reg_base + flcn_off::CPUCTL,
+        max_polls.max(1),
+        10,
+        delay_us,
+        |cpuctl| (cpuctl & flcn_off::CPUCTL_HALTED) != 0,
+    )
+    .map(|_| ())
 }
 
 /// Exact `LIBOS_INTERRUPT_PROCESSOR_SUSPENDED` value written to `NV_PGSP_FALCON_MAILBOX0`
@@ -861,7 +879,7 @@ fn restore_fbif_on_error(
 #[inline]
 fn ensure_sec2_halted(io: &mut impl RegisterIo) -> Result<(), NvStatus> {
     let sec2 = FalconRegs::GA102_SEC2;
-    let sec2_cpuctl = io.read32(sec2.reg_base + flcn_off::CPUCTL)?;
+    let sec2_cpuctl = read32_checked(io, sec2.reg_base + flcn_off::CPUCTL)?;
     if (sec2_cpuctl & flcn_off::CPUCTL_HALTED) == 0 {
         return Err(NvStatus(0x55));
     }
@@ -909,17 +927,17 @@ fn quiesce_falcon_on_error(
 pub fn wait_gsp_processor_suspended(
     io: &mut impl RegisterIo,
     max_polls: u32,
-    mut delay_us: impl FnMut(u32),
+    delay_us: impl FnMut(u32),
 ) -> Result<(), NvStatus> {
-    let polls = max_polls.max(1);
-    for _ in 0..polls {
-        let mb0 = io.read32(FalconRegs::GA102_GSP.reg_base + flcn_off::MAILBOX0)?;
-        if mb0 == LIBOS_INTERRUPT_PROCESSOR_SUSPENDED {
-            return Ok(());
-        }
-        delay_us(10);
-    }
-    Err(NvStatus(0x65))
+    poll_register(
+        io,
+        FalconRegs::GA102_GSP.reg_base + flcn_off::MAILBOX0,
+        max_polls.max(1),
+        10,
+        delay_us,
+        |mb0| mb0 == LIBOS_INTERRUPT_PROCESSOR_SUSPENDED,
+    )
+    .map(|_| ())
 }
 
 /// Executes an RSA-3K HS Falcon binary on GA102/GA106 SEC2 or GSP (`kgspExecuteHsFalcon_GA102`).
@@ -936,9 +954,7 @@ pub fn execute_hs_falcon_ga102(
     // before returning `Quiesced`.
     let fbif_ctl_reg = regs.fbif_base + flcn_off::FBIF_CTL;
     let transcfg_reg = regs.fbif_base + flcn_off::FBIF_TRANSCFG0;
-    let fbif_ctl = io
-        .read32(fbif_ctl_reg)
-        .map_err(HsFalconExecError::Quiesced)?;
+    let fbif_ctl = read32_checked(io, fbif_ctl_reg).map_err(HsFalconExecError::Quiesced)?;
     if let Err(err) = io.write32(fbif_ctl_reg, fbif_ctl | (1 << 7)) {
         return Err(restore_fbif_on_error(
             io,
@@ -949,7 +965,7 @@ pub fn execute_hs_falcon_ga102(
             err,
         ));
     }
-    let transcfg = match io.read32(transcfg_reg) {
+    let transcfg = match read32_checked(io, transcfg_reg) {
         Ok(v) => v,
         Err(err) => {
             return Err(restore_fbif_on_error(
@@ -1070,6 +1086,7 @@ pub fn execute_hs_falcon_ga102(
     }
 
     // Falcon is confirmed halted after `wait_falcon_halt`; restore FBIF on mailbox read error.
+    // Keep raw reads because HS binaries may return arbitrary 32-bit status/output words.
     let mailbox0 = match io.read32(regs.reg_base + flcn_off::MAILBOX0) {
         Ok(v) => v,
         Err(err) => {
@@ -1134,14 +1151,14 @@ fn execute_core_resume_ga102_inner<I: RegisterIo>(
         falcon_cpu::start(io, sec2.reg_base)?;
         let mut reloaded = false;
         for _ in 0..400_000u32 {
-            let s14 = io.read32(NV_PGC6_BSI_SECURE_SCRATCH_14)?;
+            let s14 = read32_checked(io, NV_PGC6_BSI_SECURE_SCRATCH_14)?;
             if (s14 & NV_PGC6_BSI_SECURE_SCRATCH_14_RELOAD_DONE) != 0 {
                 reloaded = true;
                 break;
             }
             delay_us(10);
         }
-        let sec2_mb0 = io.read32(sec2.reg_base + flcn_off::MAILBOX0)?;
+        let sec2_mb0 = read32_checked(io, sec2.reg_base + flcn_off::MAILBOX0)?;
         if !reloaded || sec2_mb0 != 0 {
             return Err(NvStatus(0x65));
         }
@@ -1154,7 +1171,7 @@ fn execute_core_resume_ga102_inner<I: RegisterIo>(
     if let Err(err) = resume_res {
         // Confirm SEC2 is halted (or reset it to stop DMA/scrub IMEM/DMEM) so no active SEC2
         // reloader can continue accessing boot-argument backing.
-        let sec2_quiesce = match io.read32(sec2.reg_base + flcn_off::CPUCTL) {
+        let sec2_quiesce = match read32_checked(io, sec2.reg_base + flcn_off::CPUCTL) {
             Ok(cpuctl) if (cpuctl & flcn_off::CPUCTL_HALTED) != 0 => Ok(()),
             Ok(_) | Err(_) => reset_falcon_ga102(io, sec2, 200_000, &mut delay_us),
         };
@@ -1278,9 +1295,7 @@ pub fn handle_exec_hs_binary_ga102(
     // before returning `Quiesced`.
     let fbif_ctl_reg = gsp.fbif_base + flcn_off::FBIF_CTL;
     let transcfg_reg = gsp.fbif_base + flcn_off::FBIF_TRANSCFG0;
-    let fbif_ctl = io
-        .read32(fbif_ctl_reg)
-        .map_err(HsFalconExecError::Quiesced)?;
+    let fbif_ctl = read32_checked(io, fbif_ctl_reg).map_err(HsFalconExecError::Quiesced)?;
     if let Err(err) = io.write32(fbif_ctl_reg, fbif_ctl | (1 << 7)) {
         return Err(restore_fbif_on_error(
             io,
@@ -1291,7 +1306,7 @@ pub fn handle_exec_hs_binary_ga102(
             err,
         ));
     }
-    let transcfg = match io.read32(transcfg_reg) {
+    let transcfg = match read32_checked(io, transcfg_reg) {
         Ok(v) => v,
         Err(err) => {
             return Err(restore_fbif_on_error(
@@ -1315,7 +1330,7 @@ pub fn handle_exec_hs_binary_ga102(
             err,
         ));
     }
-    let dmactl = match io.read32(gsp.reg_base + flcn_off::DMACTL) {
+    let dmactl = match read32_checked(io, gsp.reg_base + flcn_off::DMACTL) {
         Ok(v) => v,
         Err(err) => {
             return Err(restore_fbif_on_error(
@@ -1443,14 +1458,11 @@ pub fn handle_exec_generic_bootloader_ga102(
     mut delay_us: impl FnMut(u32),
 ) -> Result<(), HsFalconExecError> {
     let gsp = FalconRegs::GA102_GSP;
-    if params.ctx_dma >= 8 {
+    if params.ctx_dma >= flcn_off::FBIF_TRANSCFG_SIZE_1 {
         return Err(HsFalconExecError::InvalidInput(NvStatus::INVALID_ARGUMENT));
     }
-    let target = match (params.addr_space, params.cpu_cache_attrib) {
-        (2, _) => 0u32, // ADDR_FBMEM -> LOCAL_FB
-        (1, 0) => 1u32, // ADDR_SYSMEM, CACHED -> COHERENT_SYSMEM
-        (1, 1) => 2u32, // ADDR_SYSMEM, UNCACHED -> NONCOHERENT_SYSMEM
-        _ => return Err(HsFalconExecError::InvalidInput(NvStatus::INVALID_ARGUMENT)),
+    let Some(target) = loader_aperture_target(params.addr_space, params.cpu_cache_attrib) else {
+        return Err(HsFalconExecError::InvalidInput(NvStatus::INVALID_ARGUMENT));
     };
     let bl_size = bl_desc
         .bl_code_size
@@ -1472,9 +1484,7 @@ pub fn handle_exec_generic_bootloader_ga102(
     // before returning `Quiesced`.
     let fbif_ctl_reg = gsp.fbif_base + flcn_off::FBIF_CTL;
     let transcfg_reg = gsp.fbif_base + params.ctx_dma * 4;
-    let fbif_ctl = io
-        .read32(fbif_ctl_reg)
-        .map_err(HsFalconExecError::Quiesced)?;
+    let fbif_ctl = read32_checked(io, fbif_ctl_reg).map_err(HsFalconExecError::Quiesced)?;
     if let Err(err) = io.write32(fbif_ctl_reg, fbif_ctl | (1 << 7)) {
         return Err(restore_fbif_on_error(
             io,
@@ -1485,7 +1495,7 @@ pub fn handle_exec_generic_bootloader_ga102(
             err,
         ));
     }
-    let dmactl = match io.read32(gsp.reg_base + flcn_off::DMACTL) {
+    let dmactl = match read32_checked(io, gsp.reg_base + flcn_off::DMACTL) {
         Ok(v) => v,
         Err(err) => {
             return Err(restore_fbif_on_error(
@@ -1509,7 +1519,7 @@ pub fn handle_exec_generic_bootloader_ga102(
         ));
     }
 
-    let saved_transcfg = match io.read32(transcfg_reg) {
+    let saved_transcfg = match read32_checked(io, transcfg_reg) {
         Ok(v) => v,
         Err(err) => {
             return Err(restore_fbif_on_error(
@@ -1536,7 +1546,7 @@ pub fn handle_exec_generic_bootloader_ga102(
     let mut cpu_started = false;
     let bl_res: Result<(), NvStatus> = (|| {
         // Copy 84-byte RM_FLCN_BL_DMEM_DESC to DMEM offset 0 via DMEMC/DMEMD(0)
-        io.write32(gsp.reg_base + flcn_off::DMEMC_0, 1 << 24)?; // AINCW=1, addr=0
+        io.write32(gsp.reg_base + flcn_off::DMEMC_0, flcn_off::MEMC_AINCW)?; // addr=0
         for w in 0..21usize {
             io.write32(
                 gsp.reg_base + flcn_off::DMEMD_0,
@@ -1545,7 +1555,7 @@ pub fn handle_exec_generic_bootloader_ga102(
         }
 
         // Load generic bootloader image at top of IMEM
-        let hwcfg = io.read32(gsp.reg_base + flcn_off::HWCFG)?;
+        let hwcfg = read32_checked(io, gsp.reg_base + flcn_off::HWCFG)?;
         let imem_size_blk = hwcfg & 0x1ff;
         let bl_blks = bl_size >> 8;
         let imem_dst_blk = imem_size_blk
@@ -1555,7 +1565,7 @@ pub fn handle_exec_generic_bootloader_ga102(
         let imem_dst = imem_dst_blk << 8;
         io.write32(
             gsp.reg_base + flcn_off::IMEMC_0,
-            (imem_dst & 0xffec) | (1 << 24),
+            (imem_dst & 0xffec) | flcn_off::MEMC_AINCW,
         )?;
         let num_words = (bl_size as usize) >> 2;
         let mut tag = bl_desc.bl_start_tag;
@@ -3638,5 +3648,113 @@ mod tests {
             hs_sec2_unquiesced_io.inner.regs[&(gsp.fbif_base + flcn_off::FBIF_CTL)],
             0x2220
         );
+    }
+
+    #[test]
+    fn gsp_hs_falcon_control_reads_fail_closed_on_pri_fault_and_bus_loss() {
+        let gsp = FalconRegs::GA102_GSP;
+        let sec2 = FalconRegs::GA102_SEC2;
+        let inv = crate::rmapi::status::INVALID_STATE;
+
+        for bad in [u32::MAX, 0xbad0_0000, 0xbadf_5050] {
+            // 1. Fuse & RISC-V status helpers fail closed instead of misclassifying silicon/state.
+            let mut io = MockFalconIo::new();
+            io.regs.insert(NV_FUSE_OPT_SECURE_GSP_DEBUG_DIS, bad);
+            io.regs.insert(NV_FUSE_OPT_FPF_GSP_UCODE_BASE + 4, bad);
+            io.regs.insert(NV_FUSE_OPT_FPF_SEC2_UCODE_BASE + 4, bad);
+            io.regs.insert(gsp.reg_base2 + flcn_off::RISCV_CPUCTL, bad);
+            assert_eq!(is_debug_mode_ga100(&mut io), Err(inv));
+            assert_eq!(read_gsp_ucode_fuse_version_ga100(&mut io, 1), Err(inv));
+            assert_eq!(read_sec2_ucode_fuse_version_ga100(&mut io, 1), Err(inv));
+            assert_eq!(is_riscv_active_ga102(&mut io, gsp), Err(inv));
+
+            // 2. wait_falcon_halt and wait_gsp_processor_suspended fail on poll 1 with zero delay
+            // (even when CPUCTL bit 4 HALTED is set in 0xffff_ffff / 0xbadf_5050).
+            io.regs.insert(sec2.reg_base + flcn_off::CPUCTL, bad);
+            io.regs.insert(gsp.reg_base + flcn_off::MAILBOX0, bad);
+            let mut delays = 0u32;
+            assert_eq!(
+                wait_falcon_halt(&mut io, sec2, 1_000, |us| delays += us),
+                Err(inv)
+            );
+            assert_eq!(delays, 0);
+            assert_eq!(
+                wait_gsp_processor_suspended(&mut io, 1_000, |us| delays += us),
+                Err(inv)
+            );
+            assert_eq!(delays, 0);
+
+            // 3. reset_falcon_ga102 fails immediately if HWCFG2 returns a PRI fault / bus loss
+            // (never treats bit 31 as RESET_READY or writes ENGINE).
+            let mut io = MockFalconIo::new();
+            io.regs.insert(gsp.reg_base + flcn_off::HWCFG2, bad);
+            assert_eq!(reset_falcon_ga102(&mut io, gsp, 16, |_| {}), Err(inv));
+            assert!(io.writes.is_empty());
+
+            // 4. execute_core_resume_ga102 fails immediately when SCRATCH_14 returns a PRI fault
+            // or bus loss (never treats 0xffff_ffff bit 26 as RELOAD_DONE or spins 400k polls).
+            let mut io = MockFalconIo::new();
+            io.regs.insert(
+                gsp.reg_base + flcn_off::HWCFG2,
+                flcn_off::HWCFG2_RESET_READY,
+            );
+            io.regs
+                .insert(sec2.reg_base + flcn_off::CPUCTL, flcn_off::CPUCTL_HALTED);
+            io.regs.insert(NV_PGC6_BSI_SECURE_SCRATCH_14, bad);
+            let mut resume_delays = 0u32;
+            let res = execute_core_resume_ga102(&mut io, 0x2_0000_0000, 0x42, |us| {
+                resume_delays += us;
+            });
+            assert_eq!(res, Err(HsFalconExecError::Quiesced(inv)));
+            assert_eq!(resume_delays, 0);
+        }
+
+        // 5. execute_hs_falcon_ga102 restores FBIF_CTL when FBIF_TRANSCFG0 returns a PRI fault,
+        // and preserves raw HS outcome mailbox words verbatim (including 0xbad0_0000 / u32::MAX).
+        let hdr = BooterHeader {
+            os_code_offset: 0,
+            os_code_size: 0x100,
+            os_data_offset: 0x100,
+            os_data_size: 0x100,
+            num_apps: 0,
+            app_code_offset: 0,
+            app_code_size: 0,
+            app_data_offset: 0,
+            app_data_size: 0,
+        };
+        let meta = BooterPatchMeta {
+            fuse_ver: 0,
+            engine_id: 1,
+            ucode_id: 1,
+        };
+        let params = HsFalconExecParams::from_booter(
+            0x1_0000_0000,
+            &hdr,
+            &meta,
+            0x110,
+            0xbad0_0000,
+            u32::MAX,
+        );
+
+        let mut fault_io = MockFalconIo::new();
+        fault_io
+            .regs
+            .insert(sec2.fbif_base + flcn_off::FBIF_CTL, 0x2220);
+        fault_io
+            .regs
+            .insert(sec2.fbif_base + flcn_off::FBIF_TRANSCFG0, 0xbadf_5040);
+        assert_eq!(
+            execute_hs_falcon_ga102(&mut fault_io, sec2, &params, |_| {}),
+            Err(HsFalconExecError::Quiesced(inv))
+        );
+        assert_eq!(
+            fault_io.regs[&(sec2.fbif_base + flcn_off::FBIF_CTL)],
+            0x2220
+        );
+
+        let mut ok_io = MockFalconIo::new();
+        let outcome = execute_hs_falcon_ga102(&mut ok_io, sec2, &params, |_| {}).unwrap();
+        assert_eq!(outcome.mailbox0, 0xbad0_0000);
+        assert_eq!(outcome.mailbox1, u32::MAX);
     }
 }

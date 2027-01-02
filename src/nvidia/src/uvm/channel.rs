@@ -72,7 +72,7 @@ pub fn get_channel_resource_ptes(
             Err(result) => return Ok(Err(result)),
         };
         let view = memory.descriptor(descriptor)?;
-        // Only buffers of this GPU in system or video memory.
+        // Only buffers of this GPU in system or video memory; 620 also takes register memory (stock divergence SD-1818b).
         if view.gpu_id != Some(gpu.gpu_id)
             || !matches!(view.space, MemorySpace::System | MemorySpace::Video)
         {

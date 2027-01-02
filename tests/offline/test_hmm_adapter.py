@@ -2027,6 +2027,20 @@ class HmmAdapterHostTests(unittest.TestCase):
             extra_cflags=["-Wno-unused-parameter"],
         )
 
+    def test_hmm_adapter_default_module_build_uses_stubs_even_when_hmm_configured(self) -> None:
+        # Default KBUILD_MODNAME builds take the non-HMM fallback even if the kernel config enables HMM (SD-5247).
+        self._compile_and_run(
+            HARNESS_STUBS_C,
+            [
+                '-DKBUILD_MODNAME="nvidia_rs"',
+                "-DCONFIG_HMM_MIRROR=1",
+                "-DCONFIG_MMU_NOTIFIER=1",
+                "-DCONFIG_DEVICE_PRIVATE=1",
+                "-DNV_RS_HAVE_MIGRATE_DEVICE_RANGE=1",
+            ],
+            extra_cflags=["-Wno-unused-parameter"],
+        )
+
 
 if __name__ == "__main__":
     unittest.main()

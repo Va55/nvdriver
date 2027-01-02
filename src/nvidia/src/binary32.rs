@@ -1,11 +1,12 @@
-//! Integer implementation of the binary32 operations in R580's FRL calculations.
-//! The kernel cannot use the FPU. Rounding only the final rational result changes
-//! which side of a whole tri-byte or metering limit a mode lands on.
+//! IEEE binary32 (`f32`) arithmetic with integers, because the kernel cannot use the FPU.
+//!
+//! NVIDIA's HDMI FRL capacity and its VFE voltage/frequency curves are calculated in this format.
+//! Rounding only the final result changes which side of a whole number some of them land on.
 use core::cmp::Ordering;
 use core::ops::{Add, Div, Mul, Sub};
 
-#[derive(Clone, Copy)]
-pub(super) struct Scalar(u32);
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct Scalar(u32);
 
 const SIGN: u32 = 1 << 31;
 const HIDDEN: u32 = 1 << 23;
@@ -13,6 +14,19 @@ const INF: u32 = 255 << 23;
 const NAN: Scalar = Scalar(0x7fc0_0000);
 
 impl Scalar {
+    pub(crate) const fn from_bits(bits: u32) -> Self {
+        Self(bits)
+    }
+
+    /// Neither infinite nor NaN.
+    pub(crate) fn is_finite(self) -> bool {
+        self.magnitude() < INF
+    }
+
+    pub(crate) fn abs(self) -> Self {
+        Self(self.magnitude())
+    }
+
     fn magnitude(self) -> u32 {
         self.0 & !SIGN
     }
@@ -82,17 +96,27 @@ impl Scalar {
         }
     }
 
-    pub(super) fn floor(self) -> i32 {
+    pub(crate) fn floor(self) -> i32 {
         self.integer(false)
     }
-    pub(super) fn ceil(self) -> i32 {
+    pub(crate) fn ceil(self) -> i32 {
         self.integer(true)
+    }
+    /// The whole part: rounds towards zero.
+    pub(crate) fn trunc(self) -> i32 {
+        self.integer(self.0 & SIGN != 0)
     }
 }
 
 impl From<u32> for Scalar {
     fn from(value: u32) -> Self {
         Self::rounded(0, u64::from(value), 0)
+    }
+}
+
+impl From<i64> for Scalar {
+    fn from(value: i64) -> Self {
+        Self::rounded(u32::from(value < 0) << 31, value.unsigned_abs(), 0)
     }
 }
 
@@ -212,18 +236,18 @@ mod tests {
 
     #[test]
     fn integer_rounding_is_directed_and_saturating() {
-        for (f, down, up) in [
-            (-1.0f32, -1, -1),
-            (-1.125, -2, -1),
-            (-0.25, -1, 0),
-            (0.25, 0, 1),
-            (1.125, 1, 2),
-            (f32::NEG_INFINITY, i32::MIN, i32::MIN),
-            (f32::INFINITY, i32::MAX, i32::MAX),
-            (f32::NAN, i32::MAX, i32::MAX),
+        for (f, down, up, cut) in [
+            (-1.0f32, -1, -1, -1),
+            (-1.125, -2, -1, -1),
+            (-0.25, -1, 0, 0),
+            (0.25, 0, 1, 0),
+            (1.125, 1, 2, 1),
+            (f32::NEG_INFINITY, i32::MIN, i32::MIN, i32::MIN),
+            (f32::INFINITY, i32::MAX, i32::MAX, i32::MAX),
+            (f32::NAN, i32::MAX, i32::MAX, i32::MAX),
         ] {
             let v = Scalar(f.to_bits());
-            assert_eq!((v.floor(), v.ceil()), (down, up));
+            assert_eq!((v.floor(), v.ceil(), v.trunc()), (down, up, cut));
         }
     }
 
@@ -265,6 +289,9 @@ mod tests {
             }
         }
         for n in [0, 1, 16_777_217, 16_777_219, u32::MAX] {
+            assert_eq!(Scalar::from(n).0, (n as f32).to_bits());
+        }
+        for n in [0, -1, 16_777_217, -16_777_219, i64::MAX, i64::MIN] {
             assert_eq!(Scalar::from(n).0, (n as f32).to_bits());
         }
     }

@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT
+// SPDX-License-Identifier: LicenseRef-MITNC-1.1
 //! What a start looks at before it changes the card: no region may be protected, and nobody may use
 //! PFIFO. The bounds of the regions are behind a selector, which is written for that and put back.
 use super::{note, read, Error, Host, RegisterIo};

@@ -26,6 +26,7 @@ with sudo.
 """
 import argparse
 import contextlib
+import errno
 import fcntl
 import json
 import os
@@ -37,6 +38,7 @@ import stat
 import subprocess
 import sys
 import time
+import uuid
 
 if __package__:
     from . import dma_retention
@@ -62,6 +64,7 @@ TIMED_OUT = (124, 137)
 # The same as exceptions. TimeoutError is an OSError with ETIMEDOUT.
 TIMEOUTS = (subprocess.TimeoutExpired, TimeoutError)
 KILL_TIMEOUT = 10  # seconds that a process gets to end after SIGKILL
+LOCK_MARKER = b"L"  # what take_host_lock.py sends with the lock
 STOP_SIGNALS = (signal.SIGINT, signal.SIGTERM, signal.SIGHUP)
 
 
@@ -198,20 +201,102 @@ def refuse_rival(bdf, driver, token):
     refuse_override(bdf)
 
 
+def open_lock(path, create=True):
+    """A lock file: a plain file of this user that nobody else can open, or an error. Without `create`, None when it is missing."""
+    try:
+        lock = os.open(path, os.O_RDONLY | (os.O_CREAT if create else 0) | os.O_NOFOLLOW | os.O_NONBLOCK, 0o600)  # not blocked by a FIFO
+    except FileNotFoundError:
+        if create:
+            raise
+        return None
+    try:
+        found = os.fstat(lock)
+        if not stat.S_ISREG(found.st_mode) or found.st_uid != os.geteuid():
+            raise OSError(errno.EPERM, "not a plain file of this user", str(path))
+        os.fchmod(lock, 0o600)
+    except BaseException:
+        os.close(lock)
+        raise
+    return lock
+
+
+def new_run(lock):
+    """Put a new token into HOST_LOCK, which `lock` holds: --lock-held and with_child_lock.py want that of their run."""
+    # Not through `lock`, which is only for reading: a tool that is not root gets it.
+    Path(f"/proc/self/fd/{lock}").write_text(str(uuid.uuid4()))
+
+
+def lock_run(lock):
+    """The token in HOST_LOCK, by an open file of it."""
+    return os.pread(lock, 64, 0).decode(errors="replace")
+
+
+def refuse_other_run(run):
+    """Under the second lock: refuse unless the run with the token `run` still has HOST_LOCK.
+
+    A run can be killed before the command that it started takes the second lock, for example while sudo waits for a password.
+    Then the next run did not see that command. It writes its token before it looks at the second lock (lock_host()), so
+    either that look finds the command or the command finds another token."""
+    lock = open_lock(HOST_LOCK, create=False)
+    if lock is not None:
+        try:
+            fcntl.flock(lock, fcntl.LOCK_SH | fcntl.LOCK_NB)
+        except BlockingIOError:
+            if lock_run(lock) == run:
+                return
+        finally:
+            os.close(lock)
+    raise SystemExit(f"the run that this belongs to does not have {HOST_LOCK} any more; nothing was changed")
+
+
+def child_lock():
+    """The second lock of this host. sudo closes the descriptor of HOST_LOCK, so a command that outlives a run would not
+    keep that one. With --lock-held, this process and its children share the second one until they are over."""
+    return Path(f"{HOST_LOCK}.child")
+
+
+def lock_child(run):
+    """Share the second lock for the run with the token `run`, or refuse."""
+    if not TOKEN_RE.fullmatch(run):
+        raise SystemExit(f"{run!r} is not the token of a run; nothing was changed")
+    lock = open_lock(child_lock())
+    try:
+        fcntl.flock(lock, fcntl.LOCK_SH | fcntl.LOCK_NB)
+        refuse_other_run(run)
+        os.set_inheritable(lock, True)
+    except BaseException:
+        os.close(lock)
+        raise
+    return lock
+
+
+def refuse_child():
+    """Under HOST_LOCK: BlockingIOError while a command that outlived its run is still there."""
+    lock = open_lock(child_lock(), create=False)
+    if lock is None:
+        return
+    try:
+        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    finally:
+        os.close(lock)
+
+
 def lock_host(restore=()):
     """Take HOST_LOCK until this process and the rmmod that inherits it are over, or refuse.
 
     `restore`, the GPUs to restore, waits for the lock: they can be without a driver, and the tool that
     released them does not try again. A GPU that got a driver during the wait belongs to somebody else now."""
     before = functions() if restore else {}
-    lock = os.open(HOST_LOCK, os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW, 0o600)
+    lock = open_lock(HOST_LOCK)
     busy = ("dual_gpu_parity.py, run_hardware_first_open.py, run_stage8b.sh, run_live_control.py, dev_reload.sh "
-            f"or gpu_binding.py is already running ({HOST_LOCK})")
+            f"or gpu_binding.py is already running, or a command of such a run ({HOST_LOCK})")
     give_up = None
     try:
         while True:
             try:
                 fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                new_run(lock)  # before the look at the second lock, see refuse_other_run()
+                refuse_child()
                 # Another tool can finish between the first snapshot and our first flock.
                 now = functions() if restore else {}
                 taken = [f"{bdf} is now bound to {now[bdf]}" for bdf in restore
@@ -238,10 +323,10 @@ def lock_host(restore=()):
 
 @contextlib.contextmanager
 def no_interrupt():
-    """Ctrl-C, SIGTERM and SIGHUP wait until the block is over."""
+    """Ctrl-C, SIGTERM and SIGHUP wait until the block is over. It gets the signal mask from before."""
     before = signal.pthread_sigmask(signal.SIG_BLOCK, STOP_SIGNALS)
     try:
-        yield
+        yield before
     finally:
         signal.pthread_sigmask(signal.SIG_SETMASK, before)  # One that waited arrives here.
 
@@ -264,25 +349,34 @@ def stops_like_ctrl_c():
             signal.signal(stop, signal.SIG_DFL)
 
 
-def run_bounded(command, timeout, **options):
+def run_bounded(command, timeout, close_fds=False, **options):
     """subprocess.run() with the output captured, that returns or raises in a limited time.
 
     SIGKILL does not end a call that the kernel works on. So the process can still be there after an exception, which has
-    it as `process`. It inherits the lock of the host and outlives the tool as long as it works on the GPU or a module."""
-    process = subprocess.Popen(command, stdout=subprocess.PIPE, close_fds=False, **options)
+    it as `process`. It inherits the lock of the host and outlives the tool as long as it works on the GPU or a module.
+    `close_fds` is for a command that does neither."""
+    process = subprocess.Popen(command, stdout=subprocess.PIPE, close_fds=close_fds, **options)
     try:
         output, errors = process.communicate(timeout=timeout)
     except BaseException as error:
         error.process = process
-        process.kill()
-        with contextlib.suppress(subprocess.TimeoutExpired):
+        # None of these may replace what ended the wait. With text=True the output can be no UTF-8.
+        with contextlib.suppress(OSError, subprocess.TimeoutExpired, UnicodeDecodeError):
+            process.kill()
             process.communicate(timeout=KILL_TIMEOUT)
         raise
     return subprocess.CompletedProcess(command, process.returncode, output, errors)
 
 
+def become(command):
+    """Replace this process by the command. It keeps the inheritable open files."""
+    for ignored in (signal.SIGPIPE, signal.SIGXFSZ):  # by Python, and an exec keeps that
+        signal.signal(ignored, signal.SIG_DFL)
+    os.execvp(command[0], command)
+
+
 def blocked_nvidia_task():
-    result = subprocess.run(["ps", "-eLo", "stat=,comm="], check=False, capture_output=True, text=True, timeout=15)
+    result = run_bounded(["ps", "-eLo", "stat=,comm="], timeout=15, close_fds=True, stderr=subprocess.PIPE, text=True)
     tasks = result.stdout.splitlines()
     if result.returncode != 0 or not tasks:
         raise OSError(f"ps lists no tasks: {result.stderr.strip() or f'exit status {result.returncode}'}")
@@ -322,7 +416,7 @@ def refuse_unhealthy():
 
 
 def smi(*query):
-    result = subprocess.run(["nvidia-smi", *query], check=False, capture_output=True, text=True, timeout=120)
+    result = run_bounded(["nvidia-smi", *query], timeout=120, stderr=subprocess.PIPE, text=True)
     return result.returncode, result.stdout.strip(), result.stderr.strip()
 
 
@@ -528,8 +622,7 @@ def restore(bdf, report, after_teardown=None):
                 steps.append("unbound from nvidia_rs")
                 refuse_unhealthy()
             with no_interrupt():  # Else rmmod could go on after this process and its lock.
-                result = subprocess.run(["rmmod", "nvidia_rs"], check=False, capture_output=True, text=True, timeout=120,
-                                        close_fds=False)
+                result = run_bounded(["rmmod", "nvidia_rs"], timeout=120, stderr=subprocess.PIPE, text=True)
             steps.append({"rmmod_nvidia_rs": result.returncode, "stderr": result.stderr.strip()})
             if result.returncode != 0:
                 # After the unbind above the GPU is no longer with nvidia_rs: say where it is now.
@@ -574,8 +667,8 @@ def main(argv=None):
     parser.add_argument("bdf", nargs="*",
                         help="one GPU; restore also takes several that share nvidia_rs")
     parser.add_argument("--report")
-    parser.add_argument("--lock-held", action="store_true",
-                        help="only for the tools that hold the lock of this host already")
+    parser.add_argument("--lock-held", metavar="RUN", type=run_token,
+                        help="only for the tools that hold the lock of this host already: the token that is in it")
     parser.add_argument("--token", type=run_token, help="for mark and unmark: the token of the run, a UUID")
     parser.add_argument("--after-teardown", metavar="TOKEN", type=run_token,
                         help="only for the tools that loaded nvidia_rs: restore one GPU after a clean teardown, take the "
@@ -613,7 +706,9 @@ def main(argv=None):
         failure = None
         lock = None
         try:
-            if not arguments.lock_held:
+            if arguments.lock_held:
+                lock = lock_child(arguments.lock_held)
+            else:
                 lock = lock_host(arguments.bdf if arguments.action == "restore" else ())
             for name in arguments.bdf if arguments.action in ("check", "restore", "cycle") else ():
                 refuse_dirty(name, bool(arguments.after_teardown))

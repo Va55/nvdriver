@@ -6,6 +6,9 @@ mod acr_bringup;
 #[path = "../../src/nvidia/kernel/adapter_start.rs"]
 mod adapter_start;
 #[cfg(not(nv_rs_edu_guest))]
+#[path = "../../src/nvidia/kernel/gv100_objbus_load.rs"]
+mod gv100_objbus_load;
+#[cfg(not(nv_rs_edu_guest))]
 #[path = "../../src/nvidia/kernel/devinit_bringup.rs"]
 mod devinit_bringup;
 #[cfg(not(nv_rs_edu_guest))]

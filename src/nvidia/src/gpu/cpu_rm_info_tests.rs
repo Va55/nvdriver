@@ -176,3 +176,95 @@ fn interrupt_line_is_the_hosts_not_gsp_rms() {
     });
     assert_eq!((data(&b, 0), data(&b, 1)), (37, 3));
 }
+
+/// Register fixture for the BAR0 `NV_PCFG` mirror: `(offset, word)` pairs, `None` for any other offset.
+fn pcfg(words: &[(u32, u32)]) -> impl FnMut(u32) -> Option<u32> + '_ {
+    move |off| words.iter().find(|(o, _)| *o == off).map(|(_, v)| *v)
+}
+
+#[test]
+fn pcfg_mirror_gives_the_live_link_of_the_gpu() {
+    // Tesla P4 (GP104) in a VFIO guest: the link trained at Gen1 x16 while Link Capabilities says Gen3 x16
+    // (Paul's #897 run: nvidia-smi said gen 3, the copies ran at Gen1 speed). Synthetic words in that shape.
+    let config = LinkCaps {
+        gpu: 0x0445_4103,
+        root: 0x0070_3d03,
+        gpu_ctrl_status: 0x1103_0040,
+        root_ctrl_status: 0x3103_0040,
+        irq: 41,
+        gen_regs: None,
+    };
+    let regs = [
+        (NV_PCFG_LINK_CAPS, 0x0445_4103),
+        (NV_PCFG_LINK_CONTROL_STATUS, 0x1101_0040),
+    ];
+    let live = config.with_pcfg_mirror(pcfg(&regs));
+    assert_eq!(live.gpu, 0x0445_4103);
+    assert_eq!(live.gpu_ctrl_status, 0x1101_0040);
+    assert_eq!(
+        (live.gpu_ctrl_status >> 16) & 0xf,
+        1,
+        "current speed is Gen1"
+    );
+    assert_eq!(
+        (live.gpu_ctrl_status >> 20) & 0x3f,
+        16,
+        "current width is x16"
+    );
+    // The root port, the interrupt and the gen registers are not the mirror's.
+    assert_eq!(
+        (live.root, live.root_ctrl_status, live.irq, live.gen_regs),
+        (
+            config.root,
+            config.root_ctrl_status,
+            config.irq,
+            config.gen_regs
+        )
+    );
+    // The bus-info entries NVML reads for the current link follow.
+    assert_eq!(
+        bus_info(BUS_INFO_INDEX_PCIE_GPU_LINK_CTRL_STATUS, live),
+        Some(0x1101_0040)
+    );
+    assert_eq!(
+        bus_info(BUS_INFO_INDEX_PCIE_GPU_LINK_CAPS, live),
+        Some(0x0445_4103)
+    );
+}
+
+#[test]
+fn pcfg_mirror_fills_a_config_space_that_reads_zero() {
+    // A config space that gives 0 for the link registers (an emulated capability) has no link to report; the
+    // mirror has the card's own. Gen3 x8 here.
+    let live = LinkCaps::default().with_pcfg_mirror(pcfg(&[
+        (NV_PCFG_LINK_CAPS, 0x0445_4103),
+        (NV_PCFG_LINK_CONTROL_STATUS, 0x1083_0040),
+    ]));
+    assert_eq!((live.gpu, live.gpu_ctrl_status), (0x0445_4103, 0x1083_0040));
+}
+
+#[test]
+fn unusable_pcfg_mirror_words_keep_the_config_space_words() {
+    let config = LinkCaps {
+        gpu: 0x0445_4103,
+        gpu_ctrl_status: 0x1102_0040,
+        ..LinkCaps::default()
+    };
+    let good_caps = (NV_PCFG_LINK_CAPS, 0x0445_4103);
+    let good_status = (NV_PCFG_LINK_CONTROL_STATUS, 0x1101_0040);
+    for regs in [
+        // PRI error, bus loss, no speed, no width, a speed above Gen6, a missing read.
+        [good_caps, (NV_PCFG_LINK_CONTROL_STATUS, 0xbadf_1100)],
+        [good_caps, (NV_PCFG_LINK_CONTROL_STATUS, u32::MAX)],
+        [good_caps, (NV_PCFG_LINK_CONTROL_STATUS, 0x1100_0040)],
+        [good_caps, (NV_PCFG_LINK_CONTROL_STATUS, 0x1001_0040)],
+        [good_caps, (NV_PCFG_LINK_CONTROL_STATUS, 0x1107_0040)],
+        [good_caps, (0, 0)],
+        [(NV_PCFG_LINK_CAPS, 0xbad0_0100), good_status],
+        [(NV_PCFG_LINK_CAPS, 0x0445_4100), good_status],
+        [(NV_PCFG_LINK_CAPS, 0x0445_4003), good_status],
+        [(0, 0), good_status],
+    ] {
+        assert_eq!(config.with_pcfg_mirror(pcfg(&regs)), config, "{regs:x?}");
+    }
+}

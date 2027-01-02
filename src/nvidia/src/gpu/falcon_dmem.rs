@@ -1,5 +1,5 @@
 //! Falcon+1e0 data-memory port shared by Falcon loaders and PMU queues.
-use super::registers::RegisterIo;
+use super::{bar0_poll::read32_checked, registers::RegisterIo};
 use nv_rs_abi::NvStatus;
 
 const ARGUMENT: NvStatus = NvStatus(0x1f);
@@ -59,7 +59,7 @@ fn open(
             let Some(end) = offset.checked_add(bytes) else {
                 return Ok(Err(ARGUMENT));
             };
-            let boundary = io.read32(port.base.wrapping_add(0x268))? << 8;
+            let boundary = read32_checked(io, port.base.wrapping_add(0x268))? << 8;
             if offset < boundary && boundary < end {
                 return Ok(Err(ARGUMENT));
             }
@@ -76,15 +76,16 @@ fn check(
     port: Port,
     protected: bool,
 ) -> Result<Result<(), NvStatus>, NvStatus> {
-    if protected && io.read32(port.register(CONTROL))? & ERROR_BITS != 0 {
+    if protected && read32_checked(io, port.register(CONTROL))? & ERROR_BITS != 0 {
         return Ok(Err(PORT_ERROR));
     }
     Ok(Ok(()))
 }
 
 /// Write through `port`: Plain skips boundary and fault checks; Extended
-/// checks both. Outer `Err` is a register access failure; the inner status is
-/// the port result (`0x1f` for a bad range, `0x3f` for a port error).
+/// checks both. Outer `Err` is a register access failure (including PRI faults
+/// and bus loss on boundary/control reads); the inner status is the port result
+/// (`0x1f` for a bad range, `0x3f` for a port error).
 pub fn write(
     io: &mut impl RegisterIo,
     port: Port,
@@ -108,6 +109,7 @@ pub fn write(
     }
     if !tail.is_empty() {
         // Auto-write leaves the address at this word, so preserve its upper bytes.
+        // DMEM payload words may legitimately match any 32-bit pattern (including 0xffff_ffff / 0xbad0_xxxx).
         let mut word = [0u8; 4];
         crate::le::idx::put_u32(&mut word, 0, io.read32(port.register(DATA))?);
         if let Err(status) = check(io, port, protected)? {
@@ -123,8 +125,9 @@ pub fn write(
 }
 
 /// Read through `port`: Plain skips boundary and fault checks; Extended
-/// checks both. Outer `Err` is a register access failure; the inner status is
-/// the port result (`0x1f` for a bad range, `0x3f` for a port error).
+/// checks both. Outer `Err` is a register access failure (including PRI faults
+/// and bus loss on boundary/control reads); the inner status is the port result
+/// (`0x1f` for a bad range, `0x3f` for a port error).
 pub fn read(
     io: &mut impl RegisterIo,
     port: Port,
@@ -140,6 +143,7 @@ pub fn read(
         Err(status) => return Ok(status),
     };
     for chunk in bytes.chunks_mut(4) {
+        // DMEM payload words may legitimately match any 32-bit pattern (including 0xffff_ffff / 0xbad0_xxxx).
         let mut word = [0u8; 4];
         crate::le::idx::put_u32(&mut word, 0, io.read32(port.register(DATA))?);
         if let Err(status) = check(io, port, protected)? {

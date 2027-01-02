@@ -104,3 +104,23 @@ fn malformed_loader_is_rejected_and_small_imem_stops_before_bootvec() {
     assert_eq!(bus.events.len(), 23); // control, 21 descriptor words, HWCFG
     assert!(!bus.registers.contains_key(&(BASE + 0x104)));
 }
+
+#[test]
+fn hwcfg_pri_fault_and_bus_loss_fail_closed_before_imem_load() {
+    let loader = Loader::new(&[0; 256], 0, 64).unwrap();
+    for bad in [0xffff_ffff, 0xbad0_0000, 0xbadf_5040] {
+        let mut bus = Bus::new(bad, 0);
+        assert_eq!(
+            loader.load(&mut bus, &[0; 0x54]),
+            Err(Error::Register(crate::rmapi::status::INVALID_STATE))
+        );
+        // Stopped right after control (1) + descriptor (21) + HWCFG read (1).
+        assert_eq!(bus.events.len(), 23);
+        assert!(!bus.registers.contains_key(&(BASE + 0x40)));
+        assert!(!bus.registers.contains_key(&(BASE + 0x104)));
+        assert!(!bus
+            .events
+            .iter()
+            .any(|&(k, a, _)| k == 'w' && [BASE + 0x180, BASE + 0x184, BASE + 0x188].contains(&a)));
+    }
+}

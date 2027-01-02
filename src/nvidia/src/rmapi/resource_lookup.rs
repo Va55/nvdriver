@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT
+// SPDX-License-Identifier: LicenseRef-MITNC-1.1
 //! Static index for the resource descriptor lookup by external class.
 //! Derive the index from the actual RESOURCES array.
 use crate::resources::{ResourceDescriptor, RESOURCES};

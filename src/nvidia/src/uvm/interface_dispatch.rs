@@ -93,6 +93,9 @@ pub struct UvmGpuDescriptor {
     pub max_tpc_per_gpc_count: u32,
     pub fb_size_bytes: u64,
     pub reserved_fb_bytes: u64,
+    /// First byte of video memory the client heap may use; below it belongs to something else
+    /// (the Kepler display keeps the first 64 MiB). Zero on every other GPU.
+    pub heap_base_bytes: u64,
     pub ecc_enabled: bool,
     pub nvlink_recovery_enabled: bool,
     pub numa_enabled: bool,
@@ -224,6 +227,7 @@ impl UvmGpuDescriptor {
             max_tpc_per_gpc_count: 7,
             fb_size_bytes: fb_size,
             reserved_fb_bytes,
+            heap_base_bytes: 0,
             // Not read from the GPU (stock divergence SD-113).
             ecc_enabled: true,
             nvlink_recovery_enabled: false,
@@ -260,6 +264,7 @@ impl UvmGpuDescriptor {
             max_tpc_per_gpc_count: GV11B_TPC_PER_GPC,
             fb_size_bytes: 0,
             reserved_fb_bytes: 0,
+            heap_base_bytes: 0,
             ecc_enabled: false,
             nvlink_recovery_enabled: false,
             numa_enabled: false,
@@ -1722,7 +1727,10 @@ impl<S: PmaStorage> UvmInterfaceRegistry<S> {
                     time0_offset,
                     time1_offset,
                     max_subctx_count: match g.family {
-                        ArchFamily::Maxwell1 | ArchFamily::Maxwell2 | ArchFamily::Pascal => 1,
+                        ArchFamily::Kepler
+                        | ArchFamily::Maxwell1
+                        | ArchFamily::Maxwell2
+                        | ArchFamily::Pascal => 1,
                         _ => 64,
                     },
                     smc_enabled: 0,
@@ -2516,7 +2524,13 @@ impl<S: PmaStorage> UvmInterfaceRegistry<S> {
         let last_offset = gpu.desc.fb_size_bytes.checked_sub(length)?;
         let start_offset = start % WINDOW;
         let base = start - start_offset;
-        for (cycle, first, limit) in [(0u64, start_offset, None), (1u64, 0, Some(start_offset))] {
+        // Physical offsets below the heap base are not ours: the search starts at it, also
+        // when it wraps round to the beginning of the window.
+        let floor = gpu.desc.heap_base_bytes.checked_next_multiple_of(align)?;
+        for (cycle, first, limit) in [
+            (0u64, start_offset.max(floor), None),
+            (1u64, floor, Some(start_offset)),
+        ] {
             let mut offset = first;
             let mut pma = self.pma.extents(gpu_index).peekable();
             while offset <= last_offset && limit.is_none_or(|end| offset < end) {
@@ -7452,5 +7466,34 @@ mod tests {
                 },
             )
             .is_ok());
+    }
+
+    #[test]
+    fn a_contiguous_search_never_returns_a_range_below_the_heap_base() {
+        const MIB: u64 = 1 << 20;
+        let mut reg = UvmInterfaceRegistry::new(false, false);
+        let mut desc = UvmGpuDescriptor::tesla_v100([0x86; 16], 0x1db1 << 16, 256 * MIB);
+        desc.heap_base_bytes = 64 * MIB;
+        let gpu_index = reg.add_probed_gpu(desc).unwrap();
+        for start in [0, MIB, 63 * MIB, 64 * MIB, 200 * MIB] {
+            let (_, offset) = reg
+                .find_contiguous_fb_va(gpu_index, start, 2 * MIB, 2 * MIB)
+                .unwrap();
+            assert!(
+                offset >= 64 * MIB,
+                "start {start:#x} gave offset {offset:#x}"
+            );
+        }
+        let plain = reg
+            .add_probed_gpu(UvmGpuDescriptor::tesla_v100(
+                [0x87; 16],
+                0x1db1 << 16,
+                256 * MIB,
+            ))
+            .unwrap();
+        assert_eq!(
+            reg.find_contiguous_fb_va(plain, MIB, MIB, MIB).map(|v| v.1),
+            Some(MIB)
+        );
     }
 }

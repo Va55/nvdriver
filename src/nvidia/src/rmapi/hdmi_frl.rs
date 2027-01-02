@@ -2,12 +2,11 @@
 //! Offsets follow ctrl0073specific.h. R580 uses software binary32 for
 //! clocks and times. Keep the operation order, including intermediate
 //! roundings and 32-bit wrap in the packet and line counts.
+use crate::binary32::Scalar;
 use crate::le::idx::{put_u32, u32 as u32_at, zero};
 use crate::rmapi::status;
 use nv_rs_abi::NvStatus;
 
-mod scalar;
-use scalar::Scalar;
 #[cfg(test)]
 mod tests;
 

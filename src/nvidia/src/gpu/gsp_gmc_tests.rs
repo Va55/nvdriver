@@ -54,7 +54,9 @@ fn fnv(b: &[u8]) -> u64 {
 /// `gmcapiCommand(pGpu, command, data, size, NULL, NULL)` as the reference harness logs it.
 fn event(log: &mut Vec<String>, command: u32, data: &[u8]) -> u32 {
     match check_gmc_event(command, data) {
-        Ok(GmcEvent::ExecHsBinary(_)) | Ok(GmcEvent::Kernel(_)) => {
+        Ok(GmcEvent::ExecHsBinary(_))
+        | Ok(GmcEvent::ExecGenericBootloader(_))
+        | Ok(GmcEvent::Kernel(_)) => {
             log.push(format!("H {command} {}", data.len()));
             0
         }
@@ -626,6 +628,130 @@ fn exec_hs_binary_matches_reference_trace() {
 }
 
 #[test]
+fn generic_bl_params_decode() {
+    let mut b = std::vec![0u8; GenericBlParams::BYTES];
+    for (i, x) in b.iter_mut().enumerate() {
+        *x = i as u8;
+    }
+    let p = GenericBlParams::decode(&b).unwrap();
+    assert_eq!(p.dmem_desc[..], b[..0x54]);
+    assert_eq!(p.ctx_dma(), 0x2322_2120);
+    assert_eq!(p.dmem_desc_size, 0x5756_5554);
+    assert_eq!(p.addr_space, 0x5b5a_5958);
+    assert_eq!(p.cpu_cache_attrib, 0x5f5e_5d5c);
+    assert_eq!(GenericBlParams::decode(&b[..111]), None);
+}
+
+/// Every profile's `vectors/generic_bl.rs`: the same cases, each run on the stand-in bootloader with that release's
+/// recorded trace. `kgspLoadAndExecuteGenericBootloader_TU102` is the same code in every GMCAPI release, and the
+/// traces say so.
+#[test]
+fn exec_generic_bootloader_matches_reference_trace_on_every_profile() {
+    type Case = (&'static str, [u32; 7], &'static str);
+    macro_rules! generic_bl_vectors {
+        ($($m:ident),*) => {
+            $(mod $m {
+                include!(concat!("../profile/", stringify!($m), "/vectors/generic_bl.rs"));
+            })*
+            const GENERIC_BL_PROFILES: &[(&str, usize, u32, &[Case], &[&str])] =
+                &[$((stringify!($m), $m::BL_IMAGE_BYTES, $m::BL_START_TAG, $m::CASES, $m::TRACE)),*];
+        };
+    }
+    crate::profile::with_profiles!(generic_bl_vectors);
+    for &(release, image_bytes, start_tag, cases, trace) in GENERIC_BL_PROFILES {
+        let image: Vec<u8> = (0..image_bytes)
+            .map(|i| (i as u32).wrapping_mul(29).wrapping_add(11) as u8)
+            .collect();
+        let mut io = HsLog {
+            regs: std::vec![0; 0x4000],
+            mode: "idle",
+            dma_reads: 0,
+            fail: "",
+            log: Vec::new(),
+        };
+        for &(name, [ctx, size, space, cache, hwcfg, cfg, code], fail) in cases {
+            io.regs.fill(0);
+            io.regs[0x624 / 4] = 0x5a5a_5a5a;
+            io.regs[0x108 / 4] = hwcfg;
+            if ctx < 8 {
+                io.regs[(0x600 / 4 + ctx) as usize] = cfg;
+            }
+            io.fail = fail;
+            io.log.push(format!("case {name}"));
+            let mut dmem_desc = [0u8; 0x54];
+            for (i, b) in dmem_desc.iter_mut().enumerate() {
+                *b = (i as u32 * 7 + 3) as u8;
+            }
+            dmem_desc[0x20..0x24].copy_from_slice(&ctx.to_le_bytes());
+            let p = GenericBlParams {
+                dmem_desc,
+                dmem_desc_size: size,
+                addr_space: space,
+                cpu_cache_attrib: cache,
+            };
+            let bl = GenericBl {
+                image: &image,
+                start_tag,
+                code_size: code,
+            };
+            let r = exec_generic_bootloader(&mut io, &p, &bl);
+            io.log.push(format!("-> {}", r.err().unwrap_or(0)));
+        }
+        assert_eq!(io.log.len(), trace.len(), "{release}: trace length");
+        for (i, (got, want)) in io.log.iter().zip(trace.iter()).enumerate() {
+            assert_eq!(got, want, "{release}: trace line {i}");
+        }
+    }
+}
+
+#[test]
+fn fwsec_rejects_short_imem_before_writing_code() {
+    let mut io = HsLog {
+        regs: std::vec![0; 0x4000],
+        mode: "idle",
+        dma_reads: 0,
+        fail: "",
+        log: Vec::new(),
+    };
+    io.regs[0x108 / 4] = 1;
+    let result = setup_loader(
+        &mut io,
+        &[0; 84],
+        4,
+        crate::gpu::kchan::ADDR_SYSMEM,
+        crate::gpu::kchan::MEMORY_CACHED,
+        &GenericBl::TU102,
+        false,
+    );
+    assert_eq!(result, Err(nv_rs_abi::NvStatus::INVALID_ARGUMENT.0));
+    assert_eq!(io.regs[0x180 / 4], 0);
+    assert_eq!(io.regs[0x104 / 4], 0);
+}
+
+/// `s_imemCopyTo_TU102` and `s_dmemCopyTo_TU102` return `NV_OK` for `sizeBytes == 0` before any check or register write,
+/// also for an unaligned destination; a copy with data refuses that destination before the first write.
+#[test]
+fn empty_falcon_copy_writes_nothing() {
+    let mut writes = std::vec::Vec::new();
+    let mut wr = |o, v| writes.push((o, v));
+    for dst in [0x100, 0x101] {
+        assert_eq!(imem_copy_tu102(&mut wr, dst, &[], false, 0), Ok(()));
+        assert_eq!(dmem_copy_tu102(&mut wr, dst, &[]), Ok(()));
+    }
+    let refused = Err(nv_rs_abi::NvStatus::INVALID_ARGUMENT.0);
+    assert_eq!(imem_copy_tu102(&mut wr, 0x101, &[0; 4], false, 0), refused);
+    assert_eq!(dmem_copy_tu102(&mut wr, 0x101, &[0; 4]), refused);
+    assert!(writes.is_empty());
+}
+
+#[test]
+fn bundled_generic_bl_fits_its_code_size() {
+    let bl = GenericBl::TU102;
+    assert!(bl.image.len() >= bl.code_size.next_multiple_of(256) as usize);
+    assert_eq!(bl.start_tag, 0xfd);
+}
+
+#[test]
 fn gmc_response_data_must_fit_its_record() {
     use crate::gpu::gsp_rpc::{GmcApiHeader, GMCAPI_HEADER_BYTES};
     let record = |size: u32, status: u32, data: usize| {
@@ -1044,4 +1170,15 @@ fn zero_fb_address_region_is_the_hal_default() {
         assert!(!reserve_zero_fb_addr_as_region(f, false), "{f:?}");
         assert!(!reserve_zero_fb_addr_as_region(f, true), "{f:?}");
     }
+}
+
+/// `kgspExecuteCoreResume_TU102`: a reload timeout and a nonzero SEC2 mailbox0 are both `NV_ERR_TIMEOUT` (the
+/// mailbox is read even after the timeout); only an inactive RISC-V is `NV_ERR_NOT_READY`.
+#[test]
+fn core_resume_status_matches_stock() {
+    assert_eq!(core_resume_status(true, 0, true), Ok(()));
+    assert_eq!(core_resume_status(false, 0, false), Err(0x65));
+    assert_eq!(core_resume_status(true, 0xdead, true), Err(0x65));
+    assert_eq!(core_resume_status(false, 0xdead, true), Err(0x65));
+    assert_eq!(core_resume_status(true, 0, false), Err(0x55));
 }

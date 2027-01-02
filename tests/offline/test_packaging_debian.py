@@ -577,8 +577,8 @@ class DebianPackagingTests(unittest.TestCase):
 
     def test_copyright_contains_mit_license(self) -> None:
         text = (DEB_DIR / "copyright").read_text(encoding="utf-8")
-        self.assertIn("License: MIT", text)
-        self.assertIn("Permission is hereby granted, free of charge", text)
+        self.assertIn("License: LicenseRef-MITNC-1.1", text)
+        self.assertIn("permission is hereby granted, free of charge", text)
 
 
 if __name__ == "__main__":

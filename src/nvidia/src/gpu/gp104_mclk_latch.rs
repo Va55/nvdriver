@@ -7,14 +7,14 @@
 //! - OBJFB (`_nv005936rm`): `0x6d0` `_nv045584rm` (unicast `0x900000 + fbp*0x4000`,
 //!   broadcast `0x9a0000`), `0x790` `_nv045532rm` (per-active-FBP `0x50` rank `[12:8]`).
 
-use super::bar0_poll::{read32_checked, Wait, WaitError};
+use super::bar0_poll::{poll_register, read32_checked};
 use super::gp106_mclk::{
     latch_rmw, substate_timing_value, CLOCK_LATCH_RMW, CLOCK_RESTORE_RMW, LATCH_SUBSTATE_88A10,
     LATCH_SUBSTATE_88A20, SUBSTATE_TIMING_FIELDS, SUBSTATE_TIMING_P8_FIELDS,
 };
 use super::pcie_bif::NV_XVE_PRIV_XV_0;
 use super::registers::RegisterIo;
-use crate::rmapi::status::{INVALID_STATE, NOT_SUPPORTED, OK, TIMEOUT};
+use crate::rmapi::status::{INVALID_STATE, NOT_SUPPORTED, OK};
 use nv_rs_abi::NvStatus;
 
 pub const GP104_MAX_FBP_COUNT: usize = 4;
@@ -286,7 +286,7 @@ fn substate_step<R: RegisterIo, D: FnMut(u32)>(
     log: &mut RollbackLog,
     cfg: &Gp104LatchConfig,
     f: (u32, u32, u32, u32),
-    mut delay: D,
+    delay: D,
 ) -> Result<u32, NvStatus> {
     let ctrl_before = read32_checked(io, LATCH_SUBSTATE_88A20)?;
     if (ctrl_before & SUBSTATE_TRIGGER_BIT) != 0 {
@@ -302,21 +302,14 @@ fn substate_step<R: RegisterIo, D: FnMut(u32)>(
         0,
         SUBSTATE_TRIGGER_BIT,
     )?;
-    Wait {
-        tries: cfg.poll_max_iters,
-        step_us: cfg.poll_delay_us,
-    }
-    .until(
+    poll_register(
         io,
-        |io| Ok(read32_checked(io, LATCH_SUBSTATE_88A20)?),
-        |_, us| delay(us),
+        LATCH_SUBSTATE_88A20,
+        cfg.poll_max_iters,
+        cfg.poll_delay_us,
+        delay,
         |w| (w & SUBSTATE_TRIGGER_BIT) == 0,
     )
-    .map_err(|error| match error {
-        WaitError::Status(status) => status,
-        WaitError::TimeOver(_) => TIMEOUT,
-        WaitError::ReadFailed(_) | WaitError::GpuGone => INVALID_STATE,
-    })
 }
 
 /// `_nv017819rm` (`0x10a330`, GP104 slot `0x630`): write `0x88a10`, trigger `0x88a20[0]`, and poll.
@@ -458,7 +451,7 @@ pub fn unlatch_p0_to_safe<R: RegisterIo, D: FnMut(u32)>(
 mod tests {
     extern crate std;
     use super::*;
-    use crate::rmapi::status::GENERIC;
+    use crate::rmapi::status::{GENERIC, TIMEOUT};
     use std::collections::BTreeMap;
     use std::vec::Vec;
 

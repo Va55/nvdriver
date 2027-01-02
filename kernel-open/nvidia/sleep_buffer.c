@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT
+// SPDX-License-Identifier: LicenseRef-MITNC-1.1
 #include <linux/dma-mapping.h>
 #include <linux/errno.h>
 #include <linux/list.h>

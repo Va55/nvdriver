@@ -1,4 +1,5 @@
 //! Closed 580 PCI MSI-X admission before the GPU object is constructed.
+use crate::gpu::bar0_poll::is_pri_fault_word;
 use crate::gpu::registry_options::{assignments, parse_number, parse_pci_address, strip_spaces};
 use crate::hypervisor::HypervisorType;
 use crate::{gpu::gv100::load::access::PciAddress, hardware::BootRegisters};
@@ -42,6 +43,14 @@ pub trait Io {
     fn boot_timeout(&mut self, last_progress: u8) -> Result<(), NvStatus>;
 }
 
+fn read_checked<I: Io>(io: &mut I, offset: u32) -> Result<u32, NvStatus> {
+    let value = io.read32(offset)?;
+    if is_pri_fault_word(value) {
+        return Err(crate::rmapi::status::INVALID_STATE);
+    }
+    Ok(value)
+}
+
 /// Original _nv031457rm and _nv030942rm. The caller supplies the actual
 /// hypervisor classification.
 pub fn admit<I: Io>(
@@ -60,13 +69,13 @@ pub fn admit<I: Io>(
 
     let mut progress = 0;
     for _ in 0..0x802 {
-        progress = if io.read32(GFW_BOOT_PLM)? & 1 != 0 {
-            io.read32(GFW_BOOT)? as u8
+        progress = if read_checked(io, GFW_BOOT_PLM)? & 1 != 0 {
+            read_checked(io, GFW_BOOT)? as u8
         } else {
             0
         };
         if progress == u8::MAX {
-            return Ok(io.read32(0x8841c)? & (1 << 29) == 0);
+            return Ok(read_checked(io, 0x8841c)? & (1 << 29) == 0);
         }
         io.delay_1ms()?;
     }
@@ -228,5 +237,50 @@ mod tests {
         assert_eq!(io.delays, 0x802);
         assert_eq!(io.count, 0x802 * 2 - 1);
         assert_eq!(io.timeout, Some(0x55));
+    }
+
+    #[test]
+    fn admit_fails_closed_on_pri_fault_and_bus_loss_without_spinning() {
+        struct FaultIo {
+            plm: u32,
+            gfw: u32,
+            misc: u32,
+            delays: u32,
+            timed_out: bool,
+        }
+        impl Io for FaultIo {
+            fn read32(&mut self, offset: u32) -> Result<u32, NvStatus> {
+                Ok(match offset {
+                    GFW_BOOT_PLM => self.plm,
+                    GFW_BOOT => self.gfw,
+                    0x8841c => self.misc,
+                    _ => panic!("unexpected offset"),
+                })
+            }
+            fn delay_1ms(&mut self) -> Result<(), NvStatus> {
+                self.delays += 1;
+                Ok(())
+            }
+            fn boot_timeout(&mut self, _last_progress: u8) -> Result<(), NvStatus> {
+                self.timed_out = true;
+                Ok(())
+            }
+        }
+
+        let inv = crate::rmapi::status::INVALID_STATE;
+        for bad in [u32::MAX, 0xbad0_0000, 0xbadf_5001, 0xbadf_50ff] {
+            for (plm, gfw, misc) in [(bad, 0xff, 0), (1, bad, 0), (1, 0xff, bad)] {
+                let mut io = FaultIo {
+                    plm,
+                    gfw,
+                    misc,
+                    delays: 0,
+                    timed_out: false,
+                };
+                assert_eq!(admit(&mut io, boot(0x17, 0), HypervisorType::Xen), Err(inv));
+                assert_eq!(io.delays, 0);
+                assert!(!io.timed_out);
+            }
+        }
     }
 }

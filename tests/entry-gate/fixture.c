@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT
+// SPDX-License-Identifier: LicenseRef-MITNC-1.1
 /* Host test of kernel-open/nvidia/entry_gate.c: the file as shipped, over a mutex/condvar percpu_ref and wait queue.
  * Threads enter, leave, close and open; the test checks who sleeps, who gets in and what a timeout leaves behind. */
 #define _GNU_SOURCE

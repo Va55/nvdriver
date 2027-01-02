@@ -1,11 +1,20 @@
-//! GV100 OBJMC engine reset: the function at OBJMC+130, _nv043609rm, with the
-//! OBJMC functions it calls at +138 (_nv043605rm), +140 (_nv043583rm) and +148
-//! (_nv043623rm), the GV100 OBJBIF functions at +608 (_nv017686rm) and +610
-//! (_nv017682rm) that clear and restore the bus-master bit through the BAR0
-//! configuration window, and the interrupt-enable snapshot _nv037727rm with
-//! the GV100 Intr functions at +3a0 (_nv037574rm) and +150 (_nv037527rm).
+//! GV100 (`chip HAL 0x23`) and GP104 (`chip HAL 0x1f`) `OBJMC` engine reset and
+//! `NV_PMC_ENABLE` translation:
+//! - `OBJMC+0x130` (`_nv043609rm`), `+0x138` (`_nv043605rm`), `+0x148` (`_nv043623rm`),
+//!   `OBJBIF+0x608`/`+0x610` (`_nv017686rm`/`_nv017682rm`), `OBJTMR+0x180` (`_nv059553rm`),
+//!   `OBJBUS+0x220` (`_nv018640rm`), and `OBJINTR+0x3a0` (`_nv037574rm`) are shared
+//!   between GV100 and GP104 (`_nv006001rm`, `_nv005949rm`, `_nv005953rm`, `_nv005896rm`,
+//!   `_nv006016rm`).
+//! - `OBJMC+0x140`: GV100 `_nv043583rm` sets NVLINK bit `0x0200_0000` in `OBJMC+0x1c0`;
+//!   GP104 `_nv043585rm` is a no-op (no NVLINK).
+//! - `OBJINTR+0x150`: GV100 `_nv037527rm` masks bit 9 (`0xffff_fdff`) and requires
+//!   `0x7fff_ffff` for state `1`; GP104 `_nv037526rm` treats any non-zero bit in `30:0`
+//!   (with bit 31 clear) as state `1` and does not ignore bit 9.
+//! - `OBJMC+0x158` / `+0x160`: GV100 `_nv043619rm` / `_nv043622rm` (`CE0..=CE8`,
+//!   engine `0x31` sets `0x0200_0000`) vs GP104 `_nv043618rm` / `_nv043621rm`
+//!   (`CE0..=CE5`, engine `0x31` clears the accumulated mask to `0`).
 //!
-//! The first-open wrapper _nv000790rm calls it with every engine listed and a
+//! The first-open wrapper `_nv000790rm` calls it with every engine listed and a
 //! zero delay argument, which takes the full-reset branch.
 use super::bringup::ExecutedStatus;
 use crate::gpu::registers::{RegisterIo, PCFG_BASE};
@@ -35,6 +44,29 @@ pub const LOG_LINE: u32 = 0x36;
 const SETTLE_US: u32 = 2;
 const ENGINE_1_ENABLE: u32 = 0x0001_0000;
 const ALTERNATE_ENABLE: u32 = 0x0010_0000;
+const NVLINK_ENABLE: u32 = 0x0200_0000;
+
+/// Chip HAL selection for `OBJMC` reset and `NV_PMC_ENABLE` translation (`_nv006001rm`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum McChip {
+    /// GV100 (`chip HAL 0x23`): `_nv043583rm`, `_nv037527rm`, `_nv043619rm`/`_nv043622rm`.
+    Gv100,
+    /// GP104 (`chip HAL 0x1f`): `_nv043585rm`, `_nv037526rm`, `_nv043618rm`/`_nv043621rm`.
+    Gp104,
+}
+
+impl McChip {
+    const fn has_nvlink_reset_bit(self) -> bool {
+        matches!(self, Self::Gv100)
+    }
+
+    const fn last_ce_mc_index(self) -> u32 {
+        match self {
+            Self::Gv100 => 0x17,
+            Self::Gp104 => 0x14,
+        }
+    }
+}
 
 /// Engine bit vector of `ENGINE_BITS` bits, in the original word layout.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -44,6 +76,11 @@ impl EngineList {
     /// _nv017895rm: every engine listed.
     pub const fn all() -> Self {
         Self([u64::MAX, u64::MAX, (1 << (ENGINE_BITS - 128)) - 1])
+    }
+    /// _nv017898rm: true when no bit below `ENGINE_BITS` is set.
+    pub const fn is_empty(self) -> bool {
+        let last = Self::all().0[2];
+        self.0[0] == 0 && self.0[1] == 0 && (self.0[2] & last) == 0
     }
     /// _nv017899rm: every one of the `ENGINE_BITS` bits is set. Bits above
     /// the length are ignored.
@@ -109,26 +146,132 @@ pub trait Services: RegisterIo {
     fn nv046747(&mut self, status: NvStatus, line: u32) -> Result<(), NvStatus>;
 }
 
-/// _nv037527rm: classifies the interrupt-enable word.
-pub const fn interrupt_enable_state(enable: u32, gpu_dec: u32) -> u32 {
+/// Chip-gated `OBJINTR+0x150` interrupt-enable classifier:
+/// - `McChip::Gv100` (`_nv037527rm`): masks bit 9 (`0xffff_fdff`) for zero, returns `1`
+///   only for `0x7fff_ffff`, `2` for `0x8000_0000`, and `3` otherwise.
+/// - `McChip::Gp104` (`_nv037526rm`): returns `0` for `0`, `2` for `0x8000_0000`,
+///   `1` for any non-zero mask with bit 31 clear, and `3` when bit 31 and any lower
+///   bit are both set.
+pub const fn interrupt_enable_state_for(chip: McChip, enable: u32, gpu_dec: u32) -> u32 {
     let enable = if gpu_dec != 0 {
         enable & gpu_dec
     } else {
         enable
     };
-    if enable & 0xffff_fdff == 0 {
-        0
-    } else if enable == 0x7fff_ffff {
-        1
-    } else if enable == 0x8000_0000 {
-        2
-    } else {
-        3
+    match chip {
+        McChip::Gv100 => {
+            if enable & 0xffff_fdff == 0 {
+                0
+            } else if enable == 0x7fff_ffff {
+                1
+            } else if enable == 0x8000_0000 {
+                2
+            } else {
+                3
+            }
+        }
+        McChip::Gp104 => {
+            if enable == 0 {
+                0
+            } else if enable == 0x8000_0000 {
+                2
+            } else if enable & 0x8000_0000 == 0 {
+                1
+            } else {
+                3
+            }
+        }
     }
 }
 
-/// _nv043605rm: clears, or with `enable` sets, the reset bit of every listed
-/// CE engine. It stops at the first FIFO failure; the caller ignores that.
+/// _nv037527rm: classifies the GV100 interrupt-enable word.
+pub const fn interrupt_enable_state(enable: u32, gpu_dec: u32) -> u32 {
+    interrupt_enable_state_for(McChip::Gv100, enable, gpu_dec)
+}
+
+/// Chip-gated `OBJMC+0x158` (`_nv043618rm` on GP104, `_nv043619rm` on GV100):
+/// translates an `EngineList` of `MC_ENGINE_IDX_*` bits into `NV_PMC_ENABLE` bits
+/// and sets (`enable == true`) or clears (`enable == false`) them in `*pmc_enable`.
+///
+/// Matches stock's `_nv017898rm` empty-list check (`INVALID_ARGUMENT` `0x1f` without
+/// mutating `*pmc_enable`), ascending bit scan (`_nv017890rm`), `OBJMC+0x160` NVLINK
+/// dispatch (`_nv043621rm` clears the accumulated mask to `0` on GP104; `_nv043622rm`
+/// ORs `0x0200_0000` on GV100), and FIFO-backed reset-bit lookup (`CE0..=CE5` on GP104
+/// vs `CE0..=CE8` on GV100).
+///
+/// No production caller yet: only the tests call this function, so the GP104
+/// `NV_PMC_ENABLE` translation is not wired into the load path.
+///
+/// For FIFO-backed engines, `fifo_reset_bit_by_mc_idx` returns `Ok(Some(bit))` to
+/// include `1 << (bit & 0x1f)`, `Ok(None)` when stock's FIFO lookup returned non-OK
+/// (logged and skipped while continuing the scan), or `Err(status)` to abort without
+/// mutating `*pmc_enable`.
+pub fn translate_pmc_enable_for(
+    chip: McChip,
+    engines: EngineList,
+    enable: bool,
+    pmc_enable: &mut u32,
+    mut fifo_reset_bit_by_mc_idx: impl FnMut(u32) -> Result<Option<u32>, NvStatus>,
+) -> Result<(), NvStatus> {
+    if engines.is_empty() {
+        return Err(NvStatus::INVALID_ARGUMENT);
+    }
+    let last_ce = chip.last_ce_mc_index();
+    let mut mask = 0u32;
+    for engine in 0..ENGINE_BITS {
+        if !engines.lists(engine) {
+            continue;
+        }
+        match engine {
+            0x01 => mask |= ENGINE_1_ENABLE,
+            0x02 | 0x24 => mask |= ENGINE_2_ENABLE,
+            0x03 => mask |= ALTERNATE_ENABLE,
+            0x04 => mask |= ENGINE_4_ENABLE,
+            0x0d => mask |= ENGINE_D_ENABLE,
+            0x0e => mask |= 0x0000_2000,
+            0x2b => mask |= 0x0000_0008,
+            0x2c => mask |= 0x2000_0000,
+            0x31 => {
+                // `OBJMC+0x160`: both `_nv043618rm` (`0x7aec98..0x7aecad`: `mov %r12d,%edx; call *0x160(%r15); mov %eax,%r12d`)
+                // and `_nv043619rm` (`0x7af200..0x7af215`: `mov 0x10(%rbp),%edx; call *0x160(%r14); mov %eax,0x10(%rbp)`)
+                // literally assign `mask = hal_160(gpu, mc, mask)` rather than OR-ing the return value.
+                // GV100 `_nv043622rm` returns `mask | 0x0200_0000`; GP104 `_nv043621rm` (`xor %eax,%eax; ret`)
+                // returns `0`, wiping any earlier engine bits accumulated before `0x31`.
+                mask = if chip.has_nvlink_reset_bit() {
+                    mask | NVLINK_ENABLE
+                } else {
+                    0
+                };
+            }
+            0x4c => mask |= 0x0800_0000,
+            0x4d => mask |= 0x1000_0000,
+            0x4e => mask |= 0x0000_0001,
+            0x4f => mask |= 0x0000_0004,
+            0x50 => mask |= 0x0400_0000,
+            idx if matches!(idx, 0x09 | 0x0c | 0x23 | 0x26..=0x28 | 0x2f | 0x41 | 0x54)
+                || (FIRST_CE_ENGINE..=last_ce).contains(&idx) =>
+            {
+                if let Some(bit) = fifo_reset_bit_by_mc_idx(idx)? {
+                    mask |= 1u32 << (bit & 0x1f);
+                }
+            }
+            _ => {}
+        }
+    }
+    if enable {
+        *pmc_enable |= mask;
+    } else {
+        *pmc_enable &= !mask;
+    }
+    Ok(())
+}
+
+/// `_nv043605rm` (`OBJMC+0x138`, shared between GV100 `0x23` and GP104 `0x1f` in `_nv006001rm`):
+/// loops `0..CE_ENGINES` (`0..0x14`, i.e. 20 CE instances `MC_ENGINE_IDX` `0x0f..=0x22`) and clears,
+/// or with `enable` sets, the reset bit of every listed CE engine via `FIFO+0x1b8`. Unlike
+/// `OBJMC+0x158` (`_nv043618rm`/`_nv043619rm`), `_nv043605rm` does not hardcode a per-chip CE upper
+/// bound; it relies on `FIFO+0x1b8` returning an error for absent CEs, logs it, and stops early
+/// (which `_nv043609rm` ignores).
 fn ce_engines<S: Services>(
     services: &mut S,
     engines: EngineList,
@@ -158,6 +301,7 @@ fn ce_engines<S: Services>(
 }
 
 fn full_reset<S: Services>(
+    chip: McChip,
     services: &mut S,
     inputs: Inputs,
     state: &mut State,
@@ -179,15 +323,15 @@ fn full_reset<S: Services>(
     } else {
         enabled | 0x0010_0000
     } | 0x2000_000c;
-    if inputs.gpu_2328_7f9 == Some(true) {
-        // _nv043583rm.
-        state.mc_1c0 |= 0x0200_0000;
+    if chip.has_nvlink_reset_bit() && inputs.gpu_2328_7f9 == Some(true) {
+        // GV100 `OBJMC+0x140` `_nv043583rm`; GP104 `_nv043585rm` is a no-op.
+        state.mc_1c0 |= NVLINK_ENABLE;
     }
-    // _nv037727rm.
+    // _nv037727rm -> _nv037574rm -> `OBJINTR+0x150` (`_nv037527rm` GV100 / `_nv037526rm` GP104).
     state.intr_16d0 = if inputs.gpu_69e4 == 3 {
         0
     } else {
-        interrupt_enable_state(services.read32(PMC_INTR_EN_0)?, inputs.gpu_dec)
+        interrupt_enable_state_for(chip, services.read32(PMC_INTR_EN_0)?, inputs.gpu_dec)
     };
     let mut value = if keep_engine_2 {
         0xffff_ffff
@@ -234,10 +378,12 @@ fn partial_reset<S: Services>(
     services.delay_us(SETTLE_US)
 }
 
-/// _nv043609rm(gpu, mc, engines, delay). Returns the executed original
-/// status, which is always success. A provider failure is the outer error;
-/// `state` then holds the stores made up to that point.
-pub fn reset_engines<S: Services>(
+/// Chip-gated `_nv043609rm(gpu, mc, engines, delay)` for GV100 (`McChip::Gv100`)
+/// and GP104 (`McChip::Gp104`). Returns the executed original status, which is
+/// always success. A provider failure is the outer error; `state` then holds the
+/// stores made up to that point.
+pub fn reset_engines_for<S: Services>(
+    chip: McChip,
     services: &mut S,
     inputs: Inputs,
     state: &mut State,
@@ -245,14 +391,14 @@ pub fn reset_engines<S: Services>(
     delay: u32,
 ) -> Result<NvStatus, NvStatus> {
     let keep_engine_2 = inputs.gpu_1f70_190a == Some(false);
-    // _nv017686rm. Its GV100 configuration read cannot fail for index 4.
+    // _nv017686rm. Its configuration read cannot fail for index 4 on GV100/GP104.
     state.kernel_bif_2358 = services.read32(PCI_COMMAND)?;
     services.write32(PCI_COMMAND, state.kernel_bif_2358 & !PCI_COMMAND_BUS_MASTER)?;
     if engines.lists(4) {
         state.gpu_96c = 0;
     }
     if engines.is_all() {
-        full_reset(services, inputs, state, keep_engine_2)?;
+        full_reset(chip, services, inputs, state, keep_engine_2)?;
     } else {
         partial_reset(services, engines, delay, keep_engine_2)?;
     }
@@ -263,6 +409,31 @@ pub fn reset_engines<S: Services>(
     services.write32(PCI_COMMAND, state.kernel_bif_2358)?;
     services.bus_slot_220()?;
     Ok(NvStatus::OK)
+}
+
+/// GV100 `_nv043609rm(gpu, mc, engines, delay)`.
+pub fn reset_engines<S: Services>(
+    services: &mut S,
+    inputs: Inputs,
+    state: &mut State,
+    engines: EngineList,
+    delay: u32,
+) -> Result<NvStatus, NvStatus> {
+    reset_engines_for(McChip::Gv100, services, inputs, state, engines, delay)
+}
+
+/// GP104 (`chip HAL 0x1f`) `_nv043609rm(gpu, mc, engines, delay)`.
+///
+/// No production caller yet: `fifo/load.rs` and `adapter_start.rs` still use the
+/// GV100 path. Only the tests call this function.
+pub fn gp104_reset_engines<S: Services>(
+    services: &mut S,
+    inputs: Inputs,
+    state: &mut State,
+    engines: EngineList,
+    delay: u32,
+) -> Result<NvStatus, NvStatus> {
+    reset_engines_for(McChip::Gp104, services, inputs, state, engines, delay)
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -655,6 +826,273 @@ mod tests {
         );
         assert_eq!(state.gpu_96c, 0);
         assert_eq!(state.kernel_bif_2358, 0x10_0506);
+    }
+
+    #[test]
+    fn gp104_interrupt_enable_classification_and_no_nvlink_reset_bit() {
+        // `_nv037526rm` (GP104) vs `_nv037527rm` (GV100):
+        // bit 9 (0x200) and partial hardware masks (0x100) classify as 1 on GP104.
+        assert_eq!(interrupt_enable_state_for(McChip::Gp104, 0, 0), 0);
+        assert_eq!(interrupt_enable_state_for(McChip::Gp104, 0x200, 0), 1);
+        assert_eq!(interrupt_enable_state_for(McChip::Gv100, 0x200, 0), 0);
+        assert_eq!(interrupt_enable_state_for(McChip::Gp104, 0x100, 0), 1);
+        assert_eq!(interrupt_enable_state_for(McChip::Gv100, 0x100, 0), 3);
+        assert_eq!(interrupt_enable_state_for(McChip::Gp104, 0x7fff_ffff, 0), 1);
+        assert_eq!(interrupt_enable_state_for(McChip::Gp104, 0x8000_0000, 0), 2);
+        assert_eq!(interrupt_enable_state_for(McChip::Gp104, 0x8000_0100, 0), 3);
+        assert_eq!(
+            interrupt_enable_state_for(McChip::Gp104, 0x8000_0100, 0x0000_0100),
+            1
+        );
+        assert_eq!(
+            interrupt_enable_state_for(McChip::Gp104, 0x8000_0100, 0x0000_0001),
+            0
+        );
+
+        // Full reset with `gpu_2328_7f9 = Some(true)`: GV100 sets NVLINK bit 25 (0x0200_0000)
+        // via `_nv043583rm` and maps `0x200` -> `0`; GP104 skips bit 25 (`_nv043585rm`) and
+        // maps `0x200` -> `1` (`_nv037526rm`).
+        let inputs = Inputs {
+            gpu_2328_7f9: Some(true),
+            ..PLAIN
+        };
+        let reads = [0x10_0506, 0x4000_1120, 0x4000_1120, 0x200, 0x1fec_dff1];
+        let (mut gv_model, mut gp_model) = (Model::new(&reads), Model::new(&reads));
+        let (mut gv_state, mut gp_state) = (UNSET, UNSET);
+        assert_eq!(
+            reset_engines(&mut gv_model, inputs, &mut gv_state, EngineList::all(), 0),
+            Ok(NvStatus::OK)
+        );
+        assert_eq!(
+            gp104_reset_engines(&mut gp_model, inputs, &mut gp_state, EngineList::all(), 0),
+            Ok(NvStatus::OK)
+        );
+        assert_eq!(gv_state.mc_1c0, 0x6210_112c);
+        assert_eq!(gp_state.mc_1c0, 0x6010_112c);
+        assert_eq!((gv_state.intr_16d0, gp_state.intr_16d0), (0, 1));
+        assert_eq!(gv_model.trace, gp_model.trace);
+
+        // `gpu_69e4 == 3` skips reading `0x140` on GP104 as well.
+        let skip_inputs = Inputs {
+            gpu_69e4: 3,
+            ..inputs
+        };
+        let mut skip_model = Model::new(&[0x10_0506, 0x4000_1120, 0x4000_1120, 0x1fec_dff1]);
+        let mut skip_state = UNSET;
+        assert_eq!(
+            gp104_reset_engines(
+                &mut skip_model,
+                skip_inputs,
+                &mut skip_state,
+                EngineList::all(),
+                0
+            ),
+            Ok(NvStatus::OK)
+        );
+        assert_eq!((skip_state.mc_1c0, skip_state.intr_16d0), (0x6010_112c, 0));
+        assert_eq!(
+            skip_model.trace,
+            [
+                "r:88004:100506",
+                "w:88004:100502",
+                "r:200:40001120",
+                "w:200:40000020",
+                "t:2",
+                "w:200:40001120",
+                "t:2",
+                "r:200:40001120",
+                "w:200:bfffffff",
+                "r:200:1fecdff1",
+                "w:88004:100506",
+                "b220",
+            ]
+        );
+
+        // Partial reset on GP104 uses the same `_nv043605rm` (`OBJMC+0x138`) loop `0..0x14`:
+        // CE5 (`0x14`, descriptor `0x793c_eb05`) succeeds while absent CE6 (`0x15`, descriptor
+        // `0x793c_eb06`) returns a FIFO error that logs and stops the CE loop without failing reset.
+        let mut partial_model = Model::new(&[0x10_0506, 0xffff_ffff]);
+        partial_model.fifo_base = 6;
+        partial_model.fifo_fail = 6;
+        partial_model.fifo_status = NvStatus::INVALID_ARGUMENT.0;
+        let mut partial_state = UNSET;
+        let ce5_and_ce6 = EngineList([(1 << 0x14) | (1 << 0x15), 0, 0]);
+        assert_eq!(
+            gp104_reset_engines(
+                &mut partial_model,
+                PLAIN,
+                &mut partial_state,
+                ce5_and_ce6,
+                1
+            ),
+            Ok(NvStatus::OK)
+        );
+        assert_eq!(
+            partial_model.trace,
+            [
+                "r:88004:100506",
+                "w:88004:100502",
+                "r:200:ffffffff",
+                "f:793ceb05:0:b",
+                "f:793ceb06:1f",
+                "log:e3598f4:361000:1f",
+                "nv046747:1f:36",
+                "w:200:fffff7ff",
+                "t:2",
+                "d:3e8",
+                "f:793ceb05:0:b",
+                "f:793ceb06:1f",
+                "log:e3598f4:361000:1f",
+                "nv046747:1f:36",
+                "w:200:ffffffff",
+                "t:2",
+                "w:88004:100506",
+                "b220",
+            ]
+        );
+    }
+
+    #[test]
+    fn translate_pmc_enable_matches_gp104_and_gv100_tables() {
+        // Empty list (including ignored bits above ENGINE_BITS) fails with INVALID_ARGUMENT.
+        let mut word = 0xa5a5_5a5a;
+        assert_eq!(
+            translate_pmc_enable_for(
+                McChip::Gp104,
+                EngineList([0, 0, !EngineList::all().0[2]]),
+                true,
+                &mut word,
+                |_| panic!("empty list must not query FIFO"),
+            ),
+            Err(NvStatus::INVALID_ARGUMENT)
+        );
+        assert_eq!(word, 0xa5a5_5a5a);
+
+        // Static engine bits (all 14 static IDs including 0x24) set and clear individually.
+        let single_engine = |idx: u32| {
+            let mut words = [0u64; 3];
+            words[(idx / 64) as usize] = 1u64 << (idx & 63);
+            EngineList(words)
+        };
+        let static_cases = [
+            (0x01, 0x0001_0000),
+            (0x02, 0x4000_0000),
+            (0x03, 0x0010_0000),
+            (0x04, 0x0000_0100),
+            (0x0d, 0x0000_0020),
+            (0x0e, 0x0000_2000),
+            (0x24, 0x4000_0000),
+            (0x2b, 0x0000_0008),
+            (0x2c, 0x2000_0000),
+            (0x4c, 0x0800_0000),
+            (0x4d, 0x1000_0000),
+            (0x4e, 0x0000_0001),
+            (0x4f, 0x0000_0004),
+            (0x50, 0x0400_0000),
+        ];
+        for (idx, expected_bit) in static_cases {
+            let mut enabled = 0u32;
+            translate_pmc_enable_for(
+                McChip::Gp104,
+                single_engine(idx),
+                true,
+                &mut enabled,
+                |_| panic!("static engine {idx:#x} must not query FIFO"),
+            )
+            .unwrap();
+            assert_eq!(enabled, expected_bit, "enable engine {idx:#x}");
+            let mut cleared = u32::MAX;
+            translate_pmc_enable_for(
+                McChip::Gp104,
+                single_engine(idx),
+                false,
+                &mut cleared,
+                |_| panic!("static engine {idx:#x} must not query FIFO"),
+            )
+            .unwrap();
+            assert_eq!(cleared, !expected_bit, "disable engine {idx:#x}");
+        }
+
+        // CE range: GP104 queries CE0..=CE5 (0x0f..=0x14), ignoring 0x15..=0x17;
+        // GV100 queries CE0..=CE8 (0x0f..=0x17). Also covers Ok(None) skip and bit >= 32 masking.
+        let ce_list = EngineList([(1 << 0x0f) | (1 << 0x14) | (1 << 0x15) | (1 << 0x17), 0, 0]);
+        let (mut gp_seen, mut gv_seen) = (Vec::new(), Vec::new());
+        let (mut gp_word, mut gv_word) = (0u32, 0u32);
+        translate_pmc_enable_for(McChip::Gp104, ce_list, true, &mut gp_word, |idx| {
+            gp_seen.push(idx);
+            Ok(Some(if idx == 0x0f { 37 } else { idx - 0x0f + 6 }))
+        })
+        .unwrap();
+        translate_pmc_enable_for(McChip::Gv100, ce_list, true, &mut gv_word, |idx| {
+            gv_seen.push(idx);
+            if idx == 0x15 {
+                Ok(None)
+            } else {
+                Ok(Some(idx - 0x0f + 6))
+            }
+        })
+        .unwrap();
+        assert_eq!(gp_seen, [0x0f, 0x14]);
+        assert_eq!(gv_seen, [0x0f, 0x14, 0x15, 0x17]);
+        assert_eq!(gp_word, (1 << 5) | (1 << 11));
+        assert_eq!(gv_word, (1 << 6) | (1 << 11) | (1 << 14));
+
+        // All 9 non-CE FIFO-backed engine IDs query FIFO on GP104.
+        let fifo_ids = [0x09, 0x0c, 0x23, 0x26, 0x27, 0x28, 0x2f, 0x41, 0x54];
+        let mut fifo_words = [0u64; 3];
+        for id in fifo_ids {
+            fifo_words[(id / 64) as usize] |= 1u64 << (id & 63);
+        }
+        let mut fifo_seen = Vec::new();
+        let mut fifo_word = 0u32;
+        translate_pmc_enable_for(
+            McChip::Gp104,
+            EngineList(fifo_words),
+            true,
+            &mut fifo_word,
+            |idx| {
+                let slot = fifo_seen.len() as u32;
+                fifo_seen.push(idx);
+                Ok(Some(slot))
+            },
+        )
+        .unwrap();
+        assert_eq!(fifo_seen, fifo_ids);
+        assert_eq!(fifo_word, (1u32 << fifo_ids.len()) - 1);
+
+        // Engine 0x31 (NVLINK, OBJMC+0x160): GP104 `_nv043621rm` clears accumulated mask to 0
+        // (preserving later engines > 0x31); GV100 `_nv043622rm` ORs bit 25 (0x0200_0000).
+        let nvlink_list = EngineList([(1 << 0x04) | (1 << 0x31), 1 << (0x4e - 64), 0]);
+        let (mut gp_nv, mut gv_nv, mut gp_nv_clear) = (0u32, 0u32, u32::MAX);
+        translate_pmc_enable_for(McChip::Gp104, nvlink_list, true, &mut gp_nv, |_| {
+            panic!("non-FIFO engines must not query FIFO")
+        })
+        .unwrap();
+        translate_pmc_enable_for(McChip::Gp104, nvlink_list, false, &mut gp_nv_clear, |_| {
+            panic!("non-FIFO engines must not query FIFO")
+        })
+        .unwrap();
+        translate_pmc_enable_for(McChip::Gv100, nvlink_list, true, &mut gv_nv, |_| {
+            panic!("non-FIFO engines must not query FIFO")
+        })
+        .unwrap();
+        assert_eq!(gp_nv, 0x0000_0001);
+        assert_eq!(gp_nv_clear, !0x0000_0001);
+        assert_eq!(gv_nv, 0x0200_0101);
+
+        // Provider error propagates without mutating `*pmc_enable`.
+        let mut untouched = 0x1234_5678;
+        assert_eq!(
+            translate_pmc_enable_for(
+                McChip::Gp104,
+                EngineList([0, 1 << (0x54 - 64), 0]),
+                true,
+                &mut untouched,
+                |_| Err(NvStatus::NOT_SUPPORTED),
+            ),
+            Err(NvStatus::NOT_SUPPORTED)
+        );
+        assert_eq!(untouched, 0x1234_5678);
     }
 
     #[test]

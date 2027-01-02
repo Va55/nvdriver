@@ -316,10 +316,16 @@ impl RowRemapperTable {
     }
 
     /// Evaluates `_nv037111rm` + `_nv036978rm` rules to mark a DRAM row for remapping.
-    /// - Table full (`count == max_entries`) -> `status = 0x1a` (`NV_ERR_INSUFFICIENT_RESOURCES`).
-    /// - Duplicate pending row -> `status = 0x3f` (`NV_ERR_BUSY_RETRY`), emits Xid 64 if DBE.
-    /// - Attempting to remap a reserved row -> `status = 0x40` (`NV_ERR_INVALID_STATE`), emits Xid 64 if DBE.
-    /// - Bank already has `>= 8` remapped rows (`7 < used`) -> `status = 0x1a`, emits Xid 64.
+    /// - Table full (`count == max_entries`, checked before pending/reserved scans at
+    ///   `_nv037111rm+0x9f`) -> `status = 0x1a` (`NV_ERR_INSUFFICIENT_RESOURCES`), no Xid 64,
+    ///   does not set `remapping_failure`, `bank_used_rows = 0` (stock leaves `*p_bank_used`
+    ///   unwritten on this early exit).
+    /// - Duplicate pending row -> `status = 0x3f` (`NV_ERR_BUSY_RETRY`); emits Xid 64 (and sets
+    ///   `remapping_failure`) only if both incoming and existing causes are `DoubleBitEcc` (`3`).
+    /// - Attempting to remap a reserved row -> `status = 0x40` (`NV_ERR_INVALID_STATE`); emits
+    ///   Xid 64 (and sets `remapping_failure`) only if incoming cause is `DoubleBitEcc` (`3`).
+    /// - Bank already has `>= 8` remapped rows (`7 < used`) -> `status = 0x1a`, emits Xid 64 and
+    ///   sets `remapping_failure` regardless of `cause`.
     /// - Otherwise inserts pending entry, sets `remapping_pending = true`, emits Xid 63.
     pub fn mark_row_for_remap(
         &mut self,
@@ -334,6 +340,16 @@ impl RowRemapperTable {
         let limit = self.count.min(self.entries.len());
         let cap = self.max_entries.min(self.entries.len());
 
+        // `_nv037111rm` (`0x78b11f` -> `0x78b4c6`) checks table-full before scanning
+        // pending or reserved entries and returns `0x1a` without Xid 64 / notifier `0xbd`.
+        if limit >= cap {
+            return RowRemapOutcome {
+                status: 0x1a,
+                xid_emitted: None,
+                bank_used_rows: 0,
+            };
+        }
+
         let mut bank_used = 0u32;
         let mut i = 0usize;
         while i < limit {
@@ -342,25 +358,28 @@ impl RowRemapperTable {
                 bank_used += 1;
                 if e.row == row {
                     if e.is_reserved {
-                        self.remapping_failure = true;
+                        let xid_emitted = if cause_u8 == 3 {
+                            self.remapping_failure = true;
+                            Some(xid::ROW_REMAPPER_FAILURE)
+                        } else {
+                            None
+                        };
                         return RowRemapOutcome {
                             status: 0x40,
-                            xid_emitted: if cause_u8 == 3 {
-                                Some(xid::ROW_REMAPPER_FAILURE)
-                            } else {
-                                None
-                            },
+                            xid_emitted,
                             bank_used_rows: bank_used,
                         };
                     }
                     if e.pending_activation {
+                        let xid_emitted = if cause_u8 == 3 && (e.cause & 7) == 3 {
+                            self.remapping_failure = true;
+                            Some(xid::ROW_REMAPPER_FAILURE)
+                        } else {
+                            None
+                        };
                         return RowRemapOutcome {
                             status: 0x3f,
-                            xid_emitted: if cause_u8 == 3 && (e.cause & 7) == 3 {
-                                Some(xid::ROW_REMAPPER_FAILURE)
-                            } else {
-                                None
-                            },
+                            xid_emitted,
                             bank_used_rows: bank_used,
                         };
                     }
@@ -369,7 +388,9 @@ impl RowRemapperTable {
             i += 1;
         }
 
-        if limit >= cap || bank_used >= MAX_RESERVED_ROWS_PER_BANK {
+        // `_nv037111rm` (`0x78b415` -> `0x78b467`): bank exhaustion emits Xid 64 + notifier `0xbd`
+        // regardless of cause.
+        if bank_used >= MAX_RESERVED_ROWS_PER_BANK {
             self.remapping_failure = true;
             return RowRemapOutcome {
                 status: 0x1a,
@@ -1170,6 +1191,121 @@ mod tests {
         let res = tbl.mark_row_for_remap(1, 0, 3, 100, RowRemapCause::DoubleBitEcc, 3000);
         assert_eq!(res.status, 0x40);
         assert_eq!(res.xid_emitted, Some(xid::ROW_REMAPPER_FAILURE));
+    }
+
+    #[test]
+    fn ecc_row_remapper_table_full_precedes_dup_and_reserved_without_xid64() {
+        let mut tbl = RowRemapperTable::new(2);
+        assert_eq!(
+            tbl.mark_row_for_remap(1, 0, 3, 100, RowRemapCause::DoubleBitEcc, 10)
+                .status,
+            0
+        );
+        assert_eq!(
+            tbl.mark_row_for_remap(1, 0, 3, 101, RowRemapCause::SingleBitEcc, 11)
+                .status,
+            0
+        );
+
+        for (row, cause) in [
+            (200, RowRemapCause::DoubleBitEcc),
+            (100, RowRemapCause::DoubleBitEcc),
+        ] {
+            let out = tbl.mark_row_for_remap(1, 0, 3, row, cause, 12);
+            assert_eq!(out.status, 0x1a);
+            assert_eq!(out.xid_emitted, None);
+            assert_eq!(out.bank_used_rows, 0);
+            assert!(!tbl.remapping_failure);
+        }
+
+        assert_eq!(tbl.activate_pending_on_reset(), 2);
+        let res = tbl.mark_row_for_remap(1, 0, 3, 100, RowRemapCause::DoubleBitEcc, 13);
+        assert_eq!(res.status, 0x1a);
+        assert_eq!(res.xid_emitted, None);
+        assert_eq!(res.bank_used_rows, 0);
+        assert!(!tbl.remapping_failure);
+    }
+
+    #[test]
+    fn ecc_row_remapper_bank_full_emits_xid64_for_sbe_and_dbe() {
+        for cause in [RowRemapCause::SingleBitEcc, RowRemapCause::DoubleBitEcc] {
+            let mut tbl = RowRemapperTable::new(16);
+            for r in 0..7u32 {
+                assert_eq!(
+                    tbl.mark_row_for_remap(1, 0, 3, 100 + r, RowRemapCause::DoubleBitEcc, r)
+                        .status,
+                    0
+                );
+            }
+            let eighth = tbl.mark_row_for_remap(1, 0, 3, 107, cause, 7);
+            assert_eq!(eighth.status, 0);
+            assert_eq!(eighth.xid_emitted, Some(xid::ROW_REMAPPER_EVENT));
+            assert_eq!(eighth.bank_used_rows, 8);
+            assert!(!tbl.remapping_failure);
+
+            let ninth = tbl.mark_row_for_remap(1, 0, 3, 200, cause, 8);
+            assert_eq!(ninth.status, 0x1a);
+            assert_eq!(ninth.xid_emitted, Some(xid::ROW_REMAPPER_FAILURE));
+            assert_eq!(ninth.bank_used_rows, 8);
+            assert!(tbl.remapping_failure);
+        }
+    }
+
+    #[test]
+    fn ecc_row_remapper_dup_pending_and_reserved_cause_matrix() {
+        let cases = [
+            (
+                RowRemapCause::SingleBitEcc,
+                RowRemapCause::SingleBitEcc,
+                false,
+            ),
+            (
+                RowRemapCause::SingleBitEcc,
+                RowRemapCause::DoubleBitEcc,
+                false,
+            ),
+            (
+                RowRemapCause::DoubleBitEcc,
+                RowRemapCause::SingleBitEcc,
+                false,
+            ),
+            (
+                RowRemapCause::DoubleBitEcc,
+                RowRemapCause::DoubleBitEcc,
+                true,
+            ),
+        ];
+        for (existing, incoming, expect_xid) in cases {
+            let mut tbl = RowRemapperTable::new(16);
+            assert_eq!(tbl.mark_row_for_remap(1, 0, 3, 100, existing, 1).status, 0);
+            let dup = tbl.mark_row_for_remap(1, 0, 3, 100, incoming, 2);
+            assert_eq!(dup.status, 0x3f);
+            assert_eq!(
+                dup.xid_emitted,
+                expect_xid.then_some(xid::ROW_REMAPPER_FAILURE)
+            );
+            assert_eq!(tbl.remapping_failure, expect_xid);
+        }
+
+        for (cause, expect_xid) in [
+            (RowRemapCause::SingleBitEcc, false),
+            (RowRemapCause::DoubleBitEcc, true),
+        ] {
+            let mut tbl = RowRemapperTable::new(16);
+            assert_eq!(
+                tbl.mark_row_for_remap(1, 0, 3, 100, RowRemapCause::DoubleBitEcc, 1)
+                    .status,
+                0
+            );
+            assert_eq!(tbl.activate_pending_on_reset(), 1);
+            let res = tbl.mark_row_for_remap(1, 0, 3, 100, cause, 2);
+            assert_eq!(res.status, 0x40);
+            assert_eq!(
+                res.xid_emitted,
+                expect_xid.then_some(xid::ROW_REMAPPER_FAILURE)
+            );
+            assert_eq!(tbl.remapping_failure, expect_xid);
+        }
     }
 
     #[test]

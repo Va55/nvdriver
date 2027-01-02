@@ -5,6 +5,7 @@
 //! `cudaAccessPropertyPersisting` (pinning hot tensors / KV-cache in L2) as well as
 //! `RML2MaxWaysSysmem` way limits.
 
+use crate::gpu::bar0_poll::read32_checked_gpu_lost;
 use crate::gpu::registers::RegisterIo;
 use nv_rs_abi::NvStatus;
 
@@ -66,10 +67,7 @@ impl L2CachePartition {
         let ways = u64::from(requested_bytes).div_ceil(u64::from(bytes_per_way)) as u8;
         let clamped_ways = ways.min(max_ways);
 
-        let cur = io.read32(NV_PLTCG_LTCS_LTSS_TSTG_SET_MGMT_2)?;
-        if cur == u32::MAX {
-            return Err(NvStatus(0x0f)); // NV_ERR_GPU_IS_LOST
-        }
+        let cur = read32_checked_gpu_lost(io, NV_PLTCG_LTCS_LTSS_TSTG_SET_MGMT_2)?;
         let next = (cur & !0x001f_0000) | ((u32::from(clamped_ways) & 0x1f) << 16);
         io.write32(NV_PLTCG_LTCS_LTSS_TSTG_SET_MGMT_2, next)?;
         self.active_persisting_ways = clamped_ways;
@@ -85,10 +83,7 @@ impl L2CachePartition {
         if ways == 0 || ways > self.total_ways || ways > 0x1f {
             return Err(NvStatus(0x1f));
         }
-        let cur = io.read32(NV_PLTCG_LTCS_LTSS_TSTG_SET_MGMT_3)?;
-        if cur == u32::MAX {
-            return Err(NvStatus(0x0f)); // NV_ERR_GPU_IS_LOST
-        }
+        let cur = read32_checked_gpu_lost(io, NV_PLTCG_LTCS_LTSS_TSTG_SET_MGMT_3)?;
         let next = (cur & !0x1f) | (u32::from(ways) & 0x1f);
         io.write32(NV_PLTCG_LTCS_LTSS_TSTG_SET_MGMT_3, next)?;
         self.max_sysmem_ways = ways;
@@ -158,5 +153,29 @@ mod tests {
             l2.set_persisting_l2_bytes(&mut regs, 0),
             Err(NvStatus(0x40))
         );
+    }
+
+    #[test]
+    fn l2_cache_rmw_fails_closed_on_pri_errors_without_writing_or_mutating() {
+        for pri in [0xbad0_0000, 0xbadf_5040] {
+            let mut regs = MockL2Regs {
+                mgmt2: pri,
+                mgmt3: pri,
+            };
+            let mut l2 = L2CachePartition::gv100();
+            assert_eq!(
+                l2.set_persisting_l2_bytes(&mut regs, 1024 * 1024),
+                Err(crate::rmapi::status::INVALID_STATE)
+            );
+            assert_eq!(regs.mgmt2, pri);
+            assert_eq!(l2.active_persisting_ways, 0);
+
+            assert_eq!(
+                l2.set_max_sysmem_ways(&mut regs, 8),
+                Err(crate::rmapi::status::INVALID_STATE)
+            );
+            assert_eq!(regs.mgmt3, pri);
+            assert_eq!(l2.max_sysmem_ways, 16);
+        }
     }
 }

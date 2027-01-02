@@ -17,9 +17,12 @@ Stage 2 is for DRM/KMS clients, such as Wayland compositors and Xorg's `modesett
 Xorg driver (`nvidia_drv.so`), which sets modes and flips through `/dev/nvidia-modeset`: `nvidia_rs_modeset.ko`
 refuses those commits with `ENODEV`, and Xorg stops with `No valid modes`. Use Stage 1 for `nvidia_drv.so`.
 
-Both stages run on the 580 driver and on a [driver profile](DRIVER_PROFILES.md) such as `615.71.09`: `nvidia_rs.ko`
-then boots that release's GSP-RM and presents its interfaces, and the Stage 2 modules (one build for every release)
-follow it. Stage 2 on a driver profile is checked offline only; no card has run it yet.
+Both stages can use the 580 driver or a [driver profile](DRIVER_PROFILES.md). With a profile, `nvidia_rs.ko`
+boots that release's GSP-RM and presents its interfaces. One build of the Stage 2 modules covers all releases.
+Stage 2 has only been checked offline on `615.71.09`, `620.73.04` and `621.73.03`.
+
+On a [bare-metal RTX 4090 running Cinnamon Wayland](FIELD-REPORT-rtx-4090-ad102-620-mint-wayland.md)
+with `620.85.02`, Stage 1 drove a 4K monitor at 160 Hz. Stage 2 failed DisplayPort link training at 4K 60 Hz.
 
 `tools/install_desktop_boot.sh` adds GRUB entries for both stages. On Ubuntu and Debian it keeps the distribution's
 entry with the stock driver as the default (`GRUB_DEFAULT=saved`, the nvidia_rs entries are one-shot through

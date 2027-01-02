@@ -46,7 +46,7 @@ struct device {u64 *dma_mask,coherent_dma_mask;unsigned refs;};
 static inline struct device *get_device(struct device *d){if(d)d->refs++;return d;}
 static inline void put_device(struct device *d){if(d){assert(d->refs);d->refs--;}}
 struct nv_rs_dma_context;
-struct nv_rs_pci {struct device dev;u64 mask,dsn;unsigned refs,dma_users,bits;bool removed,bus_master,aer_mmio_blocked,aer_recovering,suspend_dma_revoked;struct nv_rs_dma_context *abandoned_dma;};
+struct nv_rs_pci {struct device dev;u64 mask,dsn;unsigned refs,dma_users,bits;bool removed,bus_master,disconnected,aer_mmio_blocked,aer_recovering,suspend_dma_revoked;struct nv_rs_dma_context *abandoned_dma;};
 static inline bool nv_rs_pci_get(struct nv_rs_pci *p){if(!p||!p->refs)return false;p->refs++;return true;}
 static inline void nv_rs_pci_put(struct nv_rs_pci *p){assert(p->refs);p->refs--;}
 static inline struct device *nv_rs_pci_device(struct nv_rs_pci *p){return &p->dev;}
@@ -69,6 +69,7 @@ static bool mock_alloc_failure,mock_remove_during_allocate;
 static unsigned mock_alloc_fail_at;
 static bool mock_require_op_allocation,mock_op_allocation_held;
 static u64 mock_address;
+static bool mock_address_zero;
 /* With mock_reuse a freed address is the next one handed out, as the kernel's page and IOVA caches do. */
 static bool mock_reuse;static u64 mock_freed_address;
 static void *mock_last_cpu;
@@ -76,7 +77,7 @@ static size_t mock_last_bytes;
 static struct nv_rs_pci *mock_pci;
 struct mock_dma_record { void *cpu; size_t bytes; dma_addr_t address; };
 static struct mock_dma_record mock_dma_records[256];
-static inline void *dma_alloc_coherent(struct device *d,size_t n,dma_addr_t *a,int flags){void*p;(void)d;(void)flags;assert(!mock_require_op_allocation || mock_op_allocation_held);mock_alloc_calls++;if(mock_alloc_failure || mock_alloc_calls==mock_alloc_fail_at)return NULL;p=malloc(n);if(!p)return NULL;mock_last_cpu=p;mock_last_bytes=n;memset(p,0xab,n);*a=mock_address?mock_address:mock_reuse&&mock_freed_address?mock_freed_address:(0x100000+((u64)mock_alloc_calls<<16));mock_freed_address=0;mock_live_allocations++;for(unsigned i=0;i<256;i++){if(!mock_dma_records[i].cpu){mock_dma_records[i]=(struct mock_dma_record){p,n,*a};break;}assert(i!=255);}if(mock_remove_during_allocate)mock_pci->removed=true;return p;}
+static inline void *dma_alloc_coherent(struct device *d,size_t n,dma_addr_t *a,int flags){void*p;(void)d;(void)flags;assert(!mock_require_op_allocation || mock_op_allocation_held);mock_alloc_calls++;if(mock_alloc_failure || mock_alloc_calls==mock_alloc_fail_at)return NULL;p=malloc(n);if(!p)return NULL;mock_last_cpu=p;mock_last_bytes=n;memset(p,0xab,n);*a=mock_address_zero?(mock_address_zero=false,0):mock_address?mock_address:mock_reuse&&mock_freed_address?mock_freed_address:(0x100000+((u64)mock_alloc_calls<<16));mock_freed_address=0;mock_live_allocations++;for(unsigned i=0;i<256;i++){if(!mock_dma_records[i].cpu){mock_dma_records[i]=(struct mock_dma_record){p,n,*a};break;}assert(i!=255);}if(mock_remove_during_allocate)mock_pci->removed=true;return p;}
 static inline void dma_free_coherent(struct device*d,size_t n,void*p,dma_addr_t a){(void)d;(void)n;mock_freed_address=a;assert(mock_live_allocations);mock_live_allocations--;mock_free_calls++;for(unsigned i=0;i<256;i++){if(mock_dma_records[i].cpu==p){mock_dma_records[i].cpu=NULL;break;}assert(i!=255);}free(p);}
 #define dma_wmb() do{atomic_thread_fence(memory_order_release);mock_device_barriers++;}while(0)
 static unsigned mock_full_barriers;
@@ -86,7 +87,8 @@ static unsigned mock_errors,mock_infos;
 #define dev_err(device,...) do{(void)(device);mock_errors++;(void)snprintf(NULL,0,__VA_ARGS__);}while(0)
 #define dev_info_ratelimited(device,...) do{(void)(device);mock_infos++;(void)snprintf(NULL,0,__VA_ARGS__);}while(0)
 #define mb() do {atomic_thread_fence(memory_order_seq_cst);mock_full_barriers++;} while(0)
-#define dma_rmb() do{atomic_thread_fence(memory_order_acquire);mock_cpu_barriers++;}while(0)
+static void (*mock_on_dma_rmb)(void); /* the device acts between the reads on both sides of the barrier */
+#define dma_rmb() do{atomic_thread_fence(memory_order_acquire);mock_cpu_barriers++;if(mock_on_dma_rmb)mock_on_dma_rmb();}while(0)
 struct mock_cpuinfo_x86 { unsigned int x86_clflush_size; };
 static struct mock_cpuinfo_x86 boot_cpu_data = { 64 };
 static unsigned mock_cache_line_flushes;

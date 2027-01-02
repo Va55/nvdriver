@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT
+// SPDX-License-Identifier: LicenseRef-MITNC-1.1
 //! The start of the PMU's own firmware, and the requests that load FECS and GPCCS.
 //!
 //! The ACR of driver 580.178.04 only protects the region. The PMU's firmware, which it

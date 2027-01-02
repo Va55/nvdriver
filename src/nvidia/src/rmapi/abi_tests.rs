@@ -310,6 +310,32 @@ fn allocation_parameter_sizes() {
 }
 
 #[test]
+fn kepler_classes_stay_unknown_on_r580_while_not_admitted() {
+    // `KEPLER_ADMITTED` is off: the Kepler descriptors are reachable only through the gated helper
+    for class in [0xa0b5, 0xa097, 0xa0c0, 0xa040] {
+        assert!(abi::kepler_resource(false, class).is_none(), "{class:#x}");
+        assert!(abi::kepler_resource(true, class).is_some(), "{class:#x}");
+        assert!(abi::resource_in(Abi::R580, class).is_none(), "{class:#x}");
+        assert!(
+            abi::parameter_size_in(Abi::R580, class, true).is_err(),
+            "{class:#x}"
+        );
+    }
+    assert!(abi::kepler_resource(true, 0xdead).is_none());
+}
+
+#[test]
+fn kepler_parameter_size_follows_the_descriptor_when_admitted() {
+    // 0xa0b5 takes 8 bytes and 0xa097 takes 16; neither is required, so 0 bytes without a pointer
+    let a0b5 = abi::kepler_resource(true, 0xa0b5).unwrap();
+    assert_eq!(abi::desc_parameter_size(a0b5, true), Ok(8));
+    assert_eq!(abi::desc_parameter_size(a0b5, false), Ok(0));
+    let a097 = abi::kepler_resource(true, 0xa097).unwrap();
+    assert_eq!(abi::desc_parameter_size(a097, true), Ok(16));
+    assert_eq!(abi::desc_parameter_size(a097, false), Ok(0));
+}
+
+#[test]
 fn gr_get_info_takes_63_entries_under_615() {
     assert_eq!(abi::gr_info_max_size_in(Abi::R580), 0x3a);
     assert_eq!(abi::gr_info_max_size_in(Abi::Gmc), 0x3f);

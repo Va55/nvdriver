@@ -223,7 +223,8 @@ pub fn parse_kmsg_line(raw: &str) -> Option<FaultEvent> {
 
     if msg.contains("nvidia_rs:")
         && msg.contains("GV100 HBM2 clock: v100_hbm_ndiv=")
-        && msg.contains("did not lock or read back")
+        && (msg.contains("did not lock or read back")
+            || msg.contains("failed and the rollback could not be verified"))
     {
         if let Some(after) = msg.split("v100_hbm_ndiv=").nth(1) {
             let num = after
@@ -575,5 +576,71 @@ mod tests {
                 "genuine SM line {sm_line} must classify as SmFault"
             );
         }
+    }
+
+    /// Every fault line the current kernel prints (rendered from the `pr_*` formats in
+    /// `kernel-open/nvidia/gpu_owner.c` and `rmapi_node.c`), and the nearby lines that are not faults.
+    #[test]
+    fn current_kernel_printk_formats_classify_as_expected() {
+        let hbm_lock = |ndiv| Some(FaultKind::HbmLockFailed { ndiv });
+        let cases: [(&str, Option<FaultKind>); 14] = [
+            // nv_rs_hbm_clock_backoff_log
+            (
+                "nvidia_rs: GV100 HBM2 adaptive backoff: 1107.0 MHz -> 1053.0 MHz (NDIV 82 -> 78, locked in 35 us, reason: FBPA DRAM ECC DBE, FBPA DRAM ECC SBE)",
+                Some(FaultKind::HbmAdaptiveBackoff { from_ndiv: 82, to_ndiv: 78 }),
+            ),
+            // nv_rs_ecc_dbe_xid_log
+            (
+                "NVRM: Xid (GPU:0x00000400): 48, An uncorrectable double bit error (DBE) has been detected on GPU in the framebuffer at partition/subpartition 0/1,3/0 (delta=2 total_dbe=2 total_sbe=7 hbm_ndiv=82)",
+                Some(FaultKind::HbmEccXid { xid: 48 }),
+            ),
+            // nv_rs_hbm_clock_outcome_log outcome 5, 6 and 8
+            (
+                "nvidia_rs: GV100 HBM2 clock: v100_hbm_ndiv=82 did not lock or read back; rolled back to 877.5 MHz, further changes ignored until the next bring-up",
+                hbm_lock(82),
+            ),
+            (
+                "nvidia_rs: GV100 HBM2 clock: v100_hbm_ndiv=78 failed and the rollback could not be verified; live HBM2 clock unknown, further changes ignored until the next bring-up",
+                hbm_lock(78),
+            ),
+            (
+                "nvidia_rs: GV100 HBM2 clock: v100_hbm_ndiv=74 did not lock or read back and was rolled back, but the survey after the rollback failed (FBPA 3 PLL not locked (config 0x00000000)); live HBM2 clock unknown, further changes ignored until the next bring-up",
+                hbm_lock(74),
+            ),
+            // Outcomes that are refusals, not faults of the rung.
+            ("nvidia_rs: GV100 HBM2 clock: v100_hbm_ndiv=82 not applied, PLL is not at a stock coefficient; left at 877.5 MHz", None),
+            ("nvidia_rs: GV100 HBM2 clock: v100_hbm_ndiv=82 ignored, an earlier failure disabled HBM2 clock changes until the next bring-up", None),
+            ("nvidia_rs: GV100 HBM2 clock: survey failed (FBPA 0 PLL config unreadable (0xbadf1000)); target coefficient not written, v100_hbm_ndiv=82 ignored until the next bring-up", None),
+            ("nvidia_rs: GV100 HBM2 clock tuned: 877.5 MHz -> 1107.0 MHz (NDIV 65 -> 82, locked in 30 us)", None),
+            ("nvidia_rs: GV100 HBM2 active-quiesce backoff deferred (gpu=0x00000400 active_ndiv=82 dbe=0 attempt=1 detail=0x00000000: RMAPI lock contended)", None),
+            // rmapi_node.c PGRAPH RC lines (direct and deferred) and an MMU fault.
+            (
+                "NVRM: Xid (PCI:0000:04:00.0): 13, pid=4242, name=llama-server, Channel 00000010, TSG 3, ExDetail 0x0 warp_esr=0x10 (inst=0x12345000 notified=1 gr_st=0x1 ctx=0x2 eng=0x0)",
+                Some(FaultKind::SmFault { xid: 13 }),
+            ),
+            (
+                "NVRM: Xid (PCI:0000:04:00.0): 48, Channel 00000010, TSG 3, ExDetail 0x100020 warp_esr=0x0 (inst=0x12345000 notified=1 gr_st=0x1 ctx=0x2 eng=0x0)",
+                Some(FaultKind::SmFault { xid: 48 }),
+            ),
+            (
+                "NVRM: Xid (PCI:0000:04:00.0): 13, PGRAPH fatal exception without valid FECS_CURRENT_CTX (ex=0x1 detail=0x0 warp_esr=0x0)",
+                Some(FaultKind::SmFault { xid: 13 }),
+            ),
+            (
+                "NVRM: Xid (PCI:0000:04:00.0): 31, pid=4242, name=cuda-soak-fault, Channel 00000010, TSG 3, FaultVA 0xdeadbe0000 (inst=0x1 notified=1 gr_st=0x0 ctx=0x0 eng=0x0)",
+                None,
+            ),
+        ];
+        for (line, want) in cases.clone() {
+            let rec = format!("4,500,7000,-;{line}");
+            assert_eq!(parse_kmsg_line(&rec).map(|e| e.kind), want, "{line}");
+        }
+        // The Xid lines carry the card; the HBM2 clock lines do not (attribution is the caller's job).
+        let xid = parse_kmsg_line("3,1,1,-;NVRM: Xid (PCI:0000:05:00.0): 13, pid=1, name=x, Channel 00000001, TSG 1, ExDetail 0x0 warp_esr=0x0 (inst=0x1 notified=0 gr_st=0x0 ctx=0x0 eng=0x0)").unwrap();
+        assert_eq!(xid.bdf.as_deref(), Some("0000:05:00.0"));
+        let dbe = parse_kmsg_line(&format!("3,1,1,-;{}", cases[1].0)).unwrap();
+        assert_eq!(dbe.gpu_id, Some(0x0000_0400));
+        let backoff = parse_kmsg_line(&format!("4,1,1,-;{}", cases[0].0)).unwrap();
+        assert_eq!((backoff.bdf, backoff.gpu_id), (None, None));
     }
 }

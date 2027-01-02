@@ -214,10 +214,8 @@ pub fn set_msa_properties(
     st
 }
 
-/// Whether the parameters of `cmd` hold a user pointer under `abi` that stock of that release
-/// does not send to GSP-RM flat, or stock never sends it flat for another reason:
-/// [`NVP64_CONTROLS_620`] or [`NVP64_CONTROLS_580`], and [`POINTER_CONTROLS`]. False for the three
-/// ROUTE_TO_PHYSICAL controls stock forwards flat although they hold an `NvP64` (module doc).
+/// True for the ABI's NvP64 list and [`POINTER_CONTROLS`], including optional pointers.
+/// False for the three ROUTE_TO_PHYSICAL NvP64 controls stock forwards flat (module doc).
 pub fn holds_user_pointer(abi: GspAbiVersion, cmd: u32) -> bool {
     let nvp64: &[u32] = match abi {
         GspAbiVersion::R620 => &NVP64_CONTROLS_620,
@@ -261,12 +259,9 @@ pub fn escape_forwards_flat(abi: GspAbiVersion, escape: u32, top: &[u8]) -> bool
     !crate::rmapi::server::gsp_forwarder_keeps_host_side(cmd) && forwards_flat(abi, cmd)
 }
 
-/// The check the GA10x route (`gsp_route::pre`, `ga10x_gsp=1`) makes before it forwards the
-/// control `cmd` to GSP-RM as a flat block: not when the caller's block carries a nested buffer
-/// (`nested_empty` false), not for the v1 pointer controls nvdriver answers itself, and not
-/// when [`holds_user_pointer`] under either ABI. GA10x GSP-RM speaks R580 (`ga10x_gsp::RPC_ABI`)
-/// but the caller's block can be in the R620 layout, so both lists apply. A flat block puts
-/// the caller's `NvP64` into GSP-RM as a pointer in GSP-RM's own address space.
+/// Generic GA10x forwarding excludes nested buffers, host v1 controls and pointers of either ABI.
+/// R620 input can reach R580 firmware, which would read a flat pointer in its own address space.
+/// Dedicated handlers such as FIFO_DISABLE_CHANNELS check their own blocks first.
 pub fn ga10x_route_forwards_flat(cmd: u32, nested_empty: bool) -> bool {
     nested_empty
         && !matches!(

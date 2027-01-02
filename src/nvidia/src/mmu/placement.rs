@@ -1006,7 +1006,7 @@ impl DisplayReservation {
 /// takes `(megabytes << 20) - base`, clamping values above `0xf_ffff` to
 /// `0x1_0000`.
 pub const fn vga_workspace_extra_bytes(megabytes: u64, vga_base_reg: u32) -> u64 {
-    if vga_base_reg >> 20 == 0xbad || vga_base_reg & 8 == 0 {
+    if crate::gpu::bar0_poll::is_pri_error_word(vga_base_reg) || vga_base_reg & 8 == 0 {
         return 0;
     }
     let vga_base = ((vga_base_reg >> 8) as u64) << 16;
@@ -1581,7 +1581,7 @@ pub fn verify_vga_display_class<F: FnOnce() -> Result<u32, i32>>(
         errno,
         register: PCI_CLASS_REGISTER,
     })?;
-    if class == u32::MAX || (class >> 20) == 0xbad {
+    if crate::gpu::bar0_poll::is_pri_fault_word(class) {
         return Err(DisplayVerifyError::BadRegisterWord(PCI_CLASS_REGISTER));
     }
     if class >> 8 != 0x03_0000 {
@@ -1594,7 +1594,7 @@ pub fn verify_vga_display_class<F: FnOnce() -> Result<u32, i32>>(
         errno,
         register: DISPLAY_FUSE,
     })?;
-    if opt_disp == u32::MAX || (opt_disp >> 20) == 0xbad {
+    if crate::gpu::bar0_poll::is_pri_fault_word(opt_disp) {
         return Err(DisplayVerifyError::BadRegisterWord(DISPLAY_FUSE));
     }
     Ok(VerifiedDisplayClass {

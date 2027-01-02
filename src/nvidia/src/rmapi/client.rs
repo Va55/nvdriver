@@ -812,6 +812,12 @@ pub trait SystemView {
             PcieP2pStatus::Unsupported
         }
     }
+    /// Whether PCIe P2P hardware atomics are opted in (`FORCE_P2P_ATOMICS_BIT`) and permitted between
+    /// `gpu_a` and `gpu_b`, with the AtomicOp requester enabled on both.
+    fn pcie_p2p_atomics_allowed(&self, gpu_a: u32, gpu_b: u32) -> bool {
+        self.pcie_p2p_status(gpu_a, gpu_b) == PcieP2pStatus::Allowed
+            && (self.force_p2p() & FORCE_P2P_ATOMICS_BIT) != 0
+    }
     /// Whether `gpu_a` and `gpu_b` have active NVLink links in both directions.
     fn has_reciprocal_nvlink(&self, gpu_a: u32, gpu_b: u32) -> bool {
         gpu_a != gpu_b
@@ -821,6 +827,12 @@ pub trait SystemView {
     /// 6-bit mask of active NVLink links from `local_gpu` to `remote_gpu` (0 if PCIe-only).
     fn nvlink_link_mask(&self, _local_gpu: u32, _remote_gpu: u32) -> u8 {
         0
+    }
+    /// The local GV100's optimal copy-engine mask for this peer. Zero means the
+    /// GPU has no usable assignment. None selects the existing fixed policy,
+    /// which also applies while the GV100 CE map is not loaded.
+    fn nvlink_optimal_ce_mask(&self, _local_gpu: u32, _remote_gpu: u32) -> Option<u32> {
+        None
     }
     /// Whether the GPU's chip has peer ids for extended GPU memory (GH100 and later).
     fn has_egm_peer_ids(&self, _gpu_id: u32) -> bool {
@@ -1106,6 +1118,10 @@ pub fn attach_ids<S: SystemView>(system: &S, params: &mut [u8]) -> NvStatus {
     status::OK
 }
 
+/// `NV0000_CTRL_P2P_CAPS_INDEX_TABLE_SIZE`: the bytes of `p2pCapsStatus` (+0x90). Stock leaves the three bytes of padding
+/// behind them as the caller sent them [O].
+const P2P_CAPS_STATUS_SIZE: usize = 9;
+
 /// 0x127 `NV0000_CTRL_CMD_P2P_GET_CAPS_V2` (`_nv019707rm` [A][O], 176 bytes).
 pub fn p2p_get_caps_v2<S: SystemView>(system: &S, params: &mut [u8]) -> NvStatus {
     if params.len() < 176 {
@@ -1130,11 +1146,15 @@ pub fn p2p_get_caps_v2<S: SystemView>(system: &S, params: &mut [u8]) -> NvStatus
     if gpu_count == 1 {
         // Observed on stock Tesla V100 (`0000:1a:00.0`): caps=0x67, status[2,3,7,8]=5.
         put(params, 0x84, 0x67);
-        const SINGLE_STATUS: [u8; 12] = [0, 0, 5, 5, 0, 0, 0, 5, 5, 0, 0, 0];
-        crate::le::idx::copy(&mut params[0x90..0x9c], &SINGLE_STATUS);
+        const SINGLE_STATUS: [u8; P2P_CAPS_STATUS_SIZE] = [0, 0, 5, 5, 0, 0, 0, 5, 5];
+        crate::le::idx::copy(
+            &mut params[0x90..0x90 + P2P_CAPS_STATUS_SIZE],
+            &SINGLE_STATUS,
+        );
     } else {
         let mut all_nvlink = true;
         let mut pcie_status = PcieP2pStatus::Allowed;
+        let mut all_atomics = true;
         for a in 0..raw_count {
             let id_a = get(params, 4 * a);
             for b in 0..raw_count {
@@ -1149,6 +1169,9 @@ pub fn p2p_get_caps_v2<S: SystemView>(system: &S, params: &mut [u8]) -> NvStatus
                         {
                             pcie_status = pair_status;
                         }
+                        if !system.pcie_p2p_atomics_allowed(id_a, id_b) {
+                            all_atomics = false;
+                        }
                     }
                 }
             }
@@ -1156,16 +1179,28 @@ pub fn p2p_get_caps_v2<S: SystemView>(system: &S, params: &mut [u8]) -> NvStatus
         if all_nvlink {
             // Active GV100 NVLink 2.0 P2P: READ (0x01) | WRITE (0x02) | NVLINK (0x08) | ATOMICS (0x10).
             put(params, 0x84, 0x1b);
-            // Optimal 2-PCE NVLink P2P LCEs on GV100 (`LCE 4` = PCE 2+3, `LCE 5` = PCE 4+5).
-            put(params, 0x88, 0x30); // p2pOptimalReadCEs
-            put(params, 0x8c, 0x30); // p2pOptimalWriteCEs
-            const NVLINK_STATUS: [u8; 12] = [0, 0, 0, 0, 0, 5, 0, 5, 5, 0, 0, 0];
-            crate::le::idx::copy(&mut params[0x90..0x9c], &NVLINK_STATUS);
+            // _nv000117rm calls the NVLink CE HAL on the first GPU only for
+            // queries of two GPUs. A larger group has no pairwise hints and
+            // keeps the fixed 2-PCE mask.
+            let ce_mask = if gpu_count == 2 {
+                system
+                    .nvlink_optimal_ce_mask(get(params, 0), get(params, 4))
+                    .unwrap_or(0x30)
+            } else {
+                0x30
+            };
+            put(params, 0x88, ce_mask); // p2pOptimalReadCEs
+            put(params, 0x8c, ce_mask); // p2pOptimalWriteCEs
+            const NVLINK_STATUS: [u8; P2P_CAPS_STATUS_SIZE] = [0, 0, 0, 0, 0, 5, 0, 5, 5];
+            crate::le::idx::copy(
+                &mut params[0x90..0x90 + P2P_CAPS_STATUS_SIZE],
+                &NVLINK_STATUS,
+            );
         } else if pcie_status == PcieP2pStatus::Allowed {
             // Exact `_nv000117rm` PCIe BAR1 P2P path (`p2p_type == 1`):
             // READ (0x1) | WRITE (0x2) | PCI (0x4) | BAR1 (0x40) = 0x47; no LOOPBACK (0x20).
             // Opt-in `force_p2p=0x211` also sets ATOMICS_SUPPORTED (0x10 -> 0x57).
-            let atomics = (system.force_p2p() & FORCE_P2P_ATOMICS_BIT) != 0;
+            let atomics = all_atomics;
             let peer_caps = 0x47
                 | if atomics {
                     P2P_CAPS_ATOMICS_SUPPORTED
@@ -1173,13 +1208,19 @@ pub fn p2p_get_caps_v2<S: SystemView>(system: &S, params: &mut [u8]) -> NvStatus
                     0
                 };
             put(params, 0x84, peer_caps);
-            const PEER_STATUS: [u8; 12] = [0, 0, 5, 5, 0, 5, 0, 5, 5, 0, 0, 0];
-            crate::le::idx::copy(&mut params[0x90..0x9c], &PEER_STATUS);
+            let mut peer_status: [u8; P2P_CAPS_STATUS_SIZE] = [0, 0, 5, 5, 0, 5, 0, 5, 5];
+            if atomics {
+                peer_status[3] = 0; // NV0000_CTRL_SYSTEM_GET_P2P_CAPS_ATOMICS_INDEX
+            }
+            crate::le::idx::copy(&mut params[0x90..0x90 + P2P_CAPS_STATUS_SIZE], &peer_status);
         } else {
             // Report the reason in read/write status, as _nv000117rm does.
             put(params, 0x84, 0);
-            const NO_P2P_STATUS: [u8; 12] = [5; 12];
-            crate::le::idx::copy(&mut params[0x90..0x9c], &NO_P2P_STATUS);
+            const NO_P2P_STATUS: [u8; P2P_CAPS_STATUS_SIZE] = [5; P2P_CAPS_STATUS_SIZE];
+            crate::le::idx::copy(
+                &mut params[0x90..0x90 + P2P_CAPS_STATUS_SIZE],
+                &NO_P2P_STATUS,
+            );
             params[0x90] = pcie_status as u8;
             params[0x91] = pcie_status as u8;
         }
@@ -1592,10 +1633,30 @@ pub fn nvd_timestamp(params: &mut [u8], mut cpu_clock: impl FnMut(u8) -> Option<
     }
 }
 
+fn optimal_nvlink_ce_mask(system: &dyn SystemView, local: u32, remote: u32) -> u32 {
+    system
+        .nvlink_optimal_ce_mask(local, remote)
+        .unwrap_or_else(|| {
+            if system.nvlink_link_mask(local, remote).count_ones() >= 6 {
+                0x10
+            } else {
+                0x30
+            }
+        })
+}
+
+fn put_p2p_matrix_cell(params: &mut [u8], row: usize, col: usize, caps: u32, a2b: u32, b2a: u32) {
+    let offset = 4 * (row * 8 + col);
+    for (base, value) in [(72, caps), (328, a2b), (584, a2b), (840, b2a), (1096, b2a)] {
+        put(params, base + offset, value);
+    }
+}
+
 /// 0x13a `NV0000_CTRL_CMD_SYSTEM_GET_P2P_CAPS_MATRIX` (`_nv019705rm`, 1352 bytes):
 /// `grpACount` (+0), `grpBCount` (+4), `gpuIdGrpA[8]` (+8), `gpuIdGrpB[8]` (+40),
-/// `p2pCaps[8][8]` (+72), `p2pOptimalReadCEs[8][8]` (+328), `p2pOptimalWriteCEs[8][8]` (+584),
-/// `p2pCapsStatus[8][8]` (+840). Self-entries report loopback caps (`0x67` on GV100), and 0 on a
+/// Five `u32[8][8]` arrays hold `p2pCaps` (+72), `a2bOptimalReadCes` (+328),
+/// `a2bOptimalWriteCes` (+584), `b2aOptimalReadCes` (+840), and `b2aOptimalWriteCes` (+1096).
+/// Self-entries report loopback caps (`0x67` on GV100), and 0 on a
 /// chip without the P2P mailbox: there stock's KernelBif turns P2P reads and writes off
 /// (`_nv005789rm`), and `_nv049874rm` then gives no caps.
 pub fn p2p_caps_matrix(system: &dyn SystemView, params: &mut [u8]) -> NvStatus {
@@ -1625,50 +1686,39 @@ pub fn p2p_caps_matrix(system: &dyn SystemView, params: &mut [u8]) -> NvStatus {
         }
     }
     crate::le::idx::zero(&mut params[72..1352]);
-    let effective_b = if count_b == 0 { count_a } else { count_b };
+    let symmetric = count_b == 0;
     for a in 0..count_a {
         let id_a = get(params, 8 + 4 * a);
-        for b in 0..effective_b {
-            let id_b = if count_b == 0 {
-                get(params, 8 + 4 * b)
-            } else {
-                get(params, 40 + 4 * b)
-            };
-            let idx = a * 8 + b;
-            if id_a == id_b {
+        for b in 0..if symmetric { a + 1 } else { count_b } {
+            let id_b = get(params, (if symmetric { 8 } else { 40 }) + 4 * b);
+            let (caps, a2b, b2a) = if id_a == id_b {
                 let loopback = if system.lacks_p2p_mailbox(id_a) {
                     0
                 } else {
                     0x67
                 };
-                put(params, 72 + 4 * idx, loopback);
-            } else {
-                let nvl_mask = if system.has_reciprocal_nvlink(id_a, id_b) {
-                    system.nvlink_link_mask(id_a, id_b)
+                (loopback, 0, 0)
+            } else if system.has_reciprocal_nvlink(id_a, id_b)
+                && system.nvlink_link_mask(id_a, id_b) != 0
+            {
+                (
+                    0x1b, // READ | WRITE | NVLINK | ATOMICS
+                    optimal_nvlink_ce_mask(system, id_a, id_b),
+                    optimal_nvlink_ce_mask(system, id_b, id_a),
+                )
+            } else if system.pcie_p2p_status(id_a, id_b) == PcieP2pStatus::Allowed {
+                let atomics = if system.pcie_p2p_atomics_allowed(id_a, id_b) {
+                    P2P_CAPS_ATOMICS_SUPPORTED
                 } else {
                     0
                 };
-                if nvl_mask != 0 {
-                    // Active GV100 NVLink 2.0 peer: READ | WRITE | NVLINK | ATOMICS (0x1b).
-                    // Dual-V100 NV6 (6 links to 1 peer, #165): LCE 4 has 5 PCEs (`0x10`).
-                    // Multi-peer SXM2 mesh (2 links/peer): LCE 4 + LCE 5 (`0x30`).
-                    let ce_mask = if nvl_mask.count_ones() >= 6 {
-                        0x10
-                    } else {
-                        0x30
-                    };
-                    put(params, 72 + 4 * idx, 0x1b);
-                    put(params, 328 + 4 * idx, ce_mask); // p2pOptimalReadCEs
-                    put(params, 584 + 4 * idx, ce_mask); // p2pOptimalWriteCEs
-                } else if system.pcie_p2p_status(id_a, id_b) == PcieP2pStatus::Allowed {
-                    let peer_caps = 0x47
-                        | if (system.force_p2p() & FORCE_P2P_ATOMICS_BIT) != 0 {
-                            P2P_CAPS_ATOMICS_SUPPORTED
-                        } else {
-                            0
-                        };
-                    put(params, 72 + 4 * idx, peer_caps);
-                }
+                (0x47 | atomics, 0, 0)
+            } else {
+                continue;
+            };
+            put_p2p_matrix_cell(params, a, b, caps, a2b, b2a);
+            if symmetric && a != b {
+                put_p2p_matrix_cell(params, b, a, caps, b2a, a2b);
             }
         }
     }
@@ -2687,8 +2737,51 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn p2p_get_caps_v2_three_gpu_nvlink_ce_mask_stays_fixed() {
+        struct ThreeGpus;
+        impl SystemView for ThreeGpus {
+            fn probed(&self, _: usize) -> Option<ProbedGpu> {
+                None
+            }
+            fn attached(&self, i: usize) -> Option<AttachedGpu> {
+                (i < 3).then(|| AttachedGpu {
+                    gpu_id: 0x0100 + 0x100 * i as u32,
+                    gpu_instance: i as u32,
+                    device_instance: i as u32,
+                    subdevice_instance: 0,
+                    board_id: 0,
+                    numa_id: INVALID_ID,
+                    sli_status: 0,
+                    flags: IdFlags::default(),
+                })
+            }
+            fn imex_channel_count(&self) -> u32 {
+                0
+            }
+            fn nvlink_link_mask(&self, local: u32, remote: u32) -> u8 {
+                if local != remote {
+                    2
+                } else {
+                    0
+                }
+            }
+        }
+        let mut buf = [0u8; 176];
+        put(&mut buf, 0, 0x0100);
+        put(&mut buf, 4, 0x0200);
+        put(&mut buf, 8, 0x0300);
+        put(&mut buf, 0x80, 3);
+        assert_eq!(p2p_get_caps_v2(&ThreeGpus, &mut buf), status::OK);
+        assert_eq!(get(&buf, 0x84), 0x1b);
+        assert_eq!(get(&buf, 0x88), 0x30);
+        assert_eq!(get(&buf, 0x8c), 0x30);
+    }
+
+    #[test]
     fn p2p_get_caps_v2_and_matrix_force_p2p_atomics_opt_in() {
-        struct TwoGpusAtomics;
+        struct TwoGpusAtomics {
+            requester: bool,
+        }
         impl SystemView for TwoGpusAtomics {
             fn probed(&self, _: usize) -> Option<ProbedGpu> {
                 None
@@ -2712,24 +2805,54 @@ pub(crate) mod tests {
             fn force_p2p(&self) -> u32 {
                 0x211
             }
+            fn pcie_p2p_atomics_allowed(&self, _gpu_a: u32, _gpu_b: u32) -> bool {
+                self.requester
+            }
         }
         let mut buf = [0u8; 176];
         put(&mut buf, 0, 0x0100);
         put(&mut buf, 4, 0x0200);
         put(&mut buf, 0x80, 2);
-        assert_eq!(p2p_get_caps_v2(&TwoGpusAtomics, &mut buf), status::OK);
+        assert_eq!(
+            p2p_get_caps_v2(&TwoGpusAtomics { requester: true }, &mut buf),
+            status::OK
+        );
         assert_eq!(get(&buf, 0x84), 0x57); // 0x47 | ATOMICS (0x10)
+        assert_eq!(buf[0x93], 0); // ATOMICS status OK
 
         let mut mat = [0u8; 1352];
         put(&mut mat, 0, 2);
         put(&mut mat, 4, 0);
         put(&mut mat, 8, 0x0100);
         put(&mut mat, 12, 0x0200);
-        assert_eq!(p2p_caps_matrix(&TwoGpusAtomics, &mut mat), status::OK);
+        assert_eq!(
+            p2p_caps_matrix(&TwoGpusAtomics { requester: true }, &mut mat),
+            status::OK
+        );
         assert_eq!(get(&mat, 72), 0x67);
         assert_eq!(get(&mat, 72 + 4), 0x57);
         assert_eq!(get(&mat, 72 + 4 * 8), 0x57);
         assert_eq!(get(&mat, 72 + 4 * 9), 0x67);
+
+        // With the AtomicOp requester not enabled on the device (a refused enable), ATOMICS is
+        // neither reported in the caps nor in the matrix, and its status stays NOT_SUPPORTED.
+        let no_requester = TwoGpusAtomics { requester: false };
+        let mut buf = [0u8; 176];
+        put(&mut buf, 0, 0x0100);
+        put(&mut buf, 4, 0x0200);
+        put(&mut buf, 0x80, 2);
+        assert_eq!(p2p_get_caps_v2(&no_requester, &mut buf), status::OK);
+        assert_eq!(get(&buf, 0x84), 0x47);
+        assert_eq!(buf[0x93], 5);
+
+        let mut mat = [0u8; 1352];
+        put(&mut mat, 0, 2);
+        put(&mut mat, 4, 0);
+        put(&mut mat, 8, 0x0100);
+        put(&mut mat, 12, 0x0200);
+        assert_eq!(p2p_caps_matrix(&no_requester, &mut mat), status::OK);
+        assert_eq!(get(&mat, 72 + 4), 0x47);
+        assert_eq!(get(&mat, 72 + 4 * 8), 0x47);
     }
 
     #[test]
@@ -2769,7 +2892,7 @@ pub(crate) mod tests {
             }
         }
         // Without NVLink and with force_p2p=0 (or translating IOMMU), PCIe P2P reports 0 caps.
-        let mut buf = [0u8; 8348];
+        let mut buf = [0xa5u8; 8348];
         put(&mut buf, 0, 0x0100);
         put(&mut buf, 4, 0x0200);
         put(&mut buf, 0x80, 2);
@@ -2779,6 +2902,20 @@ pub(crate) mod tests {
         );
         assert_eq!(get(&buf, 0x84), 0);
         assert_eq!(buf[0x90], 5);
+
+        // Every answer writes the nine status bytes and not the padding behind them, as stock 580.196.11 does [O].
+        for (nvlink, count) in [(false, 2), (true, 2), (false, 1)] {
+            let mut buf = [0xa5u8; 8348];
+            put(&mut buf, 0, 0x0100);
+            put(&mut buf, 4, 0x0200);
+            put(&mut buf, 0x80, count);
+            assert_eq!(
+                p2p_get_caps_v2(&TwoGpusNoPcie { nvlink }, &mut buf),
+                status::OK
+            );
+            assert!(buf[0x90..0x99].iter().all(|&byte| byte != 0xa5));
+            assert_eq!(buf[0x99..0x9c], [0xa5; 3], "nvlink {nvlink} count {count}");
+        }
 
         let mut mat = [0u8; 1352];
         put(&mut mat, 0, 2);
@@ -2901,6 +3038,11 @@ pub(crate) mod tests {
         assert_eq!(features(&ONE, &mut short), status::INVALID_PARAM_STRUCT);
         assert_eq!(
             probed_ids(&ONE, &mut [0u8; 383]),
+            status::INVALID_PARAM_STRUCT
+        );
+        // R470's 256-byte layout is not admitted on the R580 interface (stock 580 refuses it)
+        assert_eq!(
+            probed_ids(&ONE, &mut [0u8; 256]),
             status::INVALID_PARAM_STRUCT
         );
         assert_eq!(

@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT
+// SPDX-License-Identifier: LicenseRef-MITNC-1.1
 /*
  * Standalone GPUDirect RDMA peermem shim for nvdriver/nvdriver (nvidia_rs_peermem.ko).
  *

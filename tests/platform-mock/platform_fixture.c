@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT
+// SPDX-License-Identifier: LicenseRef-MITNC-1.1
 #include <assert.h>
 #include <stdio.h>
 #include <stdlib.h>

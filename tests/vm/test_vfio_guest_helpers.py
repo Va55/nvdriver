@@ -5824,5 +5824,266 @@ class LastRoundHelperTests(unittest.TestCase):
             self.assertEqual(cm.exception.errno, errno.EIO)
 
 
+class GuestVmlinuzTests(unittest.TestCase):
+    def test_host_kernel_image_candidates_and_lookup_order(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            self.assertEqual(
+                vfio.host_kernel_image_candidates("6.1.0-1", root=root),
+                (root / "lib/modules/6.1.0-1/vmlinuz", root / "boot/vmlinuz-6.1.0-1"),
+            )
+            with self.assertRaises(FileNotFoundError):
+                vfio.host_kernel_image("6.1.0-1", root=root, exists=Path.exists)
+            (root / "boot").mkdir()
+            (root / "boot/vmlinuz-6.1.0-1").write_bytes(b"boot")
+            self.assertEqual(
+                vfio.host_kernel_image("6.1.0-1", root=root, exists=Path.exists),
+                root / "boot/vmlinuz-6.1.0-1",
+            )
+            (root / "lib/modules/6.1.0-1").mkdir(parents=True)
+            (root / "lib/modules/6.1.0-1/vmlinuz").write_bytes(b"mod")
+            self.assertEqual(
+                vfio.host_kernel_image("6.1.0-1", root=root, exists=Path.exists),
+                root / "lib/modules/6.1.0-1/vmlinuz",
+            )
+
+    def test_overlapping_stagings_each_publish_the_image(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            calls = []
+
+            def fake_sh(cmd: str):
+                Path(vfio.shlex.split(cmd)[-1]).write_bytes(b"kernel")
+                calls.append(cmd)
+                if len(calls) == 1:
+                    vfio.guest_vmlinuz("6.0-test")
+
+            with mock.patch.object(vfio, "ROOT", Path(td)), \
+                    mock.patch.object(vfio, "host_kernel_image", return_value=Path("/boot/vmlinuz")), \
+                    mock.patch.object(vfio, "sh", side_effect=fake_sh):
+                staged = vfio.guest_vmlinuz("6.0-test")
+            self.assertEqual(len(calls), 2)
+            self.assertEqual(staged.read_bytes(), b"kernel")
+            self.assertEqual(sorted(p.name for p in staged.parent.iterdir()), [staged.name])
+
+    def test_empty_staged_cache_and_empty_copy_are_rejected(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            staged_path = Path(td) / "target/vm/vmlinuz-6.0-empty"
+            staged_path.parent.mkdir(parents=True, exist_ok=True)
+            staged_path.write_bytes(b"")
+
+            def fake_sh_empty(cmd: str):
+                Path(vfio.shlex.split(cmd)[-1]).write_bytes(b"")
+
+            with mock.patch.object(vfio, "ROOT", Path(td)), \
+                    mock.patch.object(vfio, "host_kernel_image", return_value=Path("/boot/vmlinuz")), \
+                    mock.patch.object(vfio, "sh", side_effect=fake_sh_empty):
+                with self.assertRaises(RuntimeError):
+                    vfio.guest_vmlinuz("6.0-empty", root=Path(td), exists=lambda _: False)
+            self.assertEqual(staged_path.read_bytes(), b"")
+
+            def fake_sh_valid(cmd: str):
+                Path(vfio.shlex.split(cmd)[-1]).write_bytes(b"kernel")
+
+            with mock.patch.object(vfio, "ROOT", Path(td)), \
+                    mock.patch.object(vfio, "host_kernel_image", return_value=Path("/boot/vmlinuz")), \
+                    mock.patch.object(vfio, "sh", side_effect=fake_sh_valid):
+                staged = vfio.guest_vmlinuz("6.0-empty")
+            self.assertEqual(staged.read_bytes(), b"kernel")
+
+    def test_falls_back_to_boot_when_module_tree_copy_fails(self) -> None:
+        for err in (
+            subprocess.CalledProcessError(1, "cat", stderr="permission denied"),
+            subprocess.TimeoutExpired("cat", 30),
+        ):
+            with self.subTest(err=type(err).__name__), tempfile.TemporaryDirectory() as td:
+                root = Path(td)
+                mod_img = root / "lib/modules/6.0-fallback/vmlinuz"
+                boot_img = root / "boot/vmlinuz-6.0-fallback"
+                mod_img.parent.mkdir(parents=True)
+                boot_img.parent.mkdir(parents=True)
+                mod_img.write_bytes(b"unreadable")
+                boot_img.write_bytes(b"boot-kernel")
+                calls = []
+
+                def fake_sh(cmd: str, _err=err):
+                    calls.append(cmd)
+                    if str(mod_img) in cmd:
+                        raise _err
+                    Path(vfio.shlex.split(cmd)[-1]).write_bytes(b"boot-kernel")
+
+                with mock.patch.object(vfio, "ROOT", root), \
+                        mock.patch.object(vfio, "sh", side_effect=fake_sh):
+                    staged = vfio.guest_vmlinuz(
+                        "6.0-fallback",
+                        root=root,
+                        exists=lambda p: p.is_file() and p.stat().st_size > 0,
+                    )
+                self.assertEqual(len(calls), 2)
+                self.assertIn(str(mod_img), calls[0])
+                self.assertIn(str(boot_img), calls[1])
+                self.assertEqual(staged.read_bytes(), b"boot-kernel")
+
+    def test_same_release_host_kernel_update_refreshes_cached_image(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            mod_img = root / "lib/modules/6.0-refresh/vmlinuz"
+            mod_img.parent.mkdir(parents=True)
+            mod_img.write_bytes(b"kernel-v1")
+            calls = []
+
+            def fake_sh(cmd: str):
+                calls.append(cmd)
+                parts = vfio.shlex.split(cmd)
+                src = Path(parts[parts.index("cat") + 1])
+                dst = Path(parts[-1])
+                dst.write_bytes(src.read_bytes())
+
+            exists = lambda p: p.is_file() and p.stat().st_size > 0
+            with mock.patch.object(vfio, "ROOT", root), \
+                    mock.patch.object(vfio, "sh", side_effect=fake_sh):
+                staged = vfio.guest_vmlinuz("6.0-refresh", root=root, exists=exists)
+                self.assertEqual(len(calls), 1)
+                self.assertEqual(staged.read_bytes(), b"kernel-v1")
+
+                staged_cached = vfio.guest_vmlinuz("6.0-refresh", root=root, exists=exists)
+                self.assertEqual(staged_cached, staged)
+                self.assertEqual(len(calls), 1)
+
+                mod_img.write_bytes(b"kernel-v2")
+                staged_refreshed = vfio.guest_vmlinuz("6.0-refresh", root=root, exists=exists)
+                self.assertEqual(staged_refreshed, staged)
+                self.assertEqual(len(calls), 2)
+                self.assertEqual(staged_refreshed.read_bytes(), b"kernel-v2")
+                self.assertEqual(sorted(p.name for p in staged.parent.iterdir()), [staged.name])
+
+    def test_host_step_stuck_is_not_swallowed(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            mod_img = root / "lib/modules/6.0-stuck/vmlinuz"
+            mod_img.parent.mkdir(parents=True)
+            mod_img.write_bytes(b"kernel")
+            with mock.patch.object(vfio, "ROOT", root), \
+                    mock.patch.object(vfio, "sh", side_effect=vfio.HostStepStuck(42, "cat")):
+                with self.assertRaises(vfio.HostStepStuck):
+                    vfio.guest_vmlinuz("6.0-stuck", root=root, exists=Path.exists)
+
+
+class VgpuDriverAndMachineUuidTests(unittest.TestCase):
+    def test_validate_vfio_driver_accepts_valid_and_rejects_unsafe(self) -> None:
+        for ok in vfio.ALLOWED_VFIO_DRIVERS:
+            self.assertEqual(vfio.validate_vfio_driver(ok), ok)
+        for bad in (
+            "", " ", "../vfio-pci", "vfio-pci;id", "vfio pci", "-bad", "_bad", "a/b",
+            "nvidia", "nouveau", "nvidia_rs", "v1_drv-0",
+        ):
+            with self.assertRaises(ValueError):
+                vfio.validate_vfio_driver(bad)
+
+    def test_validate_machine_uuid_normalizes_and_rejects_invalid(self) -> None:
+        raw = "12345678-9ABC-DEF0-1234-56789ABCDEF0"
+        self.assertEqual(vfio.validate_machine_uuid(raw), raw.lower())
+        for bad in ("", "not-a-uuid", f" {raw}", f"{raw}\n", "1234"):
+            with self.assertRaises(ValueError):
+                vfio.validate_machine_uuid(bad)
+
+    def test_build_vfio_device_arg_pci_ids_and_validation(self) -> None:
+        arg = vfio.build_vfio_device_arg(
+            "0000:01:00.4", "rp0", pci_ids={"device-id": 0x2236, "sub-device-id": 0x145B}
+        )
+        self.assertEqual(arg, "vfio-pci,host=0000:01:00.4,bus=rp0,x-pci-device-id=0x2236,x-pci-sub-device-id=0x145b")
+        with self.assertRaises(ValueError):
+            vfio.build_vfio_device_arg("0000:01:00.4", "rp0", pci_ids={"vendor-id": 0x10DE})
+        with self.assertRaises(ValueError):
+            vfio.build_vfio_device_arg("0000:01:00.4", "rp0", pci_ids={"device-id": 0x10000})
+        with self.assertRaises(ValueError):
+            vfio.build_vfio_device_arg("0000:01:00.4", "rp0", pci_ids={"device-id": True})
+
+    def test_build_qemu_cmd_machine_uuid_and_pci_ids(self) -> None:
+        base_kwargs = dict(
+            ram_mb=4096, hole64_gb=32, root=Path("/repo"), extra_args=[],
+            vmlinuz=Path("/k"), initramfs=Path("/i"),
+        )
+        cmd_default = vfio.build_qemu_cmd(["0000:01:00.0"], **base_kwargs)
+        self.assertNotIn("-uuid", cmd_default)
+
+        u = "AAAAAAAA-BBBB-CCCC-DDDD-EEEEEEEEEEEE"
+        cmd_vgpu = vfio.build_qemu_cmd(
+            ["0000:01:00.4"],
+            machine_uuid=u,
+            pci_ids={"device-id": 0x2236},
+            **base_kwargs,
+        )
+        idx = cmd_vgpu.index("-uuid")
+        self.assertEqual(cmd_vgpu[idx + 1], u.lower())
+        self.assertIn("vfio-pci,host=0000:01:00.4,bus=rp0,x-pci-device-id=0x2236", cmd_vgpu)
+
+    def test_ensure_all_vfio_bound_uses_custom_vfio_driver(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            sysfs = Path(td)
+            bdf = "0000:01:00.4"
+            dev = sysfs / "bus/pci/devices" / bdf
+            (dev / "iommu_group/devices").mkdir(parents=True)
+            (dev / "vendor").write_text("0x10de\n")
+            (dev / "class").write_text("0x030200\n")
+            (dev / "iommu_group/devices" / bdf).symlink_to(dev)
+            drv_dir = sysfs / "bus/pci/drivers/nvidia_rs_vfio_pci"
+            drv_dir.mkdir(parents=True)
+            (drv_dir / "bind").write_text("")
+            cmds: list[str] = []
+
+            def fake_sh(cmd: str):
+                cmds.append(cmd)
+                if cmd.endswith("/nvidia_rs_vfio_pci/bind"):
+                    (dev / "driver").symlink_to(drv_dir)
+
+            with mock.patch.object(vfio, "sh", side_effect=fake_sh):
+                vfio.ensure_all_vfio_bound([bdf], sys_root=sysfs, vfio_driver="nvidia_rs_vfio_pci")
+            self.assertEqual(
+                cmds,
+                [
+                    f"echo nvidia_rs_vfio_pci > /sys/bus/pci/devices/{bdf}/driver_override",
+                    f"echo {bdf} > /sys/bus/pci/drivers/nvidia_rs_vfio_pci/bind",
+                ],
+            )
+            # Second call is a no-op because the VF is already bound to nvidia_rs_vfio_pci.
+            cmds.clear()
+            with mock.patch.object(vfio, "sh", side_effect=fake_sh):
+                vfio.ensure_all_vfio_bound([bdf], sys_root=sysfs, vfio_driver="nvidia_rs_vfio_pci")
+            self.assertEqual(cmds, [])
+            # Non-empty reset_method on nvidia_rs_vfio_pci refuses passthrough; empty is allowed.
+            (dev / "reset_method").write_text("flr\n")
+            with mock.patch.object(vfio, "sh", side_effect=fake_sh):
+                with self.assertRaisesRegex(RuntimeError, "reset_method='flr'"):
+                    vfio.ensure_all_vfio_bound([bdf], sys_root=sysfs, vfio_driver="nvidia_rs_vfio_pci")
+            (dev / "reset_method").write_text("\n")
+            with mock.patch.object(vfio, "sh", side_effect=fake_sh):
+                vfio.ensure_all_vfio_bound([bdf], sys_root=sysfs, vfio_driver="nvidia_rs_vfio_pci")
+
+            # Non-VFIO host drivers are rejected before any sysfs mutation.
+            cmds.clear()
+            with mock.patch.object(vfio, "sh", side_effect=fake_sh):
+                with self.assertRaises(ValueError):
+                    vfio.ensure_all_vfio_bound([bdf], sys_root=sysfs, vfio_driver="nvidia")
+            self.assertEqual(cmds, [])
+
+    def test_cli_rejects_invalid_vfio_driver_and_machine_uuid(self) -> None:
+        for argv, expected in (
+            (["run_vfio_guest.py", "--vfio-driver", "../bad"], "invalid VFIO driver name"),
+            (["run_vfio_guest.py", "--vfio-driver", "nvidia"], "invalid VFIO driver name"),
+            (["run_vfio_guest.py", "--vfio-driver", ""], "--vfio-driver must not be empty"),
+            (["run_vfio_guest.py", "--machine-uuid", "not-a-uuid"], "invalid machine UUID"),
+            (["run_vfio_guest.py", "--machine-uuid", ""], "--machine-uuid must not be empty"),
+        ):
+            with mock.patch.object(vfio.sys, "argv", argv), \
+                    mock.patch.object(
+                        vfio, "root_refusal", side_effect=AssertionError("must not reach root_refusal")
+                    ), \
+                    mock.patch("sys.stderr", new_callable=io.StringIO) as err:
+                with self.assertRaises(SystemExit) as cm:
+                    vfio._main(vfio.SignalFlag())
+                self.assertEqual(cm.exception.code, 2)
+                self.assertIn(expected, err.getvalue())
+
+
 if __name__ == "__main__":
     unittest.main()

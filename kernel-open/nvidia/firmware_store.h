@@ -25,7 +25,7 @@ static int nv_rs_request_gsp_firmware(const struct firmware **firmware,
     length = snprintf(private_name, sizeof(private_name), "nvdriver/%s", relative);
     if (length < 0 || (size_t)length >= sizeof(private_name))
         return -ENAMETOOLONG;
-    return request_firmware_direct(firmware, private_name, device);
+    return request_firmware(firmware, private_name, device);
 }
 
 #endif

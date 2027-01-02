@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT
+// SPDX-License-Identifier: LicenseRef-MITNC-1.1
 /* OS allocation/workqueue adapters for Rust's final-reference cleanup protocol. */
 #include <linux/module.h>
 #include <linux/moduleparam.h>
@@ -87,6 +87,7 @@ struct nv_rs_gpu_owner {
     bool runtime_parked;
     bool runtime_pm_parked;
     bool runtime_short_wait;
+    bool runtime_idle_poll;
     bool runtime_stop_req;
     bool runtime_stopping;
     bool aer_drain_ok;
@@ -109,6 +110,7 @@ struct nv_rs_gpu_owner {
 /* TickPace::FAST_TICKS (thermal_power.rs) is the ratio of the two. */
 #define NV_RS_RUNTIME_TICK_MS 200
 #define NV_RS_RUNTIME_FAST_TICK_MS 50
+#define NV_RS_RUNTIME_IDLE_POLL_NS NSEC_PER_MSEC
 
 static bool nv_rs_gpu_owner_pm_lost_verified(struct nv_rs_gpu_owner *owner, u32 gpu_id)
 {
@@ -125,6 +127,10 @@ static bool hardware_inventory;
 module_param(hardware_inventory, bool, 0400);
 MODULE_PARM_DESC(hardware_inventory, "Log a read-only register inventory at first open");
 bool nv_rs_hardware_inventory(void) { return hardware_inventory; }
+static bool experimental_kepler;
+module_param(experimental_kepler, bool, 0400);
+MODULE_PARM_DESC(experimental_kepler, "Reserved opt-in for planned Kepler (GK10x) runtime and display paths (default: 0; not yet active, first open still returns -EOPNOTSUPP)");
+bool nv_rs_experimental_kepler(void) { return experimental_kepler; }
 static bool preserve_tu106_bar1;
 module_param(preserve_tu106_bar1, bool, 0444);
 MODULE_PARM_DESC(preserve_tu106_bar1, "Opt in to the exact verified TU106 boot-ROM BAR1 plan (default: 0)");
@@ -151,30 +157,99 @@ u64 nv_rs_provenance_begin(struct nv_rs_pci *pci, u64 generation)
     return attempt;
 }
 
+static inline u32 nv_rs_rotr32(u32 x, unsigned int n)
+{
+    return (x >> n) | (x << (32 - n));
+}
+
+static void nv_rs_sha256_transform(u32 state[8], const u8 block[64])
+{
+    static const u32 k[64] = {
+        0x428a2f98U, 0x71374491U, 0xb5c0fbcfU, 0xe9b5dba5U,
+        0x3956c25bU, 0x59f111f1U, 0x923f82a4U, 0xab1c5ed5U,
+        0xd807aa98U, 0x12835b01U, 0x243185beU, 0x550c7dc3U,
+        0x72be5d74U, 0x80deb1feU, 0x9bdc06a7U, 0xc19bf174U,
+        0xe49b69c1U, 0xefbe4786U, 0x0fc19dc6U, 0x240ca1ccU,
+        0x2de92c6fU, 0x4a7484aaU, 0x5cb0a9dcU, 0x76f988daU,
+        0x983e5152U, 0xa831c66dU, 0xb00327c8U, 0xbf597fc7U,
+        0xc6e00bf3U, 0xd5a79147U, 0x06ca6351U, 0x14292967U,
+        0x27b70a85U, 0x2e1b2138U, 0x4d2c6dfcU, 0x53380d13U,
+        0x650a7354U, 0x766a0abbU, 0x81c2c92eU, 0x92722c85U,
+        0xa2bfe8a1U, 0xa81a664bU, 0xc24b8b70U, 0xc76c51a3U,
+        0xd192e819U, 0xd6990624U, 0xf40e3585U, 0x106aa070U,
+        0x19a4c116U, 0x1e376c08U, 0x2748774cU, 0x34b0bcb5U,
+        0x391c0cb3U, 0x4ed8aa4aU, 0x5b9cca4fU, 0x682e6ff3U,
+        0x748f82eeU, 0x78a5636fU, 0x84c87814U, 0x8cc70208U,
+        0x90befffaU, 0xa4506cebU, 0xbef9a3f7U, 0xc67178f2U,
+    };
+    u32 w[16];
+    u32 a = state[0], b = state[1], c = state[2], d = state[3];
+    u32 e = state[4], f = state[5], g = state[6], h = state[7];
+    unsigned int i;
+
+    for (i = 0; i < 16; i++) {
+        w[i] = ((u32)block[i * 4] << 24) | ((u32)block[i * 4 + 1] << 16) |
+               ((u32)block[i * 4 + 2] << 8) | (u32)block[i * 4 + 3];
+    }
+    for (i = 0; i < 64; i++) {
+        u32 wi, s1, ch, temp1, s0, maj, temp2;
+        if (i < 16) {
+            wi = w[i];
+        } else {
+            u32 w15 = w[(i - 15) & 15], w2 = w[(i - 2) & 15];
+            u32 ss0 = nv_rs_rotr32(w15, 7) ^ nv_rs_rotr32(w15, 18) ^ (w15 >> 3);
+            u32 ss1 = nv_rs_rotr32(w2, 17) ^ nv_rs_rotr32(w2, 19) ^ (w2 >> 10);
+            wi = w[i & 15] = w[i & 15] + ss0 + w[(i - 7) & 15] + ss1;
+        }
+        s1 = nv_rs_rotr32(e, 6) ^ nv_rs_rotr32(e, 11) ^ nv_rs_rotr32(e, 25);
+        ch = (e & f) ^ (~e & g);
+        temp1 = h + s1 + ch + k[i] + wi;
+        s0 = nv_rs_rotr32(a, 2) ^ nv_rs_rotr32(a, 13) ^ nv_rs_rotr32(a, 22);
+        maj = (a & b) ^ (a & c) ^ (b & c);
+        temp2 = s0 + maj;
+        h = g; g = f; f = e; e = d + temp1;
+        d = c; c = b; b = a; a = temp1 + temp2;
+    }
+    state[0] += a; state[1] += b; state[2] += c; state[3] += d;
+    state[4] += e; state[5] += f; state[6] += g; state[7] += h;
+}
+
+/* Self-contained FIPS 180-4 SHA-256 (non-GPL: avoids crypto_alloc_shash). */
 static int provenance_hash(const u8 *data, size_t size, u8 *digest)
 {
-    int error = -EOPNOTSUPP;
-#if IS_REACHABLE(CONFIG_CRYPTO_HASH)
-    if (size <= UINT_MAX) {
-        struct crypto_shash *tfm = crypto_alloc_shash("sha256", 0, 0);
-        if (IS_ERR(tfm)) {
-            error = PTR_ERR(tfm);
-        } else {
-            struct shash_desc *desc = kmalloc(sizeof(*desc) + crypto_shash_descsize(tfm), GFP_KERNEL);
-            if (!desc) {
-                error = -ENOMEM;
-            } else {
-                desc->tfm = tfm;
-                error = crypto_shash_digest(desc, data, (unsigned int)size, digest);
-                kfree(desc);
-            }
-            crypto_free_shash(tfm);
-        }
-    } else {
-        error = -EOVERFLOW;
+    u32 state[8] = {
+        0x6a09e667U, 0xbb67ae85U, 0x3c6ef372U, 0xa54ff53aU,
+        0x510e527fU, 0x9b05688cU, 0x1f83d9abU, 0x5be0cd19U,
+    };
+    u8 tail[64];
+    u64 bit_len = (u64)size * 8ULL;
+    size_t offset = 0, rem;
+    unsigned int i;
+
+    while (size - offset >= 64) {
+        nv_rs_sha256_transform(state, data + offset);
+        offset += 64;
     }
-#endif
-    return error;
+    rem = size - offset;
+    memset(tail, 0, sizeof(tail));
+    if (rem)
+        memcpy(tail, data + offset, rem);
+    tail[rem] = 0x80;
+    if (rem >= 56) {
+        nv_rs_sha256_transform(state, tail);
+        memset(tail, 0, sizeof(tail));
+    }
+    for (i = 0; i < 8; i++)
+        tail[56 + i] = (u8)(bit_len >> (56 - i * 8));
+    nv_rs_sha256_transform(state, tail);
+
+    for (i = 0; i < 8; i++) {
+        digest[i * 4]     = (u8)(state[i] >> 24);
+        digest[i * 4 + 1] = (u8)(state[i] >> 16);
+        digest[i * 4 + 2] = (u8)(state[i] >> 8);
+        digest[i * 4 + 3] = (u8)(state[i]);
+    }
+    return 0;
 }
 
 /* The caller owns immutable CPU bytes through return; this does not read a
@@ -300,6 +375,30 @@ bool nv_rs_uvm_pma_window_enabled(void)
     }
     return uvm_pma_window;
 }
+/* stock divergence SD-5459. Select one exact BDF, independently of the driver ownership list. */
+static char *v100_disable_dbi = "";
+module_param(v100_disable_dbi, charp, 0444);
+MODULE_PARM_DESC(v100_disable_dbi, "Experimental V100-SXM2-16GB DBI workaround for one PCI BDF (default off, reboot after use)");
+bool nv_rs_v100_disable_dbi(struct nv_rs_pci *pci)
+{
+    struct device *dev;
+    struct pci_dev *p;
+
+    if (!v100_disable_dbi || !*v100_disable_dbi || !pci)
+        return false;
+    dev = nv_rs_pci_device(pci);
+    if (!dev)
+        return false;
+    p = to_pci_dev(dev);
+    return p->vendor == 0x10de && p->device == 0x1db1 &&
+           p->subsystem_vendor == 0x10de && p->subsystem_device == 0x1212 &&
+           !strcmp(v100_disable_dbi, pci_name(p));
+}
+
+static unsigned int gv100_cg = 0;
+module_param(gv100_cg, uint, 0444);
+MODULE_PARM_DESC(gv100_cg, "Opt-in GV100 BLCG/SLCG clock gating from 580.178.04 _nv030976rm/_nv030977rm (0=off default, 1=OBJBUS region 0x1000 loaded in the StateLoad order of the original first open, 2=OBJBIF BLCG tables 0x0 and 0x8b000; saved baselines restored on teardown) (#1803)");
+u32 nv_rs_gv100_cg(void) { return gv100_cg; }
 static unsigned int v100_hbm_ndiv = 0;
 static atomic_t v100_hbm_ndiv_gen = ATOMIC_INIT(0);
 static int v100_hbm_ndiv_set(const char *val, const struct kernel_param *kp)
@@ -316,8 +415,18 @@ static const struct kernel_param_ops v100_hbm_ndiv_ops = {
     .get = param_get_uint,
 };
 module_param_cb(v100_hbm_ndiv, &v100_hbm_ndiv_ops, &v100_hbm_ndiv, 0644);
-MODULE_PARM_DESC(v100_hbm_ndiv, "Live GV100/V100 HBM2 PLL NDIV target (runtime-writable via sysfs; default 0=stock 877.5MHz safe across all silicon bins; opt-in 82=1107MHz V100S +26%, 80=1080MHz +23%, 78=1053MHz +20%, 67=905MHz)");
+MODULE_PARM_DESC(v100_hbm_ndiv, "Opt-in GV100/V100 HBM2 PLL NDIV target at 13.5MHz/step (default 0=leave the clock as found, 877.5MHz on a Tesla V100; 65..82, e.g. 82=1107MHz +26%, 78=1053MHz +20%, 67=904.5MHz). Applied at module load; a later sysfs write is applied on the first 1 s tick with no GPU work and no new RM object. Raises need DRAM ECC on, an ECC error steps it down, the factory clock is restored on unload (SD-5492)");
 u32 nv_rs_v100_hbm_ndiv(void) { return READ_ONCE(v100_hbm_ndiv); }
+
+/* Opt-in compute instruction-level preemption (CILP) on GV100. 0 (default): the
+ * 0x20801210 control keeps its range-check-only reply and no context image word is
+ * written. Nonzero: the requested compute preemption mode is kept per channel group
+ * and written to MAIN+0x84 of its GR context image; a live group is stopped, written
+ * and started again. */
+static unsigned int v100_cilp;
+module_param(v100_cilp, uint, 0444);
+MODULE_PARM_DESC(v100_cilp, "Opt-in GV100 compute instruction-level preemption: keep the 0x20801210 requested compute mode per channel group and write it to the GR MAIN context image; a live group is stopped, written and started again (default 0: unchanged range-check-only reply; read when the RM API node is initialized)");
+u32 nv_rs_v100_cilp(void) { return READ_ONCE(v100_cilp); }
 u32 nv_rs_v100_hbm_ndiv_gen(void)
 {
     u32 gen = (u32)atomic_read(&v100_hbm_ndiv_gen);
@@ -375,6 +484,26 @@ static unsigned int p100_hbm_ndiv = 0;
 module_param(p100_hbm_ndiv, uint, 0644);
 MODULE_PARM_DESC(p100_hbm_ndiv, "Opt-in GP100 (Tesla P100 / CMP 100-100) HBM2 PLL NDIV target (default 0=stock 715.5MHz; range 45..66 at 13.5MHz/step; restored on teardown, #1 #170)");
 u32 nv_rs_p100_hbm_ndiv(void) { return READ_ONCE(p100_hbm_ndiv); }
+static unsigned int p4_gpc_ndiv = 0;
+module_param(p4_gpc_ndiv, uint, 0644);
+MODULE_PARM_DESC(p4_gpc_ndiv, "Opt-in Tesla P4 (GP104 10de:1bb3) core clock in open loop at the boot voltage: the GPC NAFLL NDIV under load (405/32 MHz per step, capped at 88 = 1113.75 MHz; XBAR and SYS follow at 97 and 90 percent), back to the VBIOS clocks at 80 C until 70 C, after idle_pstate_delay_s without load when idle_pstate=1, and at runtime stop; stock divergence SD-5499 (default 0 = VBIOS clocks, runtime-writable while the controller runs)");
+u32 nv_rs_p4_gpc_ndiv(void) { return READ_ONCE(p4_gpc_ndiv); }
+/* p4_gpc_ndiv, src/nvidia/kernel/adapter_start.rs (P4Clock): a clock line, or with `hex` a register and its word. */
+void nv_rs_p4_clock_log(struct nv_rs_pci *pci, const char *what, u32 first, u32 second, bool hex)
+{
+    struct device *dev = pci ? nv_rs_pci_device(pci) : NULL;
+
+    if (!what)
+        what = "";
+    if (dev) {
+        if (hex)
+            dev_info(dev, "%s 0x%08x 0x%08x\n", what, first, second);
+        else
+            dev_info(dev, "%s %u %d\n", what, first, (int)second);
+    } else {
+        pr_info("nvidia_rs: %s %u %u\n", what, first, second);
+    }
+}
 static char p100_hbm_ndiv_map[256] = "";
 module_param_string(p100_hbm_ndiv_map, p100_hbm_ndiv_map, sizeof(p100_hbm_ndiv_map), 0644);
 MODULE_PARM_DESC(p100_hbm_ndiv_map, "Optional per-PCI-BDF GP100 HBM2 NDIV overrides, e.g. '0000:01:00.0=58,02:00.0=0' (runtime-writable via sysfs, #1 #170)");
@@ -558,6 +687,15 @@ void nv_rs_hbm_clock_outcome_log(u32 outcome, u32 requested_ndiv, u32 current_kh
         pr_warn("nvidia_rs: GV100 HBM2 clock: the PMU did not confirm the memory's precharge time; clock not changed, v100_hbm_ndiv=%u ignored until the next bring-up\n",
                 requested_ndiv);
         break;
+    case 11:
+        /* stock divergence SD-5492: no raise without DRAM ECC */
+        if (requested_ndiv)
+            pr_warn("nvidia_rs: GV100 HBM2 clock: DRAM ECC is off (0x9a050c bit 0); v100_hbm_ndiv=%u not applied at start, raises are refused until a bring-up with ECC on, a lower target is applied when the GPU is idle; left at %u.%u MHz\n",
+                    requested_ndiv, mhz, mhz_tenth);
+        else
+            pr_info("nvidia_rs: GV100 HBM2 clock: left at %u.%u MHz; DRAM ECC is off (0x9a050c bit 0), so v100_hbm_ndiv raises are refused until a bring-up with ECC on\n",
+                    mhz, mhz_tenth);
+        break;
     default:
         pr_warn("nvidia_rs: GV100 HBM2 clock: unexpected outcome %u (v100_hbm_ndiv=%u)\n",
                 outcome, requested_ndiv);
@@ -606,7 +744,7 @@ void nv_rs_hbm_clock_quiesce_abort_log(u32 gpu_id, u32 reason, u32 active_ndiv,
 }
 static unsigned int v100_p0_gpc_ndiv = 511;
 module_param(v100_p0_gpc_ndiv, uint, 0644);
-MODULE_PARM_DESC(v100_p0_gpc_ndiv, "Live GV100/V100 dynamic P0 NAFLL GPC NDIV target (runtime-writable via sysfs; default 511=auto from VBIOS VPSTATE, capped at 172=1290MHz while NAFLL runs rigid open-loop SW_OVERRIDE_NDIV; explicit override e.g. 190=1425MHz or 204=1530MHz w/ PMU VOLT V/F scaling; 0=boot 555MHz)");
+MODULE_PARM_DESC(v100_p0_gpc_ndiv, "Live GV100/V100 dynamic P0 NAFLL GPC NDIV target (runtime-writable via sysfs; default 511=auto from VBIOS VPSTATE, capped at 172=1290MHz while NAFLL runs rigid open-loop SW_OVERRIDE_NDIV; explicit override e.g. 190=1425MHz or 204=1530MHz w/ PMU VOLT V/F scaling, above the VBIOS boost clock only with the V/F curve of the die or v100_p0_volt_uv; 0=boot 555MHz)");
 u32 nv_rs_v100_p0_gpc_ndiv(void) { return READ_ONCE(v100_p0_gpc_ndiv); }
 static char v100_p0_gpc_ndiv_map[256] = "";
 module_param_string(v100_p0_gpc_ndiv_map, v100_p0_gpc_ndiv_map, sizeof(v100_p0_gpc_ndiv_map), 0644);
@@ -676,8 +814,13 @@ bool nv_rs_v100_power_balance(void) { return v100_power_balance; }
 void nv_rs_pmu_power_log(u32 gpu_id, u32 stage, u32 a, u32 b, u32 c)
 {
     if (stage == 28) {
-        pr_info("nvidia_rs: GV100 GPC voltage gpu=0x%08x: the V/F curve of this card is not used for the requested clock, because the driver has no speed fuse of this die from the PMU, or no curve that it knows; voltage and clock limits are those of every card\n",
-                gpu_id);
+        /* a: requested GPC NDIV, b: the highest NDIV it may run at, c: VBIOS boost clock in MHz (0: none), SD-5479. */
+        if (b < a)
+            pr_info("nvidia_rs: GV100 GPC voltage gpu=0x%08x: the V/F curve of this card is not used for the requested clock, because the driver has no speed fuse of this die from the PMU, or no curve that it knows; voltage limits are those of every card, and the requested %u MHz (NDIV %u) is limited to at most %u MHz (NDIV %u), the VBIOS boost clock of this card (%u MHz; 1290 MHz without one), before the power, thermal and rail limits. On a board with an INA3221, v100_pmu_power=1 lets the PMU give the fuse\n",
+                    gpu_id, a * 15 / 2, a, b * 15 / 2, b, c);
+        else
+            pr_info("nvidia_rs: GV100 GPC voltage gpu=0x%08x: the V/F curve of this card is not used for the requested clock, because the driver has no speed fuse of this die from the PMU, or no curve that it knows; voltage and clock limits are those of every card\n",
+                    gpu_id);
         return;
     }
     pr_info("nvidia_rs: GV100 PMU power gpu=0x%08x stage=%u a=0x%x b=0x%x c=0x%x\n",
@@ -1007,6 +1150,10 @@ static unsigned int gm107_gddr5_profile = 0;
 module_param(gm107_gddr5_profile, uint, 0444);
 MODULE_PARM_DESC(gm107_gddr5_profile, "Opt-in Quadro K2200 (10de:13ba/10de:1097) GDDR5 live sub-timing profile (0=stock default, 1=mild (reduces t0 toward 20 by up to 5 ticks and caps t1<=5), 2=tight, 3=aggressive; tRFC untouched, restored on teardown)");
 u32 nv_rs_gm107_gddr5_profile(void) { return gm107_gddr5_profile; }
+static unsigned int gp104_mclk_p0 = 0;
+module_param(gp104_mclk_p0, uint, 0444);
+MODULE_PARM_DESC(gp104_mclk_p0, "Opt-in Tesla P4 (10de:1bb3) GDDR5 memory-clock check (0=off default, 1=read-only snapshot and P0-switch preflight verdict at start and teardown, logged as bringup notes; writes no register)");
+u32 nv_rs_gp104_mclk_p0(void) { return gp104_mclk_p0; }
 static char gddr5x_timing_map[256] = "";
 module_param_string(gddr5x_timing_map, gddr5x_timing_map, sizeof(gddr5x_timing_map), 0644);
 MODULE_PARM_DESC(gddr5x_timing_map, "Optional per-PCI-BDF Pascal GDDR5X timing profile overrides, e.g. '0000:01:00.0=1,02:00.0=0' (runtime-writable via sysfs, #171)");
@@ -1197,8 +1344,10 @@ static void nv_rs_gsp_clk_override_bump(void)
     smp_wmb();
     atomic_inc(&gsp_clk_override_gen);
     atomic_set(&gsp_clk_retry_count, 0);
-    if (nv_rs_gpu_module_init_committed() && !atomic_read(&gsp_clk_exiting))
-        mod_delayed_work(NV_RS_SYSTEM_PERCPU_WQ, &gsp_clk_override_work, 0);
+    if (nv_rs_gpu_module_init_committed() && !atomic_read(&gsp_clk_exiting)) {
+        cancel_delayed_work(&gsp_clk_override_work);
+        queue_delayed_work(NV_RS_SYSTEM_PERCPU_WQ, &gsp_clk_override_work, 0);
+    }
 }
 
 static int gsp_clk_int_set(const char *val, const struct kernel_param *kp)
@@ -1635,7 +1784,8 @@ void nv_rs_laptop_tgp_on_power_transition(bool reset_budget, bool queue_immediat
         if (reset_budget) {
             /* Only invalidate an in-flight worker when a replacement run is guaranteed to be queued. */
             atomic_inc(&laptop_tgp_request_seq);
-            mod_delayed_work(NV_RS_SYSTEM_PERCPU_WQ, &laptop_tgp_override_work, 0);
+            cancel_delayed_work(&laptop_tgp_override_work);
+            queue_delayed_work(NV_RS_SYSTEM_PERCPU_WQ, &laptop_tgp_override_work, 0);
         } else {
             if (force_rollback)
                 atomic_inc(&laptop_tgp_request_seq);
@@ -1692,15 +1842,17 @@ static int laptop_tgp_target_mw_set(const char *val, const struct kernel_param *
     atomic_inc(&laptop_tgp_request_seq);
     atomic_set(&laptop_tgp_psr_err_active, 0);
     atomic_set(&laptop_tgp_retry_count, 0);
-    if (nv_rs_gpu_module_init_committed() && !atomic_read(&laptop_tgp_exiting))
-        mod_delayed_work(NV_RS_SYSTEM_PERCPU_WQ, &laptop_tgp_override_work, 0);
+    if (nv_rs_gpu_module_init_committed() && !atomic_read(&laptop_tgp_exiting)) {
+        cancel_delayed_work(&laptop_tgp_override_work);
+        queue_delayed_work(NV_RS_SYSTEM_PERCPU_WQ, &laptop_tgp_override_work, 0);
+    }
     return 0;
 }
 
 static int laptop_tgp_target_mw_get(char *buffer, const struct kernel_param *kp)
 {
     unsigned int eff = allow_laptop_tgp_override ? READ_ONCE(*(unsigned int *)kp->arg) : 0u;
-    return sysfs_emit(buffer, "%u\n", eff);
+    return scnprintf(buffer, PAGE_SIZE, "%u\n", eff);
 }
 
 static const struct kernel_param_ops laptop_tgp_target_mw_ops = {
@@ -1859,6 +2011,14 @@ static int runtime_kthread_fn(void *data)
     }
     mutex_unlock(&runtime_owner_lock);
     complete_all(&owner->runtime_stopped);
+    /* Park until kthread_stop() joins us so task_struct stays valid without
+     * get_task_struct()/put_task_struct() (__put_task_struct is EXPORT_SYMBOL_GPL). */
+    while (!kthread_should_stop()) {
+        set_current_state(TASK_INTERRUPTIBLE);
+        if (!kthread_should_stop())
+            schedule();
+        __set_current_state(TASK_RUNNING);
+    }
     return err;
 }
 
@@ -1961,14 +2121,18 @@ int nv_rs_runtime_park_wait(struct nv_rs_pci *pci)
      * live power-cap enforcement (#853) converges within <= 2 s while idle
      * nvidia_rs_rtN workers do not inflate load average or appear as D-state tasks.
      * nv_rs_runtime_set_short_wait() makes it 50 ms. */
-    wait_event_idle_timeout(owner->runtime_wq,
-                            READ_ONCE(owner->runtime_stop_req) ||
-                                atomic_read(&owner->runtime_gr_reset_state) == 1 ||
-                                READ_ONCE(owner->runtime_hshub_pending_seq) !=
-                                    READ_ONCE(owner->runtime_hshub_done_seq),
-                            msecs_to_jiffies(owner->runtime_short_wait ?
+#define RUNTIME_REQUEST_PENDING() (READ_ONCE(owner->runtime_stop_req) || \
+    atomic_read(&owner->runtime_gr_reset_state) == 1 || \
+    READ_ONCE(owner->runtime_hshub_pending_seq) != READ_ONCE(owner->runtime_hshub_done_seq))
+    if (owner->runtime_idle_poll)
+        __wait_event_hrtimeout(owner->runtime_wq, RUNTIME_REQUEST_PENDING(),
+                               ns_to_ktime(NV_RS_RUNTIME_IDLE_POLL_NS), TASK_IDLE);
+    else
+        wait_event_idle_timeout(owner->runtime_wq, RUNTIME_REQUEST_PENDING(),
+                                msecs_to_jiffies(owner->runtime_short_wait ?
                                                  NV_RS_RUNTIME_FAST_TICK_MS :
                                                  NV_RS_RUNTIME_TICK_MS));
+#undef RUNTIME_REQUEST_PENDING
     if (!READ_ONCE(owner->runtime_stop_req) &&
         atomic_cmpxchg(&owner->runtime_gr_reset_state, 1, 2) == 1) {
         return 1;
@@ -1986,14 +2150,15 @@ int nv_rs_runtime_park_wait(struct nv_rs_pci *pci)
     return 0;
 }
 
-/* Shortens the waits of nv_rs_runtime_park_wait() while the GV100 power governor steps the clock
- * down (stock divergence SD-186). Only the runtime worker itself sets and reads the flag. */
-void nv_rs_runtime_set_short_wait(struct nv_rs_pci *pci, bool fast)
+/* Only the runtime worker sets and reads these wait flags. */
+void nv_rs_runtime_set_short_wait(struct nv_rs_pci *pci, bool fast, bool idle_poll)
 {
     struct nv_rs_gpu_owner *owner = find_runtime_owner(pci);
 
-    if (owner && READ_ONCE(owner->runtime_task) == current)
+    if (owner && READ_ONCE(owner->runtime_task) == current) {
         owner->runtime_short_wait = fast;
+        owner->runtime_idle_poll = idle_poll;
+    }
 }
 
 int nv_rs_runtime_park(struct nv_rs_pci *pci)
@@ -2246,7 +2411,6 @@ static bool nv_rs_gpu_owner_runtime_reclaim_locked(struct nv_rs_gpu_owner *owner
         return false;
     if (task) {
         int krc = kthread_stop(task);
-        put_task_struct(task);
         WRITE_ONCE(owner->runtime_task, NULL);
         if (krc < 0 && !READ_ONCE(owner->runtime_error))
             WRITE_ONCE(owner->runtime_error, krc);
@@ -2407,6 +2571,7 @@ retry_runtime_start:
     init_waitqueue_head(&owner->runtime_wq);
     owner->runtime_parked = false;
     owner->runtime_short_wait = false;
+    owner->runtime_idle_poll = false;
     owner->runtime_stop_req = false;
     WRITE_ONCE(owner->runtime_stopping, false);
     atomic_set(&owner->runtime_gr_reset_state, 0);
@@ -2437,7 +2602,6 @@ retry_runtime_start:
         err = PTR_ERR(task);
         goto out_starting;
     }
-    get_task_struct(task);
     mutex_lock(&runtime_owner_lock);
     WRITE_ONCE(nv_rs_runtime_tasks[slot], task);
     mutex_unlock(&runtime_owner_lock);
@@ -2450,7 +2614,6 @@ retry_runtime_start:
     if (err) {
         wait_for_completion(&owner->runtime_stopped);
         kthread_stop(task);
-        put_task_struct(task);
         WRITE_ONCE(owner->runtime_task, NULL);
     } else {
         restore_gpu_id = nv_rs_pci_gpu_id(pci);
@@ -2620,7 +2783,6 @@ static int nv_rs_gpu_owner_runtime_stop_locked(struct nv_rs_gpu_owner *owner,
         if (retired) {
             if (task) {
                 int krc = kthread_stop(task);
-                put_task_struct(task);
                 WRITE_ONCE(owner->runtime_task, NULL);
                 stop_err = READ_ONCE(owner->runtime_error);
                 if (!stop_err && krc < 0)
@@ -2773,6 +2935,11 @@ void nv_rs_bringup_note(struct nv_rs_pci *pci, u32 code, u32 value)
 {
     if (!pci)
         return;
+    if (code == 0x44424902) {
+        dev_warn(nv_rs_pci_device(pci),
+                 "Ignoring live HBM NDIV %u because v100_disable_dbi requires stock clocks\n", value);
+        return;
+    }
     dev_info(nv_rs_pci_device(pci), "bringup note %08x %08x\n", code, value);
 }
 void nv_rs_gsp_falcon_stop_error(struct nv_rs_pci *pci, u32 status)
@@ -2921,8 +3088,9 @@ static void retry_worker(struct work_struct *work)
 }
 int nv_rs_gpu_owner_queue_init(void)
 {
-    cleanup_queue = alloc_ordered_workqueue("nvidia_rs_cleanup", WQ_MEM_RECLAIM);
-    return cleanup_queue ? 0 : -ENOMEM;
+    /* Non-GPL: flush_workqueue is EXPORT_SYMBOL, so the shared system queue is used. */
+    cleanup_queue = NV_RS_SYSTEM_PERCPU_WQ;
+    return 0;
 }
 void nv_rs_gpu_owner_queue_destroy(void)
 {
@@ -2930,7 +3098,7 @@ void nv_rs_gpu_owner_queue_destroy(void)
      * finishing after their final put, including delayed Rust cleanup. */
     if (cleanup_queue) {
         wait_event(owner_wait, atomic_read(&pending_owners) == 0);
-        destroy_workqueue(cleanup_queue);
+        flush_workqueue(cleanup_queue);
         cleanup_queue = NULL;
     }
 }

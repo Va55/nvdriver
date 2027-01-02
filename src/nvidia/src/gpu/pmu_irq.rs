@@ -1,5 +1,5 @@
 //! GV100 legacy Falcon interrupt service for the synchronous message route.
-use super::{pmu_init, registers::RegisterIo};
+use super::{bar0_poll::read32_checked_gpu_lost, pmu_init, registers::RegisterIo};
 use nv_rs_abi::NvStatus;
 
 const IRQ_SET: u32 = 0x10a000;
@@ -76,9 +76,9 @@ impl Service {
 }
 
 pub fn read_pending(registers: &mut impl RegisterIo) -> Result<u32, NvStatus> {
-    let status = registers.read32(IRQ_STATUS)?;
-    let mask = registers.read32(IRQ_MASK)?;
-    let destination = registers.read32(IRQ_DESTINATION)?;
+    let status = read32_checked_gpu_lost(registers, IRQ_STATUS)?;
+    let mask = read32_checked_gpu_lost(registers, IRQ_MASK)?;
+    let destination = read32_checked_gpu_lost(registers, IRQ_DESTINATION)?;
     Ok(status & mask & destination)
 }
 
@@ -97,7 +97,7 @@ fn service(
     let message_irq = pending & MESSAGE != 0;
     let mut marker = false;
     if message_irq {
-        marker = registers.read32(MAILBOX).map_err(Error::Access)? == MARKER;
+        marker = read32_checked_gpu_lost(registers, MAILBOX).map_err(Error::Access)? == MARKER;
         if marker {
             registers
                 .write32(MAILBOX, 0)

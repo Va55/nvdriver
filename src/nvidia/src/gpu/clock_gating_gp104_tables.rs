@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT
+// SPDX-License-Identifier: LicenseRef-MITNC-1.1
 //! Stock 580.178.04 GP104 (`chip HAL 0x1f`) clock-gating tables extracted from
 //! `nv-kernel.o_binary` (`_nv005982rm` -> `_nv030421rm` BLCG at `.data+0x45400`,
 //! `_nv030726rm` SLCG at `.data+0x46000`, `_nv030518rm` descriptors at `.rodata+0x4ce0e60`).

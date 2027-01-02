@@ -232,6 +232,21 @@ fn empty_firmware_pack() -> Vec<u8> {
     firmware_pack(&[(1, &[])])
 }
 
+#[test]
+fn prepare_fails_closed_on_pri_fault_in_debug_fuse_read() {
+    let firmware = firmware_pack(&[(LOADER_CODE, &[0; 16])]);
+    let pack = Pack::parse(&firmware).unwrap();
+    let mut workspace = Box::new(Workspace::new());
+    let mut scratch = vec![0u8; 0x2_0000];
+    for bad in [0xbadf_5000, u32::MAX] {
+        let mut io = model("fail=", &format!("{:x}={bad:x}", flcn::REG_10AC08), "", &[]);
+        assert_eq!(
+            prepare(&mut io, &pack, &mut workspace, &mut scratch).err(),
+            Some(Error::Provider(crate::rmapi::status::INVALID_STATE))
+        );
+    }
+}
+
 fn gv100_preos_model() -> Model {
     let mut io = gp104_cold_pmu();
     io.inputs.insert("vreal".into(), "1".into());
@@ -705,6 +720,86 @@ fn gv100_reset_fallback_requires_hardware_evidence_to_release_dma() {
             Release::Leak
         };
         assert_eq!(dma_release(reach), expected, "{case}");
+    }
+}
+
+#[test]
+fn prepare_and_preos_fail_closed_on_pri_faults_and_bus_loss() {
+    let header = [3, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0];
+    let fw = firmware_pack(&[(LOADER_HEADER, &header), (LOADER_CODE, &[0x5a; 0x100])]);
+    let pack = Pack::parse(&fw).unwrap();
+    let mut workspace = Box::new(Workspace::new());
+    let mut scratch = vec![0u8; loader_scratch_bytes(&pack).unwrap() + 0x1000];
+    for bad in [0xbadf_5000, u32::MAX] {
+        let mut io = model("fail=", &format!("{:x}={bad:x}", flcn::REG_10AC08), "", &[]);
+        assert_eq!(
+            prepare(&mut io, &pack, &mut workspace, &mut scratch).err(),
+            Some(Error::Provider(crate::rmapi::status::INVALID_STATE))
+        );
+    }
+    for bad in [0xbadf_5000, u32::MAX] {
+        let mut io = gp104_cold_pmu();
+        io.reads.insert(0x10_a040, vec![0x300]);
+        io.reads.insert(REG_137650, vec![bad]);
+        let inputs = inputs_of(&io);
+        let mut falcon = PmuFalcon {
+            byte_3a7: true,
+            byte_3b6: true,
+            ..PmuFalcon::default()
+        };
+        let mut pmu = PmuState {
+            saved_mailbox: Some(0x55),
+            stop_confirmed: true,
+            ..PmuState::default()
+        };
+        assert_eq!(
+            gv100_start_preos(
+                &mut io,
+                &pack,
+                &mut workspace,
+                &mut scratch,
+                &mut falcon,
+                &mut pmu,
+                &inputs,
+                &[0x11; 0x54],
+            ),
+            Err(Error::Provider(crate::rmapi::status::INVALID_STATE))
+        );
+        assert!(io.trace.iter().all(|entry| !entry.starts_with("w:137650:")));
+    }
+    for bad in [0xbadf_5000, u32::MAX] {
+        let mut io = gp104_cold_pmu();
+        io.reads.insert(REG_10AE24, vec![bad]);
+        let inputs = inputs_of(&io);
+        let mut falcon = PmuFalcon {
+            byte_3a7: true,
+            byte_3aa: true,
+            byte_3b6: true,
+            ..PmuFalcon::default()
+        };
+        let mut pmu = PmuState {
+            saved_mailbox: Some(0x55),
+            stop_confirmed: true,
+            ..PmuState::default()
+        };
+        assert_eq!(
+            launch(
+                &mut io,
+                &pack,
+                &mut workspace,
+                &mut scratch,
+                &mut falcon,
+                &mut pmu,
+                &inputs,
+                &[0x11; 0x54],
+                vbios_devinit::PMU_IMAGE_TYPE_DEVINIT,
+                true,
+            ),
+            Err(Error::Provider(crate::rmapi::status::INVALID_STATE))
+        );
+        assert!(!pmu.dma_addresses_published);
+        assert!(!pmu.descriptor_written);
+        assert!(io.trace.iter().all(|entry| !entry.starts_with("w:10ae24:")));
     }
 }
 

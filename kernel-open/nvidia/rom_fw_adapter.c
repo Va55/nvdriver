@@ -105,7 +105,7 @@ static int verify_pages(struct rom_fw_descriptor *d, u32 cache)
 {
 #ifdef NV_RS_ROM_FW_HOST_FIXTURE
     return rom_fw_mock_verify_pages(d->page, d->cpu, d->allocated, cache);
-#elif defined(CONFIG_X86)
+#elif defined(CONFIG_X86) && !defined(KBUILD_MODNAME)
     unsigned long i, base = page_to_pfn(d->page);
     unsigned long expected = cachemode2protval(cache ? _PAGE_CACHE_MODE_UC_MINUS : _PAGE_CACHE_MODE_WB) & _PAGE_CACHE_MASK;
     for (i = 0; i < d->allocated / PAGE_SIZE; i++) {
@@ -121,7 +121,13 @@ static int verify_pages(struct rom_fw_descriptor *d, u32 cache)
     }
     return 0;
 #else
-    (void)d; (void)cache;
+    unsigned long i, base = page_to_pfn(d->page);
+    (void)cache;
+    for (i = 0; i < d->allocated / PAGE_SIZE; i++) {
+        unsigned long address = (unsigned long)d->cpu + i * PAGE_SIZE;
+        if (page_to_pfn(virt_to_page((void *)address)) != base + i)
+            return -EIO;
+    }
     return 0;
 #endif
 }

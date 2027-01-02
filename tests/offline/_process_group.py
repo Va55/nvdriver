@@ -97,6 +97,13 @@ def _defer_cancellation(signals=(signal.SIGINT, signal.SIGTERM, signal.SIGHUP)):
         _restore_handlers(handlers)
 
 
+def require_default_sigchld(who):
+    """For the start of a private group. With any other disposition its leader
+    can be reaped by somebody else, and then nothing pins the group ID."""
+    if signal.getsignal(signal.SIGCHLD) != signal.SIG_DFL:
+        raise RuntimeError(f"{who} requires the default SIGCHLD disposition")
+
+
 def _owns_group(proc, error):
     if proc.returncode is not None:
         return False
@@ -257,8 +264,7 @@ def run_process_group(argv, *, timeout, check=False, capture_output=False, input
     The calling test must keep the default SIGCHLD disposition and must not
     reap this runner's children from elsewhere.
     """
-    if signal.getsignal(signal.SIGCHLD) != signal.SIG_DFL:
-        raise RuntimeError("run_process_group requires the default SIGCHLD disposition")
+    require_default_sigchld("run_process_group")
     if input is not None:
         if kwargs.get("stdin") is not None:
             raise ValueError("stdin and input arguments may not both be used.")

@@ -1,8 +1,8 @@
 //! Live GV100 (Tesla V100) HBM2 memory-clock unlocker.
 //!
-//! Raises GV100 HBM2 memory clock from NVIDIA's driver-locked 877.5 MHz (`NDIV = 65`)
-//! to 1053.0 MHz (`NDIV = 78`, +20% bandwidth, default) or 1080.0 MHz (`NDIV = 80`, +23%)
-//! via a single write to the write-only multicast HBM PLL coefficient register `0x98BC98`,
+//! Raises GV100 HBM2 memory clock from NVIDIA's driver-locked 877.5 MHz (`NDIV = 65`), when
+//! `v100_hbm_ndiv` asks for it (default `0`: no write) and DRAM ECC is on, up to 1107.0 MHz
+//! (`NDIV = 82`, +26% bandwidth; stock divergence SD-5492) via a single write to the write-only multicast HBM PLL coefficient register `0x98BC98`,
 //! with full `PMC_BOOT_0` canary, PRI-ring read-guard, lock polling on every FBPA partition
 //! the FBIO floorsweep fuse leaves enabled (16 on a Tesla V100, 12 on a three-stack
 //! CMP 100-210), readback verification, and automatic rollback on failure.
@@ -59,6 +59,31 @@ pub const DEFAULT_TARGET_NDIV: u8 = 78;
 pub const SPRINT_TARGET_NDIV: u8 = 80;
 /// Hard safety ceiling (`82` = 1107.0 MHz, V100S factory spec).
 pub const MAX_SAFE_NDIV: u8 = 82;
+
+/// The factory HBM2 NDIV of the GV100 boards whose memory clock is known: 877.5 MHz (65) on the
+/// Tesla V100 SXM2 16/32 GB (`0x1db1`, `0x1db5`) and PCIe 16/32 GB (`0x1db4`, `0x1db6`), NVIDIA's
+/// 877 MHz / 900 GB/s datasheet clock, and 1107 MHz (82) on the V100S PCIe (`0x1df6`). Other
+/// boards (the SXM3 `0x1db8` runs its HBM2 near 958 MHz, the FHHL `0x1db3` at 810 MHz, the
+/// Quadro GV100 at 850.5 MHz) are `None`, and their surveyed clock is kept (stock divergence
+/// SD-5492).
+pub const fn known_factory_ndiv(device_id: u16) -> Option<u8> {
+    match device_id {
+        0x1db1 | 0x1db4 | 0x1db5 | 0x1db6 => Some(STOCK_V100_NDIV),
+        0x1df6 => Some(MAX_SAFE_NDIV),
+        _ => None,
+    }
+}
+
+/// `NV_PFB_FBPA_ECC_CONTROL`, all partitions: bit 0 is the DRAM ECC enable of a GV100. The
+/// register the attach step and `GpuFacts::ecc_control_register` read for `ecc.mode.current`.
+pub const FBPA_ECC_CONTROL: u32 = 0x009a_050c;
+
+/// A raise above the baseline is made only with DRAM ECC on (stock divergence SD-5492). The
+/// backoff acts on the FBPA SEC/DED counters; with ECC off they see no error, and a word read
+/// wrong at a too-fast clock reaches the program unnoticed. A failed read refuses as well.
+pub const fn dram_ecc_guards_raise(ecc_control: u32) -> bool {
+    !is_bus_error(ecc_control) && ecc_control & 1 != 0
+}
 
 const LOCK_POLL_US: u32 = 20;
 const LOCK_TIMEOUT_POLLS: u32 = 25_000; // 500 ms
@@ -258,13 +283,26 @@ fn gv100_enabled_fbpa_mask_checked(io: &mut impl RegisterIo) -> Result<u16, HbmS
     // Both words are read, in stock order, before either is judged.
     let num_fbpas = read_or_raw(io, PTOP_SCAL_NUM_FBPAS);
     let fbio_fuse = read_or_raw(io, FUSE_OPT_FBIO);
-    let num_fbpas = match num_fbpas {
-        Ok(n) if n != 0 && n as usize <= FBPA_COUNT => n,
-        Ok(raw) | Err(raw) => return Err(fault(HbmSurveyFaultKind::FbpaCountUnusable, raw)),
-    };
-    let fbio_fuse = fbio_fuse.map_err(|raw| fault(HbmSurveyFaultKind::FbioFuseUnusable, raw))?;
+    let num_fbpas = num_fbpas.unwrap_or_else(|raw| raw);
+    let fbio_fuse = fbio_fuse.unwrap_or_else(|raw| raw);
+    enabled_fbpa_mask_from_words(num_fbpas, fbio_fuse).map_err(|(kind, raw)| fault(kind, raw))
+}
+
+/// Judges the FBPA count and FBIO fuse words (raw, bus-error words included) and returns the
+/// enabled-partition mask. `Err` names the refused word: its fault kind and raw value. Shared
+/// by the GV100 and GP100 mask readers so the rule is written once.
+const fn enabled_fbpa_mask_from_words(
+    num_fbpas: u32,
+    fbio_fuse: u32,
+) -> Result<u16, (HbmSurveyFaultKind, u32)> {
+    if is_bus_error(num_fbpas) || num_fbpas == 0 || (num_fbpas as usize) > FBPA_COUNT {
+        return Err((HbmSurveyFaultKind::FbpaCountUnusable, num_fbpas));
+    }
+    if is_bus_error(fbio_fuse) {
+        return Err((HbmSurveyFaultKind::FbioFuseUnusable, fbio_fuse));
+    }
     match fbio_enabled_mask(num_fbpas, fbio_fuse) {
-        0 => Err(fault(HbmSurveyFaultKind::FbioFuseUnusable, fbio_fuse)),
+        0 => Err((HbmSurveyFaultKind::FbioFuseUnusable, fbio_fuse)),
         // num_fbpas <= FBPA_COUNT, so the mask fits in FBPA_COUNT bits.
         mask => Ok(mask as u16),
     }
@@ -795,7 +833,7 @@ impl HbmAutoBackoff {
     /// Called when an uncorrectable FBPA DRAM double-bit error (DBE) occurs at an unlocked
     /// clock (#1538): immediately disqualifies unlocked HBM2 clocks for the remainder of the
     /// session by stepping straight back to the stock baseline NDIV and locking `ceiling_ndiv`
-    /// there so passive polling cannot re-raise it.
+    /// there so passive polling cannot re-raise it. An explicit sysfs write still can.
     pub fn on_dbe_disqualify(&mut self, baseline_ndiv: u8) -> Option<u8> {
         let floor = backoff_floor_ndiv(baseline_ndiv);
         if self.active_ndiv <= floor {
@@ -1053,6 +1091,9 @@ pub struct HbmSession {
     /// glitch at teardown cannot block restoring the card to `baseline`.
     pub enabled_fbpa_mask: Option<u16>,
     backoff_floor_limit: u8,
+    /// No target above the baseline for this bring-up: DRAM ECC is off (see
+    /// [`HbmSession::refuse_raises_without_ecc`]).
+    raises_refused: bool,
 }
 
 /// What an [`HbmSession`] step did to the HBM2 clock, for the kernel log (#399).
@@ -1092,6 +1133,9 @@ pub enum HbmOutcome {
     /// The PMU did not confirm the precharge time before the start; clock untouched, and
     /// writes stay inhibited.
     PrechargeUnconfirmed = 10,
+    /// DRAM ECC is off, so no raise is made in this bring-up (stock divergence SD-5492).
+    /// Lowering the clock still works.
+    EccOff = 11,
 }
 
 impl HbmSession {
@@ -1117,6 +1161,7 @@ impl HbmSession {
                         target_ndiv,
                         enabled_fbpa_mask: None,
                         backoff_floor_limit: STOCK_V100_NDIV,
+                        raises_refused: false,
                     },
                     HbmUnlockStatus::FailedRolledBack,
                 );
@@ -1138,6 +1183,7 @@ impl HbmSession {
                         target_ndiv,
                         enabled_fbpa_mask: Some(enabled_mask),
                         backoff_floor_limit: STOCK_V100_NDIV,
+                        raises_refused: false,
                     },
                     st,
                 )
@@ -1154,6 +1200,7 @@ impl HbmSession {
                         target_ndiv,
                         enabled_fbpa_mask: Some(enabled_mask),
                         backoff_floor_limit: STOCK_V100_NDIV,
+                        raises_refused: false,
                     },
                     st,
                 )
@@ -1168,6 +1215,7 @@ impl HbmSession {
                     target_ndiv,
                     enabled_fbpa_mask: Some(enabled_mask),
                     backoff_floor_limit: STOCK_V100_NDIV,
+                    raises_refused: false,
                 },
                 st,
             ),
@@ -1206,6 +1254,7 @@ impl HbmSession {
                         target_ndiv,
                         enabled_fbpa_mask: Some(enabled_mask),
                         backoff_floor_limit: STOCK_V100_NDIV,
+                        raises_refused: false,
                     },
                     st,
                 )
@@ -1220,6 +1269,7 @@ impl HbmSession {
                     target_ndiv,
                     enabled_fbpa_mask: Some(enabled_mask),
                     backoff_floor_limit: STOCK_V100_NDIV,
+                    raises_refused: false,
                 },
                 st,
             ),
@@ -1241,13 +1291,56 @@ impl HbmSession {
 
     /// Sets the highest believable factory floor from checked PCI product identity.
     /// A surveyed clock can be a stranded override after a rebind or reload.
-    pub fn set_backoff_device_id(&mut self, device_id: Option<u16>) {
+    ///
+    /// On a board whose factory clock is known ([`known_factory_ndiv`]) the baseline that the
+    /// teardown writes back is capped at it: a surveyed clock above it is a raise that an earlier
+    /// load did not undo (its restore failed and the module was unloaded, or it stopped without
+    /// a teardown), and writing that back would leave the card raised after this unload too
+    /// (stock divergence SD-5492). Any other board, or no device ID, keeps the baseline as read.
+    ///
+    /// Returns whether a stranded raise was capped. The teardown restores that baseline only
+    /// through a held slot, so the caller must reserve one for it.
+    pub fn set_backoff_device_id(&mut self, device_id: Option<u16>) -> bool {
         const TESLA_V100S_PCIE_32GB: u16 = 0x1df6;
         self.backoff_floor_limit = if device_id == Some(TESLA_V100S_PCIE_32GB) {
             MAX_SAFE_NDIV
         } else {
             STOCK_V100_NDIV
         };
+        if let (Some(base), Some(factory)) = (self.baseline, device_id.and_then(known_factory_ndiv))
+            && base.mdiv() == STOCK_MDIV
+            && base.pldiv() == STOCK_PLDIV
+            && base.ndiv() > factory
+        {
+            self.baseline = Some(base.with_ndiv(factory));
+            return true;
+        }
+        false
+    }
+
+    /// Refuses every target above the baseline for the rest of this bring-up because DRAM ECC
+    /// is off ([`dram_ecc_guards_raise`]): without ECC the FBPA counters see no error, so the
+    /// backoff could not notice an unstable clock (stock divergence SD-5492). A request to
+    /// lower the clock, or `v100_hbm_ndiv = 0`, still goes through.
+    pub const fn refuse_raises_without_ecc(&mut self) {
+        self.raises_refused = true;
+    }
+
+    /// Whether [`Self::refuse_raises_without_ecc`] was called.
+    pub const fn raises_refused(&self) -> bool {
+        self.raises_refused
+    }
+
+    /// [`Self::outcome`] of a start that asked for `requested_ndiv`: a start whose raise was
+    /// refused because DRAM ECC is off reports [`HbmOutcome::EccOff`], also when nothing was
+    /// requested, so the log says that a later sysfs raise will not be made either.
+    pub const fn start_outcome(&self, status: HbmUnlockStatus) -> HbmOutcome {
+        let outcome = self.outcome(status);
+        if self.raises_refused && matches!(outcome, HbmOutcome::Disabled) {
+            HbmOutcome::EccOff
+        } else {
+            outcome
+        }
     }
 
     const fn backoff_baseline_ndiv(&self) -> u8 {
@@ -1701,7 +1794,14 @@ pub const QUIESCE_ABORT_LOG_INTERVAL_TICKS: u32 = 10;
 
 #[inline]
 const fn effective_user_target_ndiv(requested_ndiv: u8, session: &HbmSession) -> u8 {
-    user_target_ndiv(requested_ndiv, session.baseline_or_stock_ndiv())
+    let baseline_ndiv = session.baseline_or_stock_ndiv();
+    let target = user_target_ndiv(requested_ndiv, baseline_ndiv);
+    // Without DRAM ECC nothing above the baseline (stock divergence SD-5492).
+    if session.raises_refused && target > baseline_ndiv {
+        baseline_ndiv
+    } else {
+        target
+    }
 }
 
 const fn user_target_ndiv(requested_ndiv: u8, baseline_ndiv: u8) -> u8 {
@@ -2396,6 +2496,8 @@ pub const GP100_HBMPLL_COEFF_BASE: u32 = 0x0090_1250;
 pub const GP100_HBMPLL_COEFF_BC: u32 = 0x009a_1250;
 /// GP100 active HBMPLL FBPA sites (4 stacks: sites 2, 6, 10, 14).
 pub const GP100_HBMPLL_SITES: [u8; 4] = [2, 6, 10, 14];
+/// [`GP100_HBMPLL_SITES`] as bits of an FBPA-indexed mask.
+const GP100_SITE_BITS: u16 = (1 << 2) | (1 << 6) | (1 << 10) | (1 << 14);
 /// GP100 stock HBM2 NDIV (`53` -> 715.5 MHz at `MDIV=2, PLDIV=1`).
 pub const GP100_STOCK_NDIV: u8 = 53;
 /// GP100 conservative safety bounds (`45` = 607.5 MHz .. `66` = 891.0 MHz).
@@ -2674,9 +2776,57 @@ pub fn check_plm_writable(io: &mut impl RegisterIo, profile: &HbmArchProfile) ->
     }
 }
 
-/// Surveys all active HBMPLL sites for `profile`; returns `Some(coeff)` iff every site is
-/// locked (without all-ones / PRI bus errors), agrees on the same coefficient, and passes
-/// `PMC_BOOT_0` canary before and after.
+/// Mask of enabled GP100 HBMPLL sites from [`GP100_HBMPLL_SITES`] (`[2, 6, 10, 14]`),
+/// derived from `NV_PTOP_SCAL_NUM_FBPAS` (`0x2243c`) and `NV_FUSE_OPT_FBIO` (`0x21c14`),
+/// matching stock 580.178.04 `_nv020152rm`. Returns `None` when either register word is
+/// unusable or no GP100 HBMPLL site is enabled.
+pub const fn gp100_enabled_hbm_site_mask_from_words(num_fbpas: u32, fbio_fuse: u32) -> Option<u16> {
+    match enabled_fbpa_mask_from_words(num_fbpas, fbio_fuse) {
+        Ok(mask) => gp100_site_mask(mask),
+        Err(_) => None,
+    }
+}
+
+/// Keeps the GP100 HBMPLL sites of an enabled-FBPA mask; `None` when none of them is enabled.
+const fn gp100_site_mask(fbpa_mask: u16) -> Option<u16> {
+    let mask = fbpa_mask & GP100_SITE_BITS;
+    if mask == 0 {
+        None
+    } else {
+        Some(mask)
+    }
+}
+
+/// First enabled GP100 HBMPLL FBPA site in `[2, 6, 10, 14]` (580.178.04 `_nv020152rm`).
+/// On a 12 GB Tesla P100 (`10de:15f7`) with 3 active HBM2 stacks, site 2 may be floorswept off.
+pub const fn gp100_first_enabled_hbm_site_from_words(num_fbpas: u32, fbio_fuse: u32) -> Option<u8> {
+    let Some(mask) = gp100_enabled_hbm_site_mask_from_words(num_fbpas, fbio_fuse) else {
+        return None;
+    };
+    let mut idx = 0usize;
+    while idx < GP100_HBMPLL_SITES.len() {
+        let site = GP100_HBMPLL_SITES[idx];
+        if fbpa_enabled(mask, site as usize) {
+            return Some(site);
+        }
+        idx += 1;
+    }
+    None
+}
+
+/// Returns the enabled FBPA site bitmask for `profile`: GP100 filters `[2, 6, 10, 14]`
+/// through `0x2243c` and `0x21c14` (returning `None` if unreadable so nothing is changed on
+/// the card, #5429); GV100/GA100 keep all sites listed in `profile.sites`.
+fn profile_enabled_site_mask(io: &mut impl RegisterIo, profile: &HbmArchProfile) -> Option<u16> {
+    match profile.arch {
+        HbmArch::Gp100 => gp100_site_mask(gv100_enabled_fbpa_mask(io)?),
+        HbmArch::Gv100 | HbmArch::Ga100 => Some(u16::MAX),
+    }
+}
+
+/// Surveys all active HBMPLL sites for `profile`; returns `Some(coeff)` iff every enabled
+/// site is locked (without all-ones / PRI bus errors), agrees on the same coefficient, and
+/// passes `PMC_BOOT_0` canary before and after.
 pub fn survey_hbm_for_profile(
     io: &mut impl RegisterIo,
     profile: &HbmArchProfile,
@@ -2684,23 +2834,30 @@ pub fn survey_hbm_for_profile(
     if profile.sites.is_empty() || !check_profile_canary(io, profile) {
         return None;
     }
+    let site_mask = profile_enabled_site_mask(io, profile)?;
+    let mut found = false;
     let mut first = 0u32;
     let mut idx = 0usize;
     while idx < profile.sites.len() {
         let site = profile.sites[idx];
+        if !fbpa_enabled(site_mask, site as usize) {
+            idx += 1;
+            continue;
+        }
         let cfg = safe_read(io, profile.site_cfg(site))?;
         let coeff = safe_read(io, profile.site_coeff(site))?;
         if (cfg & CFG_PLL_LOCK) == 0 {
             return None;
         }
-        if idx == 0 {
+        if !found {
             first = coeff;
+            found = true;
         } else if coeff != first {
             return None;
         }
         idx += 1;
     }
-    if !check_profile_canary(io, profile) {
+    if !found || !check_profile_canary(io, profile) {
         return None;
     }
     Some(HbmCoeff(first))
@@ -2710,6 +2867,7 @@ fn program_coeff_for_profile(
     io: &mut impl RegisterIo,
     profile: &HbmArchProfile,
     coeff: HbmCoeff,
+    site_mask: u16,
     mut delay_us: impl FnMut(u32),
 ) -> Option<u32> {
     if profile.sites.is_empty() || !check_profile_canary(io, profile) {
@@ -2718,8 +2876,13 @@ fn program_coeff_for_profile(
     if check_plm_writable(io, profile) != HbmPlmStatus::Writable {
         return None;
     }
+    let first_site = profile
+        .sites
+        .iter()
+        .copied()
+        .find(|&s| fbpa_enabled(site_mask, s as usize))?;
     io.write32(profile.coeff_write_reg, coeff.0).ok()?;
-    let _ = safe_read(io, profile.site_coeff(profile.sites[0]))?;
+    let _ = safe_read(io, profile.site_coeff(first_site))?;
     if !check_profile_canary(io, profile) {
         return None;
     }
@@ -2730,6 +2893,10 @@ fn program_coeff_for_profile(
         let mut idx = 0usize;
         while idx < profile.sites.len() {
             let site = profile.sites[idx];
+            if !fbpa_enabled(site_mask, site as usize) {
+                idx += 1;
+                continue;
+            }
             match safe_read(io, profile.site_cfg(site)) {
                 Some(cfg) if (cfg & CFG_PLL_LOCK) != 0 => {}
                 _ => {
@@ -2762,7 +2929,8 @@ fn program_coeff_for_profile(
 /// returns [`HbmUnlockStatus::Unlocked`] on verified lock; it returns
 /// [`HbmUnlockStatus::AlreadyAtOrAbove`] only when `from.ndiv() == target` (no-op).
 /// Returns [`HbmUnlockStatus::Skipped`] when `target_ndiv == 0`, silicon does not match
-/// `profile`, or GA100 PLM is closed (`WRITE_L0 == 0`).
+/// `profile`, GA100 PLM is closed (`WRITE_L0 == 0`), or the GP100 enabled-site mask is
+/// unreadable after the survey (no write is made, so nothing is rolled back).
 pub fn set_hbm_ndiv_for_profile(
     io: &mut impl RegisterIo,
     profile: &HbmArchProfile,
@@ -2790,10 +2958,14 @@ pub fn set_hbm_ndiv_for_profile(
         return HbmUnlockStatus::AlreadyAtOrAbove { current: from };
     }
     let to = from.with_ndiv(target);
-    match program_coeff_for_profile(io, profile, to, &mut delay_us) {
+    // Refused before any write when the mask is unreadable, so there is nothing to roll back.
+    let Some(site_mask) = profile_enabled_site_mask(io, profile) else {
+        return HbmUnlockStatus::Skipped;
+    };
+    match program_coeff_for_profile(io, profile, to, site_mask, &mut delay_us) {
         Some(lock_us) => HbmUnlockStatus::Unlocked { from, to, lock_us },
         None => {
-            if program_coeff_for_profile(io, profile, from, &mut delay_us).is_some() {
+            if program_coeff_for_profile(io, profile, from, site_mask, &mut delay_us).is_some() {
                 HbmUnlockStatus::FailedRolledBack
             } else {
                 HbmUnlockStatus::FailedUnverified { from }
@@ -2809,7 +2981,10 @@ pub fn restore_hbm_for_profile(
     original: HbmCoeff,
     delay_us: impl FnMut(u32),
 ) -> bool {
-    program_coeff_for_profile(io, profile, original, delay_us).is_some()
+    let Some(site_mask) = profile_enabled_site_mask(io, profile) else {
+        return false;
+    };
+    program_coeff_for_profile(io, profile, original, site_mask, delay_us).is_some()
 }
 
 /// Resolves the effective NDIV override for a PCI BDF (`map` overrides `global`, with an
@@ -3167,6 +3342,8 @@ pub(crate) mod tests {
         cfg: [u32; FBPA_COUNT],
         num_fbpas: u32,
         fbio_fuse: u32,
+        /// `FBPA_ECC_CONTROL`: DRAM ECC on, as on a Tesla V100 with the factory InfoROM.
+        ecc_control: u32,
         writes: usize,
         read_forbidden: bool,
     }
@@ -3181,6 +3358,7 @@ pub(crate) mod tests {
                 // Tesla V100 under the stock driver: 0x2243c = 0x10, 0x21c14 = 0.
                 num_fbpas: 0x10,
                 fbio_fuse: 0,
+                ecc_control: 1,
                 writes: 0,
                 read_forbidden: false,
             }
@@ -3201,6 +3379,9 @@ pub(crate) mod tests {
             }
             if offset == FUSE_OPT_FBIO {
                 return Ok(self.fbio_fuse);
+            }
+            if offset == FBPA_ECC_CONTROL {
+                return Ok(self.ecc_control);
             }
             for i in 0..FBPA_COUNT {
                 if offset == fbpa_cfg(i) {
@@ -4497,6 +4678,10 @@ pub(crate) mod tests {
         boot0: u32,
         profile: &'static HbmArchProfile,
         plm: u32,
+        num_fbpas: u32,
+        fbio_fuse: u32,
+        fbpa_count_reads: usize,
+        fail_fbpa_count_read_from: Option<usize>,
         coeff: [u32; 16],
         cfg: [u32; 16],
         writes: usize,
@@ -4514,6 +4699,10 @@ pub(crate) mod tests {
                 boot0,
                 profile,
                 plm,
+                num_fbpas: 16,
+                fbio_fuse: 0,
+                fbpa_count_reads: 0,
+                fail_fbpa_count_read_from: None,
                 coeff: [c; 16],
                 cfg: [CFG_PLL_LOCK; 16],
                 writes: 0,
@@ -4531,6 +4720,16 @@ pub(crate) mod tests {
             }
             if offset == PMC_BOOT_0 {
                 return Ok(self.boot0);
+            }
+            if offset == PTOP_SCAL_NUM_FBPAS {
+                self.fbpa_count_reads += 1;
+                if self.fail_fbpa_count_read_from == Some(self.fbpa_count_reads) {
+                    return Ok(0xbadf_1100);
+                }
+                return Ok(self.num_fbpas);
+            }
+            if offset == FUSE_OPT_FBIO {
+                return Ok(self.fbio_fuse);
             }
             if self.profile.plm_reg == Some(offset) {
                 return Ok(self.plm);
@@ -4560,6 +4759,73 @@ pub(crate) mod tests {
                 }
             }
             Ok(())
+        }
+    }
+
+    #[test]
+    fn gp100_mask_refused_after_survey_writes_nothing_and_does_not_roll_back() {
+        let mut mock = MockMultiGenHbm::new(0x1300_00a1, &PROFILE_GP100, GP100_STOCK_NDIV, 0);
+        // The survey reads the FBPA count first (read 1); the setter's own mask read (read 2) fails.
+        mock.fail_fbpa_count_read_from = Some(2);
+        let st = set_hbm_ndiv_for_profile(&mut mock, &PROFILE_GP100, 62, |_| {});
+        assert_eq!(st, HbmUnlockStatus::Skipped);
+        assert_eq!(mock.writes, 0);
+    }
+
+    #[test]
+    fn gp100_12gb_3_stack_fbpa_mask_filters_sites_and_fails_closed_unreadable() {
+        // First enabled site walks [2, 6, 10, 14] per 580.178.04 _nv020152rm.
+        assert_eq!(gp100_first_enabled_hbm_site_from_words(16, 0x0000), Some(2));
+        assert_eq!(gp100_first_enabled_hbm_site_from_words(16, 0x000f), Some(6));
+        assert_eq!(
+            gp100_first_enabled_hbm_site_from_words(16, 0x00ff),
+            Some(10)
+        );
+        assert_eq!(
+            gp100_first_enabled_hbm_site_from_words(16, 0x0fff),
+            Some(14)
+        );
+        assert_eq!(gp100_first_enabled_hbm_site_from_words(16, 0xffff), None);
+        assert_eq!(gp100_first_enabled_hbm_site_from_words(0, 0), None);
+        assert_eq!(gp100_first_enabled_hbm_site_from_words(u32::MAX, 0), None);
+        assert_eq!(
+            gp100_first_enabled_hbm_site_from_words(16, 0xbadf_1100),
+            None
+        );
+
+        // 12 GB P100 with stack 0 (site 2) floorswept off and returning PRI error.
+        let mut mock = MockMultiGenHbm::new(0x1300_00a1, &PROFILE_GP100, GP100_STOCK_NDIV, 0);
+        mock.fbio_fuse = 0x000f;
+        mock.cfg[2] = 0xbadf_1100;
+        mock.coeff[2] = 0xbadf_1100;
+        let base = survey_hbm_for_profile(&mut mock, &PROFILE_GP100).unwrap();
+        assert_eq!(base.ndiv(), GP100_STOCK_NDIV);
+        let (mut sess, st) = MultiGenHbmSession::begin(&mut mock, &PROFILE_GP100, 62, |_| {});
+        assert!(matches!(st, HbmUnlockStatus::Unlocked { to, .. } if to.ndiv() == 62));
+        assert_eq!(sess.active_ndiv, 62);
+        assert!(sess.restore(&mut mock, |_| {}));
+        assert_eq!(sess.active_ndiv, GP100_STOCK_NDIV);
+        assert_eq!(mock.coeff[6] & 0xff00, (GP100_STOCK_NDIV as u32) << 8);
+
+        // 12 GB P100 with stack 3 (site 14) floorswept off.
+        let mut mock3 = MockMultiGenHbm::new(0x1300_00a1, &PROFILE_GP100, GP100_STOCK_NDIV, 0);
+        mock3.fbio_fuse = 0xf000;
+        mock3.cfg[14] = 0;
+        mock3.coeff[14] = 0;
+        let (_, st3) = MultiGenHbmSession::begin(&mut mock3, &PROFILE_GP100, 62, |_| {});
+        assert!(matches!(st3, HbmUnlockStatus::Unlocked { to, .. } if to.ndiv() == 62));
+
+        // Unreadable FBPA count or fuse changes nothing on the card.
+        for (n, fuse) in [(0, 0), (u32::MAX, 0), (16, 0xbadf_1100), (16, 0xffff)] {
+            let mut bad = MockMultiGenHbm::new(0x1300_00a1, &PROFILE_GP100, GP100_STOCK_NDIV, 0);
+            bad.num_fbpas = n;
+            bad.fbio_fuse = fuse;
+            let (sess_bad, st_bad) =
+                MultiGenHbmSession::begin(&mut bad, &PROFILE_GP100, 62, |_| {});
+            assert_eq!(st_bad, HbmUnlockStatus::FailedRolledBack);
+            assert_eq!(sess_bad.state, HbmSessionState::SurveyFailed);
+            assert!(!sess_bad.needs_restore);
+            assert_eq!(bad.writes, 0);
         }
     }
 
@@ -5671,6 +5937,91 @@ pub(crate) mod tests {
         assert_eq!(sess.backoff.user_ndiv, 0);
         assert_eq!(sess.backoff.ceiling_ndiv, 63);
         assert_eq!(survey_gv100_hbm(&mut io).unwrap().ndiv(), 63);
+    }
+
+    /// A Tesla V100 PCIe 16 GB (`0x1db4`) found at a raise an earlier load did not undo: the
+    /// teardown goes back to the factory 877.5 MHz, not to the raise (stock divergence SD-5492).
+    /// A V100S keeps its 1107 MHz factory clock; a board whose factory clock is not known, and a
+    /// coefficient with other dividers, are left as read.
+    #[test]
+    fn a_stranded_raise_is_not_the_baseline_the_teardown_restores() {
+        // The SXM3 (`0x1db8`) and an unknown board keep what was read.
+        for (device_id, expected) in [
+            (Some(0x1db4), 65),
+            (Some(0x1db1), 65),
+            (None, 82),
+            (Some(0x1db8), 82),
+            (Some(0x1df6), 82),
+        ] {
+            let mut io = MockGv100::new(82);
+            let (mut session, st) = HbmSession::begin(&mut io, 82, |_| {});
+            assert!(matches!(st, HbmUnlockStatus::AlreadyAtOrAbove { .. }));
+            session.set_backoff_device_id(device_id);
+            assert_eq!(session.baseline.map(HbmCoeff::ndiv), Some(expected));
+            assert!(session.restore(&mut io, |_| {}));
+            assert_eq!(
+                survey_gv100_hbm(&mut io).map(HbmCoeff::ndiv),
+                Some(expected)
+            );
+            assert_eq!(session.current_khz, u32::from(expected) * 13_500);
+        }
+        let mut io = MockGv100::new(82);
+        io.coeff = [0x0001_5203; FBPA_COUNT];
+        let (mut session, _) = HbmSession::begin(&mut io, 0, |_| {});
+        session.set_backoff_device_id(Some(0x1db4));
+        assert_eq!(session.baseline, Some(HbmCoeff(0x0001_5203)));
+    }
+
+    /// No raise without DRAM ECC: the start asks for none, a later sysfs raise is refused, and
+    /// lowering the clock still works (stock divergence SD-5492).
+    #[test]
+    fn without_dram_ecc_the_clock_is_not_raised_but_can_be_lowered() {
+        assert!(dram_ecc_guards_raise(1));
+        for word in [0, 0x1010, u32::MAX, 0xbadf_1100] {
+            assert!(!dram_ecc_guards_raise(word), "{word:#x}");
+        }
+
+        let mut io = MockGv100::new(65);
+        let (mut session, st) = HbmSession::begin(&mut io, 0, |_| {});
+        session.set_backoff_device_id(Some(0x1db4));
+        assert_eq!(session.start_outcome(st), HbmOutcome::Disabled);
+        session.refuse_raises_without_ecc();
+        assert!(session.raises_refused());
+        assert_eq!(session.start_outcome(st), HbmOutcome::EccOff);
+        let mut deferred = HbmDeferredStep::new();
+        for ndiv in [82, 67, 0] {
+            assert!(!deferred.record_user_write(ndiv, &mut session), "{ndiv}");
+            deferred.record_user_request(ndiv, &mut session);
+            assert!(deferred
+                .poll_and_apply(&mut session, &mut io, true, |_| {})
+                .is_none());
+            assert!(session.on_user_write(&mut io, ndiv, |_| {}).is_none());
+        }
+        assert_eq!((io.writes, session.current_khz), (0, 877_500));
+
+        // Found raised: any request, a raise too, brings it down to the factory clock.
+        for ndiv in [70, 82] {
+            let mut io = MockGv100::new(78);
+            let (mut session, _) = HbmSession::begin(&mut io, 0, |_| {});
+            session.set_backoff_device_id(Some(0x1db4));
+            session.refuse_raises_without_ecc();
+            let st = session.on_user_write(&mut io, ndiv, |_| {});
+            assert!(
+                matches!(st, Some(HbmUnlockStatus::Unlocked { .. })),
+                "{ndiv}"
+            );
+            assert_eq!(
+                survey_gv100_hbm(&mut io).map(HbmCoeff::ndiv),
+                Some(STOCK_V100_NDIV)
+            );
+        }
+
+        // An outcome that is not "nothing asked for" is reported as it is.
+        let mut io = MockGv100::new(65);
+        let (mut session, st) = HbmSession::begin(&mut io, 0, |_| {});
+        session.refuse_raises_without_ecc();
+        session.refuse_unconfirmed_precharge();
+        assert_eq!(session.start_outcome(st), HbmOutcome::PrechargeUnconfirmed);
     }
 
     #[test]

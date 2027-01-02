@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT
+// SPDX-License-Identifier: LicenseRef-MITNC-1.1
 //! GP104 MSENC (`OBJMSENC` instances 0..=1) owner and shared channel-context transaction in `580.178.04`.
 
 use crate::rmapi::status::{
@@ -320,8 +320,13 @@ impl<B: AsMut<[u32]> + AsRef<[u32]>> Gp104EncoderOwner<B> {
         Ok(())
     }
 
+    /// Returns `true` when no active or retained media contexts block retirement.
+    pub const fn can_retire(&self) -> bool {
+        self.active_contexts == 0
+    }
+
     pub fn retire(&mut self) -> Result<(), NvStatus> {
-        if self.active_contexts != 0 {
+        if !self.can_retire() {
             return Err(NvStatus::STATE_IN_USE);
         }
         self.classes = None;

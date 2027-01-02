@@ -1756,7 +1756,9 @@ fn stop_running_sec2(io: &mut AcrIo<'_>, prepared: &Prepared<'_>) -> bool {
     // A disabled engine answers its registers with the PRI error word.
     let silent = io
         .register_read(SEC2_CPUCTL)
-        .is_ok_and(|value| flcn::cpuctl_is_halted(value) || value >> 20 == 0xbad);
+        .is_ok_and(|value| {
+            flcn::cpuctl_is_halted(value) || nv_rs_core::gpu::bar0_poll::is_pri_error_word(value)
+        });
     io.notes.note(
         NOTE_SEC2_STOP,
         u32::from(stopped) | u32::from(changed) << 1 | u32::from(silent) << 2,

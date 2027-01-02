@@ -98,6 +98,9 @@ struct nv_rs_kms_memory {
     u8 block_linear;
     u8 is_vidmem;
     u8 has_surface_params;
+    bool no_scanout;
+    void *pages;
+    u32 rm_mem_handle;
     u32 surface_layout;
     u32 log2_gobs_per_block_y;
     u32 pitch_in_blocks;

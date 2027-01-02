@@ -4,6 +4,7 @@
 //! and outside reset, and owns the live sysmem flush backing programmed at
 //! 0x100c10. The unbound Mapping and every backing remain owned on errors.
 //! Publication also requires KernelBus+acc1=0 (ordinary FB-flush path).
+use super::bar0_poll::read32_checked;
 use super::registers::RegisterIo;
 use crate::mmu::gp106_sec2::Mapping;
 use nv_rs_abi::NvStatus;
@@ -45,7 +46,8 @@ fn wait<I: Io>(io: &mut I, timer: &mut I::Timer, phase: Phase) -> Result<(), Err
     } else {
         (0x8000, 0xdd)
     };
-    while io.read32(0x100c80)? & mask == 0 {
+    // stock divergence SD-5341: reject PRI faults / bus loss instead of matching raw mask bits.
+    while read32_checked(io, 0x100c80)? & mask == 0 {
         let status = io.timeout_check(timer, line)?;
         if status != NvStatus::OK {
             return Err(Error::Executed { phase, status });
@@ -92,12 +94,13 @@ fn framebuffer_flush<I: Io>(io: &mut I) -> Result<NvStatus, NvStatus> {
     io.write32(0x70000, 1)?;
     let mut previous = NvStatus::OK;
     loop {
-        if io.read32(0x70000)? & 3 == 0 {
+        // stock divergence SD-5341: reject PRI faults / bus loss on UFLUSH poll and diagnostic reads.
+        if read32_checked(io, 0x70000)? & 3 == 0 {
             return Ok(NvStatus::OK);
         }
         if previous == NvStatus(0x65) {
-            io.read32(0x70000)?;
-            io.read32(0x70000)?;
+            read32_checked(io, 0x70000)?;
+            read32_checked(io, 0x70000)?;
             io.flush_timeout_diagnostic()?;
             return Ok(previous);
         }

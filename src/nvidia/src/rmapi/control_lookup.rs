@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT
+// SPDX-License-Identifier: LicenseRef-MITNC-1.1
 //! Static index for the global fallback control lookup. Class-specific lookup
 //! still takes precedence. Derive the index from the actual METHODS array.
 use super::control_table::{ControlMethod, METHODS};

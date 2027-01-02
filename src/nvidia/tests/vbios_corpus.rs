@@ -6,9 +6,7 @@
 //! Each view is read at PROM offset 0, as the hardware window shows it. This file prints what
 //! the parsers return; the comparison with independent references is in the tool.
 use nv_rs_abi::NvStatus;
-use nv_rs_core::gpu::display_outputs::{
-    read_prom_dcb_board_info_checked_into, BoardDisplayInfo, BoardOutputs,
-};
+use nv_rs_core::gpu::display_outputs::{read_prom_dcb_board_info_checked_into, BoardDisplayInfo};
 use nv_rs_core::gpu::rom_bit::{
     find_bit_token, locate_validated, parse_bit_header, parse_bit_perf_ptrs, read_bit_token,
     BitTokenId,
@@ -141,26 +139,7 @@ fn describe(img: &[u8]) -> String {
         }
         Err(_) => s.push_str("\"ok\":\"PANIC\""),
     }
-    s.push_str("},\"enum\":");
-    match dcb_pointer(img) {
-        None => s.push_str("null"),
-        Some(dcb) => match catch_unwind(AssertUnwindSafe(|| BoardOutputs::enumerate(img, dcb))) {
-            Ok(Ok(b)) => {
-                let same = b.output_count() == info.outputs.output_count()
-                    && (0..b.output_count()).all(|i| {
-                        let (x, y) = (info.outputs.get(i), b.get(i));
-                        x.map(|o| o.entry) == y.map(|o| o.entry)
-                            && x.map(|o| o.connector) == y.map(|o| o.connector)
-                    });
-                let _ = write!(s, "{{\"count\":{},\"same\":{same}}}", b.output_count());
-            }
-            Ok(Err(e)) => {
-                let _ = write!(s, "{{\"err\":{}}}", e.0);
-            }
-            Err(_) => s.push_str("\"PANIC\""),
-        },
-    }
-    s.push_str(",\"bit\":{");
+    s.push_str("},\"bit\":{");
     let mut b = String::new();
     match catch_unwind(AssertUnwindSafe(|| dump_bit(img, &mut b))) {
         Ok(()) => s.push_str(&b),
@@ -207,9 +186,6 @@ fn exercise(img: &[u8]) {
             );
         }
     }
-    if let Some(dcb) = dcb_pointer(img) {
-        let _ = BoardOutputs::enumerate(img, dcb);
-    }
     let mut sink = String::new();
     dump_bit(img, &mut sink);
 
@@ -255,13 +231,14 @@ fn exercise(img: &[u8]) {
                                 .flatten()
                                 .map(|b| u32::from_le_bytes([b[0], b[1], b[2], b[3]]))
                                 .filter(|&ptr| ptr != 0);
+                            let byte = |at: u32| img.get(at as usize).copied();
                             if let Some((map_ptr, voltage)) = map_ptr.and_then(|ptr| {
-                                nv_rs_core::gpu::vbios_voltage_map::voltage_map20_header(img, ptr)
+                                nv_rs_core::gpu::vbios_voltage_map::voltage_map20_header(ptr, byte)
                                     .map(|header| (ptr, header))
                             }) {
                                 for entry in 0..voltage.entry_count {
                                     let _ = nv_rs_core::gpu::vbios_voltage_map::voltage_map20_entry(
-                                        img, map_ptr, &voltage, entry,
+                                        map_ptr, &voltage, entry, byte,
                                     );
                                 }
                             }
@@ -573,8 +550,13 @@ fn synthetic_image() -> Vec<u8> {
 #[test]
 fn harness_describes_synthetic_inputs() {
     let empty = describe(&[]);
-    assert!(empty.contains("\"enum\":null"), "{empty}");
-    assert!(empty.contains("\"offset\":null"), "{empty}");
+    assert!(empty.contains("\"dcb\":{\"ok\":false"), "{empty}");
+    assert!(empty.contains("},\"bit\":{\"offset\":null"), "{empty}");
+    assert_eq!(
+        empty.matches('{').count(),
+        empty.matches('}').count(),
+        "{empty}"
+    );
     let mut img = synthetic_image();
     let d = describe(&img);
     assert!(

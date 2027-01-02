@@ -121,11 +121,20 @@ fn dispatch_before_halt<S: Io>(
     if pass.pending & BIT_EXTERNAL_ERROR != 0 {
         io.state_dump(DUMP_KIND)?;
         let value = io.read32(EXTERNAL_ERROR)?;
+        // stock divergence SD-5333: fail closed on PRI faults/bus-loss before rewriting.
+        if super::bar0_poll::is_pri_fault_word(value) {
+            return Err(super::stage::GPU_IS_LOST);
+        }
         io.write32(EXTERNAL_ERROR, value & 0x7fff_ffff)?;
     }
     let mut serviced = false;
     if pass.pending & BIT_MESSAGE != 0 {
-        if io.read32(MAILBOX0)? == MAILBOX_MARKER {
+        let mailbox = io.read32(MAILBOX0)?;
+        // stock divergence SD-5333: fail closed on PRI faults/bus-loss before clearing or dispatching.
+        if super::bar0_poll::is_pri_fault_word(mailbox) {
+            return Err(super::stage::GPU_IS_LOST);
+        }
+        if mailbox == MAILBOX_MARKER {
             io.write32(MAILBOX0, 0)?;
             pass.marker = true;
         } else {
@@ -181,7 +190,16 @@ pub fn service<S: Io>(
             // The original calls through the unbuilt message queue here.
             return Err(INVALID_STATE);
         }
-        if io.read32(MSGQ_HEAD)? != io.read32(MSGQ_TAIL)? {
+        let head = io.read32(MSGQ_HEAD)?;
+        let tail = io.read32(MSGQ_TAIL)?;
+        // stock divergence SD-5333: fail closed on PRI faults/bus-loss before re-raising BIT_MESSAGE.
+        if [head, tail]
+            .into_iter()
+            .any(super::bar0_poll::is_pri_fault_word)
+        {
+            return Err(super::stage::GPU_IS_LOST);
+        }
+        if head != tail {
             io.write32(IRQSSET, BIT_MESSAGE)?;
             pass.raised_again = true;
         }

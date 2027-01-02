@@ -4,10 +4,15 @@
 //!
 //! All handlers are `#[inline(never)]` to keep the main `gpu.rs` dispatch frame well
 //! below the 1,024-byte kernel stack limit.
+use crate::gpu::maxwell_cstep_boost::{boost11, cstep10, gpc_row, Cstep};
+use crate::gpu::pmgr_i2c::Ina3221Reading;
+use crate::gpu::pstate40_table;
+use crate::gpu::rom_dcb::thermal_sensor_left_out;
 use crate::gpu::thermal_power::{NvTemp, ThermalPowerPolicy};
 use crate::gpu::vbios_image::{
-    if_present, if_usable, Shape, Table, TableRule, Token, VbiosError, VbiosImage,
+    if_present, if_usable, ImageChain, Shape, Table, TableRule, Token, VbiosError, VbiosImage,
 };
+use crate::gpu::vbios_vdt50::{vdt50, vdt50_mode, vdt50_pwm};
 use crate::rmapi::ctrl_common::zero_slice;
 use crate::rmapi::gm107_clocks::{ClockStep, Gm107Clocks, PstateClocks, StepRange, VirtualPstate};
 use crate::rmapi::maxwell_therm::EVENT_USE;
@@ -699,65 +704,10 @@ fn prom_u32(rd32: &mut impl FnMut(u64) -> u32, off: u32) -> u32 {
     ])
 }
 
-/// Computes `(image0_end, expansion_delta)` from the PCI ROM `PCIR` chain (`_nv060069rm`:
-/// BIT pointers past `image0_end` are shifted by the total UEFI/expansion image length).
-fn prom_expansion_rom_delta(rd32: &mut impl FnMut(u64) -> u32) -> (u32, u32) {
-    let mut off = 0u32;
-    let mut image0_end = 0u32;
-    let mut expansion_delta = 0u32;
-    let mut idx = 0u32;
-    while idx < 4 && off + 0x1c <= PROM_BYTES {
-        if prom_u8(rd32, off) != 0x55 || prom_u8(rd32, off + 1) != 0xaa {
-            break;
-        }
-        let pcir_off = u32::from(prom_u16(rd32, off + 0x18));
-        let Some(pcir) = off.checked_add(pcir_off) else {
-            break;
-        };
-        if pcir + 0x18 > PROM_BYTES {
-            break;
-        }
-        if prom_u8(rd32, pcir) != b'P'
-            || prom_u8(rd32, pcir + 1) != b'C'
-            || prom_u8(rd32, pcir + 2) != b'I'
-            || prom_u8(rd32, pcir + 3) != b'R'
-        {
-            break;
-        }
-        let img_len = u32::from(prom_u16(rd32, pcir + 0x10)).saturating_mul(512);
-        if img_len == 0 {
-            break;
-        }
-        let code_type = prom_u8(rd32, pcir + 0x14);
-        let indicator = prom_u8(rd32, pcir + 0x15);
-        if off == 0 {
-            image0_end = img_len;
-        } else if code_type == 0x03 {
-            expansion_delta = expansion_delta.saturating_add(img_len);
-        }
-        if (indicator & 0x80) != 0 {
-            break;
-        }
-        let Some(next) = off.checked_add(img_len) else {
-            break;
-        };
-        off = next;
-        idx += 1;
-    }
-    (image0_end, expansion_delta)
-}
-
-#[inline(always)]
-fn adjust_prom_ptr(raw_ptr: u32, image0_end: u32, expansion_delta: u32) -> Option<u32> {
-    if raw_ptr == 0 {
-        return None;
-    }
-    let ptr = if image0_end != 0 && raw_ptr >= image0_end {
-        raw_ptr.checked_add(expansion_delta)?
-    } else {
-        raw_ptr
-    };
-    (ptr < PROM_BYTES).then_some(ptr)
+/// The chain of PCI images, for the readers that do not use [`VbiosImage`] yet.
+#[inline(never)]
+fn prom_image_chain(rd32: &mut impl FnMut(u64) -> u32) -> ImageChain {
+    ImageChain::read(&mut |at| prom_byte_opt(rd32, at))
 }
 
 /// One clock (kHz) of virtual P-state `0x200` or `0x400` from the VBIOS Virtual P-state Table
@@ -807,7 +757,14 @@ fn vpstate_v10_khz(
     let table = vpstate_v10(image)?.whole()?;
     let row = vpstate_row(image, table, clock.row_byte(), true)?;
     let (_, row) = row.ok_or(VbiosError::Absent)?;
-    in_range(vpstate_v10_mhz(image, row)? * 500, VBIOS_GPC_KHZ_RANGE)
+    let mut mhz = vpstate_v10_mhz(image, row)?;
+    // `_nv050701rm` of 580.178.04 [D]: on the reference GTX TITAN X with an older VBIOS, a boost row
+    // of 2177 MHz becomes 2152 MHz. That is 1076 MHz for NVML, and not 1088.
+    const TITAN_X: [(&[u8], u32); 1] = [(b"G6000000", 0x0127_e597)];
+    if clock == VpstateV10Clock::Boost && mhz == 2177 && board_changed(image, &TITAN_X)? {
+        mhz = 2152;
+    }
+    in_range(mhz * 500, VBIOS_GPC_KHZ_RANGE)
 }
 
 /// The Virtual P-state Table 1.0 of Maxwell, with a header of a known size.
@@ -905,8 +862,7 @@ fn pstate40(
     image: &mut VbiosImage<impl FnMut(u32) -> Option<u32>>,
     perf: &Token,
 ) -> Result<Table, VbiosError> {
-    let at = image.pointer(perf, 0)?;
-    let table = image.header(at, Shape::CountLast, |v| (v == 0x40).then_some((6, 1)))?;
+    let table = pstate40_table::pstate40(image, perf)?;
     if table.sub_size < 2 || table.sub_count <= MCLK_V40 {
         return Err(VbiosError::Version);
     }
@@ -1130,6 +1086,20 @@ const VP_TURBO: u32 = 7;
 const VP_BOOST: u32 = 8;
 const VP_CUDA: u32 = 11;
 
+/// Whether stock takes the `CUDA_MAX` row away (`_nv050703rm` of 580.178.04 [D]): GTX 1050 and 1050 Ti
+/// with an older VBIOS, and one notebook board. These are the boards of its two lists, all with a
+/// GP107.
+fn cuda_max_removed(
+    image: &mut VbiosImage<impl FnMut(u32) -> Option<u32>>,
+) -> Result<bool, VbiosError> {
+    const BOARDS: [(&[u8], u32); 3] = [
+        (b"G2100000", 0x0145_5edf),
+        (b"G2100001", 0x0145_5edf),
+        (b"29040001", 0x0145_aebf),
+    ];
+    board_changed(image, &BOARDS)
+}
+
 /// Whether Virtual P-state 2.0 has a valid `CUDA_MAX` row of its own (`cuda_idx != turbo_idx`), so
 /// that a new `TURBO_BOOST` must not replace that rating.
 #[inline(never)]
@@ -1150,7 +1120,8 @@ fn has_distinct_cuda_max(
         return Ok(false);
     }
     Ok(image.u8(at + VP_TURBO)? != image.u8(at + VP_CUDA)?
-        && vpstate_v20_mhz(image, vpstates, VP_CUDA, domains.gpc)? != 0)
+        && vpstate_v20_mhz(image, vpstates, VP_CUDA, domains.gpc)? != 0
+        && !cuda_max_removed(image)?)
 }
 
 /// Reads optional `BIT 'P'` v2 `+0x98` Factory OC v1.0 overrides for P-state 5.0 boards.
@@ -1432,7 +1403,11 @@ fn p0_clocks(
         let raw_rated = vpstate_v20_mhz(image, vpstates, VP_RATED, domains.gpc)?;
         let mut raw_turbo = vpstate_v20_mhz(image, vpstates, VP_TURBO, domains.gpc)?;
         let raw_boost = vpstate_v20_mhz(image, vpstates, VP_BOOST, domains.gpc)?;
-        let raw_cuda = vpstate_v20_mhz(image, vpstates, VP_CUDA, domains.gpc)?;
+        let mut raw_cuda = vpstate_v20_mhz(image, vpstates, VP_CUDA, domains.gpc)?;
+        let no_cuda = raw_cuda != 0 && cuda_max_removed(image)?;
+        if no_cuda {
+            raw_cuda = 0;
+        }
         if vpstates.1 && !VBIOS_GPC_KHZ_RANGE.contains(&raw_turbo.saturating_mul(gpc_scale)) {
             raw_turbo = 0;
         }
@@ -1441,7 +1416,7 @@ fn p0_clocks(
         vp_boost_gpc = first_set([raw_turbo, raw_boost, raw_cuda]);
         vp_cuda_gpc = first_set([raw_cuda, raw_turbo, raw_boost]);
         for byte in [VP_RATED, VP_CUDA, VP_TURBO] {
-            if vp_mclk_mhz == 0 {
+            if vp_mclk_mhz == 0 && !(no_cuda && byte == VP_CUDA) {
                 vp_mclk_mhz = vpstate_v20_mhz(image, vpstates, byte, domains.mclk)?;
             }
         }
@@ -2434,8 +2409,131 @@ pub fn fb_c0e1_get_ltc_ecc_counts(
 /// Stock answers from its cache first. When that leaves anything over, it counts from 0 again and runs the rest in
 /// order: an instruction that fails is executed too, with its error, and ends the list unless bit 0 of the flags is
 /// set. See stock divergence SD-238 for the cache and instruction coverage.
+/// Legacy integer compatibility wrapper: treats `<= 0` as unknown (`None`).
+/// Callers with an authoritative `Option<i32>` (including live `0 °C` and sub-zero readings)
+/// use the `*_opt` entry points directly.
+const fn legacy_positive_temp_celsius(temp_celsius: i32) -> Option<i32> {
+    if temp_celsius > 0 {
+        Some(temp_celsius)
+    } else {
+        None
+    }
+}
+
 #[inline(never)]
 pub fn thermal_system_execute_v2(temp_celsius: i32, params: &mut [u8]) -> NvStatus {
+    thermal_system_execute_v2_opt(legacy_positive_temp_celsius(temp_celsius), params)
+}
+
+/// Executes `count` 44-byte thermal instructions in `instrs`, matching
+/// `NV2080_CTRL_CMD_THERMAL_SYSTEM_EXECUTE_V2` (`SD-238`) semantics.
+fn exec_thermal_system_instructions(
+    temp_celsius: Option<i32>,
+    count: usize,
+    exec_flags: u32,
+    ok_init: u32,
+    instrs: &mut [u8],
+) -> u32 {
+    let mut ok_count = ok_init;
+    // stock divergence SD-238: static answers as from a filled cache, and the temperature that was read last.
+    let mut left = false;
+    for base in (0..count).map(|i| 44 * i) {
+        let (at, answer) = match (get(instrs, base + 8), get(instrs, base + 12)) {
+            (0x500, _) => (12, 1),         // 1 sensor (GPU)
+            (0x510 | 0x520, 0) => (16, 0), // provider / target index 0
+            (0x101 | 0x301, 0) => (16, 1), // TARGET_GPU / PROVIDER_TYPE_GPU_INTERNAL
+            (0x540, 0) => {
+                put(instrs, base + 20, 127); // 0 to 127 C
+                (16, 0)
+            }
+            // Stock ctrl2080thermal.h: NV2080_CTRL_THERMAL_SYSTEM_GET_STATUS_SENSOR_READING_OPERANDS
+            // defines `NvS32 value`, so two's-complement `c as u32` preserves signed readings.
+            (0x1500, 0) if temp_celsius.is_some() => (16, temp_celsius.map_or(0, |c| c as u32)),
+            _ => {
+                left = true;
+                continue;
+            }
+        };
+        put(instrs, base + at, answer);
+        put(instrs, base, 0);
+        put(instrs, base + 4, 1);
+        ok_count = ok_count.wrapping_add(1);
+    }
+    if left {
+        ok_count = 0;
+        for base in (0..count).map(|i| 44 * i) {
+            if get(instrs, base + 4) != 0 {
+                continue;
+            }
+            let result = match (get(instrs, base + 8), get(instrs, base + 12)) {
+                (0x100 | 0x300, _) => {
+                    put(instrs, base + 12, 1); // 1 target / provider (GPU)
+                    status::OK
+                }
+                (0x1500, 0) => status::NOT_SUPPORTED, // no reading
+                // No such target, provider or sensor.
+                (0x101 | 0x301 | 0x510 | 0x520 | 0x540 | 0x1500, _) => status::GENERIC,
+                // stock divergence SD-238: includes stock instructions we do not implement.
+                _ => status::INVALID_ARGUMENT,
+            };
+            put(instrs, base, result.0);
+            put(instrs, base + 4, 1);
+            if result == status::OK {
+                ok_count += 1;
+            } else if exec_flags & 1 == 0 {
+                break;
+            }
+        }
+    }
+    ok_count
+}
+
+/// 0x20800512 (`NV2080_CTRL_CMD_THERMAL_SYSTEM_EXECUTE` v1, 32 bytes + nested 44-byte list).
+/// Legacy wrapper treating `<= 0` as unknown (`None`).
+#[inline(never)]
+pub fn thermal_system_execute_v1(
+    temp_celsius: i32,
+    params: &mut [u8],
+    nested: &mut [u8],
+) -> NvStatus {
+    thermal_system_execute_v1_opt(legacy_positive_temp_celsius(temp_celsius), params, nested)
+}
+
+/// 0x20800512 (`NV2080_CTRL_CMD_THERMAL_SYSTEM_EXECUTE` v1, 32 bytes + nested 44-byte list).
+/// Verified on stock R470.256.02 `nvidia-smi`: `+0` apiVer(1), `+4` apiRev(0), `+8` instrSize(0x2c),
+/// `+12` executeFlags, `+16` successfulInstructions, `+20` listSize, `+24` NvP64 list.
+#[inline(never)]
+pub fn thermal_system_execute_v1_opt(
+    temp_celsius: Option<i32>,
+    params: &mut [u8],
+    nested: &mut [u8],
+) -> NvStatus {
+    if params.len() < 32 {
+        return status::INVALID_PARAM_STRUCT;
+    }
+    let count = get(params, 20) as usize;
+    if count > 32 || nested.len() < count * 44 {
+        return status::INVALID_ARGUMENT;
+    }
+    if get(params, 0) != 1 || get(params, 4) != 0 || get(params, 8) != 0x2c {
+        return status::NOT_SUPPORTED;
+    }
+    for i in 0..count {
+        put(nested, 44 * i + 4, 0);
+    }
+    let ok_count = exec_thermal_system_instructions(
+        temp_celsius,
+        count,
+        get(params, 12),
+        get(params, 16),
+        &mut nested[..count * 44],
+    );
+    put(params, 16, ok_count);
+    status::OK
+}
+
+#[inline(never)]
+pub fn thermal_system_execute_v2_opt(temp_celsius: Option<i32>, params: &mut [u8]) -> NvStatus {
     if params.len() < 1432 {
         return status::INVALID_PARAM_STRUCT;
     }
@@ -2447,55 +2545,15 @@ pub fn thermal_system_execute_v2(temp_celsius: i32, params: &mut [u8]) -> NvStat
         return status::NOT_SUPPORTED;
     }
     thermal_system_execute_v2_clear_executed(params);
-    let mut ok_count = get(params, 16);
-    // stock divergence SD-238: static answers as from a filled cache, and the temperature that was read last.
-    let mut left = false;
-    for base in (0..count).map(|i| 24 + 44 * i) {
-        let (at, answer) = match (get(params, base + 8), get(params, base + 12)) {
-            (0x500, _) => (12, 1),         // 1 sensor (GPU)
-            (0x510 | 0x520, 0) => (16, 0), // provider / target index 0
-            (0x101 | 0x301, 0) => (16, 1), // TARGET_GPU / PROVIDER_TYPE_GPU_INTERNAL
-            (0x540, 0) => {
-                put(params, base + 20, 127); // 0 to 127 C
-                (16, 0)
-            }
-            (0x1500, 0) if temp_celsius > 0 => (16, temp_celsius as u32),
-            _ => {
-                left = true;
-                continue;
-            }
-        };
-        put(params, base + at, answer);
-        put(params, base, 0);
-        put(params, base + 4, 1);
-        ok_count = ok_count.wrapping_add(1);
-    }
-    if left {
-        ok_count = 0;
-        for base in (0..count).map(|i| 24 + 44 * i) {
-            if get(params, base + 4) != 0 {
-                continue;
-            }
-            let result = match (get(params, base + 8), get(params, base + 12)) {
-                (0x100 | 0x300, _) => {
-                    put(params, base + 12, 1); // 1 target / provider (GPU)
-                    status::OK
-                }
-                (0x1500, 0) => status::NOT_SUPPORTED, // no reading
-                // No such target, provider or sensor.
-                (0x101 | 0x301 | 0x510 | 0x520 | 0x540 | 0x1500, _) => status::GENERIC,
-                // stock divergence SD-238: includes stock instructions we do not implement.
-                _ => status::INVALID_ARGUMENT,
-            };
-            put(params, base, result.0);
-            put(params, base + 4, 1);
-            if result == status::OK {
-                ok_count += 1;
-            } else if get(params, 12) & 1 == 0 {
-                break;
-            }
-        }
-    }
+    let exec_flags = get(params, 12);
+    let ok_init = get(params, 16);
+    let ok_count = exec_thermal_system_instructions(
+        temp_celsius,
+        count,
+        exec_flags,
+        ok_init,
+        &mut params[24..],
+    );
     put(params, 16, ok_count);
     status::OK
 }
@@ -2808,8 +2866,7 @@ pub fn try_read_prom_vbios_fan_policies_into(
             return Some(());
         };
         out.read = true; // cleared by `out.reset()` on any later `None` or read fault.
-        let (end, delta) = prom_expansion_rom_delta(&mut rd);
-        let loc = (dptr, end, delta);
+        let loc = (dptr, prom_image_chain(&mut rd));
         let Some(coolers) = PerfGroupTable::at_slot(&mut rd, loc, 0x58)? else {
             return Some(());
         };
@@ -3631,7 +3688,6 @@ impl VbiosThermalPolicy {
 /// `Live { gpu_id, generation, with_table }` so `rmapi_node` never exposes `&'static T`
 /// references into resettable/republishable static slot storage (even across copied `GpuFacts`
 /// values or hot-unplug/rebind at the same `gpu_id`).
-#[derive(Clone, Copy)]
 pub enum VbiosTableRef<T: 'static> {
     Static(&'static T),
     /// Fail-closed sentinel when a per-GPU VBIOS table could not be decoded or published.
@@ -3673,6 +3729,15 @@ impl<T: 'static> VbiosTableRef<T> {
         }
     }
 }
+
+// A handle is `Copy` whether or not the table is; a derive would ask that of the table too.
+impl<T: 'static> Clone for VbiosTableRef<T> {
+    fn clone(&self) -> Self {
+        *self
+    }
+}
+
+impl<T: 'static> Copy for VbiosTableRef<T> {}
 
 impl<T: PartialEq + 'static> PartialEq for VbiosTableRef<T> {
     fn eq(&self, other: &Self) -> bool {
@@ -4381,6 +4446,10 @@ fn thermal_policy_control_gv100(params: &mut [u8]) -> NvStatus {
 /// (`0..=6`), from stock 580.178.04 `_nv058837rm` (`+0x8`) via `_nv016301rm` -> `_nv016313rm`.
 const DTC_PWR_POLICY_IDX: [u8; 7] = [4, 5, 10, 12, 13, 14, 15];
 
+/// Computes the `NV2080_CTRL_THERMAL_POLICY_STATUS.valueCurr` (`+0x04`, signed FXP24.8 `NvTemp`)
+/// wire word for `0x2080_852b`. That wire field has no presence bit or out-of-band sentinel, so
+/// `0` is both the exact ABI encoding of `0.0 C` (zero offset) and the pre-existing `SD-4926`
+/// zeroed fallback when temperature is unknown (non-zero `offset_sw_fxp` still disambiguates).
 fn thermal_policy_channel_temp_fxp(
     gpu: &crate::rmapi::gpu::GpuFacts,
     vc: Option<&VbiosThermalChannel>,
@@ -4390,12 +4459,12 @@ fn thermal_policy_channel_temp_fxp(
         return gpu.hbm_celsius.map_or(0, |h| i32::from(h) << 8);
     }
     let ch = usize::from(ch_idx);
-    if gpu.temp_celsius <= 0 {
+    let Some(temp_c) = gpu.known_temp_celsius() else {
         return 0;
-    }
+    };
     let Some(vc) = vc else {
         return if ch_idx == 0 || (ch_idx == 1 && gpu.is_gv100()) {
-            gpu.temp_celsius << 8
+            temp_c << 8
         } else {
             0
         };
@@ -4408,7 +4477,7 @@ fn thermal_policy_channel_temp_fxp(
         gpu.vbios_thermal_device,
         gpu.thermal_event_regs.as_ref(),
     )
-    .map_or(0, |off| (gpu.temp_celsius << 8).saturating_add(off))
+    .map_or(0, |off| (temp_c << 8).saturating_add(off))
 }
 
 fn fill_thermal_policy_status_core(
@@ -4673,6 +4742,16 @@ pub fn read_prom_vbios_thermal_device_into(
     }
 }
 
+const THERMAL_DEVICE_RULE: TableRule = TableRule {
+    sizes: |v| (v & 0xf0 == 0x10).then_some((4, 0)),
+    max_count: MAX_VBIOS_THERMAL_DEVICES as u8,
+};
+
+/// The row of device `index` in the thermal device table. Stock treats an entry size below 3 as 3.
+fn thermal_device_row(table: Table, index: u32) -> u32 {
+    table.at + u32::from(table.header_size) + index * u32::from(table.entry_size.max(3))
+}
+
 pub(crate) fn read_prom_vbios_thermal_device_from_image<R>(
     image: &mut VbiosImage<R>,
     out: &mut VbiosThermalDevice,
@@ -4680,37 +4759,22 @@ pub(crate) fn read_prom_vbios_thermal_device_from_image<R>(
 where
     R: FnMut(u32) -> Option<u32>,
 {
-    let rule = TableRule {
-        sizes: |v| (v & 0xf0 == 0x10).then_some((4, 0)),
-        max_count: MAX_VBIOS_THERMAL_DEVICES as u8,
-    };
-    let Some(table) = image.perf_table(0x14, &rule)? else {
+    let Some(table) = image.perf_table(0x14, &THERMAL_DEVICE_RULE)? else {
         reset_vbios_thermal_device(out);
         return Ok(true);
     };
-    let ptr = table.at;
-    // The stock thermal-device reader treats strides below three as three-byte rows.
-    let header_size = u32::from(table.header_size);
-    let raw_entry_size = u32::from(table.entry_size);
+    let raw_entry_size = table.entry_size;
     let entry_count = u32::from(table.count);
-    let entry_stride = raw_entry_size.max(3);
-    if ptr
-        .checked_add(header_size)
-        .and_then(|v| v.checked_add(entry_count.checked_mul(entry_stride)?))
-        .is_none_or(|end| end > PROM_BYTES)
-    {
+    if thermal_device_row(table, entry_count) > PROM_BYTES {
         return Err(VbiosError::Bounds);
     }
 
     reset_vbios_thermal_device(out);
     for idx in 0..entry_count {
-        let eoff = ptr
-            .checked_add(header_size)
-            .and_then(|v| v.checked_add(idx.checked_mul(entry_stride)?))
-            .ok_or(VbiosError::Bounds)?;
-        let vbios_class = image.u8(eoff)?;
+        let eoff = thermal_device_row(table, idx);
+        let [vbios_class, data] = image.bytes(eoff)?;
         let rm_class = map_vbios_thermal_device_v10_class(vbios_class);
-        if rm_class == 0 {
+        if rm_class == 0 || thermal_sensor_left_out([vbios_class, data], &mut |at| image.u8(at))? {
             continue;
         }
         // Reject classes refused with 0x40 in `_nv013051rm` / `_nv059431rm` (`0x06..0x08`, `0x0a`, `0x0f`).
@@ -4720,12 +4784,12 @@ where
                 // `GPU_SCI+0xe8` (`+0x05` in `0x20808536`). With `entry_size == 3` (Tesla P4
                 // `01 00 00`), stock `580.178.04` reports `0x01` at `+0x05` (matching GV100).
                 if raw_entry_size > 3 {
-                    image.u8(eoff + 1)? & 1
+                    data & 1
                 } else {
                     1
                 }
             }
-            0x02 | 0x09 | 0x0b..=0x0e | 0x10 | 0x12 => image.u8(eoff + 1)?,
+            0x02 | 0x09 | 0x0b..=0x0e | 0x10 | 0x12 => data,
             0x03 | 0x04 | 0x05 | 0x11 | 0x13 => 0,
             _ => return Err(VbiosError::Version),
         };
@@ -4941,6 +5005,9 @@ where
         Err(VbiosError::Absent) => None,
         Err(error) => return Err(error),
     };
+    let devices = if_usable(image.perf_table(0x14, &THERMAL_DEVICE_RULE))?
+        .flatten()
+        .filter(|table| thermal_device_row(*table, table.count.into()) <= PROM_BYTES);
     if adj_table.is_some_and(|adj| adj.count > 0 && adj.entry_size < 5) {
         return Err(VbiosError::Bounds);
     }
@@ -4957,6 +5024,12 @@ where
             continue;
         }
         let dev_idx = image.u8(ep + 1)?;
+        if let Some(table) = devices.filter(|table| dev_idx < table.count) {
+            let sensor = image.bytes(thermal_device_row(table, dev_idx.into()))?;
+            if thermal_sensor_left_out(sensor, &mut |at| image.u8(at))? {
+                continue;
+            }
+        }
         let dev_prov_idx = image.u8(ep + 2)?;
         let rel_byte = image.u8(ep + 3)?;
         let flags = image.u8(ep + 4)?;
@@ -5176,13 +5249,41 @@ pub fn thermal_channel_info_for_gpu(
     params: &mut [u8],
 ) -> NvStatus {
     with_gpu_vbios_thermal_channel(gpu, |vc| {
-        thermal_channel_info_with_tables(
+        let rc = thermal_channel_info_with_tables(
             vc,
             gpu.vbios_thermal_device,
             gpu.thermal_event_regs.as_ref(),
             params,
-        )
+        );
+        if let (status::OK, Some(vc), 0x110 | 0x120) = (rc, vc, gpu.arch()[0]) {
+            put_maxwell_channel_ranges(vc, gpu.vbios_thermal_device, params);
+        }
+        rc
     })
+}
+
+/// Stock picks the range of the GPU's own sensor by chip (`_nv006048rm`, slot `0x1b8`). GM107 to GM206 have
+/// `_nv059293rm`: provider 0 covers all of FXP8.8. [`raw_provider_temp_bounds`] has the range of GP100 to GP108
+/// (`_nv059294rm`).
+fn put_maxwell_channel_ranges(
+    vc: &VbiosThermalChannel,
+    vbios_device: Option<&VbiosThermalDevice>,
+    params: &mut [u8],
+) {
+    for (ch, e) in vc.entries.iter().enumerate() {
+        if (vc.channel_mask & (1u32 << ch)) == 0
+            || e.therm_dev_prov_idx != 0
+            || !is_local_gpu_die_channel(e, vbios_device)
+        {
+            continue;
+        }
+        // Without an adjustment row the scaling is 1.0 and the offset 0.
+        let base = 0x030 + ch * 0x2c;
+        for (offset, raw) in [(0x08, -256 << 8), (0x0c, 0xfff8)] {
+            let limit = apply_channel_hw_scaling(raw, e.scaling, e.offset_hw_fxp as i16);
+            put(params, base + offset, limit as u32);
+        }
+    }
 }
 
 /// 0x2080853c `_nv058637rm` -> `_nv059424rm` -> `_nv017919rm`
@@ -5518,7 +5619,7 @@ pub fn perf_get_perf_decrease_info_a014(params: &mut [u8]) -> NvStatus {
 }
 
 fn thermal_channel_status_inner(
-    temp_celsius: i32,
+    temp_celsius: Option<i32>,
     zero_when_empty: bool,
     eff_mask: impl FnOnce(u32) -> u32,
     offset_sw_for: impl Fn(usize) -> i32,
@@ -5532,10 +5633,10 @@ fn thermal_channel_status_inner(
         zero_slice(params);
         return status::OK;
     }
-    if temp_celsius <= 0 {
+    let Some(temp_c) = temp_celsius else {
         return status::NOT_SUPPORTED;
-    }
-    let die = NvTemp::from_celsius(temp_celsius).0;
+    };
+    let die = NvTemp::from_celsius(temp_c).0;
     write_thermal_channel_status(params, eff, |ch| die.saturating_add(offset_sw_for(ch)))
 }
 
@@ -5566,6 +5667,11 @@ fn write_thermal_channel_status(
 /// 0x2080853b `_nv058639rm` (`NV2080_CTRL_CMD_THERMAL_CHANNEL_GET_STATUS`, 1832 bytes).
 #[inline(never)]
 pub fn thermal_channel_status(temp_celsius: i32, params: &mut [u8]) -> NvStatus {
+    thermal_channel_status_opt(legacy_positive_temp_celsius(temp_celsius), params)
+}
+
+#[inline(never)]
+pub fn thermal_channel_status_opt(temp_celsius: Option<i32>, params: &mut [u8]) -> NvStatus {
     thermal_channel_status_inner(temp_celsius, false, |req_mask| req_mask, |_| 0, params)
 }
 
@@ -5605,8 +5711,25 @@ pub fn thermal_channel_status_with_tables(
     thermal_event_regs: Option<&ThermalEventRegs>,
     params: &mut [u8],
 ) -> NvStatus {
+    thermal_channel_status_with_tables_opt(
+        legacy_positive_temp_celsius(temp_celsius),
+        vbios_channel,
+        vbios_device,
+        thermal_event_regs,
+        params,
+    )
+}
+
+#[inline(never)]
+pub fn thermal_channel_status_with_tables_opt(
+    temp_celsius: Option<i32>,
+    vbios_channel: Option<&VbiosThermalChannel>,
+    vbios_device: Option<&VbiosThermalDevice>,
+    thermal_event_regs: Option<&ThermalEventRegs>,
+    params: &mut [u8],
+) -> NvStatus {
     let Some(vc) = vbios_channel else {
-        return thermal_channel_status(temp_celsius, params);
+        return thermal_channel_status_opt(temp_celsius, params);
     };
     let allowed = sampled_thermal_channel_mask(vc, vbios_device, thermal_event_regs);
     thermal_channel_status_inner(
@@ -5626,6 +5749,11 @@ pub fn thermal_channel_status_with_tables(
 /// never report a fabricated GPU die temperature.
 #[inline(never)]
 pub fn thermal_channel_status_gp100(temp_celsius: i32, params: &mut [u8]) -> NvStatus {
+    thermal_channel_status_gp100_opt(legacy_positive_temp_celsius(temp_celsius), params)
+}
+
+#[inline(never)]
+pub fn thermal_channel_status_gp100_opt(temp_celsius: Option<i32>, params: &mut [u8]) -> NvStatus {
     let Some(req_mask) = thermal_channel_status_request(params) else {
         return status::INVALID_PARAM_STRUCT;
     };
@@ -5652,7 +5780,7 @@ pub fn thermal_channel_status_gv100(
     };
     let qualified = gpu.is_physical() && is_qualified_pcie_gv100((gpu.pci_device_id >> 16) as u16);
     // stock divergence SD-5059: the worker samples hotspot and HBM2 independently of the die.
-    let die = (gpu.temp_celsius > 0).then(|| NvTemp::from_celsius(gpu.temp_celsius));
+    let die = gpu.known_temp_celsius().map(NvTemp::from_celsius);
     let hotspot = if qualified { gpu.gv100_hotspot } else { die };
     let memory = gpu.hbm_celsius.map(|t| NvTemp::from_celsius(i32::from(t)));
     let die_channels = !((1 << HOTSPOT) | (1 << MEMORY));
@@ -5681,8 +5809,8 @@ pub fn thermal_channel_status_for_gpu(
     params: &mut [u8],
 ) -> NvStatus {
     with_gpu_vbios_thermal_channel(gpu, |vc| {
-        thermal_channel_status_with_tables(
-            gpu.temp_celsius,
+        thermal_channel_status_with_tables_opt(
+            gpu.known_temp_celsius(),
             vc,
             gpu.vbios_thermal_device,
             gpu.thermal_event_regs.as_ref(),
@@ -5753,111 +5881,341 @@ const PWR_POLICY_ENTRY_BASE: usize = 0x58;
 const PWR_POLICY_ENTRY_STRIDE: usize = 0xe4;
 const PWR_POLICY_IDX_MAX: u8 = 0x12;
 
-/// Non-zero words of the GV100-SXM2-32GB `0x2080a618` reply (`Min=150W, Default=300W, Max=300W`),
-/// shared by [`pmgr_pwr_policy_info`] and [`pmgr_pwr_policy_idx_info_for_limits`].
-const GV100_PWR_POLICY_INFO_WORDS: [(usize, u32); 59] = [
-    (0x0000, 0x130),
-    (0x0004, 0x8013),
-    (0x0008, 0x8001),
-    (0x0010, 0x12),
-    (0x0028, 0x00ff_ff04),
-    (0x002c, 0x14),
-    (0x0030, 0x0014_0014),
-    (0x0034, 0x32),
-    (0x0038, 0x1),
-    (0x0044, 0xffff_04ff),
-    (0x0048, 0xffff_ff0f),
-    (0x004c, 0xffff_ffff),
-    (0x0050, 0xffff_ffff),
-    (0x0054, 0x00ff_ffff),
-    (0x0058, 0x30),
-    (0x005c, 0x10b),
-    (0x0060, 0x11170),
-    (0x0064, 0x4c_4f28),
-    (0x0068, 0x4c_4f28),
-    (0x006c, 0xffff_ffff),
-    (0x0070, 0xffff_ffff),
-    (0x0074, 0xffff_ffff),
-    (0x0088, 0x00ff_0000),
-    (0x008c, 0x0001_0001),
-    (0x0090, 0xffff),
-    (0x0130, 0x1),
-    (0x013c, 0x30),
-    (0x0140, 0x703),
-    (0x0144, 0x1),
-    (0x0148, 0xf_4628),
-    (0x014c, 0xf_4628),
-    (0x0150, 0xffff_ffff),
-    (0x0154, 0xffff_ffff),
-    (0x0158, 0xffff_ffff),
-    (0x0164, 0x1_0000),
-    (0x0214, 0x1),
-    (0x03e8, 0x30),
-    (0x03ec, 0x3),
-    (0x03f0, 0x249f0), // 150,000 mW (Min Power Limit)
-    (0x03f4, 0x493e0), // 300,000 mW (Default Power Limit)
-    (0x03f8, 0x493e0), // 300,000 mW (Max Power Limit)
-    (0x03fc, 0xffff_ffff),
-    (0x0400, 0xffff_ffff),
-    (0x0404, 0xffff_ffff),
-    (0x04c0, 0x1),
-    (0x0db4, 0x30),
-    (0x0db8, 0x10b),
-    (0x0dbc, 0x1),
-    (0x0dc0, 0x4c_4f28),
-    (0x0dc4, 0x4c_4f28),
-    (0x0dc8, 0xffff_ffff),
-    (0x0dcc, 0xffff_ffff),
-    (0x0dd0, 0xffff_ffff),
-    (0x0de4, 0x00ff_0001),
-    (0x0de8, 0x0001_0001),
-    (0x0dec, 0xffff),
-    (0x0e8c, 0x1),
-    (0x1cd8, 0x3),
-    (0x217c, 0x7fff_ffff),
-];
-
-/// 0x2080a618 `_nv058593rm` (`NV2080_CTRL_CMD_PMGR_PWR_POLICY_GET_INFO`, 8620 bytes):
-/// GV100-SXM2-32GB power policy info (Min=150W, Default=300W, Max=300W).
-#[inline(never)]
-pub fn pmgr_pwr_policy_info(params: &mut [u8]) -> NvStatus {
-    if params.len() < 8620 {
-        return status::INVALID_PARAM_STRUCT;
-    }
-    zero_slice(params);
-    apply_words(params, &GV100_PWR_POLICY_INFO_WORDS);
-    put(params, 0x1ce0, 0x1000_0000);
-    put(params, 0x1d00, 0x100);
-    put(params, 0x1d04, 0x1000_0000);
-    put(params, 0x215c, 0xff);
-    put(params, 0x2164, 0xff);
-    put(params, 0x216c, 0xff);
-    put(params, 0x2174, 0xff);
-    status::OK
-}
-
-/// Decoded VBIOS Power Topology Table 2.0 (`BIT 'P'` v2 slot `0x3c`, `_nv013045rm`).
+/// Decoded VBIOS Power Topology Table 1.0 or 2.0 (`BIT 'P'` v2 slot `0x3c`, `_nv013044rm`, `_nv013045rm`).
 /// `masks = [ch, tgp, rel]`, `hdr_idx = [tgp, e02..=e06]`, `ch_meta = [rm_type, rail, mode]`,
-/// `ch_words = [volt_uv, slope, off, p0, p1]`, `rel_meta = [rm_type, ch_idx]`.
+/// `ch_words = [volt_uv, slope, off, slope2, off2, p0, p1]`, `rel_meta = [rm_type, ch_idx]`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct VbiosPowerTopology {
     pub masks: [u32; 3],
     pub hdr_idx: [u8; 6],
+    /// `Pmgr+0xddc`, `+0xdda` and `+0xe00`: the sample period and count, which only the header of a
+    /// Power Policy Table 2.x sets (`_nv000255rm`), and a word that a Topology Table 2.0 sets to 100.
+    pub hdr_words: [u16; 3],
     pub ch_meta: [[u8; 3]; 32],
-    pub ch_words: [[u32; 5]; 32],
+    pub ch_words: [[u32; 7]; 32],
     pub rel_meta: [[u8; 2]; 32],
     pub rel_param0: [u32; 32],
+    /// The rest of a regulator loss relationship (type 3): five coefficients after `rel_param0`, and
+    /// the type of the regulator.
+    pub rel_loss: [[u32; 6]; 32],
 }
+
+/// The two pairs of slope (20.12) and offset that change nothing, between no voltage and no parameters.
+const NEUTRAL_CHANNEL_WORDS: [u32; 7] = [0, 0x1000, 0, 0x1000, 0, 0, 0];
 
 impl VbiosPowerTopology {
     pub const EMPTY: Self = Self {
         masks: [0; 3],
         hdr_idx: [0xff; 6],
+        hdr_words: [0; 3],
         ch_meta: [[0; 3]; 32],
-        ch_words: [[0, 0x1000, 0, 0, 0]; 32],
+        ch_words: [NEUTRAL_CHANNEL_WORDS; 32],
         rel_meta: [[0xff, 0]; 32],
         rel_param0: [0; 32],
+        rel_loss: [[0; 6]; 32],
     };
+
+    /// The channel whose power is that of the board.
+    pub fn power_channel(&self) -> Option<usize> {
+        let channel = usize::from(self.hdr_idx[0]);
+        (channel < 32 && self.masks[0] >> channel & 1 != 0).then_some(channel)
+    }
+
+    /// The power of a channel in mW, as the PMU firmware of stock 580.178.04 makes it. `None`: the
+    /// row, or a value that it needs from `inputs`, is not one that this function knows.
+    ///
+    /// - A sensor row (type 3) is one input.
+    /// - An estimate (type 2) has no power of its own, only the offset of its row (GM107 `0x13b87`
+    ///   keeps 0, GP102/GP104/GP107 `0x1caaa`).
+    /// - An estimate for each P-state (type 4, only in table 2.0) is [`Self::pstate_sample`].
+    /// - A sum row (type 1) adds rows of the other types, each times the factor of its relationship.
+    ///
+    /// Then the slope (20.12, rounded to nearest) and the signed offset of the row apply, and a
+    /// result below 0 is 0. Only rows with mode 0 are known.
+    ///
+    /// - Table 1.0 (GM107, `0x13b67`): the first pair of slope and offset, on the power, with the
+    ///   offset in mW.
+    /// - Table 2.0 (GM20x `0x17b88` and `0x17eda`, GP100 `0x128e1`, GP102/GP104/GP107 `0x1c6fb`,
+    ///   GV100 `0x18c54`): the second pair, on the current, with the offset in mA. The power is
+    ///   then the voltage times the new current. A sum adds power and current apart.
+    ///
+    /// A row whose other pair changes something is refused.
+    pub fn channel_power_mw(&self, channel: usize, inputs: &PowerInputs) -> Option<u32> {
+        Some(self.channel_sample(channel, inputs)?.mw)
+    }
+
+    /// The body of [`Self::channel_power_mw`]. A table 2.0 also gives the current of the channel.
+    fn channel_sample(&self, channel: usize, inputs: &PowerInputs) -> Option<PowerSample> {
+        match self.linear_row(channel)? {
+            (1, row) => {
+                let (first, last) = row.pair;
+                let (mut power, mut current) = (0i64, Some(0i64));
+                for i in usize::from(first)..=usize::from(last) {
+                    let &[kind, source] = self.rel_meta.get(i)?;
+                    if self.masks[2] >> i & 1 == 0 || kind != 0 {
+                        return None;
+                    }
+                    let sample = self.source_sample(usize::from(source), inputs)?;
+                    let factor = i64::from(self.rel_param0[i] as i32);
+                    power = power.checked_add(times_20_12(sample.mw.into(), factor)?)?;
+                    current = match (current, sample.ma) {
+                        (Some(sum), Some(ma)) => sum.checked_add(times_20_12(ma.into(), factor)?),
+                        _ => None,
+                    };
+                }
+                if first > last {
+                    None
+                } else if self.is_table_2() {
+                    row.correct_current(PowerSample::of_sum(power, current?)?)
+                } else {
+                    row.correct_power(power)
+                }
+            }
+            _ => self.source_sample(channel, inputs),
+        }
+    }
+
+    /// The values of a row that is not a sum, with its slope and offset.
+    fn source_sample(&self, channel: usize, inputs: &PowerInputs) -> Option<PowerSample> {
+        let (kind, row) = self.linear_row(channel)?;
+        let sample = match kind {
+            3 => inputs.get(row.pair.0, row.pair.1)?,
+            2 => PowerSample {
+                mw: 0,
+                ma: Some(0),
+                mv: Some(self.fixed_mv(channel)?),
+            },
+            4 => self.pstate_sample(channel, inputs.pstate)?,
+            _ => return None,
+        };
+        if self.is_table_2() {
+            row.correct_current(sample)
+        } else {
+            row.correct_power(sample.mw.into())
+        }
+    }
+
+    /// The voltage of an estimate in mV: a fixed one of its row.
+    fn fixed_mv(&self, channel: usize) -> Option<u32> {
+        let [microvolts, ..] = self.ch_words.get(channel)?;
+        Some(microvolts.checked_add(500)? / 1_000)
+    }
+
+    /// An estimate for each P-state (GP102/GP104/GP107 `0x1caf0`). The row names two P-states, the
+    /// slower one first, each with a power in mW. The first power is for that P-state and the slower
+    /// ones, the second one for the P-states up to the other one, and a faster P-state has no power.
+    /// (Stock compares performance levels, which `_nv050904rm` makes from the P-states.)
+    fn pstate_sample(&self, channel: usize, pstate: u8) -> Option<PowerSample> {
+        let &[microvolts, _, _, _, _, slow, fast] = self.ch_words.get(channel)?;
+        // `_nv000178rm`: the table has 15 for P0 and 0 for P15.
+        let state = |word: u32| 15u8.checked_sub(word as u8);
+        let (slow_state, fast_state) = (state(slow)?, state(fast)?);
+        // Stock refuses a row with the faster one first (`_nv015460rm`).
+        if slow_state < fast_state {
+            return None;
+        }
+        let mw = match pstate {
+            p if p >= slow_state => slow >> 8,
+            p if p >= fast_state => fast >> 8,
+            _ => 0,
+        };
+        // Stock makes the current in whole amperes: it divides before it goes from A to mA.
+        let amperes = (microvolts / 2)
+            .checked_add(mw.checked_mul(1_000)?)?
+            .checked_div(microvolts)?;
+        Some(PowerSample {
+            mw,
+            ma: Some(amperes.checked_mul(1_000)?),
+            mv: Some(self.fixed_mv(channel)?),
+        })
+    }
+
+    fn is_table_2(&self) -> bool {
+        // Only a table 2.0 sets this word.
+        self.hdr_words[2] != 0
+    }
+
+    /// The type and the values of a channel's row with mode 0, when only the pair of slope and offset
+    /// that its table version uses changes something.
+    fn linear_row(&self, channel: usize) -> Option<(u8, LinearRow)> {
+        let (&[kind, _, mode], &[_, slope, offset, slope2, offset2, pair, _]) =
+            (self.ch_meta.get(channel)?, self.ch_words.get(channel)?);
+        let (used, other) = if self.is_table_2() {
+            ((slope2, offset2), (slope, offset))
+        } else {
+            ((slope, offset), (slope2, offset2))
+        };
+        let linear = mode == 0 && other == (0x1000, 0);
+        (self.masks[0] >> channel & 1 != 0 && linear).then_some((
+            kind,
+            LinearRow {
+                slope: used.0,
+                offset: used.1 as i32,
+                pair: (pair as u8, (pair >> 8) as u8),
+            },
+        ))
+    }
+}
+
+/// `value` times a factor with 12 fraction bits, rounded to nearest.
+fn times_20_12(value: i64, factor: i64) -> Option<i64> {
+    Some(value.checked_mul(factor)?.checked_add(0x800)? >> 12)
+}
+
+/// A channel row of [`VbiosPowerTopology`]: `pair` is the power device and its input of a sensor row,
+/// and the first and last relationship of a sum row.
+struct LinearRow {
+    slope: u32,
+    offset: i32,
+    pair: (u8, u8),
+}
+
+impl LinearRow {
+    /// `value` with the slope and the offset of the row; 0 when that is below 0.
+    fn apply(&self, value: i64) -> Option<i64> {
+        let value = times_20_12(value, i64::from(self.slope))?.checked_add(self.offset.into())?;
+        Some(value.max(0))
+    }
+
+    /// Table 1.0: the slope and the offset act on the power.
+    fn correct_power(&self, power: i64) -> Option<PowerSample> {
+        Some(PowerSample {
+            mw: u32::try_from(self.apply(power)?).ok()?,
+            ma: None,
+            mv: None,
+        })
+    }
+
+    /// Table 2.0: the slope and the offset act on the current. A row that changes nothing keeps the
+    /// power as it is, so it needs neither current nor voltage.
+    fn correct_current(&self, sample: PowerSample) -> Option<PowerSample> {
+        if (self.slope, self.offset) == (0x1000, 0) {
+            return Some(sample);
+        }
+        let current = self.apply(sample.ma?.into())?;
+        let power = current.checked_mul(sample.mv?.into())?.checked_add(500)? / 1_000;
+        Some(PowerSample {
+            mw: u32::try_from(power).ok()?,
+            ma: Some(u32::try_from(current).ok()?),
+            mv: sample.mv,
+        })
+    }
+}
+
+/// The power of one input of a power device, or of a channel, and its current and voltage when they
+/// are known.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PowerSample {
+    pub mw: u32,
+    pub ma: Option<u32>,
+    pub mv: Option<u32>,
+}
+
+impl PowerSample {
+    /// The values of a sum row of a table 2.0 from its sums of power and current. A negative sum is
+    /// 0. The voltage is the one that gives this power at this current; without current there is no
+    /// power.
+    fn of_sum(power: i64, current: i64) -> Option<Self> {
+        let current = current.max(0);
+        let (power, voltage) = if current == 0 {
+            (0, 0)
+        } else {
+            let power = power.max(0);
+            let voltage = power.checked_mul(1_000)?.checked_add(current / 2)? / current;
+            (power, voltage)
+        };
+        Some(Self {
+            mw: u32::try_from(power).ok()?,
+            ma: Some(u32::try_from(current).ok()?),
+            mv: u32::try_from(voltage).ok(),
+        })
+    }
+}
+
+/// The inputs of the board's INA3221 in mW, mA and mV; `None` for an input without a shunt, or for
+/// a value that the reader does not have. And the P-state of that time, for the estimates.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PowerInputs {
+    /// Index of the monitor in the VBIOS Power Sensors Table, which the topology rows name.
+    pub device: u8,
+    pub mw: [Option<u32>; 3],
+    pub ma: [Option<u32>; 3],
+    pub mv: [Option<u32>; 3],
+    pub pstate: u8,
+}
+
+impl PowerInputs {
+    /// The inputs of one reading of the monitor `sensor`, in P-state `pstate`.
+    fn new(sensor: &VbiosIna3221, reading: &Ina3221Reading, pstate: u8) -> Self {
+        let mut inputs = Self {
+            device: sensor.device,
+            mw: [None; 3],
+            ma: [None; 3],
+            mv: [None; 3],
+            pstate,
+        };
+        for (i, &shunt) in sensor.shunts_fxp8_8.iter().enumerate() {
+            if shunt != 0 {
+                inputs.mw[i] = Some(reading.ch_mw[i]);
+                inputs.ma[i] = Some(reading.ch_ma[i]);
+                inputs.mv[i] = Some(reading.ch_mv[i]);
+            }
+        }
+        inputs
+    }
+
+    fn get(&self, device: u8, provider: u8) -> Option<PowerSample> {
+        (device == self.device).then_some(())?;
+        let i = usize::from(provider);
+        Some(PowerSample {
+            mw: (*self.mw.get(i)?)?,
+            ma: *self.ma.get(i)?,
+            mv: *self.mv.get(i)?,
+        })
+    }
+}
+
+/// One reading of the board power, with the inputs that it was made from when they are known.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct BoardPower {
+    pub mw: u32,
+    pub inputs: Option<PowerInputs>,
+}
+
+impl From<u32> for BoardPower {
+    fn from(mw: u32) -> Self {
+        Self { mw, inputs: None }
+    }
+}
+
+impl BoardPower {
+    /// [`Self::from_inputs`] with the inputs of one reading of the monitor `sensor`, in P-state
+    /// `pstate`.
+    pub fn from_reading(
+        sensor: &VbiosIna3221,
+        reading: &Ina3221Reading,
+        pstate: u8,
+        topology: Option<&VbiosPowerTopology>,
+    ) -> Self {
+        Self::from_inputs(
+            reading.total_mw,
+            PowerInputs::new(sensor, reading, pstate),
+            topology,
+        )
+    }
+
+    /// The power of the board's channel of `topology`, or `total_mw` when the table does not give it.
+    pub fn from_inputs(
+        total_mw: u32,
+        inputs: PowerInputs,
+        topology: Option<&VbiosPowerTopology>,
+    ) -> Self {
+        let board = topology.and_then(|t| t.channel_power_mw(t.power_channel()?, &inputs));
+        Self {
+            mw: board.unwrap_or(total_mw),
+            inputs: Some(inputs),
+        }
+    }
 }
 
 /// Resets a `VbiosPowerTopology` record field-by-field without emitting `memset`.
@@ -5865,14 +6223,16 @@ impl VbiosPowerTopology {
 pub fn reset_vbios_power_topology(out: &mut VbiosPowerTopology) {
     out.masks = [0; 3];
     crate::le::idx::fill(&mut out.hdr_idx, 0xff);
+    out.hdr_words = [0; 3];
     for i in 0..32 {
         crate::le::idx::zero(&mut out.ch_meta[i]);
-        for (j, w) in out.ch_words[i].iter_mut().enumerate() {
-            *w = if j == 1 { 0x1000 } else { 0 };
+        for (w, neutral) in out.ch_words[i].iter_mut().zip(NEUTRAL_CHANNEL_WORDS) {
+            *w = neutral;
         }
         out.rel_meta[i][0] = 0xff;
         out.rel_meta[i][1] = 0;
         out.rel_param0[i] = 0;
+        out.rel_loss[i] = [0; 6];
     }
 }
 
@@ -5883,6 +6243,7 @@ pub fn copy_vbios_power_topology(dst: &mut VbiosPowerTopology, src: &VbiosPowerT
         *d = *s;
     }
     crate::le::idx::copy(&mut dst.hdr_idx, &src.hdr_idx);
+    dst.hdr_words = src.hdr_words;
     for i in 0..32 {
         crate::le::idx::copy(&mut dst.ch_meta[i], &src.ch_meta[i]);
         for (d, s) in dst.ch_words[i].iter_mut().zip(src.ch_words[i].iter()) {
@@ -5890,89 +6251,95 @@ pub fn copy_vbios_power_topology(dst: &mut VbiosPowerTopology, src: &VbiosPowerT
         }
         crate::le::idx::copy(&mut dst.rel_meta[i], &src.rel_meta[i]);
         dst.rel_param0[i] = src.rel_param0[i];
+        for (d, s) in dst.rel_loss[i].iter_mut().zip(src.rel_loss[i].iter()) {
+            *d = *s;
+        }
     }
 }
 
-/// Decodes VBIOS Power Topology Table 2.0 (`BIT 'P'` v2 slot `0x3c`, `_nv013045rm`) from a
-/// fallible ROM reader (`pri = true` rejects `0xbad*` BAR0 PRI faults after locating BIT).
+/// Decodes the VBIOS Power Topology Table (`BIT 'P'` v2 slot `0x3c`, `_nv000257rm`) from a fallible
+/// ROM reader (`pri = true` rejects `0xbad*` BAR0 PRI faults after locating BIT).
 #[inline(never)]
 pub fn try_read_prom_vbios_power_topology_into(
     pri: bool,
-    mut rd: impl FnMut(u64) -> Option<u32>,
+    rd: impl FnMut(u64) -> Option<u32>,
     out: &mut VbiosPowerTopology,
 ) -> bool {
     reset_vbios_power_topology(out);
-    let mut s = PromReadStatus::default();
-    let Some(header) = s.find_bit(&mut rd, pri, true) else {
-        return false;
-    };
-    let ok = read_prom_vbios_power_topology_in(s.pri(pri, &mut rd), header, out);
-    if !ok || s.failed {
+    let ok = matches!(decode_power_topology(rd, pri, out), Ok(Some(())))
+        && out.masks[0] != 0
+        && out.masks[1] & !out.masks[0] == 0;
+    if !ok {
         reset_vbios_power_topology(out);
-        return false;
     }
-    true
+    ok
 }
 
-/// Decodes VBIOS Power Topology Table 2.0 (`BIT 'P'` v2 slot `0x3c`, `_nv013045rm`) into `out`.
+/// The body of [`try_read_prom_vbios_power_topology_into`]. `Ok(None)`: a table or row that stock
+/// refuses or that is not mapped.
 #[inline(never)]
-pub fn read_prom_vbios_power_topology_into(
-    mut rd32: impl FnMut(u64) -> u32,
+fn decode_power_topology(
+    rd: impl FnMut(u64) -> Option<u32>,
+    pri: bool,
     out: &mut VbiosPowerTopology,
-) -> bool {
-    try_read_prom_vbios_power_topology_into(false, |addr| Some(rd32(addr)), out)
-}
-
-fn read_prom_vbios_power_topology_in(
-    mut rd32: impl FnMut(u64) -> u32,
-    header: BitDirHeader,
-    out: &mut VbiosPowerTopology,
-) -> bool {
-    let Some((perf_ptr, image0_end, delta)) = prom_perf_token_location(&mut rd32, header, 0x40)
-    else {
-        return false;
+) -> Result<Option<()>, VbiosError> {
+    let mut image = open_prom_vbios_image(rd, pri)?;
+    let token = image.token(BitTokenId::Perf, 2..=2, 0x40)?;
+    let base = image.pointer(&token, 0x3c)?;
+    let [version, hsz, esz, ecnt, resz, recnt] = image.bytes(base)?;
+    let v1 = match version & 0xf0 {
+        0x10 => true,
+        0x20 => false,
+        _ => return Ok(None),
     };
-    let ptr = prom_u32(&mut rd32, perf_ptr + 0x3c);
-    let Some(base) = adjust_prom_ptr(ptr, image0_end, delta) else {
-        return false;
-    };
-    if base.saturating_add(6) > PROM_BYTES {
-        return false;
+    let (hsz, esz, resz) = (u32::from(hsz), u32::from(esz), u32::from(resz));
+    // Stock reads a 2.0 row of 18 to 21 bytes without the last dword (`_nv013045rm`).
+    if hsz < 6 || esz < 18 || ecnt > 32 || recnt > 32 || (recnt > 0 && resz < 6) {
+        return Ok(None);
     }
-    let h: [u8; 6] = core::array::from_fn(|k| prom_u8(&mut rd32, base + k as u32));
-    let (hsz, esz, ecnt) = (h[1] as u32, h[2] as u32, h[3] as usize);
-    let (resz, recnt) = (h[4] as u32, h[5] as usize);
-    let ch_bytes = (ecnt as u32) * esz;
-    let end = base.checked_add(hsz + ch_bytes + (recnt as u32) * resz);
-    if (h[0] & 0xf0) != 0x20 || hsz < 6 || esz < 22 || ecnt > 32 || recnt > 32 {
-        return false;
+    let ch_base = vbios_image_add(base, hsz)?;
+    let rel_base = vbios_image_add(ch_base, u32::from(ecnt) * esz)?;
+    let end = vbios_image_add(rel_base, u32::from(recnt) * resz)?;
+    if end > PROM_BYTES {
+        return Ok(None);
     }
-    if (recnt > 0 && resz < 6) || end.is_none_or(|e| e > PROM_BYTES) {
-        return false;
-    }
-    if hsz >= 0x0e {
-        for k in 0..4usize {
-            out.hdr_idx[1 + k] = prom_u8(&mut rd32, base + 6 + k as u32);
-        }
-        let tgp = prom_u8(&mut rd32, base + 0x0d);
-        if tgp != 0xff {
-            if tgp >= 32 {
-                return false;
+    if v1 {
+        // `_nv013044rm` leaves these as they are after the allocation.
+        crate::le::idx::zero(&mut out.hdr_idx[1..]);
+        read_power_sample_header(&mut image, &token, out)?;
+    } else {
+        out.hdr_words[2] = 100;
+        if hsz >= 0x0e {
+            for k in 0..4u8 {
+                out.hdr_idx[1 + usize::from(k)] = image.u8(base + 6 + u32::from(k))?;
             }
-            (out.hdr_idx[0], out.hdr_idx[5], out.masks[1]) = (tgp, tgp, 1u32 << tgp);
+            let tgp = image.u8(base + 0x0d)?;
+            if tgp != 0xff {
+                if tgp >= 32 {
+                    return Ok(None);
+                }
+                (out.hdr_idx[0], out.hdr_idx[5], out.masks[1]) = (tgp, tgp, 1u32 << tgp);
+            }
         }
     }
-    let ch_base = base + hsz;
-    for i in 0..ecnt {
+    for i in 0..usize::from(ecnt) {
         let e = ch_base + (i as u32) * esz;
-        let b0 = prom_u8(&mut rd32, e);
+        let [b0, rail] = image.bytes(e)?;
         let cls = b0 & 0x0f;
         if cls == 0 {
             continue;
         }
-        let (mode, rail) = ((b0 >> 4) & 0x03, prom_u8(&mut rd32, e + 1));
-        let p2 = if esz >= 26 {
-            prom_u32(&mut rd32, e + 22)
+        let mode = if v1 { 0 } else { (b0 >> 4) & 0x03 };
+        let mut w = [0u32; 5];
+        for (k, word) in w.iter_mut().enumerate() {
+            let at = 2 + 4 * k as u32;
+            if at + 4 <= esz.min(if v1 { 18 } else { 22 }) {
+                *word = image.u32(e + at)?;
+            }
+        }
+        let [volt, slope, offset, p0, p1] = w;
+        let p2 = if !v1 && esz >= 26 {
+            image.u32(e + 22)?
         } else {
             0
         };
@@ -5980,49 +6347,118 @@ fn read_prom_vbios_power_topology_in(
             1 if mode <= 1 => 3,
             2 if mode <= 1 => 1,
             3 if mode <= 1 => 2,
-            4 if (p2 & 1) == 0 => 4,
-            5 if mode <= 1 => 5,
-            _ => {
-                out.masks[0] = 0;
-                return false;
-            }
+            4 if !v1 && (p2 & 1) == 0 => 4,
+            5 if !v1 && mode <= 1 => 5,
+            _ => return Ok(None),
         };
-        if hsz < 0x0e && rail == 0xf5 && out.masks[1] == 0 {
+        // Rail `0xf5` names the board's power channel: the last one in a 1.0 table.
+        if rail == 0xf5 && (v1 || (hsz < 0x0e && out.masks[1] == 0)) {
             (out.hdr_idx[0], out.masks[1]) = (i as u8, 1u32 << i);
         }
+        // A 1.0 row has its slope and offset in the first pair, with mode 0; a 2.0 row has them there
+        // only with mode 1.
+        let (first, second) = match (rm_type, mode) {
+            _ if v1 => ((slope, offset), (0x1000, 0)),
+            (1 | 3 | 5, 0) => ((0x1000, 0), (slope, offset)),
+            (1..=3, 1) => ((slope, offset), (0x1000, 0)),
+            (2, 0) => ((0x1000, 0), (0x1000, offset)),
+            _ => ((0x1000, 0), (0x1000, 0)),
+        };
+        let volt = if v1 || matches!(cls, 3 | 4) { volt } else { 0 };
         out.ch_meta[i] = [rm_type, rail, mode];
-        out.ch_words[i] = [
-            if matches!(cls, 3 | 4) {
-                prom_u32(&mut rd32, e + 2)
-            } else {
-                0
-            },
-            prom_u32(&mut rd32, e + 6),
-            prom_u32(&mut rd32, e + 10),
-            prom_u32(&mut rd32, e + 14),
-            prom_u32(&mut rd32, e + 18),
-        ];
+        out.ch_words[i] = [volt, first.0, first.1, second.0, second.1, p0, p1];
         out.masks[0] |= 1u32 << i;
     }
-    for i in 0..recnt {
-        let r = ch_base + ch_bytes + (i as u32) * resz;
-        let cls = prom_u8(&mut rd32, r);
+    for i in 0..usize::from(recnt) {
+        let r = rel_base + (i as u32) * resz;
+        let [b0, target] = image.bytes(r)?;
+        let cls = b0 & 0x0f;
         if cls == 0 {
             continue;
         }
-        if !(1..=3).contains(&cls) {
-            out.masks[0] = 0;
-            return false;
+        // A target is a channel of the 32-bit mask.
+        if !(1..=if v1 { 3 } else { 4 }).contains(&cls) || target >= 32 {
+            return Ok(None);
         }
-        out.rel_meta[i] = [cls - 1, prom_u8(&mut rd32, r + 1)];
-        out.rel_param0[i] = prom_u32(&mut rd32, r + 2);
+        out.rel_meta[i] = [cls - 1, target];
+        out.rel_param0[i] = image.u32(r + 2)?;
+        // The loss of a voltage regulator. Stock leaves the other values of a shorter row at 0.
+        if cls == 4 && resz >= 0x1b {
+            let (coefficients, regulator) = out.rel_loss[i].split_at_mut(5);
+            for (k, word) in coefficients.iter_mut().enumerate() {
+                *word = image.u32(r + 6 + 4 * k as u32)?;
+            }
+            regulator[0] = u32::from(image.u8(r + 0x1a)? & 7);
+        }
         out.masks[2] |= 1u32 << i;
     }
-    out.masks[0] != 0 && (out.masks[1] & !out.masks[0]) == 0
+    add_board_power_channel(&mut image, out)?;
+    Ok(Some(()))
+}
+
+/// The sample period and count from the header of a Power Policy Table 2.x (`_nv000255rm`); a 3.x
+/// table does not set them.
+fn read_power_sample_header<R: FnMut(u32) -> Option<u32>>(
+    image: &mut VbiosImage<R>,
+    perf: &Token,
+    out: &mut VbiosPowerTopology,
+) -> Result<(), VbiosError> {
+    if let Some(base) = if_present(image.pointer(perf, 0x2c))? {
+        let [version, size] = image.bytes(base)?;
+        if version & 0xf0 == 0x20 && size >= 7 {
+            out.hdr_words[0] = image.u16(base + 4)?;
+            out.hdr_words[1] = u16::from(image.u8(base + 6)?);
+        }
+    }
+    Ok(())
+}
+
+/// Channel 7 and the relationships 5 and 6 that stock adds on some GP104 and GP106 boards
+/// (`_nv051689rm`, `_nv051690rm`). The default power policy of these boards ([`PwrFix::Default`]) is on
+/// this channel.
+fn add_board_power_channel<R: FnMut(u32) -> Option<u32>>(
+    image: &mut VbiosImage<R>,
+    out: &mut VbiosPowerTopology,
+) -> Result<(), VbiosError> {
+    let Some(board) = pwr_board_id(image)? else {
+        return Ok(());
+    };
+    for fix in board.fixes() {
+        if let PwrFix::Default(versions) = fix {
+            if pwr_bios_is_listed(image, versions)?
+                && out.masks[0] & 1 << 7 == 0
+                && out.masks[2] & (1 << 5 | 1 << 6) == 0
+            {
+                out.ch_meta[7] = [1, 0xf1, 0];
+                out.ch_words[7] = NEUTRAL_CHANNEL_WORDS;
+                (out.ch_words[7][0], out.ch_words[7][5]) = (12_000_000, 0x605);
+                (out.rel_meta[5], out.rel_param0[5]) = ([0, 1], 0xffff_f000);
+                (out.rel_meta[6], out.rel_param0[6]) = ([0, 0], 0x1000);
+                out.masks[0] |= 1 << 7;
+                out.masks[2] |= 1 << 5 | 1 << 6;
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Whether the BIOS data token of BIT names one of these versions.
+fn pwr_bios_is_listed<R: FnMut(u32) -> Option<u32>>(
+    image: &mut VbiosImage<R>,
+    versions: &[(u32, &[u8])],
+) -> Result<bool, VbiosError> {
+    let token = image.token(BitTokenId::BiosData, 0..=0xff, 5)?;
+    let (version, oem) = (image.u32(token.at)?, image.u8(token.at + 4)?);
+    // `contains` on bytes can call `memchr` of `core`, which has no return thunk.
+    #[allow(clippy::manual_contains)]
+    let listed = versions
+        .iter()
+        .any(|&(v, oems)| v == version && oems.iter().any(|&o| o == oem));
+    Ok(listed)
 }
 
 /// 0x2080a612 `_nv058589rm` (`NV2080_CTRL_CMD_PMGR_PWR_MONITOR_GET_INFO`, 11680 bytes):
-/// encodes a decoded VBIOS Power Topology Table 2.0 when available, otherwise falls back to
+/// encodes a decoded VBIOS Power Topology Table when available, otherwise falls back to
 /// [`pmgr_pwr_monitor_info`] (stock divergence SD-268).
 #[inline(never)]
 pub fn pmgr_pwr_monitor_info_with_topology(
@@ -6040,21 +6476,17 @@ pub fn pmgr_pwr_monitor_info_with_topology(
     let w = |p: &mut [u8], o: usize, v: u32| put(p, o, v);
     w(params, 0x08, t.masks[0]);
     w(params, 0x0c, t.masks[1]);
-    w(params, 0x18, 0x64);
+    crate::le::idx::put_u16(params, 0x02, t.hdr_words[0]);
+    params[4] = t.hdr_words[1] as u8;
+    w(params, 0x18, u32::from(t.hdr_words[2]));
     w(params, 0x279c, t.masks[2]);
     crate::le::idx::copy(&mut params[0x12..0x17], &t.hdr_idx[1..6]);
     for i in 0..32 {
         if (t.masks[0] & (1u32 << i)) != 0 {
             let off = 0x1c + i * 0x13c;
-            let ([rm_type, rail, mode], [volt_uv, slope, offset, p0, p1]) =
+            let ([rm_type, rail, mode], [volt_uv, ps, po, cs, co, p0, p1]) =
                 (t.ch_meta[i], t.ch_words[i]);
             (params[off], params[off + 1], params[off + 0x08]) = (rm_type, rail, mode);
-            let (ps, po, cs, co) = match (rm_type, mode) {
-                (1 | 3 | 5, 0) => (0x1000, 0, slope, offset),
-                (1..=3, 1) => (slope, offset, 0x1000, 0),
-                (2, 0) => (0x1000, 0, 0x1000, offset),
-                _ => (0x1000, 0, 0x1000, 0),
-            };
             put(params, off + 4, volt_uv);
             put(params, off + 0x0c, ps);
             put(params, off + 0x10, po);
@@ -6081,13 +6513,20 @@ pub fn pmgr_pwr_monitor_info_with_topology(
                 put(params, off + 0x08, p0);
             } else if rm_type == 2 {
                 (params[off + 0x08], params[off + 0x09]) = (p0 as u8, ((p0 >> 8) & 1) as u8);
+            } else if rm_type == 3 {
+                let [coefficients @ .., regulator] = t.rel_loss[i];
+                params[off + 0x05] = regulator as u8;
+                put(params, off + 0x08, p0);
+                for (k, word) in coefficients.into_iter().enumerate() {
+                    put(params, off + 0x0c + 4 * k, word);
+                }
             }
         }
     }
     status::OK
 }
 
-/// Fallback of [`pmgr_pwr_monitor_info_for_gpu`] when no live decoded Power Topology Table 2.0 is
+/// Fallback of [`pmgr_pwr_monitor_info_for_gpu`] when no live decoded Power Topology Table is
 /// available. A Tesla P100 PCIe 16 GB (`10de:15f8`) gets its recorded ten-channel reply; every other
 /// board, including a GV100 and unrecorded GP100 variants, keeps the GV100 reply.
 #[inline(never)]
@@ -6108,19 +6547,104 @@ pub fn pmgr_pwr_monitor_info_for_gpu(
     gpu: &crate::rmapi::gpu::GpuFacts,
     params: &mut [u8],
 ) -> NvStatus {
-    match gpu.vbios_pwr_topology {
-        Some(tref) => tref.with_table(|t| match t.filter(|t| t.masks[0] != 0) {
-            Some(t) => pmgr_pwr_monitor_info_with_topology(Some(t), params),
-            None => pmgr_pwr_monitor_info_fallback(gpu, params),
-        }),
+    with_power_topology(gpu, |topology| match topology {
+        Some(t) => pmgr_pwr_monitor_info_with_topology(Some(t), params),
         None => pmgr_pwr_monitor_info_fallback(gpu, params),
+    })
+}
+
+/// The live decoded table of an attached GPU. `0x2080a612` and `0x2080a613` both ask here: NVML takes
+/// the mask of its status request and the channel that it reads from the info reply.
+fn with_power_topology<T>(
+    gpu: &crate::rmapi::gpu::GpuFacts,
+    f: impl FnOnce(Option<&VbiosPowerTopology>) -> T,
+) -> T {
+    match gpu.vbios_pwr_topology {
+        Some(tref) => tref.with_table(|t| f(t.filter(|t| t.masks[0] != 0))),
+        None => f(None),
     }
 }
+
+/// 0x2080a613 for an attached GPU, on the channels that its `0x2080a612` reply names.
+#[inline(never)]
+pub fn pmgr_pwr_monitor_status_for_gpu(
+    gpu: &crate::rmapi::gpu::GpuFacts,
+    params: &mut [u8],
+) -> NvStatus {
+    // Integrated energy from runtime worker power readings (stock divergence SD-3278).
+    let integrated = gpu.is_gv100() || (gpu.is_physical() && gpu.maxwell_pascal_chip().is_some());
+    let energy_mj = if integrated {
+        gpu.live_energy_mj
+    } else {
+        PWR_MONITOR_TEMPLATE_ENERGY_MJ
+    };
+    with_power_topology(gpu, |topology| match topology {
+        Some(t) => {
+            let inputs = gpu.live_power_inputs.as_ref();
+            pmgr_pwr_monitor_status_with_topology(t, gpu.live_power_mw, inputs, energy_mj, params)
+        }
+        None => {
+            let st = pmgr_pwr_monitor_status_with_energy(gpu.live_power_mw, energy_mj, params);
+            if params.len() >= LEN_PMGR_PWR_MONITOR_GET_STATUS
+                && crate::rmapi::gpu::is_gp100_recorded_board(gpu)
+            {
+                put(params, 0x04, GP100_POWER_CHANNELS);
+            }
+            st
+        }
+    })
+}
+
+/// 0x2080a613 on the channels of a decoded Power Topology Table. Stock 580.178.04 (`_nv051683rm`)
+/// gives each channel two equal records of power, current, voltage and energy, at `+0x10` and `+0x24`
+/// from `0x204 * channel`, and at `+8` the power of the board's channel. The other channels have a power
+/// when `inputs` and the table give one, and are 0 otherwise (stock divergence SD-268).
+#[inline(never)]
+fn pmgr_pwr_monitor_status_with_topology(
+    topology: &VbiosPowerTopology,
+    power_mw: u32,
+    inputs: Option<&PowerInputs>,
+    energy_mj: u64,
+    params: &mut [u8],
+) -> NvStatus {
+    if params.len() < LEN_PMGR_PWR_MONITOR_GET_STATUS {
+        return status::INVALID_PARAM_STRUCT;
+    }
+    zero_slice(params);
+    put(params, 0x04, topology.masks[0]);
+    if power_mw == 0 {
+        return status::NOT_SUPPORTED;
+    }
+    put(params, 0x08, power_mw);
+    if let Some(inputs) = inputs {
+        for channel in 0..32 {
+            let power = topology.channel_power_mw(channel, inputs);
+            for record in [0x10, 0x24] {
+                put(params, record + 0x204 * channel, power.unwrap_or(0));
+            }
+        }
+    }
+    if let Some(channel) = topology.power_channel() {
+        for record in [0x10, 0x24] {
+            let at = record + 0x204 * channel;
+            put(params, at, power_mw);
+            crate::le::idx::put_u64(params, at + 0x0c, energy_mj);
+        }
+    }
+    status::OK
+}
+
+/// Wire size of `0x2080a613`.
+const LEN_PMGR_PWR_MONITOR_GET_STATUS: usize = 16_916;
+/// The energy of a reply without a live estimate.
+const PWR_MONITOR_TEMPLATE_ENERGY_MJ: u64 = 0x3a65;
+/// The channels of a Tesla P100 PCIe 16 GB: 0 to 7, 10 and 11.
+const GP100_POWER_CHANNELS: u32 = 0xcff;
 
 /// 0x2080a612 `_nv058589rm` (`NV2080_CTRL_CMD_PMGR_PWR_MONITOR_GET_INFO`, 11680 bytes) on a
 /// Tesla P100 PCIe 16 GB (`GP100`, `10de:15f8`): stock 580.178.04 names ten channels, 0 to 7, 10
 /// and 11 (mask `0xcff`), with channel 0 selected [O] (stock divergence SD-268). The matching
-/// power policies of [`gp100_pcie_pwr_policy_info`] name channels 3 and 4, which this mask holds.
+/// power policies of that board's VBIOS table name channels 3 and 4, which this mask holds.
 /// P100 per-channel calibration and relationship words were not recorded, so only the validated
 /// header fields are set and the remaining offsets stay zero.
 #[inline(never)]
@@ -6131,7 +6655,7 @@ pub fn pmgr_pwr_monitor_info_gp100(params: &mut [u8]) -> NvStatus {
     zero_slice(params);
     const WORDS: [(usize, u32); 4] = [
         (0x0000, 0x1),
-        (0x0008, 0xcff),
+        (0x0008, GP100_POWER_CHANNELS),
         (0x000c, 0x1),
         (0x0018, 0x64),
     ];
@@ -6233,7 +6757,7 @@ pub fn pmgr_pwr_monitor_status_with_energy(
 /// 0x2080a613 with live milliwatts and the legacy energy template.
 #[inline(never)]
 pub fn pmgr_pwr_monitor_status_with_mw(power_mw: u32, params: &mut [u8]) -> NvStatus {
-    pmgr_pwr_monitor_status_with_energy(power_mw, 0x3a65, params)
+    pmgr_pwr_monitor_status_with_energy(power_mw, PWR_MONITOR_TEMPLATE_ENERGY_MJ, params)
 }
 
 /// 0x2080a613 with default 39.50 W idle fallback.
@@ -6382,142 +6906,111 @@ pub const fn pwr_limits_for_board(arch: [u32; 3], pci_device_id: u32) -> PwrLimi
     }
 }
 
-/// Architecture-aware `0x2080a618` (`NV2080_CTRL_CMD_PMGR_PWR_POLICY_GET_INFO`, 8620 bytes).
-#[inline(never)]
-pub fn pmgr_pwr_policy_info_for_limits(limits: PwrLimits, params: &mut [u8]) -> NvStatus {
-    let st = pmgr_pwr_policy_info(params);
-    if st == status::OK {
-        put(params, 0x03f0, limits.min_mw);
-        put(params, 0x03f4, limits.default_mw);
-        put(params, 0x03f8, limits.max_mw);
-    }
-    st
+/// What the policy controls of a board answer from: its decoded table and, when the driver has
+/// limits of this board, those. Without a table only the board policy with these limits is left,
+/// and without both stock's reply for a board without a table (stock divergence SD-163).
+#[derive(Clone, Copy)]
+pub struct PwrPolicies<'a> {
+    pub table: Option<&'a VbiosPwrPolicyTable>,
+    pub limits: Option<PwrLimits>,
 }
 
-/// The power policies of a Tesla P100 PCIe 16 GB (`GP100`, 10de:15f8), as stock 580.178.04 lists them [O]: index, type
-/// word, lowest, rated and highest limit. Policy 2 is the limit of the whole board, which NVML reports; its limits come
-/// from the caller, so they are 0 here.
-const GP100_PCIE_PWR_POLICIES: [(usize, u32, [u32; 3]); 9] = [
-    (0, 0x10b, [1, 5_001_000, 5_001_000]),
-    (1, 0x703, [1, 1_001_000, 1_001_000]),
-    (GP100_PCIE_BOARD_POLICY, 0, [0; 3]),
-    (3, 0x303, [1_000, 66_000, 66_000]),
-    (4, 0x403, [1_000, 240_000, 240_000]),
-    (7, 0x1_0404, [1_000, 35_000, 35_000]),
-    (10, 0x1_0304, [1_000, 13_000, 13_000]),
-    (14, 0x10b, [1, 5_001_000, 5_001_000]),
-    (15, 0x10b, [1, 5_001_000, 5_001_000]),
-];
-const GP100_PCIE_BOARD_POLICY: usize = 2;
-
-/// Non-limit words of the Tesla P100 PCIe 16 GB `0x2080a618` reply, shared by
-/// [`gp100_pcie_pwr_policy_info`] and [`gp100_pcie_pwr_policy_idx_info`].
-const GP100_PCIE_PWR_POLICY_WORDS: [(usize, &[u32]); 29] = [
-    (0x0000, &[0x130, 0xc49f, 0xc001]),
-    (0x0010, &[0x49e]),
-    (0x0028, &[0xff_ff02, 0x14, 0x14_0014, 0x32, 0x1000]),
-    (0x0044, &[0xffff_02ff, 0xffff_0e0f, 0xffff_ffff]),
-    (0x0050, &[0xffff_ffff, 0xff_ffff]),
-    (0x0088, &[0xff_0001, 0x1_0001, 0x102]),
-    (0x0164, &[0x1_0000]),
-    (0x0240, &[0x0c00_072b, 0x1080]),
-    (0x0250, &[0x1_0000, 0xff, 0xff00_0002]),
-    (0x0264, &[0x10ff, 0x2]),
-    (0x0274, &[0xff, 0x0102_0002]),
-    (0x0284, &[0x100, 0xffff_0000, 0xffff, 0x1000_0000, 0x1000]),
-    (0x02d0, &[0xffff_ffff, 0x1000_0000, 0x1000]),
-    (0x02f4, &[0x1]),
-    (0x06c0, &[0xff00_00ff]),
-    (0x096c, &[0xff00_00ff]),
-    (0x0cf8, &[0x1]),
-    (0x0d00, &[0xff_0001, 0x1_0001, 0x102]),
-    (0x0de4, &[0xff_0001, 0x1_0001, 0x102]),
-    (0x1cd8, &[0x63]),
-    (0x1ce0, &[0x1000_0000]),
-    (0x1d00, &[0x100, 0x1000_0000]),
-    (0x1d90, &[0x700, 0x1000_0000]),
-    (0x1db4, &[0xa00, 0x1000_0000]),
-    (0x215c, &[0xff]),
-    (0x2164, &[0xff]),
-    (0x216c, &[0xff]),
-    (0x2174, &[0xff]),
-    (0x217c, &[0x7fff_ffff, 0x1, 0x0101_0000]),
-];
-
-fn write_gp100_pwr_policy_entry(dst: &mut [u8], at: usize, kind: u32, mw: &[u32; 3]) {
-    put(dst, at, 0x30);
-    put(dst, at + 0x04, kind);
-    for (i, &value) in mw.iter().enumerate() {
-        put(dst, at + 0x08 + 4 * i, value);
-        put(dst, at + 0x14 + 4 * i, u32::MAX);
+impl<'a> PwrPolicies<'a> {
+    fn table(&self) -> Option<&'a VbiosPwrPolicyTable> {
+        self.table.filter(|table| table.is_valid())
     }
-    put(dst, at + 0xd8, 1);
+
+    /// Slot and type of the policy of index `k` (reply byte `+0x44 + k`).
+    fn policy(&self, k: u8) -> Option<(usize, u8)> {
+        match self.table() {
+            _ if k > PWR_POLICY_IDX_MAX => None,
+            Some(table) => {
+                let slot = table.reply[0x44 + usize::from(k)];
+                let kind = || table.reply[pwr_policy_at(usize::from(slot)) + 4];
+                table.has(slot).then(|| (usize::from(slot), kind()))
+            }
+            None => (k == 1 && self.limits.is_some()).then_some((0, 3)),
+        }
+    }
+
+    /// The board policy, in the order that NVML reads the indices.
+    fn board(&self) -> Option<(usize, u8)> {
+        self.policy(1)
+            .or_else(|| self.policy(8))
+            .or_else(|| self.policy(3))
+    }
+
+    /// The limit in force of the board policy: `limit_mw`, or the rated limit when that is 0. Without
+    /// limits of this board, `limit_mw` is another board's: then the rated limit of the table.
+    pub fn limit_in_force(&self, limit_mw: u32) -> Option<u32> {
+        let limit = match self.limits {
+            Some(limits) => resolved_limit_mw(limit_mw, limits.default_mw),
+            None => {
+                let (slot, _) = self.board()?;
+                get(&self.table()?.reply, pwr_policy_at(slot) + 0x0c)
+            }
+        };
+        (limit != 0).then_some(limit)
+    }
+
+    /// Without a table, the board policy at `record` has the limits of the driver. A table has its own,
+    /// with the changes that stock makes for some boards.
+    fn put_limits(&self, record: &mut [u8]) {
+        if let (None, Some(limits)) = (self.table(), self.limits) {
+            put(record, 8, limits.min_mw);
+            put(record, 0x0c, limits.default_mw);
+            put(record, 0x10, limits.max_mw);
+        }
+    }
 }
 
-/// `0x2080a618` on a Tesla P100 PCIe 16 GB: stock's policy table with the board limits of this GPU. A table to read:
-/// nothing here acts on a policy. The type words of policies 3, 4, 7 and 10 name channels 3 and 4,
-/// which the Tesla P100 `0x2080a612` mask `0xcff` holds (stock divergence SD-268).
+/// `0x2080a618` (`_nv058593rm`, 8,620 B).
 #[inline(never)]
-pub fn gp100_pcie_pwr_policy_info(limits: PwrLimits, params: &mut [u8]) -> NvStatus {
-    if params.len() < 8620 {
+pub fn pmgr_pwr_policy_info(policies: PwrPolicies<'_>, params: &mut [u8]) -> NvStatus {
+    if params.len() < LEN_PMGR_PWR_POLICY_GET_INFO {
         return status::INVALID_PARAM_STRUCT;
     }
-    zero_slice(params);
-    let board = [limits.min_mw, limits.default_mw, limits.max_mw];
-    // By reference: a copy of the tables would be a call of `memcpy`.
-    for (index, kind, rated) in &GP100_PCIE_PWR_POLICIES {
-        let at = PWR_POLICY_ENTRY_BASE + index * PWR_POLICY_ENTRY_STRIDE;
-        let mw = if *index == GP100_PCIE_BOARD_POLICY {
-            &board
-        } else {
-            rated
-        };
-        write_gp100_pwr_policy_entry(params, at, *kind, mw);
-    }
-    for &(at, words) in &GP100_PCIE_PWR_POLICY_WORDS {
-        for (i, &word) in words.iter().enumerate() {
-            put(params, at + 4 * i, word);
+    if let Some(table) = policies.table() {
+        pmgr_pwr_policy_info_with_vbios(table, false, params);
+    } else {
+        zero_slice(params);
+        for off in [0x28, 0x54] {
+            put(params, off, 0x00ff_ffff);
         }
+        for off in [0x44, 0x48, 0x4c, 0x50] {
+            put(params, off, u32::MAX);
+        }
+        for off in [0x215c, 0x2164, 0x216c, 0x2174] {
+            put(params, off, 0xff);
+        }
+        put(params, 0x217c, 0x7fff_ffff);
+        if policies.limits.is_some() {
+            // The board limit at slot 0: the policy of index 1 and NVML's first choice.
+            put(params, 0, 0x130);
+            put(params, 4, 1);
+            put(params, 0x10, 1);
+            (params[0x28], params[0x45]) = (0, 0);
+            put_board_limit_record(&mut params[pwr_policy_at(0)..], 0x30, 0, [0; 2]);
+        }
+    }
+    if let Some((slot, _)) = policies.board() {
+        policies.put_limits(&mut params[pwr_policy_at(slot)..]);
     }
     status::OK
 }
 
-const GV100_PWR_POLICY_IDX_MAP: &[(u8, usize)] = &[(1, 4), (4, 15)];
-const GP100_PCIE_PWR_POLICY_IDX_MAP: &[(u8, usize)] =
-    &[(1, GP100_PCIE_BOARD_POLICY), (4, 15), (5, 14)];
-
-fn resolve_pwr_policy_idx(idx: u8, map: &[(u8, usize)]) -> Result<usize, NvStatus> {
-    if idx > PWR_POLICY_IDX_MAX {
-        return Err(status::NOT_SUPPORTED);
-    }
-    match map.iter().find(|&&(k, _)| k == idx) {
-        Some(&(_, v)) => Ok(v),
-        None => Err(status::NOT_SUPPORTED),
-    }
-}
-
-fn pwr_policy_idx_dst<'a>(
-    params: &'a mut [u8],
-    map: &[(u8, usize)],
-) -> Result<(usize, usize, usize, &'a mut [u8; PWR_POLICY_ENTRY_STRIDE]), NvStatus> {
-    if params.len() < LEN_PMGR_PWR_POLICY_IDX_INFO_GET {
-        return Err(status::INVALID_PARAM_STRUCT);
-    }
-    let slot = resolve_pwr_policy_idx(params[0], map)?;
-    let start = PWR_POLICY_ENTRY_BASE + slot * PWR_POLICY_ENTRY_STRIDE;
-    let dst = match params[4..].first_chunk_mut::<PWR_POLICY_ENTRY_STRIDE>() {
-        Some(dst) => dst,
-        None => return Err(status::INVALID_PARAM_STRUCT),
-    };
-    Ok((slot, start, start + PWR_POLICY_ENTRY_STRIDE, dst))
-}
-
 /// Returns whether stock 580.178.04 `_nv053652rm` (`PWR_POLICY`) plus its policy subclass
 /// `getInfo` (`0x00` `_nv015785rm` + `_nv053583rm`/`_nv053580rm`, `0x03` `_nv015783rm`,
-/// `0x0b` `_nv015791rm` -> `_nv053646rm` + `_nv053584rm`) writes byte `off` of the 228-byte
+/// `0x0b` `_nv015791rm` -> `_nv053646rm` + `_nv053584rm`, the others as in
+/// [`PWR_POLICY_COPIES`]) writes byte `off` of the 228-byte
 /// `NV2080_CTRL_PMGR_PWR_POLICY_INFO` struct; alignment padding and unused union tail bytes
 /// return `false` and stay untouched as in stock.
-fn pwr_policy_idx_byte_written(version: u8, policy_type: u8, static_flag: u8, off: usize) -> bool {
+pub(crate) fn pwr_policy_idx_byte_written(
+    version: u8,
+    policy_type: u8,
+    static_flag: u8,
+    off: usize,
+) -> bool {
     if off == 0
         || (0x04..=0x06).contains(&off)
         || (0x08..=0x25).contains(&off)
@@ -6545,150 +7038,61 @@ fn pwr_policy_idx_byte_written(version: u8, policy_type: u8, static_flag: u8, of
                 || off == 0x34
                 || (0x36..=0x3c).contains(&off)
         }
-        _ => false,
+        _ => PWR_POLICY_COPIES.iter().any(|&(kinds, to, _, len)| {
+            let at = off.wrapping_sub(usize::from(to));
+            kinds >> policy_type & 1 != 0 && at < usize::from(len)
+        }),
     }
 }
 
-/// Zeroes only the stock-written field bytes of `dst` for `(version, policy_type, static_flag)`,
-/// leaving C-struct padding and unused union tail bytes untouched.
-pub(crate) fn zero_pwr_policy_idx_written(
-    dst: &mut [u8; PWR_POLICY_ENTRY_STRIDE],
-    version: u8,
-    policy_type: u8,
-    static_flag: u8,
-) {
-    let mut zero_ranges = |ranges: &[(usize, usize)]| {
-        for &(off, len) in ranges {
-            crate::le::idx::zero(&mut dst[off..off + len]);
-        }
-    };
-    zero_ranges(&[(0x00, 1), (0x04, 3), (0x08, 0x1e)]);
-    if version > 0x2f {
-        zero_ranges(&[(0xd8, 3), (0xdc, 6)]);
-    }
-    match policy_type {
-        0x00 => {
-            zero_ranges(&[(0x2c, 0x38), (0x65, 9), (0xad, 2), (0xb0, 0x25)]);
-            if static_flag == 0 {
-                zero_ranges(&[(0x70, 0x3c)]);
-            } else {
-                zero_ranges(&[(0x70, 0x15), (0x88, 0x24)]);
-            }
-        }
-        0x03 => zero_ranges(&[(0x28, 3)]),
-        0x0b => zero_ranges(&[(0x28, 1), (0x2c, 7), (0x34, 1), (0x36, 7)]),
-        _ => {}
-    }
-}
-
-pub(crate) fn put_pwr_policy_idx_word(
-    dst: &mut [u8; PWR_POLICY_ENTRY_STRIDE],
-    off: usize,
-    word: u32,
-    version: u8,
-    policy_type: u8,
-    static_flag: u8,
-) {
-    for i in 0..4usize {
-        if off + i < PWR_POLICY_ENTRY_STRIDE
-            && pwr_policy_idx_byte_written(version, policy_type, static_flag, off + i)
-        {
-            dst[off + i] = (word >> (i * 8)) as u8;
-        }
-    }
-}
-
-/// `0x2080a61c` `_nv058595rm` (`NV2080_CTRL_CMD_PMGR_PWR_POLICY_IDX_INFO_GET`, 232 bytes):
-/// resolves `policyIdx = params[0]` (`0..=0x12`, `_nv015619rm`) against the semantic
-/// `policyIdxs[0..19]` table exposed by [`pmgr_pwr_policy_info_for_limits`] (`+0x44..+0x57`) and
-/// writes only the stock-populated fields of the 228-byte `NV2080_CTRL_PMGR_PWR_POLICY_INFO`
-/// (`_nv053652rm`) into `params[4..232]`, preserving `params[0..4]`, C-struct padding/union tail
-/// bytes, and the entire buffer on error.
+/// `0x2080a61c` `_nv058595rm` (232 bytes): writes the fields that stock writes of the policy of
+/// index `params[0]` (`0..=0x12`, `_nv015619rm`) into `params[4..]`, and keeps the rest and, on an
+/// error, the whole buffer.
 #[inline(never)]
-pub fn pmgr_pwr_policy_idx_info_for_limits(limits: PwrLimits, params: &mut [u8]) -> NvStatus {
-    let (slot, start, end, dst) = match pwr_policy_idx_dst(params, GV100_PWR_POLICY_IDX_MAP) {
-        Ok(v) => v,
-        Err(st) => return st,
+pub fn pmgr_pwr_policy_idx_info(policies: PwrPolicies<'_>, params: &mut [u8]) -> NvStatus {
+    if params.len() < LEN_PMGR_PWR_POLICY_IDX_INFO_GET {
+        return status::INVALID_PARAM_STRUCT;
+    }
+    let Some((slot, kind)) = policies.policy(params[0]) else {
+        return status::NOT_SUPPORTED;
     };
-    let policy_type = if slot == 4 { 0x03 } else { 0x0b };
-    zero_pwr_policy_idx_written(dst, 0x30, policy_type, 0);
-    for &(off, word) in &GV100_PWR_POLICY_INFO_WORDS {
-        if off >= start && off + 4 <= end {
-            put_pwr_policy_idx_word(dst, off - start, word, 0x30, policy_type, 0);
+    let record = policies
+        .table()
+        .map(|table| &table.reply[pwr_policy_at(slot)..][..PWR_POLICY_ENTRY_STRIDE]);
+    let (version, static_flag) = record.map_or((0x30, 0), |r| (r[0], r[0x67]));
+    let dst = &mut params[4..LEN_PMGR_PWR_POLICY_IDX_INFO_GET];
+    for (off, byte) in dst.iter_mut().enumerate() {
+        if pwr_policy_idx_byte_written(version, kind, static_flag, off) {
+            *byte = record.map_or(0, |r| r[off]);
         }
     }
-    if slot == 4 {
-        put(dst, 0x08, limits.min_mw);
-        put(dst, 0x0c, limits.default_mw);
-        put(dst, 0x10, limits.max_mw);
+    if record.is_none() {
+        put_board_limit_record(dst, version, 0, [0; 2]);
+    }
+    if policies.board().is_some_and(|(board, _)| board == slot) {
+        policies.put_limits(dst);
     }
     status::OK
 }
 
-/// `0x2080a61c` on a Tesla P100 PCIe 16 GB (`GP100`, `10de:15f8`): resolves semantic indices
-/// `1` (slot 2, board TGP), `4` (slot 15), and `5` (slot 14) matching
-/// [`gp100_pcie_pwr_policy_info`].
+/// `0x2080a61a` `_nv058592rm` (4,432 bytes): the limit in force of the board policy.
 #[inline(never)]
-pub fn gp100_pcie_pwr_policy_idx_info(limits: PwrLimits, params: &mut [u8]) -> NvStatus {
-    let (slot, start, end, dst) = match pwr_policy_idx_dst(params, GP100_PCIE_PWR_POLICY_IDX_MAP) {
-        Ok(v) => v,
-        Err(st) => return st,
-    };
-    let policy_type = if slot == GP100_PCIE_BOARD_POLICY {
-        0x00
-    } else {
-        0x0b
-    };
-    zero_pwr_policy_idx_written(dst, 0x30, policy_type, 0);
-    let board = [limits.min_mw, limits.default_mw, limits.max_mw];
-    for (index, kind, rated) in &GP100_PCIE_PWR_POLICIES {
-        if *index == slot {
-            let mw = if *index == GP100_PCIE_BOARD_POLICY {
-                &board
-            } else {
-                rated
-            };
-            put_pwr_policy_idx_word(dst, 0, 0x30, 0x30, policy_type, 0);
-            put_pwr_policy_idx_word(dst, 0x04, *kind, 0x30, policy_type, 0);
-            for (i, &value) in mw.iter().enumerate() {
-                put(dst, 0x08 + 4 * i, value);
-                put(dst, 0x14 + 4 * i, u32::MAX);
-            }
-            put_pwr_policy_idx_word(dst, 0xd8, 1, 0x30, policy_type, 0);
-            break;
-        }
-    }
-    for &(at, words) in &GP100_PCIE_PWR_POLICY_WORDS {
-        for (i, &word) in words.iter().enumerate() {
-            let off = at + 4 * i;
-            if off >= start && off + 4 <= end {
-                put_pwr_policy_idx_word(dst, off - start, word, 0x30, policy_type, 0);
-            }
-        }
-    }
-    status::OK
-}
-
-/// `0x2080a61a` on a Tesla P100 PCIe 16 GB: the limit in force is the one of the board policy, as in
-/// [`gp100_pcie_pwr_policy_info`]. Its type is 0 [O], which a GV100 has as 3 in its policy 4. Stock was
-/// observed with the mask of that policy only.
-#[inline(never)]
-pub fn gp100_pcie_pwr_policy_control(
-    limits: PwrLimits,
+pub fn pmgr_pwr_policy_control(
+    policies: PwrPolicies<'_>,
     limit_mw: u32,
     params: &mut [u8],
 ) -> NvStatus {
-    pwr_policy_control((GP100_PCIE_BOARD_POLICY, 0), limits, limit_mw, params)
+    let board = policies.board().zip(policies.limit_in_force(limit_mw));
+    let Some(((index, kind), limit_mw)) = board else {
+        let none = crate::rmapi::gpu::CMD_PMGR_PWR_POLICY_GET_CONTROL;
+        return pmgr_pwr_policy_without_limit(none, params);
+    };
+    pwr_policy_control((index, u32::from(kind)), limit_mw, params)
 }
 
 /// The reply to `0x2080a61a`: the limit in force of one policy, given as (index, type word). A request
 /// without a mask gets the mask of that policy. With any other mask the other policies stay 0.
-fn pwr_policy_control(
-    (index, kind): (usize, u32),
-    limits: PwrLimits,
-    limit_mw: u32,
-    params: &mut [u8],
-) -> NvStatus {
+fn pwr_policy_control((index, kind): (usize, u32), limit_mw: u32, params: &mut [u8]) -> NvStatus {
     if params.len() < 4432 {
         return status::INVALID_PARAM_STRUCT;
     }
@@ -6698,11 +7102,7 @@ fn pwr_policy_control(
     put(params, 0x10, if mask != 0 { mask } else { 1 << index });
     let at = 0x14 + index * 0x7c;
     put(params, at, kind);
-    put(
-        params,
-        at + 4,
-        resolved_limit_mw(limit_mw, limits.default_mw),
-    );
+    put(params, at + 4, limit_mw);
     status::OK
 }
 
@@ -6726,18 +7126,11 @@ pub fn pmgr_pwr_policy_without_limit(cmd: u32, params: &mut [u8]) -> NvStatus {
     }
     match cmd {
         c::CMD_PMGR_PWR_POLICY_GET_INFO => {
-            zero_slice(params);
-            for off in [0x28, 0x54] {
-                put(params, off, 0x00ff_ffff);
-            }
-            for off in [0x44, 0x48, 0x4c, 0x50] {
-                put(params, off, u32::MAX);
-            }
-            for off in [0x215c, 0x2164, 0x216c, 0x2174] {
-                put(params, off, 0xff);
-            }
-            put(params, 0x217c, 0x7fff_ffff);
-            status::OK
+            let none = PwrPolicies {
+                table: None,
+                limits: None,
+            };
+            pmgr_pwr_policy_info(none, params)
         }
         c::CMD_PMGR_PWR_POLICY_GET_CONTROL => {
             zero_slice(params);
@@ -6924,25 +7317,19 @@ fn resolved_limit_mw(limit_mw: u32, default_mw: u32) -> u32 {
     }
 }
 
-/// Architecture-aware `0x2080a61d` (`NV2080_CTRL_CMD_PMGR_PWR_POLICY_IDX_LIMIT_ARB_INPUT_GET`).
-#[inline(never)]
-pub fn pmgr_pwr_policy_limit_arb_input_get_for_limits(
-    limits: PwrLimits,
-    limit_mw: u32,
-    params: &mut [u8],
-) -> NvStatus {
-    if params.len() < 12 {
-        return status::INVALID_PARAM_STRUCT;
-    }
-    put(params, 4, resolved_limit_mw(limit_mw, limits.default_mw));
-    status::OK
-}
-
 /// 0x2080a61d `_nv058596rm` (`NV2080_CTRL_CMD_PMGR_PWR_POLICY_IDX_LIMIT_ARB_INPUT_GET`,
 /// 12 bytes): returns the active arbitrated input limit in mW.
 #[inline(never)]
 pub fn pmgr_pwr_policy_limit_arb_input_get_mw(limit_mw: u32, params: &mut [u8]) -> NvStatus {
-    pmgr_pwr_policy_limit_arb_input_get_for_limits(GV100_PWR_LIMITS, limit_mw, params)
+    if params.len() < 12 {
+        return status::INVALID_PARAM_STRUCT;
+    }
+    put(
+        params,
+        4,
+        resolved_limit_mw(limit_mw, PMGR_PWR_LIMIT_DEFAULT_MW),
+    );
+    status::OK
 }
 
 /// 0x2080a61d with default 300,000 mW limit.
@@ -6951,106 +7338,58 @@ pub fn pmgr_pwr_policy_limit_arb_input_get(params: &mut [u8]) -> NvStatus {
     pmgr_pwr_policy_limit_arb_input_get_mw(PMGR_PWR_LIMIT_DEFAULT_MW, params)
 }
 
-/// `0x2080a629` `_nv058599rm` -> `_nv051706rm` (`limitId = 7`, 12 bytes):
-/// resolves `policyIdx = params[0]` (`0..=0x12`, `_nv015619rm`) and dispatches
-/// `pPolicy->0x2c0`. Non-`TOTAL_GPU` policies inherit `_nv015696rm` (`NOT_SUPPORTED`);
-/// `TOTAL_GPU` (GP100 PCIe slot 2, `bSupported=1, bEnabled=0`) hits `_nv015700rm` ->
-/// `_nv053537rm`, returning `OK` without modifying `params`.
+/// `0x2080a629` `_nv058599rm` -> `_nv051706rm` (`limitId = 7`, 12 bytes): the policy of index
+/// `params[0]`. Only `TOTAL_GPU` (type 0, `bSupported=1, bEnabled=0`: `_nv015700rm` ->
+/// `_nv053537rm`) answers, without changing `params`; the others inherit `_nv015696rm`.
 #[inline(never)]
 pub fn pmgr_pwr_policy_idx_tgp_limit_arb_input_get(
-    is_gp100_pcie: bool,
+    policies: PwrPolicies<'_>,
     params: &mut [u8],
 ) -> NvStatus {
     if params.len() < 12 {
         return status::INVALID_PARAM_STRUCT;
     }
-    let map = if is_gp100_pcie {
-        GP100_PCIE_PWR_POLICY_IDX_MAP
-    } else {
-        GV100_PWR_POLICY_IDX_MAP
-    };
-    let slot = match resolve_pwr_policy_idx(params[0], map) {
-        Ok(slot) => slot,
-        Err(st) => return st,
-    };
-    if is_gp100_pcie && slot == GP100_PCIE_BOARD_POLICY {
-        status::OK
-    } else {
-        status::NOT_SUPPORTED
+    match policies.policy(params[0]) {
+        Some((_, 0)) => status::OK,
+        _ => status::NOT_SUPPORTED,
     }
 }
 
-/// `0x2080a62b` `_nv058601rm` -> `_nv051708rm` (`limitId = 7`, 8 bytes):
-/// resolves `policyIdx = params[0]` (`0..=0x12`, `_nv015619rm`) and dispatches
-/// `pPolicy->0x2c8`. Both base `PWR_POLICY` (`_nv015706rm`) and `TOTAL_GPU` with
-/// `bSupported=1, bEnabled=0` (`_nv015710rm` -> `_nv053539rm`) return `OK` without
-/// modifying `params`.
+/// `0x2080a62b` `_nv058601rm` -> `_nv051708rm` (`limitId = 7`, 8 bytes): every policy answers
+/// without changing `params` (`_nv015706rm`, and `_nv015710rm` -> `_nv053539rm` for `TOTAL_GPU`).
 #[inline(never)]
 pub fn pmgr_pwr_policy_idx_tgp_limit_arb_output_get(
-    is_gp100_pcie: bool,
+    policies: PwrPolicies<'_>,
     params: &mut [u8],
 ) -> NvStatus {
     if params.len() < 8 {
         return status::INVALID_PARAM_STRUCT;
     }
-    let map = if is_gp100_pcie {
-        GP100_PCIE_PWR_POLICY_IDX_MAP
-    } else {
-        GV100_PWR_POLICY_IDX_MAP
-    };
-    match resolve_pwr_policy_idx(params[0], map) {
-        Ok(_) => status::OK,
-        Err(st) => st,
+    match policies.policy(params[0]) {
+        Some(_) => status::OK,
+        None => status::NOT_SUPPORTED,
     }
-}
-
-/// Architecture-aware `0x2080a61f` (`NV2080_CTRL_CMD_PMGR_PWR_POLICY_IDX_LIMIT_ARB_OUTPUT_GET`).
-#[inline(never)]
-pub fn pmgr_pwr_policy_limit_get_for_limits(
-    limits: PwrLimits,
-    limit_mw: u32,
-    params: &mut [u8],
-) -> NvStatus {
-    if params.len() < 8 {
-        return status::INVALID_PARAM_STRUCT;
-    }
-    put(params, 4, resolved_limit_mw(limit_mw, limits.default_mw));
-    status::OK
 }
 
 /// 0x2080a61f `_nv058598rm` (`NV2080_CTRL_CMD_PMGR_PWR_POLICY_IDX_LIMIT_ARB_OUTPUT_GET`,
 /// 8 bytes): returns the active power policy limit in mW.
 #[inline(never)]
 pub fn pmgr_pwr_policy_limit_get_mw(limit_mw: u32, params: &mut [u8]) -> NvStatus {
-    pmgr_pwr_policy_limit_get_for_limits(GV100_PWR_LIMITS, limit_mw, params)
+    if params.len() < 8 {
+        return status::INVALID_PARAM_STRUCT;
+    }
+    put(
+        params,
+        4,
+        resolved_limit_mw(limit_mw, PMGR_PWR_LIMIT_DEFAULT_MW),
+    );
+    status::OK
 }
 
 /// 0x2080a61f with default 300,000 mW limit.
 #[inline(never)]
 pub fn pmgr_pwr_policy_limit_get(params: &mut [u8]) -> NvStatus {
     pmgr_pwr_policy_limit_get_mw(PMGR_PWR_LIMIT_DEFAULT_MW, params)
-}
-
-/// Architecture-aware `0x2080a61a` (`NV2080_CTRL_CMD_PMGR_PWR_POLICY_GET_CONTROL`).
-#[inline(never)]
-pub fn pmgr_pwr_policy_control_for_limits(
-    limits: PwrLimits,
-    limit_mw: u32,
-    params: &mut [u8],
-) -> NvStatus {
-    pwr_policy_control((4, 0x3), limits, limit_mw, params)
-}
-
-/// 0x2080a61a `_nv058592rm` (`NV2080_CTRL_CMD_PMGR_PWR_POLICY_GET_CONTROL`, 4432 bytes).
-#[inline(never)]
-pub fn pmgr_pwr_policy_control_mw(limit_mw: u32, params: &mut [u8]) -> NvStatus {
-    pmgr_pwr_policy_control_for_limits(GV100_PWR_LIMITS, limit_mw, params)
-}
-
-/// 0x2080a61a with default 300,000 mW limit.
-#[inline(never)]
-pub fn pmgr_pwr_policy_control(params: &mut [u8]) -> NvStatus {
-    pmgr_pwr_policy_control_mw(PMGR_PWR_LIMIT_DEFAULT_MW, params)
 }
 
 /// 0x2080a0a7 `_nv058503rm` (`NV2080_CTRL_CMD_PERF_PSTATES_GET_INFO`, 14988 bytes):
@@ -8335,6 +8674,156 @@ pub fn perf_vfe_vars_control_tesla(clocks: &VbiosTeslaClocks, params: &mut [u8])
     status::OK
 }
 
+fn for_each_vfe_var_index(clocks: &VbiosTeslaClocks, mut f: impl FnMut(usize) -> bool) {
+    for (b, &mask_b) in clocks.vfe_var_mask.iter().enumerate() {
+        if mask_b == 0 {
+            continue;
+        }
+        for bit in 0..8usize {
+            let idx = b * 8 + bit;
+            if (mask_b & (1u8 << bit)) == 0 || idx >= MAX_VFE_VARS {
+                continue;
+            }
+            if !f(idx) {
+                return;
+            }
+        }
+    }
+}
+
+/// `0x2080a0b1` (`NV2080_CTRL_CMD_PERF_VFE_VARS_GET_INFO`, `51,040` B = `0x28 + 255 * 0xc8`)
+/// from VBIOS VFE Table 3.0 (`_nv058548rm` -> `_nv060260rm` -> `_nv017946rm` -> `_nv016534rm` ->
+/// `_nv060296rm`/`_nv060295rm`/`_nv016478rm.._nv016487rm`) and `BIT 'V'` (`_nv000270rm`).
+#[inline(never)]
+pub fn perf_vfe_vars_info_tesla(clocks: &VbiosTeslaClocks, params: &mut [u8]) -> NvStatus {
+    if params.len() < 0xc760 {
+        return status::INVALID_PARAM_STRUCT;
+    }
+    if !clocks.vfe_vars_read || !clocks.vfe_var_info_read {
+        return status::INVALID_STATE;
+    }
+    // Validate fuse VFIELD blocks before writing anything to `params`.
+    let mut vfields_ok = true;
+    for_each_vfe_var_index(clocks, |idx| {
+        if clocks.vfe_vars[idx][0] == 0x07 {
+            let p0 = crate::le::idx::u32(&clocks.vfe_var_info[idx], 0);
+            let c0 = vfe_vfield_count(clocks, p0 as u8);
+            let c1 = vfe_vfield_count(clocks, (p0 >> 8) as u8);
+            if c0 == 0 || c0 > 3 || c1 == 0 || c1 > 3 {
+                vfields_ok = false;
+                return false;
+            }
+        }
+        true
+    });
+    if !vfields_ok {
+        return status::INVALID_STATE;
+    }
+    params[0] = 0xff;
+    crate::le::idx::zero(&mut params[1..4]);
+    crate::le::idx::copy(&mut params[4..36], &clocks.vfe_var_mask);
+    params[35] &= 0x7f;
+    crate::le::idx::zero(&mut params[36..0x28]);
+    // `_nv016533rm`: `1` when `pPerf == NULL || *(u8*)(pPerf + 0x7a5) == 0` (Pascal), else `2`.
+    params[0x26] = 1;
+    for_each_vfe_var_index(clocks, |idx| {
+        let at = 0x28 + idx * 0xc8;
+        crate::le::idx::zero(&mut params[at..at + 0xc8]);
+        let rm_type = clocks.vfe_vars[idx][0];
+        let raw = &clocks.vfe_var_info[idx];
+        let p0 = crate::le::idx::u32(raw, 0);
+        let p1 = crate::le::idx::u32(raw, 4);
+        let def_lo = crate::le::idx::u32(raw, 8);
+        let def_hi = crate::le::idx::u32(raw, 12);
+        // `_nv060296rm` -> `_nv018078rm`: super.type and type.
+        params[at] = rm_type;
+        params[at + 1] = rm_type;
+        match rm_type {
+            // `_nv016478rm` / `_nv016479rm` (DERIVED_PRODUCT / DERIVED_SUM).
+            0x02 | 0x03 => {
+                params[at + 0x05] = p0 as u8;
+                params[at + 0x06] = (p0 >> 8) as u8;
+            }
+            // `_nv016480rm` (SINGLE_CALLER_SPECIFIED).
+            0x05 => params[at + 0x01] = if (p0 & 1) != 0 { (p0 >> 8) as u8 } else { 0xff },
+            // `_nv016483rm` / `_nv016484rm` via `_nv060295rm` (SINGLE_SENSED_FUSE / _0D).
+            0x07 | 0x0d => {
+                let inv = (p0 & 0x0400_0000) != 0;
+                let scale = (p0 >> 16) as u8;
+                params[at + 0x18] = u8::from((p0 & 0x0200_0000) != 0);
+                crate::le::idx::put_u32(params, at + 0x1c, p1);
+                params[at + 0x34] = if inv { !scale } else { scale };
+                params[at + 0x35] = u8::from(inv);
+                // `_nv060314rm` (via `_nv016524rm`/`_nv016525rm`) sets `obj+0x220 = 1, obj+0x221 = 0`;
+                // `_nv060295rm` exports `obj+0x21e` as a dword to `params[at + 0x34..0x38]`.
+                // Note: `+0x05` (`obj+0x21c`), `+0x28` (`obj+0x21d`), and the mirrored u32 pairs
+                // `+0x0c`/`+0x2c` (`obj+0x208`) and `+0x14`/`+0x30` (`obj+0x210`) are populated by
+                // PMU state updates via `_nv016470rm`/`_nv016471rm` -> `_nv060266rm` and stay `0`
+                // until live fuse/PMU plumbing is wired.
+                params[at + 0x36] = 1;
+                params[at + 0x38] = ((p0 >> 24) & 1) as u8;
+                crate::le::idx::put_u32(params, at + 0x3c, def_lo);
+                crate::le::idx::put_u32(params, at + 0x40, def_hi);
+                params[at + 0x44] = p0 as u8;
+                params[at + 0x45] = (p0 >> 8) as u8;
+                if rm_type == 0x07 {
+                    write_vfe_vfield_block(clocks, p0 as u8, &mut params[at + 0x48..at + 0x88]);
+                    write_vfe_vfield_block(
+                        clocks,
+                        (p0 >> 8) as u8,
+                        &mut params[at + 0x88..at + 0xc8],
+                    );
+                }
+            }
+            // `_nv016487rm` (SINGLE_SENSED_TEMP).
+            0x08 => {
+                params[at + 0x05] = p0 as u8;
+                params[at + 0x06] = ((p0 >> 24) & 1) as u8;
+            }
+            // `_nv060296rm` only (SINGLE_FREQUENCY).
+            0x09 => {}
+            // `_nv016481rm` (SINGLE_VOLTAGE).
+            0x0a => params[at + 0x01] = p0 as u8,
+            // `_nv016482rm` (kind 0x08).
+            0x0b => {
+                params[at + 0x05] = p0 as u8;
+                params[at + 0x06] = ((p0 >> 8) & 0xf) as u8;
+                params[at + 0x07] = ((p0 >> 16) & 1) as u8;
+                crate::le::idx::put_u32(params, at + 0x08, p1);
+            }
+            // `_nv016486rm` (kind 0x0b).
+            0x11 => {
+                crate::le::idx::put_u16(params, at + 0x06, p0 as u16);
+                params[at + 0x08] = ((p0 >> 16) & 7) as u8;
+            }
+            _ => {}
+        }
+        true
+    });
+    status::OK
+}
+
+fn vfe_vfield_count(clocks: &VbiosTeslaClocks, id: u8) -> usize {
+    let n = usize::from(clocks.vfe_vfield_count).min(MAX_VFE_VFIELDS);
+    clocks.vfe_vfields[..n]
+        .iter()
+        .filter(|r| r[0] == id)
+        .count()
+}
+
+fn write_vfe_vfield_block(clocks: &VbiosTeslaClocks, id: u8, dst: &mut [u8]) {
+    let n = usize::from(clocks.vfe_vfield_count).min(MAX_VFE_VFIELDS);
+    let mut count = 0usize;
+    for row in &clocks.vfe_vfields[..n] {
+        if row[0] == id && count < 3 {
+            let off = 4 + count * 20;
+            crate::le::idx::copy(&mut dst[off..off + 20], &row[1..21]);
+            count += 1;
+        }
+    }
+    dst[0] = count as u8;
+}
+
 /// `0x20809027` (`NV2080_CTRL_CMD_CLK_CLK_FREQ_CONTROLLERS_GET_CONTROL`, 5520 B) on Tesla P4/P40
 /// from VBIOS Frequency Controller Table 1.0 (`_nv057535rm` -> `_nv012678rm` -> `_nv017919rm` ->
 /// `_nv012676rm` -> `_nv012662rm` -> `_nv020389rm` -> `_nv018077rm`).
@@ -8888,13 +9377,16 @@ pub fn perf_vpstates_control_gp100(params: &mut [u8]) -> NvStatus {
     status::OK
 }
 
-/// Extracts live GPU temperature in degrees C from a successful
-/// `0x2080_0513` (`NV2080_CTRL_CMD_THERMAL_SYSTEM_EXECUTE_V2`) reply.
-pub fn parse_thermal_system_execute_v2_temp_c(params: &[u8]) -> Option<u32> {
+/// Extracts the raw executed `0x1500` arg-0 reading from a successful
+/// `0x2080_0513` (`NV2080_CTRL_CMD_THERMAL_SYSTEM_EXECUTE_V2`) reply without
+/// range filtering, so callers can distinguish a present-but-invalid sensor
+/// reading (`Some(0)` / `Some(151)`) from an absent `0x1500` instruction (`None`).
+pub fn parse_thermal_system_execute_v2_raw_temp_c(params: &[u8]) -> Option<u32> {
     if params.len() < 1432 || get(params, 0) != 1 || get(params, 8) != 0x2c {
         return None;
     }
     let count = (get(params, 20) as usize).min(32);
+    let mut first_invalid: Option<u32> = None;
     for i in 0..count {
         let base = 24 + 44 * i;
         if get(params, base) != 0 || get(params, base + 4) == 0 {
@@ -8902,16 +9394,26 @@ pub fn parse_thermal_system_execute_v2_temp_c(params: &[u8]) -> Option<u32> {
         }
         let opcode = get(params, base + 8);
         let arg = get(params, base + 12);
-        // 0x1500 = NV2080_CTRL_THERMAL_SYSTEM_GET_CURRENT_TEMP_OPCODE (arg 0 = GPU sensor).
+        // 0x1500 = NV2080_CTRL_THERMAL_SYSTEM_GET_STATUS_SENSOR_READING_OPCODE (arg 0 = GPU sensor).
         // Do not match 0x101 (GET_INFO_TARGET_TYPE) or 0x301 (GET_INFO_PROVIDER_TYPE).
         if opcode == 0x1500 && arg == 0 {
             let temp = get(params, base + 16);
-            if (1..=150).contains(&temp) {
+            if crate::gpu::hwmon_telemetry::gsp_valid_temp_c(temp).is_some() {
                 return Some(temp);
+            }
+            if first_invalid.is_none() {
+                first_invalid = Some(temp);
             }
         }
     }
-    None
+    first_invalid
+}
+
+/// Extracts live GPU temperature in degrees C from a successful
+/// `0x2080_0513` (`NV2080_CTRL_CMD_THERMAL_SYSTEM_EXECUTE_V2`) reply.
+pub fn parse_thermal_system_execute_v2_temp_c(params: &[u8]) -> Option<u32> {
+    parse_thermal_system_execute_v2_raw_temp_c(params)
+        .filter(|&temp| crate::gpu::hwmon_telemetry::gsp_valid_temp_c(temp).is_some())
 }
 
 /// Extracts `(event_id, temp_c)` from a successful
@@ -9320,11 +9822,8 @@ impl BoostAndSteps {
         image: &mut VbiosImage<impl FnMut(u32) -> Option<u32>>,
         perf: &Token,
     ) -> Result<Self, VbiosError> {
-        let at = image.pointer(perf, 0x30)?;
-        let boost = image.header(at, Shape::CountLast, |v| (v == 0x11).then_some((6, 6)))?;
-        let at = image.pointer(perf, 0x34)?;
-        let ranges = image.header(at, Shape::Plain, |v| (v == 0x10).then_some((7, 8)))?;
-        let steps = image.second_rows(ranges)?;
+        let boost = boost11(image, perf)?;
+        let Cstep { ranges, steps } = cstep10(image, perf)?;
         // Header size and row sizes must be the known ones.
         if !matches!(boost.form(), [6, 6, _, 6, _])
             || !matches!(ranges.form(), [7, 8, ..])
@@ -9404,21 +9903,6 @@ impl BoostAndSteps {
         }
         Ok(PstateRanges { gpc2_khz, sys2_khz })
     }
-}
-
-/// The only BOOST or CSTEP row for the graphics clock (domain 0) of the P-state with this byte.
-fn gpc_row(
-    image: &mut VbiosImage<impl FnMut(u32) -> Option<u32>>,
-    table: Table,
-    pstate: u8,
-) -> Result<u32, VbiosError> {
-    let mut only = None;
-    for row in table.entries() {
-        if image.u16(row)? & 0x3ff == u16::from(pstate) << 5 && only.replace(row).is_some() {
-            return Err(VbiosError::Version);
-        }
-    }
-    only.ok_or(VbiosError::Absent)
 }
 
 /// How SYS2CLK follows GPC2CLK in one P-state.
@@ -9546,7 +10030,25 @@ fn gp102_low_sys_board(
         (b"G6110031450", 0x015d_adb3),
         (b"G6110032450", 0x015d_adb3),
     ];
-    prom_board_listed_image(image, &BOARDS)?.ok_or(VbiosError::Unread)
+    bit_board_listed(image, &BOARDS)
+}
+
+/// [`prom_board_listed`] over a shared image. An image without an `'i'` token is an error.
+pub(crate) fn bit_board_listed(
+    image: &mut VbiosImage<impl FnMut(u32) -> Option<u32>>,
+    boards: &[(&[u8], u32)],
+) -> Result<bool, VbiosError> {
+    prom_board_listed_image(image, boards)?.ok_or(VbiosError::Unread)
+}
+
+/// [`bit_board_listed`] for a value that stock changes on some boards: an image that does not name its
+/// board keeps the value of the VBIOS.
+fn board_changed(
+    image: &mut VbiosImage<impl FnMut(u32) -> Option<u32>>,
+    boards: &[(&[u8], u32)],
+) -> Result<bool, VbiosError> {
+    let named = if_present(image.token(BitTokenId::InternalUse, 0..=2, 0))?.is_some();
+    Ok(named && bit_board_listed(image, boards)?)
 }
 
 /// Whether the board is in one of stock's lists (`_nv060129rm`): project and board SKU and, where the
@@ -9580,7 +10082,8 @@ fn prom_board_listed_image<R: FnMut(u32) -> Option<u32>>(
     }))
 }
 
-fn board_listed_fields(
+/// The rule of [`prom_board_listed`] for a BIT `'i'` token at `info`. A `?` in a name is any character.
+pub(crate) fn board_listed_fields(
     info: u32,
     build: u32,
     boards: &[(&[u8], u32)],
@@ -9592,6 +10095,9 @@ fn board_listed_fields(
         }
         let mut same = true;
         for (index, expected) in name.iter().enumerate() {
+            if *expected == b'?' {
+                continue;
+            }
             let at = info
                 + if index < 8 {
                     0x34 + index as u32
@@ -9657,7 +10163,8 @@ pub fn read_prom_no_customer_boost(
 }
 
 /// On GP102 to GP108 (Virtual P-state Table 2.0/2.1): no row for "Max Customer Boost" when the header
-/// has no CUDA_MAX byte, when that byte names no row, or when the row has no P-state.
+/// has no CUDA_MAX byte, when that byte names no row, when the row has no P-state, or when stock takes
+/// the row away.
 fn no_customer_boost_gp10x(
     image: &mut VbiosImage<impl FnMut(u32) -> Option<u32>>,
 ) -> Result<bool, VbiosError> {
@@ -9670,7 +10177,7 @@ fn no_customer_boost_gp10x(
         return Ok(true);
     }
     let entry = table.entry(cuda).ok_or(VbiosError::Bounds)?;
-    Ok(!(1..=0x0f).contains(&image.u8(entry)?))
+    Ok(!(1..=0x0f).contains(&image.u8(entry)?) || cuda_max_removed(image)?)
 }
 
 /// The supported reference points of a GM107 board (`chip` as for [`read_prom_max_clocks`]), the
@@ -9834,6 +10341,8 @@ const PASCAL_UTILSCLK_KHZ: u32 = 108_000;
 pub const MAX_FREQ_CONTROLLERS: usize = 32;
 /// Maximum VFE variables in `BOARDOBJGRP_E255` (`0..=254`, `_nv013100rm` / `_nv016530rm`).
 pub const MAX_VFE_VARS: usize = 255;
+/// Maximum `BIT 'V'` VFIELD entries cached for `0x2080a0b1` `SINGLE_SENSED_FUSE` (`_nv000270rm`).
+pub const MAX_VFE_VFIELDS: usize = 32;
 /// Maximum VFE equations cached from VBIOS VFE Table 3.0 (`0..=254`, `_nv013056rm` / `0x2080a0b5`).
 /// Pascal Tesla P4/P40 VBIOSes stay below 255 equations and omit Ampere+ `kind == 7`; wider
 /// `BOARDOBJGRP_E2048` (`> 255` entries), `kind == 7`, and empty tables fail closed.
@@ -9908,6 +10417,12 @@ pub struct VbiosTeslaClocks {
     pub vfe_polling_period_ms: u8,
     pub vfe_var_mask: [u8; 32],
     pub vfe_vars: [[u8; 17]; MAX_VFE_VARS],
+    /// Raw VFE Table 3.0 per-variable fields `[p0(4), p1(4), def_lo(4), def_hi(4)]` for `0x2080a0b1`.
+    pub vfe_var_info_read: bool,
+    pub vfe_var_info: [[u8; 16]; MAX_VFE_VARS],
+    /// `BIT 'V'` v1 VFIELD descriptor slots `[id, 20-byte slot]` for `0x2080a0b1` fuse vars.
+    pub vfe_vfield_count: u8,
+    pub vfe_vfields: [[u8; 21]; MAX_VFE_VFIELDS],
     /// VFE Table 3.0 (`BIT 'P'` v2 `+0x20`) equations for `0x2080a0b5`:
     /// `[rm_type, var_idx, nxt_lo, nxt_hi, output_type, idx0_lo, idx0_hi, idx1_lo, idx1_hi]`.
     pub vfe_equs_read: bool,
@@ -9953,6 +10468,10 @@ impl VbiosTeslaClocks {
         vfe_polling_period_ms: 0,
         vfe_var_mask: [0; 32],
         vfe_vars: [[0; 17]; MAX_VFE_VARS],
+        vfe_var_info_read: false,
+        vfe_var_info: [[0; 16]; MAX_VFE_VARS],
+        vfe_vfield_count: 0,
+        vfe_vfields: [[0; 21]; MAX_VFE_VFIELDS],
         vfe_equs_read: false,
         vfe_equ_mask: [0; 32],
         vfe_equs: [[0; 9]; MAX_VFE_EQUS],
@@ -10016,9 +10535,21 @@ impl VbiosTeslaClocks {
 
     fn clear_vfe_vars(&mut self) {
         self.vfe_vars_read = false;
+        self.vfe_var_info_read = false;
         self.vfe_polling_period_ms = 0;
         crate::le::idx::zero(&mut self.vfe_var_mask);
         for row in &mut self.vfe_vars {
+            crate::le::idx::zero(row);
+        }
+        for row in &mut self.vfe_var_info {
+            crate::le::idx::zero(row);
+        }
+        self.clear_vfe_vfields();
+    }
+
+    fn clear_vfe_vfields(&mut self) {
+        self.vfe_vfield_count = 0;
+        for row in &mut self.vfe_vfields {
             crate::le::idx::zero(row);
         }
     }
@@ -10461,6 +10992,8 @@ fn tesla_vfe_vars(
     if matches!(entry_size, 0x12..=0x18) || out.vfe_polling_period_ms == 0 {
         return Err(VbiosError::Version);
     }
+    let mut info_ok = true;
+    let mut fuse_mask = 0u64;
     for (idx, off) in table.entries().enumerate() {
         let kind = image.u8(off)?;
         if kind == 0 {
@@ -10471,6 +11004,26 @@ fn tesla_vfe_vars(
             image.u32(off + 5)?,
             image.u32(off + 9)?,
         ];
+        let (mut p1, mut def_lo, mut def_hi) = (0, 0, 0);
+        if info_ok {
+            let extra = (|| -> Result<(u32, u32, u32), VbiosError> {
+                let p1 = image.u32(off + 13)?;
+                let (def_lo, def_hi) = if entry_size > 0x18 {
+                    (image.u32(off + 17)?, image.u32(off + 21)?)
+                } else if kind == 0x04 && (p0 & 0xfd) == 9 {
+                    (0x32000, 0)
+                } else if kind == 0x04 {
+                    (0x1000, 0)
+                } else {
+                    (0, 0)
+                };
+                Ok((p1, def_lo, def_hi))
+            })();
+            match extra {
+                Ok(v) => (p1, def_lo, def_hi) = v,
+                Err(_) => info_ok = false,
+            }
+        }
         let (rm_type, ex0, ex1) = match kind {
             0x01 => (0x05, 0, 0),
             0x02 => (0x09, 0, 0),
@@ -10486,17 +11039,114 @@ fn tesla_vfe_vars(
             0x0c => (0x12, (p0 >> 3) & 0x1fe0, (p0 >> 11) & 0x1fe0),
             _ => return Err(VbiosError::Version),
         };
+        // `_nv016485rm` (kind 0x0a) needs extra bytes >= 0x19; `_nv016488rm` (kind 0x0c) uses a
+        // chip-specific 0x1e00/0x9600 default; `_nv000072rm` rejects fuse IDs/versions > 0x37;
+        // `_nv013101rm` (kind 0x09) rejects IDs/versions > 0x72.
+        // Stock divergence SD-5263: disable `0x2080a0b1` (`info_ok = false`) if kind 0x0a/0x0c appears.
+        if matches!(kind, 0x0a | 0x0c)
+            || (kind == 0x04 && ((p0 as u8) > 0x37 || ((p0 >> 8) as u8) > 0x37))
+            || (kind == 0x09 && ((p0 as u8) > 0x72 || ((p0 >> 8) as u8) > 0x72))
+        {
+            info_ok = false;
+        } else if kind == 0x04 {
+            fuse_mask |= (1u64 << (p0 as u8)) | (1u64 << ((p0 >> 8) as u8));
+        }
         let row = out.vfe_vars.get_mut(idx).ok_or(VbiosError::Bounds)?;
         out.vfe_var_mask[idx / 8] |= 1u8 << (idx % 8);
         row[0] = rm_type;
         for (at, word) in [(1, min), (5, max), (9, ex0), (13, ex1)] {
             put(row, at, word);
         }
+        let info = &mut out.vfe_var_info[idx];
+        for (at, word) in [(0, p0), (4, p1), (8, def_lo), (12, def_hi)] {
+            put(info, at, word);
+        }
     }
     // A table without a variable counts as unusable.
     if out.vfe_var_mask.iter().all(|&mask| mask == 0) {
         return Err(VbiosError::Version);
     }
+    if info_ok && fuse_mask != 0 && tesla_vfe_vfields(image, fuse_mask, out).is_err() {
+        out.clear_vfe_vfields();
+        info_ok = false;
+    }
+    out.vfe_var_info_read = info_ok;
+    Ok(())
+}
+
+/// Reads `BIT 'V'` v1 VFIELD + VFIELD_REG descriptor slots (`_nv000270rm`) for the `fuse_mask`
+/// IDs referenced by `kind == 0x04` VFE entries (`0x2080a0b1`). Fails closed on any mismatch.
+#[inline(never)]
+fn tesla_vfe_vfields(
+    image: &mut VbiosImage<impl FnMut(u32) -> Option<u32>>,
+    fuse_mask: u64,
+    out: &mut VbiosTeslaClocks,
+) -> Result<(), VbiosError> {
+    let tok = image.token(BitTokenId::Virtual, 1..=1, 4)?;
+    let (fields_raw, regs_raw) = (
+        u32::from(image.u16(tok.at)?),
+        u32::from(image.u16(tok.at + 2)?),
+    );
+    if fields_raw == 0 || regs_raw == 0 {
+        return Err(VbiosError::Absent);
+    }
+    let fields_at = image.relocate(fields_raw)?;
+    let regs_at = image.relocate(regs_raw)?;
+    let [fv, fesz, fcnt] = image.bytes::<3>(fields_at)?;
+    let [rv, resz, rcnt] = image.bytes::<3>(regs_at)?;
+    if fv != 0x10 || rv != 0x10 || fesz < 3 || resz < 13 || fcnt == 0 || rcnt == 0 {
+        return Err(VbiosError::Version);
+    }
+    let mut counts = [0u8; 0x38];
+    let mut saved = 0usize;
+    for i in 0..u32::from(fcnt) {
+        let entry = fields_at
+            .checked_add(3 + i * u32::from(fesz))
+            .ok_or(VbiosError::Bounds)?;
+        let id = image.u8(entry)?;
+        if id > 0x37 || (fuse_mask & (1u64 << id)) == 0 {
+            continue;
+        }
+        let bits = u32::from(image.u16(entry + 1)?);
+        let (low, high, reg_idx) = (
+            (bits & 0x1f) as u8,
+            ((bits >> 5) & 0x1f) as u8,
+            (bits >> 10) & 0x3f,
+        );
+        if high < low || reg_idx >= u32::from(rcnt) {
+            return Err(VbiosError::Bounds);
+        }
+        let reg = regs_at
+            .checked_add(3 + reg_idx * u32::from(resz))
+            .ok_or(VbiosError::Bounds)?;
+        let flags = image.u8(reg)?;
+        let super_type = (flags >> 5) & 7;
+        let access_size = (flags >> 3) & 3;
+        if access_size != 2 || !matches!(super_type, 1 | 2) {
+            return Err(VbiosError::Version);
+        }
+        let data = image.bytes::<12>(reg + 1)?;
+        // Stock divergence SD-5263: bounded 32-entry aggregate cache (`MAX_VFE_VFIELDS`).
+        let slot = out.vfe_vfields.get_mut(saved).ok_or(VbiosError::Bounds)?;
+        crate::le::idx::zero(slot);
+        slot[0] = id;
+        slot[1] = super_type;
+        slot[5] = low;
+        slot[6] = high;
+        let copy_len = if super_type == 1 { 4 } else { 12 };
+        crate::le::idx::copy(&mut slot[9..9 + copy_len], &data[..copy_len]);
+        counts[usize::from(id)] = counts[usize::from(id)].saturating_add(1);
+        if counts[usize::from(id)] > 3 {
+            return Err(VbiosError::Bounds);
+        }
+        saved += 1;
+    }
+    for (id, &cnt) in counts.iter().enumerate() {
+        if (fuse_mask & (1u64 << id)) != 0 && cnt == 0 {
+            return Err(VbiosError::Absent);
+        }
+    }
+    out.vfe_vfield_count = saved as u8;
     Ok(())
 }
 
@@ -10852,36 +11502,13 @@ fn read_prom_vbios_volt_pwm_v50_from_image<R>(
 where
     R: FnMut(u32) -> Option<u32>,
 {
-    const VOLT_DEV_SLOT: u32 = 0x0c;
-    const HEADER_MIN_BYTES: u32 = 26;
     const REGULATOR_MODE_PWM: u8 = 3;
-    let token = image.token(BitTokenId::Perf, 2..=2, (VOLT_DEV_SLOT + 4) as u16)?;
-    let ptr = image.pointer(&token, VOLT_DEV_SLOT)?;
-    let ver = image.u8(ptr)?;
-    let hsz = u32::from(image.u8(ptr + 1)?);
-    if ver != 0x50 {
+    let token = image.token(BitTokenId::Perf, 2..=2, 0x10)?;
+    let table = vdt50(image, &token)?;
+    if vdt50_mode(image, table)? != REGULATOR_MODE_PWM {
         return Err(VbiosError::Version);
     }
-    if hsz < HEADER_MIN_BYTES || ptr.checked_add(hsz).is_none_or(|end| end > PROM_BYTES) {
-        return Err(VbiosError::Bounds);
-    }
-    let mode = image.u8(ptr + 4)? & 0x0f;
-    if mode != REGULATOR_MODE_PWM {
-        return Err(VbiosError::Version);
-    }
-    let min_uv = image.u32(ptr + 10)? & 0x001f_ffff;
-    let max_uv = image.u32(ptr + 14)? & 0x001f_ffff;
-    let base_uv = sign_extend_volt_v50_22(image.u32(ptr + 18)?);
-    let offset_scale_uv = sign_extend_volt_v50_22(image.u32(ptr + 22)?);
-    if min_uv < 400_000 || max_uv > 1_600_000 || min_uv > max_uv || offset_scale_uv == 0 {
-        return Err(VbiosError::Bounds);
-    }
-    Ok(VbiosVoltPwmV50 {
-        min_uv,
-        max_uv,
-        base_uv,
-        offset_scale_uv,
-    })
+    vdt50_pwm(image, table)
 }
 
 /// Whether 580.178.04 adds the voltage part to the GPC PLL of a GM107: byte 4 of the noise-aware
@@ -11062,6 +11689,278 @@ pub fn volt_rails_get_control_for_gpu(
     params: &mut [u8],
 ) -> NvStatus {
     volt_rails_get_control(gpu.vbios_volt_rail_mask, params)
+}
+
+/// Decoded VBIOS Voltage Rail Table 1.0 (`BIT 'P'` v2 slot `0x68`) for `0x2080b201`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct VbiosVoltRails {
+    pub obj_mask: u32,
+    pub domain_hal: u8,
+    /// Per-rail packed LE fields (20 B/rail): `0..10` five `u16` VFE indices (`rel`, `alt_rel`,
+    /// `ov`, `vmin_margin` `+0x0c`, `entry10` `+0x0e`), `10` `pwr_equ_idx`, `11`
+    /// `volt_scale_exp_pwr_equ_idx`, `12` `volt_domain`, `16..20` `clk_domains_prog_mask`.
+    pub entries_le: [u8; 32 * 20],
+}
+
+impl VbiosVoltRails {
+    pub const EMPTY: Self = Self {
+        obj_mask: 0,
+        domain_hal: 0,
+        entries_le: [0; 32 * 20],
+    };
+    #[inline(never)]
+    pub fn reset(&mut self) {
+        self.obj_mask = 0;
+        self.domain_hal = 0;
+        crate::le::idx::zero(&mut self.entries_le);
+    }
+}
+
+/// Resets a [`VbiosVoltRails`] slot in place without synthesizing `memset`.
+#[inline(never)]
+pub fn reset_vbios_volt_rails(dst: &mut VbiosVoltRails) {
+    dst.reset();
+}
+
+/// Copies a [`VbiosVoltRails`] table into `dst` without synthesizing `memcpy`.
+#[inline(never)]
+pub fn copy_vbios_volt_rails(dst: &mut VbiosVoltRails, src: &VbiosVoltRails) {
+    dst.obj_mask = src.obj_mask;
+    dst.domain_hal = src.domain_hal;
+    crate::le::idx::copy(&mut dst.entries_le, &src.entries_le);
+}
+
+/// Decodes VBIOS Voltage Rail Table 1.0 (`BIT 'P'` v2 slot `0x68`, `_nv000277rm` -> `_nv000915rm`,
+/// `_nv060958rm`, and `_nv060773rm`) after verifying the `_nv060808rm` 3-group chain; resets `out`
+/// and fails closed on unmodelled entry formats (including `entry_size > 14`, which stock clamps to
+/// 14 B, or non-`0xff` byte `+12` requiring `_nv000354rm`), zero `bootVoltageuV`, or any read/PRI
+/// fault.
+#[inline(never)]
+pub fn try_read_prom_vbios_volt_rails_into(
+    pri: bool,
+    mut rd: impl FnMut(u64) -> Option<u32>,
+    out: &mut VbiosVoltRails,
+) -> bool {
+    use crate::gpu::gv100_pmu_tables::volt_domain_from_idx;
+    use crate::gpu::rom_bit::table_extent_fits;
+    out.reset();
+    let mut s = PromReadStatus::default();
+    let ok = (|| -> Option<()> {
+        let header = s.find_bit(&mut rd, pri, true)?;
+        let (rails, mask) = {
+            let mut r = s.pri(pri, &mut rd);
+            let (rails, policies) = volt3x_tables_in(&mut r, header)??;
+            if !policies.policies_built(&mut r)? {
+                return None;
+            }
+            let [hs, es, n] =
+                [rails.header_size, rails.entry_size, rails.count].map(|v| v as usize);
+            // stock divergence SD-5239b: reject entry_size > 14 (stock clamps to 14 B); fail closed until modelled.
+            if rails.version & 0xf0 != 0x10 || hs < 5 || !(7..=14).contains(&es) || n == 0 {
+                return None;
+            }
+            if !table_extent_fits(PROM_BYTES as usize, rails.ptr as usize, hs, es, n) {
+                return None;
+            }
+            let mask = rails.rail_mask()?;
+            (rails, mask)
+        };
+        let es = rails.entry_size as usize;
+        let active = mask.count_ones() as usize;
+        out.domain_hal = rails.byte4;
+        for idx in 0..active {
+            let off = rails.ptr + rails.header_size + (idx as u32) * rails.entry_size;
+            let (boot_uv, raw_tail) = {
+                let mut r = s.pri(pri, &mut rd);
+                let boot_uv = prom_u32(&mut r, off);
+                let mut b = [0xffu8; 10];
+                for i in 4..es {
+                    b[i - 4] = prom_u8(&mut r, off + i as u32);
+                }
+                (boot_uv, b)
+            };
+            if boot_uv == 0 {
+                return None;
+            }
+            let dom = volt_domain_from_idx(rails.byte4, idx as u8);
+            if dom == 0 {
+                return None;
+            }
+            // stock divergence SD-5239c: non-0xff byte +12 invokes `_nv000354rm` in `_nv060774rm`; fail closed until modelled.
+            if es >= 13 && raw_tail[8] != 0xff {
+                return None;
+            }
+            let mut clk_mask = 0u32;
+            if es >= 14 && raw_tail[9] != 0xff {
+                if raw_tail[9] >= 32 {
+                    return None;
+                }
+                clk_mask = 1u32 << raw_tail[9];
+            }
+            let ext = |b: u8| if b == 0xff { u16::MAX } else { u16::from(b) };
+            let e = &mut out.entries_le[idx * 20..(idx + 1) * 20];
+            crate::le::idx::put_u16(e, 0, ext(raw_tail[0]));
+            crate::le::idx::put_u16(e, 2, ext(raw_tail[1]));
+            crate::le::idx::put_u16(e, 4, ext(raw_tail[2]));
+            // `_nv000915rm` maps entry +9 -> obj+0x32 -> info+0x0c and +10 -> obj+0x34 -> info+0x0e.
+            crate::le::idx::put_u16(e, 6, if es >= 10 { ext(raw_tail[5]) } else { u16::MAX });
+            crate::le::idx::put_u16(e, 8, if es >= 11 { ext(raw_tail[6]) } else { u16::MAX });
+            e[10] = if es >= 8 { raw_tail[3] } else { 0xff };
+            e[11] = if es >= 12 { raw_tail[7] } else { 0xff };
+            e[12] = dom;
+            put(e, 16, clk_mask);
+            out.obj_mask |= 1u32 << idx;
+        }
+        Some(())
+    })();
+    if ok.is_none() || s.failed || out.obj_mask == 0 {
+        out.reset();
+        return false;
+    }
+    true
+}
+
+/// Compact per-device `(domain, op)` snapshot extracted under `nv_rs_vbios_pool_mtx` so
+/// `volt_rails_get_info_for_gpu` never nests two `SyncVbiosPool::with_gpu` lock acquisitions.
+#[derive(Clone, Copy)]
+struct VoltRailDeviceSummary {
+    obj_mask: u32,
+    dom: [u8; 32],
+    op: [u8; 32],
+}
+
+impl VoltRailDeviceSummary {
+    const EMPTY: Self = Self {
+        obj_mask: 0,
+        dom: [0; 32],
+        op: [0; 32],
+    };
+
+    fn from_devices(devs: &VbiosVoltDevices) -> Self {
+        let mut s = Self::EMPTY;
+        s.obj_mask = devs.obj_mask;
+        for d_idx in 0..32 {
+            if (devs.obj_mask & (1u32 << d_idx)) == 0 {
+                continue;
+            }
+            let de = &devs.entries_le[d_idx * 56..(d_idx + 1) * 56];
+            s.dom[d_idx] = (crate::le::idx::u32(de, 0) >> 16) as u8;
+            s.op[d_idx] = crate::le::idx::u32(de, 4) as u8;
+        }
+        s
+    }
+}
+
+#[inline(never)]
+fn volt_rails_get_info_with_summary(
+    rails: Option<&VbiosVoltRails>,
+    dev_summary: Option<&VoltRailDeviceSummary>,
+    params: &mut [u8],
+) -> NvStatus {
+    if params.len() < 0x88c {
+        return status::INVALID_PARAM_STRUCT;
+    }
+    let Some(r) = rails.filter(|r| r.obj_mask != 0) else {
+        return status::NOT_SUPPORTED;
+    };
+    let mut resolved = [(0xffu8, 0xffu8, 0u32); 32];
+    for idx in 0..32 {
+        if (r.obj_mask & (1u32 << idx)) == 0 {
+            continue;
+        }
+        let dom = r.entries_le[idx * 20 + 12];
+        let (mut dev_default, mut dev_ipc_vmin, mut dev_mask) = (0xffu8, 0xffu8, 0u32);
+        if let Some(devs) = dev_summary {
+            for d_idx in 0..32 {
+                if (devs.obj_mask & (1u32 << d_idx)) == 0 || devs.dom[d_idx] != dom {
+                    continue;
+                }
+                match devs.op[d_idx] {
+                    1 => {
+                        if dev_default != 0xff {
+                            return status::INVALID_STATE;
+                        }
+                        dev_default = d_idx as u8;
+                        dev_mask |= 1u32 << d_idx;
+                    }
+                    3 => {}
+                    4 => {
+                        if dev_ipc_vmin != 0xff {
+                            return status::INVALID_STATE;
+                        }
+                        dev_ipc_vmin = d_idx as u8;
+                    }
+                    _ => dev_mask |= 1u32 << d_idx,
+                }
+            }
+        }
+        resolved[idx] = (dev_default, dev_ipc_vmin, dev_mask);
+    }
+    zero_slice(&mut params[..0x88c]);
+    params[0] = 0xff;
+    put(params, 4, r.obj_mask);
+    params[8] = r.domain_hal;
+    for idx in 0..32 {
+        if (r.obj_mask & (1u32 << idx)) == 0 {
+            continue;
+        }
+        let src = &r.entries_le[idx * 20..(idx + 1) * 20];
+        let (dev_default, dev_ipc_vmin, dev_mask) = resolved[idx];
+        let base = crate::gpu::hwmon_telemetry::VOLT_RAIL_INFO_BASE
+            + idx * crate::gpu::hwmon_telemetry::VOLT_RAIL_INFO_STRIDE;
+        params[base] = 2;
+        crate::le::idx::copy(&mut params[base + 6..base + 0x10], &src[0..10]);
+        params[base + 0x10] = src[10];
+        params[base + 0x11] = dev_default;
+        params[base + 0x12] = dev_ipc_vmin;
+        params[base + 0x13] = src[11];
+        put(params, base + 0x14, crate::le::idx::u32(src, 16));
+        put(params, base + 0x18, dev_mask);
+        params[base + crate::gpu::hwmon_telemetry::VOLT_RAIL_INFO_DOMAIN_OFF] = src[12];
+    }
+    status::OK
+}
+
+/// `0x2080b201` (`NV2080_CTRL_CMD_VOLT_VOLT_RAILS_GET_INFO`, `2,188` B, `_nv058692rm` ->
+/// `_nv060783rm` -> `_nv017920rm` -> `_nv060786rm` -> `_nv060754rm`).
+#[inline(never)]
+pub fn volt_rails_get_info(
+    rails: Option<&VbiosVoltRails>,
+    devices: Option<&VbiosVoltDevices>,
+    params: &mut [u8],
+) -> NvStatus {
+    let summary = devices.map(VoltRailDeviceSummary::from_devices);
+    volt_rails_get_info_with_summary(rails, summary.as_ref(), params)
+}
+
+/// `0x2080b201` dispatched from `GpuFacts::vbios_volt_rails` and `vbios_volt_devices`.
+/// Extracts `VoltRailDeviceSummary` in a separate lock acquisition because all `SyncVbiosPool`
+/// instances share the single non-recursive `nv_rs_vbios_pool_mtx`.
+#[inline(never)]
+pub fn volt_rails_get_info_for_gpu(
+    gpu: &crate::rmapi::gpu::GpuFacts,
+    params: &mut [u8],
+) -> NvStatus {
+    if params.len() < 0x88c {
+        return status::INVALID_PARAM_STRUCT;
+    }
+    let Some(rh) = gpu.vbios_volt_rails else {
+        return status::NOT_SUPPORTED;
+    };
+    // stock divergence SD-5239: GV100 runtime activation publishes the rail table without
+    // `VbiosVoltDevices`, leaving `dev_default`/`dev_ipc_vmin` at `0xff` and `voltDevMask` at `0`
+    // (see docs/STOCK_DIVERGENCES.md).
+    let mut summary = None;
+    if let Some(dh) = gpu.vbios_volt_devices {
+        dh.with_table(|devs| {
+            summary = devs.map(VoltRailDeviceSummary::from_devices);
+        });
+    }
+    let mut rc = status::NOT_SUPPORTED;
+    rh.with_table(|rails| {
+        rc = volt_rails_get_info_with_summary(rails, summary.as_ref(), params);
+    });
+    rc
 }
 
 /// Maximum VOLT 3.x policy slots (`BOARDOBJGRP_E32`, `_nv016605rm` `0x9d4148`).
@@ -11624,12 +12523,12 @@ fn decode_volt_legacy_block(
     const FIELD_SPEEDO: u8 = 7;
     const FIELD_SPEEDO_VERSION: u8 = 8;
 
-    let (token, image0_end, delta) = prom_bit_perf_v2_token(&mut rd32, VOLTAGE_MAP_SLOT + 4)?;
+    let (token, chain) = prom_bit_perf_v2_token(&mut rd32, VOLTAGE_MAP_SLOT + 4)?;
     let raw = prom_u32(&mut rd32, token + VOLTAGE_MAP_SLOT);
-    let map = crate::gpu::vbios_voltage_map::voltage_map20_header_with(
-        adjust_prom_ptr(raw, image0_end, delta)?,
-        |at| (at < PROM_BYTES).then(|| prom_u8(&mut rd32, at)),
-    )?;
+    let map =
+        crate::gpu::vbios_voltage_map::voltage_map20_header(chain.relocate(raw).ok()?, |at| {
+            (at < PROM_BYTES).then(|| prom_u8(&mut rd32, at))
+        })?;
 
     // BIT 'V' version 1 (`3w`): word 0 the field table, word 1 the register table.
     let header = prom_bit_scan(&mut rd32, true)?;
@@ -11656,6 +12555,27 @@ fn decode_volt_legacy_block(
     block[18] = map.byte8;
     block[19] = map.byte9.unwrap_or(0xff);
     Some(block)
+}
+
+/// The leakage current that NVIDIA measured on this chip, in mA: VBIOS field 9 in steps of 50 mA
+/// (`_nv051667rm`, GM107 to GM206). It is a value of one chip: do not log it.
+#[inline(never)]
+pub fn try_read_prom_iddq_ma(
+    pri: bool,
+    mut rd32: impl FnMut(u64) -> Option<u32>,
+    mut fuse: impl FnMut(u64) -> Option<u32>,
+) -> Option<u32> {
+    const FIELD_IDDQ: u8 = 9;
+    let mut status = PromReadStatus::default();
+    let header = status.find_bit(&mut rd32, pri, true)?;
+    let mut rd = status.pri(pri, rd32);
+    let value = (|| {
+        let (token, _) = prom_token_in_header(&mut rd, header, (BitTokenId::Virtual, 1), 6)?;
+        let tables = [0, 2].map(|at| u32::from(prom_u16(&mut rd, token + at)));
+        prom_vfield_fuse(&mut rd, tables.into(), FIELD_IDDQ, &mut fuse)?.checked_mul(50)
+    })();
+    drop(rd);
+    status.finish(value)
 }
 
 /// VBIOS field `id`, as `_nv000354rm` reads it: the field-table entries (`1b1w`: id, then bits
@@ -11754,7 +12674,7 @@ const PERF_V2: (BitTokenId, u8) = (BitTokenId::Perf, 2);
 fn prom_bit_perf_v2_token(
     rd32: &mut impl FnMut(u64) -> u32,
     min_size: u32,
-) -> Option<(u32, u32, u32)> {
+) -> Option<(u32, ImageChain)> {
     let header = prom_bit_scan(rd32, true)?;
     prom_perf_token_location(rd32, header, min_size)
 }
@@ -11763,17 +12683,16 @@ fn prom_perf_token_location(
     rd32: &mut impl FnMut(u64) -> u32,
     header: BitDirHeader,
     min_size: u32,
-) -> Option<(u32, u32, u32)> {
+) -> Option<(u32, ImageChain)> {
     let (ptr, _) = prom_token_in_header(rd32, header, PERF_V2, min_size)?;
-    let (image0_end, delta) = prom_expansion_rom_delta(rd32);
-    Some((ptr, image0_end, delta))
+    Some((ptr, prom_image_chain(rd32)))
 }
 
 /// `Some(None)` preserves the group readers' absent-table result for a valid but short 'P' token.
 fn prom_bit_perf_group(
     rd32: &mut impl FnMut(u64) -> u32,
     min_size: u32,
-) -> Option<Option<(u32, u32, u32)>> {
+) -> Option<Option<(u32, ImageChain)>> {
     let header = prom_bit_scan(rd32, true)?;
     prom_bit_perf_group_in(rd32, header, min_size)
 }
@@ -11782,7 +12701,7 @@ fn prom_bit_perf_group_in(
     rd32: &mut impl FnMut(u64) -> u32,
     header: BitDirHeader,
     min_size: u32,
-) -> Option<Option<(u32, u32, u32)>> {
+) -> Option<Option<(u32, ImageChain)>> {
     if let Some(location) = prom_perf_token_location(rd32, header, min_size) {
         return Some(Some(location));
     }
@@ -11806,8 +12725,7 @@ pub fn read_prom_gv100_nvlink_disable_mask(read: impl FnMut(u64) -> Option<u32>)
         if raw == 0 {
             return Some(0);
         }
-        let (end, delta) = prom_expansion_rom_delta(&mut rd);
-        let table = adjust_prom_ptr(raw, end, delta)?;
+        let table = prom_image_chain(&mut rd).relocate(raw).ok()?;
         if table > PROM_BYTES - 8 || prom_u8(&mut rd, table) != 1 {
             return None;
         }
@@ -11901,14 +12819,14 @@ impl PerfGroupTable {
     /// `0x56`, no table). `None`: the pointer or the header lies outside the PROM window.
     fn at_slot(
         rd32: &mut impl FnMut(u64) -> u32,
-        (dptr, image0_end, expansion_delta): (u32, u32, u32),
+        (dptr, chain): (u32, ImageChain),
         slot: u32,
     ) -> Option<Option<Self>> {
         let raw = prom_u32(rd32, dptr.checked_add(slot)?);
         if raw == 0 {
             return Some(None);
         }
-        let ptr = adjust_prom_ptr(raw, image0_end, expansion_delta)?;
+        let ptr = chain.relocate(raw).ok()?;
         Self::read(rd32, ptr).map(Some)
     }
 
@@ -12222,6 +13140,8 @@ struct PromPwrPolicyIndex {
     tgp: bool,
     /// `None` when the index or its entry lies outside the table or the PROM window.
     entry: Option<u32>,
+    /// Stock puts [`PwrFix::BoardLimit`] in the place of the TGP policy.
+    replaced: bool,
 }
 
 /// Reads the board power policy envelope `(min_mw, default_mw, max_mw)` from PROM VBIOS
@@ -12236,7 +13156,12 @@ struct PromPwrPolicyIndex {
 /// 0xff: TGP (`+0x28`), table entry 8 (`+0x2a`), then table entry 3 (`+0x47`).
 #[inline(never)]
 pub fn read_prom_vbios_pwr_policy(mut rd32: impl FnMut(u64) -> u32) -> Option<VbiosPwrPolicy> {
-    let PromPwrPolicyIndex { family, tgp, entry } = prom_pwr_policy_index(&mut rd32).ok()??;
+    let PromPwrPolicyIndex {
+        family,
+        tgp,
+        entry,
+        replaced,
+    } = prom_pwr_policy_index(&mut rd32).ok()??;
     let entry = entry?;
     let first = prom_u8(&mut rd32, entry);
     if !tgp && first & 0x10 != 0 {
@@ -12252,10 +13177,18 @@ pub fn read_prom_vbios_pwr_policy(mut rd32: impl FnMut(u64) -> u32) -> Option<Vb
             return None;
         }
     }
-    let limits = PwrLimits {
-        min_mw: prom_u32(&mut rd32, entry + 2),
-        default_mw: prom_u32(&mut rd32, entry + 6),
-        max_mw: prom_u32(&mut rd32, entry + 10),
+    let limits = if tgp && replaced {
+        PwrLimits {
+            min_mw: FIX_UP_BOARD_LIMIT[0],
+            default_mw: FIX_UP_BOARD_LIMIT[1],
+            max_mw: FIX_UP_BOARD_LIMIT[1],
+        }
+    } else {
+        PwrLimits {
+            min_mw: prom_u32(&mut rd32, entry + 2),
+            default_mw: prom_u32(&mut rd32, entry + 6),
+            max_mw: prom_u32(&mut rd32, entry + 10),
+        }
     };
     // Laptop GP107 and GP108 images hold 5001 W as "no limit", and stock reports it.
     (limits.is_ordered() && limits.max_mw <= 10_000_000).then_some(VbiosPwrPolicy { limits, tgp })
@@ -12296,16 +13229,14 @@ fn prom_pwr_policy_table(
     header: BitDirHeader,
 ) -> Option<Option<u32>> {
     const PWR_POLICY_SLOT: u32 = 0x2c;
-    let Some((dptr, image0_end, expansion_delta)) =
-        prom_bit_perf_group_in(rd32, header, PWR_POLICY_SLOT + 4)?
-    else {
+    let Some((dptr, chain)) = prom_bit_perf_group_in(rd32, header, PWR_POLICY_SLOT + 4)? else {
         return Some(None);
     };
     let pwr_policy_raw = prom_u32(rd32, dptr + PWR_POLICY_SLOT);
     if pwr_policy_raw == 0 {
         return Some(None);
     }
-    let ptr = adjust_prom_ptr(pwr_policy_raw, image0_end, expansion_delta)?;
+    let ptr = chain.relocate(pwr_policy_raw).ok()?;
     (ptr.checked_add(4)? <= PROM_BYTES).then_some(Some(ptr))
 }
 
@@ -12387,10 +13318,13 @@ fn prom_pwr_policy_index(
     } else {
         None
     };
+    let replaced = matches!(pwr_board_id(&mut image), Ok(Some(board))
+        if board.fixes().any(|fix| matches!(fix, PwrFix::BoardLimit)));
     Ok(Some(PromPwrPolicyIndex {
         family,
         tgp: nth == 0,
         entry,
+        replaced,
     }))
 }
 
@@ -12402,6 +13336,8 @@ fn prom_pwr_policy_index(
 /// (`1/256 mOhm`, e.g., `0x0500` = `5.0 mOhm`, `0x0100` = `1.0 mOhm`, `0` = disabled).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct VbiosIna3221 {
+    /// Index of the monitor in the Power Sensors Table.
+    pub device: u8,
     pub port: u8,
     pub addr_7bit: u8,
     pub shunts_fxp8_8: [u16; 3],
@@ -12422,12 +13358,12 @@ fn prom_dcb_i2c_devices(rd32: &mut impl FnMut(u64) -> u32) -> Option<(u32, u32, 
 /// Resolves a `BIT 'P'` table header at `slot_off`, returning `(base, ver, hs, es, ec)`.
 fn prom_pwr_table_hdr(
     rd32: &mut impl FnMut(u64) -> u32,
-    (dptr, img0_end, delta): (u32, u32, u32),
+    (dptr, chain): (u32, ImageChain),
     slot_off: u32,
     min_hs: u32,
     min_es: u32,
 ) -> Option<(u32, u8, u32, u32, u32)> {
-    let base = adjust_prom_ptr(prom_u32(rd32, dptr + slot_off), img0_end, delta)?;
+    let base = chain.relocate(prom_u32(rd32, dptr + slot_off)).ok()?;
     (base.checked_add(min_hs)? <= PROM_BYTES).then_some(())?;
     let [ver, hs, es, ec] = core::array::from_fn(|i| prom_u8(rd32, base + i as u32));
     let [hs, es, ec] = [hs, es, ec].map(u32::from);
@@ -12613,39 +13549,34 @@ pub fn pmgr_pwr_devices_info(devs: &VbiosPwrDevices, params: &mut [u8]) -> NvSta
 /// Wire size of `0x2080a618` (`_nv058593rm` -> `_nv051701rm`, `NV2080_CTRL_CMD_PMGR_PWR_POLICY_GET_INFO`).
 pub const LEN_PMGR_PWR_POLICY_GET_INFO: usize = 8_620;
 
-/// Decoded VBIOS Power Policy Table 2.0 (`BIT 'P'` `+0x2c`, `_nv000255rm`) ready to serve
-/// `0x2080a618` (`_nv058593rm` -> `_nv051701rm`).
+/// The part of stock's parameter block that holds the class words of an entry, `+0x348..+0x3f8`.
+const PWR_BLOCK: usize = 0x348;
+const PWR_BLOCK_LEN: usize = 0xb0;
+
+/// Decoded VBIOS Power Policy Table 2.x or 3.x (`BIT 'P'` `+0x2c`; `_nv000255rm`, `_nv013040rm`),
+/// held as the `0x2080a618` reply of a GPU with an MXM structure.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct VbiosPwrPolicyTable {
     pub read: bool,
-    pub version: u8,
-    /// `[policy_mask, dom_grp_mask, limit_mask, rel_mask]`.
-    pub masks: [u32; 4],
-    pub policy_idxs: [u8; 19],
-    /// Packed 32-byte slots: 8 LE `u32` words `[head, min, rated, max, p0, p1, intg0, intg1]`.
-    pub entries: [u8; 32 * 32],
-    /// Packed 4-byte LE `u32` DOMGRP `param3` (`limitInflection`, `eo+26`, `_nv000255rm` -> `_nv053646rm` `+0x2c`).
-    pub domgrp_p3: [u8; 32 * 4],
-    /// Four LE `u32` `extPower` limits from VBIOS header `+15..+31` when `hsz >= 31` (`_nv000255rm`).
-    pub ext_power_limits: [u8; 4 * 4],
-    /// Packed 4-byte LE `u32` slots: `rm_type | (policy_idx << 8) | (weight_fxp4_12 << 16)`.
-    pub rels: [u8; 32 * 4],
+    pub reply: [u8; LEN_PMGR_PWR_POLICY_GET_INFO],
+    /// Stock has one parameter block for all entries and does not clear it: a class word that an
+    /// entry does not set keeps the value of an entry before it.
+    block: [u8; PWR_BLOCK_LEN],
 }
 
 impl VbiosPwrPolicyTable {
     pub const EMPTY: Self = Self {
         read: false,
-        version: 0,
-        masks: [0; 4],
-        policy_idxs: [0xff; 19],
-        entries: [0; 32 * 32],
-        domgrp_p3: [0; 32 * 4],
-        ext_power_limits: [0; 4 * 4],
-        rels: [0; 32 * 4],
+        reply: [0; LEN_PMGR_PWR_POLICY_GET_INFO],
+        block: [0; PWR_BLOCK_LEN],
     };
 
-    pub const fn is_valid(&self) -> bool {
-        self.read && self.masks[0] != 0
+    pub fn is_valid(&self) -> bool {
+        self.read && crate::le::idx::u32(&self.reply, 4) != 0
+    }
+
+    fn has(&self, policy: u8) -> bool {
+        policy < 32 && crate::le::idx::u32(&self.reply, 4) >> policy & 1 != 0
     }
 
     /// Clears `self` in place without synthesizing `memset`.
@@ -12657,138 +13588,759 @@ impl VbiosPwrPolicyTable {
     /// Copies `src` into `self` without synthesizing `memcpy`.
     #[inline(never)]
     pub fn copy_from(&mut self, src: &Self) {
-        (self.read, self.version, self.masks) = (src.read, src.version, src.masks);
-        crate::le::idx::copy(&mut self.policy_idxs, &src.policy_idxs);
-        crate::le::idx::copy(&mut self.entries, &src.entries);
-        crate::le::idx::copy(&mut self.domgrp_p3, &src.domgrp_p3);
-        crate::le::idx::copy(&mut self.ext_power_limits, &src.ext_power_limits);
-        crate::le::idx::copy(&mut self.rels, &src.rels);
+        self.read = src.read;
+        crate::le::idx::copy(&mut self.reply, &src.reply);
+        crate::le::idx::copy(&mut self.block, &src.block);
     }
 }
 
-/// Decodes VBIOS Power Policy Table 2.0 (`BIT 'P'` `+0x2c`, `_nv000255rm`) into `out` for
-/// `0x2080a618`. Returns `true` with `out.read == false` when absent or version `0x1x`;
-/// resets `out` and returns `false` on PROM/PRI faults, empty v2.0 tables, or unsupported entries.
+/// Why a power policy table is not taken.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PwrPolicyRefusal {
+    Image(VbiosError),
+    /// Stock refuses it too, or what stock answers for it is not mapped.
+    Unmapped(&'static str),
+}
+
+impl From<VbiosError> for PwrPolicyRefusal {
+    fn from(error: VbiosError) -> Self {
+        Self::Image(error)
+    }
+}
+
+/// A header or a row. Stock unpacks as many bytes as the longest of its `formats` that fits the
+/// declared size; the fields past them are 0.
+struct PromRow<'a, R> {
+    image: &'a mut VbiosImage<R>,
+    at: u32,
+    len: u32,
+}
+
+impl<'a, R: FnMut(u32) -> Option<u32>> PromRow<'a, R> {
+    fn new(
+        image: &'a mut VbiosImage<R>,
+        at: u32,
+        size: u32,
+        formats: &[u8],
+    ) -> Result<Self, PwrPolicyRefusal> {
+        let fits = formats.iter().map(|&len| u32::from(len));
+        let len = fits.take_while(|&len| len <= size).last();
+        let len = len.ok_or(PwrPolicyRefusal::Unmapped("header or row size"))?;
+        Ok(Self { image, at, len })
+    }
+    fn u8(&mut self, at: u32) -> Result<u8, VbiosError> {
+        if at < self.len {
+            self.image.u8(self.at + at)
+        } else {
+            Ok(0)
+        }
+    }
+    fn u16(&mut self, at: u32) -> Result<u16, VbiosError> {
+        Ok(u16::from_le_bytes([self.u8(at)?, self.u8(at + 1)?]))
+    }
+    fn u32(&mut self, at: u32) -> Result<u32, VbiosError> {
+        Ok(u32::from(self.u16(at)?) | u32::from(self.u16(at + 2)?) << 16)
+    }
+}
+
+/// Stores at stock's offsets of the parameter block.
+struct PwrBlock<'a>(&'a mut [u8; PWR_BLOCK_LEN]);
+
+impl PwrBlock<'_> {
+    fn b(&mut self, at: usize, value: u8) {
+        self.0[at - PWR_BLOCK] = value;
+    }
+    fn w(&mut self, at: usize, value: u16) {
+        crate::le::idx::put_u16(self.0, at - PWR_BLOCK, value);
+    }
+    fn d(&mut self, at: usize, value: u32) {
+        crate::le::idx::put_u32(self.0, at - PWR_BLOCK, value);
+    }
+}
+
+/// The class words of one entry of `size` bytes, for the policy type `kind`.
 #[inline(never)]
-pub fn try_read_prom_vbios_pwr_policy_table_into(
-    mut try_rd32: impl FnMut(u64) -> Option<u32>,
+fn decode_pwr_policy_class<R: FnMut(u32) -> Option<u32>>(
+    e: &mut PromRow<'_, R>,
+    size: u32,
+    kind: u8,
+    v3: bool,
+    p: &mut PwrBlock<'_>,
+) -> Result<(), PwrPolicyRefusal> {
+    let first = e.u8(0)?;
+    let (d14, d18, d22, d26) = (e.u32(14)?, e.u32(18)?, e.u32(22)?, e.u32(26)?);
+    // The limit source of the domain group classes (`_nv013074rm`).
+    if matches!(kind, 1 | 2 | 7 | 0xb) {
+        p.b(0x348, first >> 5 & 1);
+        p.d(0x34c, d26);
+        p.b(0x350, e.u8(34)? & 1);
+        if v3 {
+            match if size >= 66 { e.u8(24)? >> 6 } else { 0 } {
+                0 => p.w(0x352, 0xff00),
+                source @ (1 | 2) => {
+                    p.b(0x352, 3 - source);
+                    p.b(0x353, e.u8(25)?);
+                }
+                _ => {}
+            }
+        }
+    }
+    match kind {
+        // TOTAL_GPU.
+        0 => {
+            let (own, floor) = (first & 0x20 != 0, v3 && d22 & 0x800 != 0);
+            p.w(0x3b8, d14 as u16);
+            p.b(0x3e8, u8::from(own));
+            if own || floor {
+                p.w(0x3ee, (d14 >> 24) as u16);
+                p.w(0x3ec, (d14 >> 16) as u16 & 0xff);
+            } else {
+                p.d(0x3ec, u32::MAX);
+            }
+            p.d(0x3c0, d26);
+            if !v3 {
+                p.b(0x3ba, 0);
+                p.d(0x3bc, d18);
+                for at in [0x3c4, 0x3c8, 0x3cc, 0x3d0] {
+                    p.d(at, 0);
+                }
+                return Ok(());
+            }
+            if size > 65 {
+                return Err(PwrPolicyRefusal::Unmapped("class 1 entry size"));
+            }
+            if own {
+                p.b(0x3e9, first >> 7);
+            }
+            p.b(0x3ba, first >> 6 & 1);
+            if first & 0x40 != 0 {
+                p.b(0x3bc, d22 as u8);
+            } else {
+                p.d(0x3bc, d18);
+            }
+            p.b(0x3f0, u8::from(floor));
+            if floor {
+                p.w(0x3f2, (d22 >> 12) as u16);
+                p.w(0x3f4, e.u16(71)?);
+            } else {
+                p.d(0x3f2, 0x1000_1000);
+            }
+            for (at, from) in [(0x3c4, 46), (0x3c8, 50), (0x3cc, 75), (0x3d0, 79)] {
+                p.d(at, e.u32(from)?);
+            }
+            for at in [0x354, 0x358, 0x364, 0x368, 0x374, 0x378] {
+                p.d(at, 0);
+            }
+            for (at, value) in [(0x348, 0), (0x34c, 0xff), (0x350, 2), (0x35c, 0xff)] {
+                p.b(at, value);
+            }
+            for (at, value) in [(0x360, 2), (0x36c, 0xff), (0x370, 2)] {
+                p.b(at, value);
+            }
+        }
+        1 => {
+            let own = v3 && first & 0x40 != 0;
+            p.d(0x358, d14);
+            p.w(0x35c, d18 as u16);
+            p.b(0x35e, (d18 >> 16) as u8 & 1);
+            p.b(0x35f, u8::from(own));
+            if own {
+                p.b(0x360, (d18 >> 24) as u8);
+            }
+        }
+        2 => p.w(0x358, d14 as u16),
+        3 => {
+            p.w(0x348, d14 as u16);
+            p.b(0x34a, (d14 >> 16) as u8 & 1);
+        }
+        4 => {
+            p.b(0x348, d14 as u8);
+            p.b(0x34a, (d14 >> 16) as u8 & 1);
+            if d14 & 0x1_0000 != 0 {
+                p.b(0x349, (d14 >> 8) as u8);
+                p.w(0x34c, d18 as u16);
+            }
+            if v3 {
+                let own = d14 & 0x2_0000 != 0;
+                p.b(0x34e, u8::from(own));
+                p.b(0x34f, if own { (d14 >> 24) as u8 } else { 0xff });
+            }
+        }
+        // Class 6 of a 2.x table and its sub-arbiter (`_nv053592rm`).
+        7 => {
+            p.b(0x358, 0xfb);
+            p.b(0x3b0, d14 as u8);
+            p.b(0x3b2, first >> 7);
+            p.w(0x3b4, (d14 >> 8) as u16);
+        }
+        9 => p.w(0x348, d14 as u16),
+        _ => {
+            let flags = e.u8(34)?;
+            p.b(0x358, flags >> 6 & 1);
+            p.b(0x359, d18 as u8);
+            p.d(0x35a, d14);
+            p.b(0x368, first >> 7);
+            // The rail index of the Volt object; 0 with one rail.
+            p.b(0x36b, 0);
+            p.b(0x370, e.u8(1)?);
+            p.b(0x371, (d18 >> 8) as u8);
+            p.w(0x372, d22 as u16);
+            p.b(0x374, flags >> 7);
+            if flags & 0x80 != 0 {
+                let mode = e.u8(46)? & 3;
+                if mode == 3 {
+                    return Err(PwrPolicyRefusal::Unmapped("class 10 mode 3"));
+                }
+                p.b(0x375, mode);
+            }
+            let d54 = e.u32(54)?;
+            p.b(0x369, d54 as u8 & 1);
+            if d54 & 1 != 0 {
+                p.b(0x36a, (d54 >> 24) as u8);
+            }
+        }
+    }
+    Ok(())
+}
+
+/// `(policy types as bits, record offset, parameter block offset, length)`: what the record writers
+/// of stock's policy types copy (`_nv015785rm` and its siblings).
+#[rustfmt::skip]
+const PWR_POLICY_COPIES: [(u16, u8, u16, u8); 28] = [
+    (0x0886, 0x28, 0x348, 1), (0x0886, 0x2c, 0x34c, 4), (0x0886, 0x30, 0x350, 1), (0x0886, 0x31, 0x352, 2),
+    (0x0002, 0x34, 0x35d, 1), (0x0002, 0x35, 0x35c, 1), (0x0004, 0x34, 0x358, 2), (0x0018, 0x28, 0x348, 3),
+    (0x0010, 0x2c, 0x34c, 4), (0x0080, 0x34, 0x358, 1), (0x0080, 0x35, 0x3b0, 1), (0x0080, 0x36, 0x3b2, 1),
+    (0x0080, 0x38, 0x3b4, 2), (0x0200, 0x28, 0x348, 2), (0x0800, 0x34, 0x359, 1), (0x0800, 0x36, 0x370, 4),
+    (0x0800, 0x3a, 0x374, 2), (0x0800, 0x3c, 0x36b, 1), (0x0001, 0x30, 0x348, 52), (0x0001, 0x65, 0x3b8, 3),
+    (0x0001, 0x68, 0x3e8, 2), (0x0001, 0x6a, 0x3ec, 4), (0x0001, 0x70, 0x3f0, 6), (0x0001, 0x88, 0x3c0, 20),
+    (0x0001, 0x9c, 0x3c0, 8), (0x0001, 0xad, 0x3e8, 2), (0x0001, 0xb0, 0x3ec, 4), (0x0001, 0xb4, 0x3f0, 6),
+];
+
+/// What stock changes after the parser on some boards.
+#[derive(Clone, Copy)]
+enum PwrFix {
+    /// Header flag byte `+0x35` of the reply (`_nv051722rm`).
+    Flag35,
+    /// The policy of index 4 gets a copy at the next free index (`_nv051720rm`).
+    Copy,
+    /// A board limit policy and its relationship for a table without them, on these BIOS versions
+    /// (`_nv051720rm`, `_nv051721rm`).
+    Default(&'static [(u32, &'static [u8])]),
+    /// The policy of index 1 gives way to a 100 to 300 W board limit at the next free index
+    /// (`_nv051723rm`).
+    BoardLimit,
+    /// The first policy, of class 10, gets a minimum of 70 W (`_nv051723rm`).
+    Floor,
+    /// No image of such a board was looked at.
+    Unmapped,
+}
+
+#[rustfmt::skip]
+const GP104_DEFAULT_BIOS: &[(u32, &[u8])] = &[(0x8604_5400, &[0x2f, 0x3a, 0x3b, 0x6b])];
+#[rustfmt::skip]
+const GP106_DEFAULT_BIOS: &[(u32, &[u8])] = &[
+    (0x8606_0e00, &[0x0f, 0x13, 0x14, 0x15, 0x16, 0x3a, 0x71, 0xa9, 0xb3]),
+    (0x8606_1100, &[0x0f, 0x10, 0x18, 0x22, 0x23, 0x48, 0x61, 0x6d]),
+    (0x8606_1300, &[0x0e, 0x0f, 0x11, 0x12]),
+    (0x8606_3900, &[0x12, 0x13, 0x14, 0x15, 0x16, 0x17, 0x18, 0x19]),
+    (0x8606_3c00, &[0x3a, 0x3b, 0x3c, 0x3d, 0x3e, 0x3f, 0x40, 0x41, 0xb2]),
+    (0x8606_3c40, &[0x0b, 0x21, 0x23, 0x24, 0x25, 0x26, 0x27]),
+    (0x8606_4500, &[0x20, 0x21, 0x22, 0x23, 0x24, 0x25, 0x26, 0x27, 0x60, 0x8d, 0xb7, 0xb9, 0xba, 0xbb, 0xbc, 0xc0]),
+    (0x8606_5600, &[0x0a, 0x0b]),
+    (0x8606_5800, &[0x14, 0x15]),
+];
+
+/// `(chip of the VBIOS version or 0 for any, project, board SKUs, BIOS build numbers, change)`, the
+/// build numbers without both ends (`_nv060129rm`; `board_listed_fields` has no lower end).
+type PwrPolicyFixup = (
+    u16,
+    &'static [u8; 4],
+    &'static [&'static [u8; 4]],
+    u32,
+    u32,
+    PwrFix,
+);
+#[rustfmt::skip]
+const PWR_POLICY_FIXUPS: &[PwrPolicyFixup] = &[
+    (0x8800, b"G503", &[b"0201", b"0202"], 0, 0x015a_30dd, PwrFix::BoardLimit),
+    (0x8800, b"G503", &[b"0201", b"0202", b"0203", b"0204", b"0211", b"0240", b"0250"], 0, 0x0164_58d6, PwrFix::Floor),
+    (0x8607, b"G210", &[b"0000", b"0001"], 0, 0x0158_2e61, PwrFix::Flag35),
+    (0x8607, b"G212", &[b"0500", b"0501", b"0502"], 0, 0x015d_3b1b, PwrFix::Flag35),
+    (0x8604, b"G411", &[b"0000", b"0020"], 0, 0x013c_e95c, PwrFix::Copy),
+    (0x8604, b"G413", &[b"0000"], 0, 0x013c_e95c, PwrFix::Copy),
+    (0x8604, b"G410", &[b"0015"], 0x0144_fab3, 0x0144_fab5, PwrFix::Default(GP104_DEFAULT_BIOS)),
+    (0x8606, b"G410", &[b"0020", b"0030", b"0100"], 0x013e_6ab8, 0x0150_af5a, PwrFix::Default(GP106_DEFAULT_BIOS)),
+    (0x8404, b"G401", &[b"0000", b"0010"], 0, 0x011e_d661, PwrFix::Unmapped),
+    (0x8600, b"H400", &[b"0201"], 0, 0x0140_99ce, PwrFix::Unmapped),
+    (0x8600, b"H403", &[b"0201"], 0, u32::MAX, PwrFix::Unmapped),
+    (0x8606, b"2914", &[b"0030"], 0, 0x0162_0987, PwrFix::Unmapped),
+    (0, b"2005", &[b"0000"], 0, u32::MAX, PwrFix::Unmapped),
+];
+
+/// The limits of [`PwrFix::BoardLimit`]: minimum, then rated and maximum.
+const FIX_UP_BOARD_LIMIT: [u32; 2] = [100_000, 300_000];
+
+/// The board that BIT `'i'` names.
+struct PwrBoardId {
+    chip: u16,
+    build: u32,
+    project: [u8; 4],
+    sku: [u8; 4],
+}
+
+impl PwrBoardId {
+    /// The [`PWR_POLICY_FIXUPS`] of this board.
+    fn fixes(&self) -> impl Iterator<Item = PwrFix> {
+        PWR_POLICY_FIXUPS
+            .iter()
+            .filter(|&&(of, name, skus, above, below, _)| {
+                (of == 0 || of == self.chip)
+                    && *name == self.project
+                    && skus.iter().any(|&s| *s == self.sku)
+                    && above < self.build
+                    && self.build < below
+            })
+            .map(|&(.., fix)| fix)
+    }
+}
+
+fn pwr_board_id<R: FnMut(u32) -> Option<u32>>(
+    image: &mut VbiosImage<R>,
+) -> Result<Option<PwrBoardId>, VbiosError> {
+    let info = match prom_last_bit_info_image(image)? {
+        Some((size, info)) if size >= 0x3c => info,
+        _ => return Ok(None),
+    };
+    Ok(Some(PwrBoardId {
+        chip: u16::from_be_bytes([
+            image.u8(vbios_image_add(info, 3)?)?,
+            image.u8(vbios_image_add(info, 2)?)?,
+        ]),
+        build: image.u32(vbios_image_add(info, 7)?)?,
+        project: image.bytes(vbios_image_add(info, 0x34)?)?,
+        sku: image.bytes(vbios_image_add(info, 0x38)?)?,
+    }))
+}
+
+/// Applies the [`PWR_POLICY_FIXUPS`] of the board.
+#[inline(never)]
+fn apply_pwr_policy_fixups<R: FnMut(u32) -> Option<u32>>(
+    image: &mut VbiosImage<R>,
+    reply: &mut [u8; LEN_PMGR_PWR_POLICY_GET_INFO],
+) -> Result<(), PwrPolicyRefusal> {
+    use crate::le::idx::{copy, put_u16, put_u32, u32 as get, zero};
+    let Some(board) = pwr_board_id(image)? else {
+        return Ok(());
+    };
+    // On GV100 stock has 1 here (`ClockManager+0x7ef`), on older chips 0x1000.
+    if board.chip == 0x8800 {
+        put_u32(reply, 0x38, 1);
+    }
+    for fix in board.fixes() {
+        let (mask, rels) = (get(reply, 4), get(reply, 0x1cd8));
+        let next = 32 - mask.leading_zeros() as usize;
+        match fix {
+            PwrFix::Flag35 => reply[0x35] = 1,
+            PwrFix::Copy => {
+                let from = usize::from(reply[0x48]);
+                if from < 32 && mask >> from & 1 != 0 {
+                    if next >= 32 {
+                        return Err(PwrPolicyRefusal::Unmapped("no free policy index"));
+                    }
+                    let (head, tail) = reply.split_at_mut(pwr_policy_at(next));
+                    let from = pwr_policy_at(from);
+                    copy(
+                        &mut tail[..PWR_POLICY_ENTRY_STRIDE],
+                        &head[from..from + PWR_POLICY_ENTRY_STRIDE],
+                    );
+                    reply[0x48] = next as u8;
+                    put_u32(reply, 4, mask | 1 << next);
+                }
+            }
+            PwrFix::Default(versions) => {
+                if !pwr_bios_is_listed(image, versions)? || mask & 2 != 0 || rels & 2 != 0 {
+                    continue;
+                }
+                // Its channel is one that stock adds to the power topology of these boards
+                // (`_nv051689rm`, `_nv051690rm`).
+                put_board_limit_policy(reply, 1, 7, [1, 1_001_000]);
+                reply[pwr_policy_at(1) + 0x2a] = 1;
+                reply[0x1cdc + 0x24 + 1] = 1;
+                put_u16(reply, 0x1cdc + 0x24 + 6, 0x1000);
+                put_u32(reply, 0x1cd8, rels | 2);
+            }
+            PwrFix::BoardLimit => {
+                let old = usize::from(reply[0x45]);
+                if old >= 32 || mask >> old & 1 == 0 || next >= 32 {
+                    return Err(PwrPolicyRefusal::Unmapped("board fix-up"));
+                }
+                zero(&mut reply[pwr_policy_at(old)..][..PWR_POLICY_ENTRY_STRIDE]);
+                put_u32(reply, 4, mask & !(1 << old));
+                put_board_limit_policy(reply, next, 0, FIX_UP_BOARD_LIMIT);
+                (reply[0x28], reply[0x45]) = (next as u8, next as u8);
+            }
+            PwrFix::Floor => {
+                if mask & 1 != 0 && reply[pwr_policy_at(0) + 4] == 0xb {
+                    put_u32(reply, pwr_policy_at(0) + 8, 70_000);
+                }
+            }
+            PwrFix::Unmapped => return Err(PwrPolicyRefusal::Unmapped("board fix-up")),
+        }
+    }
+    Ok(())
+}
+
+/// A power limit policy (class 4) that a board fix-up creates: minimum, then rated and maximum.
+fn put_board_limit_policy(
+    reply: &mut [u8; LEN_PMGR_PWR_POLICY_GET_INFO],
+    index: usize,
+    channel: u8,
+    limits: [u32; 2],
+) {
+    let version = reply[0];
+    put_board_limit_record(&mut reply[pwr_policy_at(index)..], version, channel, limits);
+    or_u32(reply, 4, 1 << index);
+}
+
+fn put_board_limit_record(record: &mut [u8], version: u8, channel: u8, [min, max]: [u32; 2]) {
+    (record[0], record[4], record[5], record[0xd8]) = (version, 3, channel, 1);
+    for (at, value) in [(8, min), (0x0c, max), (0x10, max)] {
+        put(record, at, value);
+    }
+    for at in [0x14, 0x18, 0x1c] {
+        put(record, at, u32::MAX);
+    }
+}
+
+/// The channels of the Power Topology Table 1.0 or 2.0 (`BIT 'P'` `+0x3c`): each row with a class.
+#[inline(never)]
+fn pwr_channel_mask<R: FnMut(u32) -> Option<u32>>(
+    image: &mut VbiosImage<R>,
+    perf: &Token,
+) -> Result<u32, VbiosError> {
+    let rule = TableRule {
+        sizes: |version| matches!(version & 0xf0, 0x10 | 0x20).then_some((6, 1)),
+        max_count: 32,
+    };
+    let Some(at) = if_present(image.pointer(perf, 0x3c))? else {
+        return Ok(0);
+    };
+    let table = image.table(at, &rule)?;
+    let mut mask = 0;
+    for (channel, row) in table.entries().enumerate() {
+        mask |= u32::from(image.u8(row)? & 0xf != 0) << channel;
+    }
+    Ok(mask)
+}
+
+fn or_u32(reply: &mut [u8], at: usize, bits: u32) {
+    let word = crate::le::idx::u32(reply, at);
+    crate::le::idx::put_u32(reply, at, word | bits);
+}
+
+fn pwr_policy_at(policy: usize) -> usize {
+    PWR_POLICY_ENTRY_BASE + policy * PWR_POLICY_ENTRY_STRIDE
+}
+
+/// The PWM source and period of a relationship: the output of the DCB GPIO pin with this function
+/// (`_nv051580rm`). Sources 1 and 2 run from half the 27 MHz crystal; the others are not mapped.
+#[inline(never)]
+fn pwr_pwm_source<R: FnMut(u32) -> Option<u32>>(
+    image: &mut VbiosImage<R>,
+    function: u8,
+) -> Option<u8> {
+    use crate::gpu::dcb_gpio::{find_dcb41_gpio_by_func_with, find_dcb41_gpio_table_with};
+    let len = PROM_BYTES as usize;
+    let mut read = |at| image.u8(u32::try_from(at).ok()?).ok();
+    let table = find_dcb41_gpio_table_with(len, &mut read)??;
+    match find_dcb41_gpio_by_func_with(table, len, function, &mut read)?.out_hw_enum {
+        0x59 => Some(1),
+        0x5c => Some(2),
+        _ => None,
+    }
+}
+
+/// The relationships and, in a 3.x table, the violation rows that follow the policies.
+#[inline(never)]
+fn decode_pwr_policy_relations<R: FnMut(u32) -> Option<u32>>(
+    image: &mut VbiosImage<R>,
+    mut at: u32,
+    [size, count, violation_size, violation_count]: [u8; 4],
+    v3: bool,
+    reply: &mut [u8; LEN_PMGR_PWR_POLICY_GET_INFO],
+) -> Result<(), PwrPolicyRefusal> {
+    use crate::le::idx::{put_u16, put_u32};
+    let formats: &[u8] = if v3 { &[4, 10, 14, 18] } else { &[4, 10] };
+    if count > 32 {
+        return Err(PwrPolicyRefusal::Unmapped("relationship count"));
+    }
+    for index in 0..usize::from(count) {
+        let mut r = PromRow::new(image, at, u32::from(size), formats)?;
+        at += u32::from(size);
+        let kind = r.u8(0)? & 0xf;
+        if kind == 0 {
+            continue;
+        }
+        let record = &mut reply[0x1cdc + index * 0x24..][..0x24];
+        record[1] = r.u8(1)?;
+        match kind {
+            1 => put_u16(record, 6, r.u16(2)?),
+            2 => {
+                let (function, frequency) = (r.u8(3)?, r.u32(6)? & 0xff_ffff);
+                (record[0], record[5], record[8]) = (1, r.u8(2)?, function);
+                put_u32(record, 0x10, frequency);
+                (record[0x20], record[0x21]) = (r.u8(9)?, r.u8(10)?.max(1));
+                // Percent as UFXP16.16.
+                for (to, from) in [(0x18, 4), (0x1c, 5)] {
+                    let value = u32::from(r.u8(from)?) << 16;
+                    put_u32(record, to, value / 100 + u32::from(value % 100 > 50));
+                }
+                let source = pwr_pwm_source(image, function).filter(|_| frequency != 0);
+                record[0x0c] = source.ok_or(PwrPolicyRefusal::Unmapped("PWM source"))?;
+                put_u32(record, 0x14, 13_500_000 / frequency.max(1));
+            }
+            _ => return Err(PwrPolicyRefusal::Unmapped("relationship kind")),
+        }
+        or_u32(reply, 0x1cd8, 1 << index);
+    }
+    for index in 0..usize::from(violation_count) {
+        let len = u32::from(violation_size).min(13);
+        let mut r = PromRow { image, at, len };
+        at += u32::from(violation_size);
+        let first = r.u8(0)?;
+        match first & 7 {
+            0 => continue,
+            1 if index < 6 => {}
+            _ => return Err(PwrPolicyRefusal::Unmapped("violation kind")),
+        }
+        let record = &mut reply[0x2184 + index * 6..][..6];
+        (record[1], record[2], record[3]) = (first >> 3 & 1, r.u8(1)?, r.u8(2)?);
+        put_u16(record, 4, r.u16(9)?);
+        or_u32(reply, 0x2180, 1 << index);
+    }
+    Ok(())
+}
+
+#[inline(never)]
+fn decode_pwr_policy_table(
+    try_rd32: impl FnMut(u64) -> Option<u32>,
     pri: bool,
     out: &mut VbiosPwrPolicyTable,
-) -> bool {
-    out.reset();
-    let mut s = PromReadStatus::default();
-    let ok = (|| -> Option<()> {
-        use crate::le::idx::put_u32;
-        let header = s.find_bit(&mut try_rd32, pri, true)?;
-        let mut rd = s.pri(pri, &mut try_rd32);
-        let Some(base) = prom_pwr_policy_table(&mut rd, header)? else {
-            return Some(());
-        };
-        let [ver, hsz, esz, ecnt] =
-            core::array::from_fn(|i| u32::from(prom_u8(&mut rd, base + i as u32)));
-        let fam = (ver as u8) & 0xf0;
-        if fam == 0x10 {
-            return Some(());
-        }
-        let rel_base = base.checked_add(hsz)?.checked_add(ecnt.checked_mul(esz)?)?;
-        (fam == 0x20 && hsz >= 7 && esz >= 22 && ecnt <= 32 && rel_base <= PROM_BYTES)
-            .then_some(())?;
-        out.version = 0x20;
-        for &(slot, off, req) in &[(1, 9, 11), (0, 10, 11), (2, 13, 31), (3, 14, 31)] {
-            if hsz >= req {
-                out.policy_idxs[slot] = prom_u8(&mut rd, base + off);
-            }
-        }
-        if hsz >= 31 {
-            for i in 0..4 {
-                put_u32(
-                    &mut out.ext_power_limits,
-                    i * 4,
-                    prom_u32(&mut rd, base + 15 + 4 * i as u32),
-                );
-            }
-        }
-        let [rsz, rcnt] = if hsz >= 9 {
-            [7, 8].map(|o| u32::from(prom_u8(&mut rd, base + o)))
-        } else {
-            [0, 0]
-        };
-        let rel_end = rel_base.checked_add(rcnt.checked_mul(rsz)?)?;
-        (rcnt == 0 || (rcnt <= 32 && rsz >= 4 && rel_end <= PROM_BYTES)).then_some(())?;
-        for slot in 0..ecnt {
-            let eo = base + hsz + slot * esz;
-            let f0 = prom_u8(&mut rd, eo);
-            let (rm_type, grp) = match f0 & 0x0f {
-                0 | 7 => continue,
-                1 => (0, 2),
-                2 => (1, 1),
-                3 => (2, 1),
-                4 => (3, 2),
-                5 => (4, 2),
-                _ => return None,
-            };
-            let e = &mut out.entries[slot as usize * 32..];
-            let ch = u32::from(prom_u8(&mut rd, eo + 1));
-            let flags1 = if esz >= 35 {
-                prom_u8(&mut rd, eo + 34)
-            } else {
-                0
-            };
-            let domgrp_flag = if grp == 1 { u32::from(flags1 & 1) } else { 0 };
-            let head = rm_type
-                | (ch << 8)
-                | (u32::from((f0 >> 4) & 1) << 16)
-                | (domgrp_flag << 17)
-                | (u32::from(f0) << 24);
-            put_u32(e, 0, head);
-            for i in 0..5 {
-                put_u32(e, 4 + 4 * i, prom_u32(&mut rd, eo + 2 + 4 * i as u32));
-            }
-            if grp == 1 && esz >= 30 {
-                put_u32(
-                    &mut out.domgrp_p3,
-                    slot as usize * 4,
-                    prom_u32(&mut rd, eo + 26),
-                );
-            }
-            if esz > 0x28 && (flags1 & 2) != 0 {
-                put_u32(e, 24, prom_u32(&mut rd, eo + 35));
-                put_u32(e, 28, u32::from(prom_u16(&mut rd, eo + 39)));
-            }
-            out.masks[0] |= 1u32 << slot;
-            out.masks[grp] |= 1u32 << slot;
-        }
-        for r in 0..rcnt {
-            let ro = rel_base + r * rsz;
-            let rc = prom_u8(&mut rd, ro) & 0x0f;
-            if rc == 0 {
-                continue;
-            }
-            (rc == 1).then_some(())?;
-            let rel = (u32::from(prom_u8(&mut rd, ro + 1)) << 8)
-                | (u32::from(prom_u16(&mut rd, ro + 2)) << 16);
-            put_u32(&mut out.rels, r as usize * 4, rel);
-            out.masks[3] |= 1u32 << r;
-        }
-        (out.masks[0] != 0).then(|| out.read = true)
-    })();
-    if s.finish(ok).is_some() {
-        return true;
+) -> Result<(), PwrPolicyRefusal> {
+    use crate::le::idx::{copy, fill, put_u16, put_u32, u32 as get, zero};
+    let mut image = open_prom_vbios_image(try_rd32, pri)?;
+    let Some(token) = if_present(image.token(BitTokenId::Perf, 2..=2, 0x30))? else {
+        return Ok(());
+    };
+    let Some(base) = if_present(image.pointer(&token, 0x2c))? else {
+        return Ok(());
+    };
+    let [version, header_size, entry_size, count] = image.bytes(base)?;
+    let v3 = match version & 0xf0 {
+        0x10 => return Ok(()),
+        0x20 => false,
+        0x30 => true,
+        _ => return Err(PwrPolicyRefusal::Unmapped("table version")),
+    };
+    let (header_formats, entry_formats): (&[u8], &[u8]) = if v3 {
+        let header = &[30, 31, 33, 34, 36, 37, 38, 39, 44, 48, 49, 50, 51];
+        (header, &[46, 54, 66, 67, 71, 75, 83, 91])
+    } else {
+        (&[7, 9, 11, 13, 31], &[22, 30, 34, 35, 41])
+    };
+    if count > 32 {
+        return Err(PwrPolicyRefusal::Unmapped("policy count"));
     }
+    let (header_size, entry_size) = (u32::from(header_size), u32::from(entry_size));
+    let reply = &mut out.reply;
+    (reply[0], reply[1]) = (version & 0xf0, 1);
+    let mut h = PromRow::new(&mut image, base, header_size, header_formats)?;
+
+    // The policy indices `+0x44..+0x57`: (index, header byte).
+    #[rustfmt::skip]
+    let indices: &[(usize, u32)] = if v3 {
+        &[(0, 11), (1, 10), (2, 12), (3, 13), (4, 31), (5, 32), (6, 33), (7, 36), (8, 38), (9, 39), (10, 48), (11, 49), (16, 50)]
+    } else {
+        &[(0, 10), (1, 9), (2, 13), (3, 14)]
+    };
+    fill(&mut reply[0x44..0x57], 0xff);
+    for &(index, at) in indices {
+        if at < h.len {
+            reply[0x44 + index] = h.u8(at)?;
+        }
+    }
+    // With header byte 12 of 3.x an MXM board takes the limits below from the Perf tables. Only
+    // MXM images have it.
+    if v3 && reply[0x46] != 0xff {
+        return Err(PwrPolicyRefusal::Unmapped("MXM header byte"));
+    }
+    (reply[0x28], reply[0x29], reply[0x2a]) = (reply[0x45], reply[0x44], reply[0x4c]);
+    if v3 {
+        let flags = h.u8(37)?;
+        for (to, from) in [(0x2c, 4), (0x30, 4), (0x32, 6)] {
+            put_u16(reply, to, h.u16(from)?);
+        }
+        (reply[0x34], reply[0x35], reply[0x36]) = (h.u8(30)?, flags & 1, flags >> 1 & 1);
+        put_u32(reply, 0x38, 0x1000);
+        reply[0x3c] = flags >> 3 & 1;
+        if flags & 8 != 0 {
+            put_u32(reply, 0x40, h.u32(44)?);
+        }
+        put_u32(reply, 0x21a8, h.u32(40)?);
+    }
+    for limit in 0..4 {
+        let at = if v3 { 14 } else { 15 } + 4 * limit as u32;
+        reply[0x215c + 8 * limit] = 0xff;
+        put_u32(reply, 0x2160 + 8 * limit, h.u32(at)?);
+    }
+    put_u32(reply, 0x217c, 0x7fff_ffff);
+    let relations = if v3 {
+        [h.u8(8)?, h.u8(9)?, h.u8(34)?, h.u8(35)?]
+    } else {
+        [h.u8(7)?, h.u8(8)?, 0, 0]
+    };
+    let [relation_size, relation_count, violation_size, violation_count] = relations.map(u32::from);
+    let end = base
+        + header_size
+        + entry_size * u32::from(count)
+        + relation_size * relation_count
+        + violation_size * violation_count;
+    if end > PROM_BYTES {
+        return Err(VbiosError::Bounds.into());
+    }
+
+    let mut at = base + header_size;
+    // A 3.x word that only an entry with a mode sets.
+    let mut mode_word = 0;
+    for slot in 0..usize::from(count) {
+        let mut e = PromRow::new(&mut image, at, entry_size, entry_formats)?;
+        at += entry_size;
+        let first = e.u8(0)?;
+        let class = if v3 { e.u8(66)? << 4 } else { 0 } | first & 0xf;
+        let kind = match class {
+            0 | 7 => continue,
+            1..=5 => class - 1,
+            6 if !v3 => 7,
+            8 => 9,
+            10 if v3 => 0xb,
+            _ => return Err(PwrPolicyRefusal::Unmapped("policy class")),
+        };
+        decode_pwr_policy_class(&mut e, entry_size, kind, v3, &mut PwrBlock(&mut out.block))?;
+        let record = &mut reply[pwr_policy_at(slot)..][..PWR_POLICY_ENTRY_STRIDE];
+        (record[0], record[4]) = (version & 0xf0, kind);
+        (record[5], record[6]) = (e.u8(1)?, first >> 4 & 1);
+        for from in [2, 6, 10] {
+            put_u32(record, 6 + from as usize, e.u32(from)?);
+        }
+        let limit = |value: u32| if value == 0 { u32::MAX } else { value };
+        let patch = limit(e.u32(30)?);
+        put_u32(record, 0x14, patch);
+        put_u32(record, 0x18, patch);
+        let last = match (v3, entry_size > 70) {
+            (false, _) => u32::MAX,
+            (true, true) => limit(e.u32(67)?),
+            (true, false) => patch,
+        };
+        put_u32(record, 0x1c, last);
+        let flags = e.u8(34)?;
+        if entry_size >= 41 && flags & 2 != 0 {
+            for i in 0..6 {
+                record[0x20 + i] = e.u8(35 + i as u32)?;
+            }
+        }
+        if v3 {
+            let mode = flags >> 2 & 0xf;
+            if mode > 3 {
+                return Err(PwrPolicyRefusal::Unmapped("policy mode"));
+            }
+            if mode != 0 {
+                mode_word = e.u8(42)?;
+            }
+            (record[0xd8], record[0xd9], record[0xda]) = (e.u8(41)?.max(1), mode, mode_word);
+        }
+        for &(kinds, to, from, len) in &PWR_POLICY_COPIES {
+            if kinds & 1 << kind != 0 {
+                let (to, from) = (usize::from(to), usize::from(from) - PWR_BLOCK);
+                let len = usize::from(len);
+                copy(&mut record[to..to + len], &out.block[from..from + len]);
+            }
+        }
+        if kind == 0 {
+            // `_nv053583rm`: one byte with a static channel index, else a word.
+            let len = if out.block[0x3ba - PWR_BLOCK] != 0 {
+                1
+            } else {
+                4
+            };
+            copy(
+                &mut record[0x84..0x84 + len],
+                &out.block[0x3bc - PWR_BLOCK..][..len],
+            );
+            record[0xd4] = 1;
+            put_u32(record, 0x2c, get(record, 0x90));
+            if !v3 {
+                // stock divergence SD-5141: stock copies what an entry before left here.
+                zero(&mut record[0x40..0x48]);
+            }
+        }
+        or_u32(reply, 4, 1 << slot);
+    }
+    decode_pwr_policy_relations(&mut image, at, relations, v3, reply)?;
+    // `_nv051516rm` refuses a table with a policy on a channel that the board does not have. The
+    // fix-ups below only add channels that stock has on their boards.
+    let channels = pwr_channel_mask(&mut image, &token)?;
+    for slot in (0..32).filter(|slot| get(reply, 4) >> slot & 1 != 0) {
+        let channel = reply[pwr_policy_at(slot) + 5];
+        if channel >= 32 || channels >> channel & 1 == 0 {
+            return Err(PwrPolicyRefusal::Unmapped(
+                "channel not in the power topology",
+            ));
+        }
+    }
+    apply_pwr_policy_fixups(&mut image, reply)?;
+
+    let mask = get(reply, 4);
+    if mask == 0 {
+        return Err(PwrPolicyRefusal::Unmapped("no policy"));
+    }
+    for slot in (0..32).filter(|slot| mask >> slot & 1 != 0) {
+        let kind = reply[pwr_policy_at(slot) + 4];
+        let of_kind = match kind {
+            1 | 2 | 7 | 0xb => 8,
+            9 => 0x14,
+            _ => 0x10,
+        };
+        or_u32(reply, of_kind, 1 << slot);
+    }
+    out.read = true;
+    Ok(())
+}
+
+/// Decodes the VBIOS Power Policy Table into `out` for `0x2080a618`. `Ok` with `out.read == false` when there is no table or it has
+/// version `0x1x`; a refused or unreadable table leaves `out` empty.
+#[inline(never)]
+pub fn try_read_prom_vbios_pwr_policy_table_into(
+    try_rd32: impl FnMut(u64) -> Option<u32>,
+    pri: bool,
+    out: &mut VbiosPwrPolicyTable,
+) -> Result<(), PwrPolicyRefusal> {
     out.reset();
-    false
+    let result = decode_pwr_policy_table(try_rd32, pri, out);
+    if result.is_err() {
+        out.reset();
+    }
+    result
 }
 
 /// Serves `0x2080a618` (`_nv058593rm` -> `_nv051701rm`, 8,620 B) from a decoded
-/// [`VbiosPwrPolicyTable`]. Pass `mobile` matching stock `pGpu+0x970 != 0` (`_nv053486rm`);
-/// disabled `TOTAL_GPU` PFF words (`+0x40/+0x44`) stay zeroed (stock divergence SD-5141).
+/// [`VbiosPwrPolicyTable`]. Pass `mobile` matching stock `pGpu+0x970 != 0` (`_nv053486rm`).
 #[inline(never)]
 pub fn pmgr_pwr_policy_info_with_vbios(
     table: &VbiosPwrPolicyTable,
     mobile: bool,
     params: &mut [u8],
 ) -> NvStatus {
-    use crate::le::idx::{copy, put_u16, put_u32};
+    use crate::le::idx::{copy, put_u32, u32 as get};
     if params.len() < LEN_PMGR_PWR_POLICY_GET_INFO {
         return status::INVALID_PARAM_STRUCT;
     }
@@ -12796,94 +14348,18 @@ pub fn pmgr_pwr_policy_info_with_vbios(
         return status::NOT_SUPPORTED;
     }
     zero_slice(params);
-    (params[0], params[1]) = (table.version, 1);
-    let [pm, dm, lm, rm] = table.masks;
-    for (o, v) in [(4, pm), (8, dm), (0x10, lm), (0x1cd8, rm)] {
-        put_u32(params, o, v);
-    }
-    let idx = &table.policy_idxs;
-    copy(&mut params[0x28..0x2b], &[idx[1], idx[0], idx[8]]);
-    copy(&mut params[0x44..0x57], &table.policy_idxs);
-    for slot in 0..32 {
-        if (pm >> slot) & 1 == 0 {
-            continue;
-        }
-        let ew = |w: usize| crate::le::idx::u32(&table.entries, slot * 32 + 4 * w);
-        let s = &mut params[PWR_POLICY_ENTRY_BASE + slot * PWR_POLICY_ENTRY_STRIDE..];
-        let (e0, p0, p1) = (ew(0), ew(4), ew(5));
-        let (rm_type, f0) = (e0 as u8, (e0 >> 24) as u8);
-        let (b0, b1, b2) = (p0 as u8, (p0 >> 8) as u8, ((p0 >> 16) & 1) as u8);
-        s[0] = table.version;
-        put_u32(s, 4, e0 & 0x0001_ffff);
-        for i in 0..3 {
-            put_u32(s, 8 + 4 * i, ew(1 + i));
-            put_u32(s, 0x14 + 4 * i, u32::MAX);
-        }
-        put_u32(s, 0x20, ew(6));
-        put_u16(s, 0x24, ew(7) as u16);
-        match rm_type {
-            0x00 => {
-                // Stock divergence SD-5141: leave Table 2.0 disabled `TOTAL_GPU` `pff` words
-                // (`s[0x40..0x48]`, absolute `0x260`/`0x264` in Slot 2) zeroed instead of copying
-                // stock `_nv000255rm` -> `_nv053518rm`/`_nv015785rm` stale stack-union residue.
-                (s[0x65], s[0x66]) = (b0, b1);
-                put_u32(s, 0x84, p1);
-                let inf = (f0 & 0x20) != 0;
-                s[0x68] = u8::from(inf);
-                put_u16(s, 0x6a, if inf { (p0 >> 16) as u8 as u16 } else { !0 });
-                put_u16(s, 0x6c, if inf { (p0 >> 24) as u16 } else { !0 });
-                put_u32(s, 0xb0, u32::MAX);
-                s[0xd4] = 1;
+    copy(&mut params[..LEN_PMGR_PWR_POLICY_GET_INFO], &table.reply);
+    // Without an MXM structure the four limits belong to the policy of index 3, when it exists,
+    // and a limit of 0 is none.
+    let bound = params[0x47];
+    if !mobile && table.has(bound) {
+        for limit in 0..4 {
+            params[0x215c + 8 * limit] = bound;
+            if get(params, 0x2160 + 8 * limit) == 0 {
+                put_u32(params, 0x2160 + 8 * limit, u32::MAX);
             }
-            0x01 | 0x02 => {
-                // `_nv053646rm` (DOMGRP base): +0x28 inflection, +0x2c param3 (`limitInflection`,
-                // `eo+26`), +0x30 `flags1 & 1` (`eo+34`). `_nv015786rm` (type 0x01) byte-swaps
-                // low `p1` (`0x35d` -> `+0x34`, `0x35c` -> `+0x35`); `_nv015774rm`
-                // (type 0x02) writes `p0 as u16` at `+0x34`.
-                s[0x28] = (f0 >> 5) & 1;
-                put_u32(s, 0x2c, crate::le::idx::u32(&table.domgrp_p3, slot * 4));
-                s[0x30] = ((e0 >> 17) & 1) as u8;
-                if rm_type == 0x01 {
-                    (s[0x34], s[0x35]) = ((p1 >> 8) as u8, p1 as u8);
-                } else {
-                    put_u16(s, 0x34, p0 as u16);
-                }
-            }
-            0x03 => (s[0x28], s[0x29], s[0x2a]) = (b0, b1, b2),
-            0x04 => {
-                (s[0x28], s[0x2a]) = (b0, b2);
-                if b2 != 0 {
-                    s[0x29] = b1;
-                    put_u16(s, 0x2c, p1 as u16);
-                }
-            }
-            _ => {}
         }
     }
-    for r in 0..32 {
-        if (rm >> r) & 1 != 0 {
-            let rel = crate::le::idx::u32(&table.rels, r * 4);
-            put_u16(params, 0x1cdc + r * 36, rel as u16);
-            put_u16(params, 0x1ce2 + r * 36, (rel >> 16) as u16);
-        }
-    }
-    // `_nv053486rm` initializes `OBJPMGR+0x100c..0x102c` (`0xff` every 8 B + `0x7fff_ffff`),
-    // populates the four `extPower` limits at `+0x1010/+0x1018/+0x1020/+0x1028` from header
-    // `+15..+31` (`_nv000255rm` when `hsz >= 31`), and on non-mobile GPUs (`pGpu+0x970 == 0`)
-    // binds all four slots to `policy_idxs[3]` (replacing 0 limits with `u32::MAX`) when that
-    // policy slot exists.
-    let ext_idx = table.policy_idxs[3];
-    let bind_ext = !mobile && ext_idx < 32 && ((pm >> ext_idx) & 1) != 0;
-    for i in 0..4 {
-        let lim = crate::le::idx::u32(&table.ext_power_limits, i * 4);
-        params[0x215c + i * 8] = if bind_ext { ext_idx } else { 0xff };
-        put_u32(
-            params,
-            0x2160 + i * 8,
-            if bind_ext && lim == 0 { u32::MAX } else { lim },
-        );
-    }
-    put_u32(params, 0x217c, 0x7fff_ffff);
     status::OK
 }
 
@@ -13139,27 +14615,20 @@ pub fn read_prom_vbios_ina3221(mut rd32: impl FnMut(u64) -> u32) -> Option<Vbios
                 prom_u16(&mut rd32, eo + 7),
                 prom_u16(&mut rd32, eo + 9),
             ];
+            // A shunt above 100 mOhm (often 255 or 65535 mOhm) is that of an input that the board does not
+            // use: no channel of the Power Topology Table names it. It is one without a shunt here.
+            let limit = if use_fxp8_8 { 100 << 8 } else { 100 };
+            let shift = if use_fxp8_8 { 0 } else { 8 };
             let mut shunts_fxp8_8 = [0u16; 3];
-            let mut valid = true;
-            let mut c = 0usize;
-            while c < 3 {
-                let raw = raw_shunts[c];
-                if use_fxp8_8 {
-                    if raw > 100u16 << 8 {
-                        valid = false;
-                    }
-                    shunts_fxp8_8[c] = raw;
-                } else {
-                    if raw > 100 {
-                        valid = false;
-                    }
-                    shunts_fxp8_8[c] = raw.wrapping_shl(8);
+            for (shunt, raw) in shunts_fxp8_8.iter_mut().zip(raw_shunts) {
+                if raw <= limit {
+                    *shunt = raw << shift;
                 }
-                c += 1;
             }
             let has_nonzero = shunts_fxp8_8.iter().any(|&s| s > 0);
-            if valid && has_nonzero {
+            if has_nonzero {
                 return Some(VbiosIna3221 {
+                    device: (idx - 1) as u8,
                     port,
                     addr_7bit,
                     shunts_fxp8_8,
@@ -14517,6 +15986,88 @@ pub(crate) mod tests {
         assert_eq!(thermal_system_execute_v2(50, &mut therm), status::OK);
         assert_eq!(parse_thermal_system_execute_v2_temp_c(&therm), Some(50));
 
+        // Cold-ambient 0 C and negative C report cleanly through *_opt while None stays fail-closed.
+        for cold_c in [0i32, -1, -15, -40] {
+            let mut cold_therm = [0u8; 1432];
+            put(&mut cold_therm, 0, 1);
+            put(&mut cold_therm, 8, 0x2c);
+            put(&mut cold_therm, 20, 1);
+            put(&mut cold_therm, 24 + 8, 0x1500);
+            put(&mut cold_therm, 24 + 12, 0);
+            assert_eq!(
+                thermal_system_execute_v2_opt(Some(cold_c), &mut cold_therm),
+                status::OK
+            );
+            assert_eq!(get(&cold_therm, 24 + 4), 1);
+            assert_eq!(get(&cold_therm, 24 + 16), cold_c as u32);
+
+            let mut tchs = [0u8; 1832];
+            put(&mut tchs, 4, 1);
+            assert_eq!(
+                thermal_channel_status_opt(Some(cold_c), &mut tchs),
+                status::OK
+            );
+            assert_eq!(get(&tchs, 0x28), 1);
+            assert_eq!(get(&tchs, 0x28 + 4), (cold_c as u32) << 8);
+
+            let mut gp100 = [0u8; 1832];
+            put(&mut gp100, 4, 1);
+            assert_eq!(
+                thermal_channel_status_gp100_opt(Some(cold_c), &mut gp100),
+                status::OK
+            );
+            assert_eq!(get(&gp100, 0x28), 1);
+            assert_eq!(get(&gp100, 0x28 + 4), (cold_c as u32) << 8);
+        }
+        let mut tchs_none = [0u8; 1832];
+        put(&mut tchs_none, 4, 1);
+        assert_eq!(
+            thermal_channel_status_opt(None, &mut tchs_none),
+            status::NOT_SUPPORTED
+        );
+
+        // thermal_policy_channel_temp_fxp distinguishes known 0 C / -12 C from unknown None
+        // (including applying non-zero channel offsetSw at 0 C while returning 0 when unknown).
+        static COLD_VD: VbiosThermalDevice = {
+            let mut entries = [VbiosThermalDeviceEntry::ZERO; MAX_VBIOS_THERMAL_DEVICES];
+            entries[0] = VbiosThermalDeviceEntry {
+                dev_type: 0x01, // GPU (internal TSENSE)
+                param0: 0,
+            };
+            VbiosThermalDevice {
+                device_mask: 1,
+                entries,
+            }
+        };
+        let mut vc = VbiosThermalChannel {
+            channel_mask: 1,
+            pri_ch_idx: [0; 5],
+            entries: [VbiosThermalChannelEntry::ZERO; MAX_VBIOS_THERMAL_CHANNELS],
+        };
+        vc.entries[0] = VbiosThermalChannelEntry {
+            ch_type: 0x01, // DEVICE
+            tgt_gpu: 0,    // local GPU
+            therm_dev_idx: 0,
+            therm_dev_prov_idx: 0,
+            offset_sw_fxp: 0x0200, // +2.0 C SW offset
+            ..VbiosThermalChannelEntry::ZERO
+        };
+        let mut facts = crate::rmapi::gpu::GpuFacts::new(0x1320_00a1, 0x1b38_10de, 0, 0xa1);
+        facts.vbios_thermal_device = Some(&COLD_VD);
+        assert_eq!(thermal_policy_channel_temp_fxp(&facts, Some(&vc), 0), 0);
+        facts.set_temp_celsius(Some(0));
+        // Zero-offset 0 C encodes 0 (exact FXP24.8 ABI value for 0.0 C).
+        assert_eq!(thermal_policy_channel_temp_fxp(&facts, None, 0), 0);
+        assert_eq!(
+            thermal_policy_channel_temp_fxp(&facts, Some(&vc), 0),
+            0x0200
+        );
+        facts.set_temp_celsius(Some(-12));
+        assert_eq!(
+            thermal_policy_channel_temp_fxp(&facts, Some(&vc), 0),
+            (-12 << 8) + 0x0200
+        );
+
         // 0x101 (GET_INFO_TARGET_TYPE) and 0x301 (GET_INFO_PROVIDER_TYPE) must not be treated as temps.
         for (op, arg, val) in [(0x101u32, 1u32, 2u32), (0x301u32, 1u32, 4u32)] {
             let mut q = [0u8; 1432];
@@ -14528,6 +16079,41 @@ pub(crate) mod tests {
             put(&mut q, 24 + 8, op);
             put(&mut q, 24 + 12, arg);
             put(&mut q, 24 + 16, val);
+            assert_eq!(parse_thermal_system_execute_v2_raw_temp_c(&q), None);
+            assert_eq!(parse_thermal_system_execute_v2_temp_c(&q), None);
+        }
+        // Multi-instruction reply: an invalid 151 C reading followed by a valid 65 C reading
+        // still selects the first valid reading (65 C) on both raw and filtered parsers.
+        {
+            let mut q = [0u8; 1432];
+            put(&mut q, 0, 1);
+            put(&mut q, 8, 0x2c);
+            put(&mut q, 20, 2);
+            for (i, val) in [151u32, 65u32].into_iter().enumerate() {
+                let base = 24 + 44 * i;
+                put(&mut q, base, 0);
+                put(&mut q, base + 4, 1);
+                put(&mut q, base + 8, 0x1500);
+                put(&mut q, base + 12, 0);
+                put(&mut q, base + 16, val);
+            }
+            assert_eq!(parse_thermal_system_execute_v2_raw_temp_c(&q), Some(65));
+            assert_eq!(parse_thermal_system_execute_v2_temp_c(&q), Some(65));
+        }
+        for invalid in [0u32, 151u32] {
+            let mut q = [0u8; 1432];
+            put(&mut q, 0, 1);
+            put(&mut q, 8, 0x2c);
+            put(&mut q, 20, 1);
+            put(&mut q, 24, 0);
+            put(&mut q, 24 + 4, 1);
+            put(&mut q, 24 + 8, 0x1500);
+            put(&mut q, 24 + 12, 0);
+            put(&mut q, 24 + 16, invalid);
+            assert_eq!(
+                parse_thermal_system_execute_v2_raw_temp_c(&q),
+                Some(invalid)
+            );
             assert_eq!(parse_thermal_system_execute_v2_temp_c(&q), None);
         }
 
@@ -14680,13 +16266,14 @@ pub(crate) mod tests {
         );
 
         let mut info = [0u8; 8620];
-        assert_eq!(
-            pmgr_pwr_policy_info_for_limits(gv11b, &mut info),
-            status::OK
-        );
-        assert_eq!(get(&info, 0x03f0), 10_000);
-        assert_eq!(get(&info, 0x03f4), 15_000);
-        assert_eq!(get(&info, 0x03f8), 30_000);
+        let board_only = PwrPolicies {
+            table: None,
+            limits: Some(gv11b),
+        };
+        assert_eq!(pmgr_pwr_policy_info(board_only, &mut info), status::OK);
+        assert_eq!(get(&info, 0x60), 10_000);
+        assert_eq!(get(&info, 0x64), 15_000);
+        assert_eq!(get(&info, 0x68), 30_000);
 
         let mut slot = gv11b.default_mw;
         let mut req = [0u8; 12];
@@ -14880,6 +16467,39 @@ pub(crate) mod tests {
                 p0_mclk_khz: 5_505_000,
             })
         );
+
+        // The same with TURBO_BOOST in the row of 1480 MHz, so that only CUDA_MAX names 1607 MHz, on
+        // boards where stock takes the CUDA_MAX row away, and on others.
+        for (name, build, removed) in [
+            (b"G2100000", 0x0145_5ede, true),
+            (b"G2100001", 0x0145_5ede, true),
+            (b"29040001", 0x0145_aebe, true),
+            (b"G2100000", 0x0145_5edf, false),
+            (b"G2100001", 0x0145_5edf, false),
+            (b"29040001", 0x0145_aebf, false),
+            (b"G2100002", 0, false),
+        ] {
+            let mut rom = ti;
+            rom[0x1c07] = 0;
+            rom[0x118..0x11e].copy_from_slice(&[b'i', 2, 0x60, 0, 0x80, 2]);
+            rom[0x287..0x28b].copy_from_slice(&u32::to_le_bytes(build));
+            rom[0x2b4..0x2bc].copy_from_slice(name);
+            let clocks = read_rom(&rom).map(|c| (c.boost_gpc_khz, c.cuda_max_gpc_khz));
+            let cuda = if removed { 1_480_000 } else { 1_607_000 };
+            assert_eq!(clocks, Some((1_480_000, cuda)), "{name:?} {build:#x}");
+            let none = read_prom_no_customer_boost([0x130, 7], |at| Some(prom_reader(&rom)(at)));
+            assert_eq!(none, Some(removed), "{name:?} {build:#x}");
+            // The memory clock of the row goes with it. Without one in P0 and in the row of 1480 MHz,
+            // there is then no memory clock, and no answer.
+            let mclk = 0x1a00 + 10 + 63 + 3 + 3 * 6;
+            rom[mclk..mclk + 6].fill(0);
+            rom[0x1c00 + 18 + 41 + 1 + 3 * 4..][..2].copy_from_slice(&3504u16.to_le_bytes());
+            let mclk = read_rom(&rom).map(|c| c.p0_mclk_khz);
+            assert_eq!(mclk, (!removed).then_some(3_504_000), "{name:?} {build:#x}");
+            // A failed read of the build number gives no answer.
+            let rd = |at| (at != PROM_BASE + 0x288).then(|| prom_reader(&rom)(at));
+            assert_eq!(read_prom_no_customer_boost([0x130, 7], rd), None);
+        }
 
         // 3. Synthetic Tesla V100: clocksHAL=3 uses GPCCLK directly, so TURBO_BOOST is 1530 MHz.
         let v100 = build_rom(3, 555, 1530, 877, Some(1290), Some(1530));
@@ -15099,7 +16719,7 @@ pub(crate) mod tests {
                     rom[off + 3..off + 5].copy_from_slice(&dmin.to_le_bytes());
                     rom[off + 5..off + 7].copy_from_slice(&dmax.to_le_bytes());
                 }
-                // Raw pointer 0x2000 (>= image0_end 0x1000) -> actual PROM offset 0x2800.
+                // Raw pointer 0x2000 (>= ImageChain first image end 0x1000) -> actual PROM offset 0x2800.
                 rom[0x220 + 0x98..0x220 + 0x9c].copy_from_slice(&0x2000u32.to_le_bytes());
                 rom[0x2800..0x2800 + oc_bytes.len()].copy_from_slice(oc_bytes);
             };
@@ -15745,6 +17365,37 @@ pub(crate) mod tests {
                 read_prom_vbios_clocks(prom_reader(&prom))
                     .map(|c| (c.base_gpc_khz, c.boost_gpc_khz)),
                 Some(want)
+            );
+        }
+    }
+
+    /// Stock changes the boost row of 2177 MHz on the reference GTX TITAN X with an older VBIOS
+    /// (`_nv050701rm`), and no other value, row or board.
+    #[test]
+    fn titan_x_boost_clock_follows_the_build_number() {
+        for (name, build, rated, boost, want) in [
+            (b"G6000000", 0x0127_e596, 2000, 2177, 2152),
+            (b"G6000000", 0x0127_e597, 2000, 2177, 2177),
+            (b"G6000000", 0x0124_4ddc, 2253, 2431, 2431),
+            (b"G6000000", 0x0124_4ddc, 2177, 2000, 2000),
+            (b"G6000001", 0x0124_4ddc, 2000, 2177, 2177),
+        ] {
+            let mut header = VPSTATE_V10_HEADER;
+            (header[15], header[17]) = (1, 1);
+            let rows = [boost, rated].map(|mhz: u16| {
+                let [low, high] = mhz.to_le_bytes();
+                [0x0f, 0, 0, 0, 0, low, high]
+            });
+            let mut prom = prom_with_vpstate_v10(&header, &rows);
+            bit_header_at(&mut prom, 0x100, 12, 6, 2, true);
+            prom[0x112..0x118].copy_from_slice(&[b'i', 2, 0x60, 0, 0, 7]);
+            prom[0x707..0x70b].copy_from_slice(&u32::to_le_bytes(build));
+            prom[0x734..0x73c].copy_from_slice(name);
+            let clocks = read_prom_vbios_clocks(prom_reader(&prom));
+            assert_eq!(
+                clocks.map(|c| (c.base_gpc_khz, c.boost_gpc_khz)),
+                Some((u32::from(rated) * 500, want * 500)),
+                "{name:?} {build:#x} {boost}"
             );
         }
     }
@@ -16990,6 +18641,28 @@ pub(crate) mod tests {
                 ])
             );
         }
+    }
+
+    /// The field table with field 9 in place of field 7. The register and its value are made up.
+    #[test]
+    fn the_leakage_current_is_vbios_field_9_in_steps_of_50_ma() {
+        let mut prom = legacy_volt_prom(&GM107_MAP);
+        assert_eq!(
+            try_read_prom_iddq_ma(true, try_prom_reader(&prom), gm107_fuse),
+            None
+        );
+        // Bits 9:4 of register 1.
+        prom[0x2a3..0x2a6].copy_from_slice(&[9, 0x24, 0x05]);
+        prom[0x2d1..0x2d5].copy_from_slice(&0x2_1abcu32.to_le_bytes());
+        let read = |word| {
+            try_read_prom_iddq_ma(true, try_prom_reader(&prom), |address| {
+                assert_eq!(address, 0x2_1abc);
+                word
+            })
+        };
+        assert_eq!(read(Some(0xffff_f000 | 30 << 4 | 0xf)), Some(1500));
+        assert_eq!(read(Some(0xbadf_1100)), None);
+        assert_eq!(read(None), None);
     }
 
     #[test]
@@ -19000,6 +20673,7 @@ pub(crate) mod tests {
         assert_eq!(
             read_prom_vbios_ina3221(prom_reader(&prom)),
             Some(VbiosIna3221 {
+                device: 0,
                 port: 2,
                 addr_7bit: 0x40,
                 shunts_fxp8_8: [0x0500, 0x0500, 0x0500],
@@ -19015,11 +20689,39 @@ pub(crate) mod tests {
         assert_eq!(
             read_prom_vbios_ina3221(prom_reader(&prom)),
             Some(VbiosIna3221 {
+                device: 0,
                 port: 2,
                 addr_7bit: 0x40,
                 shunts_fxp8_8: [0x0500, 0x0500, 0x0500],
             })
         );
+
+        // A GeForce GTX 980M (10de:1617) has 65535 mOhm for the input that it does not use, and a Quadro
+        // P2000 (10de:1c30) 255 mOhm. Such an input is one without a shunt.
+        for (row, shunts) in [
+            (
+                [
+                    0x01, 0x00, 0x00, 0x00, 0x00, 0x05, 0x00, 0x05, 0x00, 0xff, 0xff, 0x07, 0x66,
+                    0x00, 0x60, 0x34, 0x00, 0x00, 0x00, 0x00, 0x00,
+                ],
+                [0x0500, 0x0500, 0],
+            ),
+            (
+                [
+                    0x01, 0x00, 0x01, 0x00, 0x00, 0x00, 0x05, 0x00, 0xff, 0x00, 0x05, 0x07, 0x54,
+                    0x00, 0x00, 0xcb, 0x00, 0x00, 0x00, 0x00, 0x00,
+                ],
+                [0x0500, 0, 0x0500],
+            ),
+        ] {
+            let mut other = prom;
+            other[0x408..0x41d].copy_from_slice(&row);
+            let found = read_prom_vbios_ina3221(prom_reader(&other)).unwrap();
+            assert_eq!(found.shunts_fxp8_8, shunts);
+            // A monitor with no usable input is not one.
+            other[0x40d..0x413].fill(0xff);
+            assert_eq!(read_prom_vbios_ina3221(prom_reader(&other)), None);
+        }
 
         // Bit 20 (`entry[2] & 0x10`) selects secondary port (`DCB_I2C_HDR[5]`).
         prom[0x245] = 0x01;
@@ -19027,6 +20729,7 @@ pub(crate) mod tests {
         assert_eq!(
             read_prom_vbios_ina3221(prom_reader(&prom)),
             Some(VbiosIna3221 {
+                device: 0,
                 port: 1,
                 addr_7bit: 0x40,
                 shunts_fxp8_8: [0x0500, 0x0500, 0x0500],
@@ -19057,6 +20760,7 @@ pub(crate) mod tests {
             0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
         ]);
         let m10 = Some(VbiosIna3221 {
+            device: 0,
             port: 2,
             addr_7bit: 0x40,
             shunts_fxp8_8: [0x0a00, 0x0a00, 0x0500],
@@ -19266,10 +20970,22 @@ pub(crate) mod tests {
         assert_eq!(half(&gv_vp_info, 0x364 + 6), 1178);
     }
 
+    /// A DCB at 0x300 with an I2C devices table at 0x340, and one row of each type.
+    fn put_dcb_i2c_devices(rom: &mut [u8], types: [u8; 3]) {
+        rom[0x36..0x38].copy_from_slice(&[0x00, 0x03]);
+        rom[0x300..0x302].copy_from_slice(&[0x41, 35]);
+        rom[0x306..0x30a].copy_from_slice(&[0xcb, 0xbd, 0xdc, 0x4e]);
+        rom[0x312..0x314].copy_from_slice(&[0x40, 0x03]);
+        rom[0x340..0x344].copy_from_slice(&[0x40, 0x05, 0x03, 0x04]);
+        for (i, kind) in types.into_iter().enumerate() {
+            rom[0x345 + i * 4] = kind;
+        }
+    }
+
     #[test]
     fn vbios_thermal_device_table_decodes_p4_and_multi_device_and_rejects_bad() {
         // Construct a synthetic expansion-ROM image resembling Tesla P4:
-        // image 0 = 0x2000, image 1 = 0x1000 (`expansion_delta = 0x1000`), BIT 'P' v2 with
+        // image 0 = 0x2000, image 1 = 0x1000 (`ImageChain` expansion = 0x1000), BIT 'P' v2 with
         // +0x14 pointing into image 1 (`raw = 0x2200 -> adj = 0x3200`).
         let mut prom = [0u8; 0x4000];
         prom[0..2].copy_from_slice(&[0x55, 0xaa]);
@@ -19329,6 +21045,13 @@ pub(crate) mod tests {
         prom[0x3210..0x3214].copy_from_slice(&[0x03, 0x99, 0x00, 0x00]);
         prom[0x3214..0x3218].copy_from_slice(&[0x70, 0x03, 0x00, 0x00]);
         prom[0x3218..0x321c].copy_from_slice(&[0x71, 0x88, 0x00, 0x00]);
+        // Without a device in the DCB I2C devices table, stock leaves the I2C sensor out (`_nv013051rm`).
+        assert!(read_prom_vbios_thermal_device_into(
+            prom_reader(&prom),
+            &mut dev
+        ));
+        assert_eq!(dev.device_mask, 0b11_1001);
+        put_dcb_i2c_devices(&mut prom, [0xff, 0xff, 0x02]);
         assert!(read_prom_vbios_thermal_device_into(
             prom_reader(&prom),
             &mut dev
@@ -19345,6 +21068,39 @@ pub(crate) mod tests {
         assert_eq!((get(&out, 0x0bc), get(&out, 0x0c0)), (0x03, 0x000));
         assert_eq!((get(&out, 0x0f4), get(&out, 0x0f8)), (0x10, 0x300));
         assert_eq!((get(&out, 0x12c), get(&out, 0x130)), (0x11, 0x000));
+
+        // The temperature channels of a notebook GTX 1070 and 1080 VBIOS: 2 and 3 are of the I2C sensor.
+        prom[0x10e] = 0x50;
+        prom[0x248..0x24c].copy_from_slice(&0x2300u32.to_le_bytes());
+        prom[0x3300..0x3309].copy_from_slice(&[0x10, 9, 5, 4, 0, 2, 0xff, 0xff, 0xff]);
+        prom[0x3309..0x331d]
+            .copy_from_slice(&[1, 0, 0, 0, 1, 1, 0, 1, 1, 1, 1, 2, 0, 2, 1, 1, 2, 1, 2, 1]);
+        for (i2c_type, mask, primary) in [(0x02, 0b1111, 2), (0xff, 0b0011, 0xff)] {
+            put_dcb_i2c_devices(&mut prom, [0xff, 0xff, i2c_type]);
+            let mut channels = VbiosThermalChannel::EMPTY;
+            assert!(read_prom_vbios_thermal_channel_into(
+                prom_reader(&prom),
+                &mut channels
+            ));
+            assert_eq!(channels.channel_mask, mask);
+            assert_eq!(channels.pri_ch_idx, [0, primary, 0xff, 0xff, 0xff]);
+        }
+
+        // A device table with rows behind the end of the PROM is not used: all channels stay.
+        prom[0x214..0x218].copy_from_slice(&0xf_effau32.to_le_bytes());
+        let mut channels = VbiosThermalChannel::EMPTY;
+        {
+            let mut inside = prom_reader(&prom);
+            assert!(read_prom_vbios_thermal_channel_into(
+                |addr| match addr - 0x30_0000 {
+                    0xf_fff8 => 0x0410_0000,
+                    0xf_fffc => 0x0000_0400,
+                    _ => inside(addr),
+                },
+                &mut channels
+            ));
+        }
+        assert_eq!(channels.channel_mask, 0b1111);
 
         // Slot 0x14 == 0 => valid empty table (device_mask = 0).
         prom[0x214..0x218].copy_from_slice(&0u32.to_le_bytes());
@@ -19464,7 +21220,7 @@ pub(crate) mod tests {
         rom[0..2].copy_from_slice(&[0x55, 0xaa]);
         rom[0x18..0x1a].copy_from_slice(&0x100u16.to_le_bytes());
         rom[0x100..0x104].copy_from_slice(b"PCIR");
-        rom[0x110..0x112].copy_from_slice(&8u16.to_le_bytes()); // image0_end = 0x1000
+        rom[0x110..0x112].copy_from_slice(&8u16.to_le_bytes()); // ImageChain first image end = 0x1000
         rom[0x1000..0x1002].copy_from_slice(&[0x55, 0xaa]);
         rom[0x1018..0x101a].copy_from_slice(&0x20u16.to_le_bytes());
         rom[0x1020..0x1024].copy_from_slice(b"PCIR");
@@ -21464,6 +23220,10 @@ pub(crate) mod tests {
                 put_u32(&mut r, 0xac, 0x200);
                 copy(&mut r[0x200..0x200 + tbl.len()], tbl);
             }
+            // Power Topology Table 2.0 with 20 channels, each with a class.
+            put_u32(&mut r, 0xbc, 0x700);
+            copy(&mut r[0x700..0x704], &[0x20, 6, 1, 20]);
+            r[0x706..0x71a].fill(1);
             r
         };
         let mut m10 = std::vec![0u8; 371];
@@ -21499,7 +23259,7 @@ pub(crate) mod tests {
         };
         let rom_m10 = mk(&m10);
         let (mut tbl, mut cp) = (VbiosPwrPolicyTable::EMPTY, VbiosPwrPolicyTable::EMPTY);
-        assert!(parse(&rom_m10, &mut tbl));
+        assert_eq!(parse(&rom_m10, &mut tbl), Ok(()));
         cp.copy_from(&tbl);
         assert_eq!(cp, tbl);
         let mut out = std::vec![0xa5u8; LEN_PMGR_PWR_POLICY_GET_INFO];
@@ -21550,8 +23310,10 @@ pub(crate) mod tests {
             0x0405,
             0x8_0001,
             9,
-            3,
-            0,
+            // Slot 6 has bit 16 of its class word clear: stock keeps what slot 4 left in its one
+            // parameter block (`_nv000255rm` zeroes it once, before the first entry).
+            0x203,
+            0x405,
             0,
             5,
             0xccd_0000,
@@ -21579,7 +23341,7 @@ pub(crate) mod tests {
         // Mobile GPUs (`pGpu+0x970 != 0`) and valid `< 32` `policy_idxs[3]` slots absent from
         // `policy_mask` both skip `_nv053486rm` extPower binding, keeping `0xff` and raw limits.
         cp.copy_from(&tbl);
-        cp.policy_idxs[3] = 7;
+        cp.reply[0x47] = 7;
         for (src, mobile) in [(&tbl, true), (&cp, false)] {
             assert_eq!(call(src, mobile, &mut out), status::OK);
             for i in 0..4 {
@@ -21602,7 +23364,7 @@ pub(crate) mod tests {
         let mut short_rom = mk(&short22);
         put_u32(&mut short_rom, 0x200 + 7 + 26, 0xdead_beef);
         short_rom[0x200 + 7 + 34] = 0xff;
-        assert!(parse(&short_rom, &mut cp));
+        assert_eq!(parse(&short_rom, &mut cp), Ok(()));
         assert_eq!(call(&cp, false, &mut out), status::OK);
         assert_eq!(rd32(&out, 0x84), 0);
         assert_eq!(rd32(&out, 0x88), 0);
@@ -21624,7 +23386,7 @@ pub(crate) mod tests {
         put_u32(&mut mid30, 31 + 26, 0x1234_5678);
         let mut mid_rom = mk(&mid30);
         mid_rom[0x200 + 31 + 34] = 0xff;
-        assert!(parse(&mid_rom, &mut cp));
+        assert_eq!(parse(&mid_rom, &mut cp), Ok(()));
         assert_eq!(call(&cp, false, &mut out), status::OK);
         assert_eq!(rd32(&out, 0x84), 0x1234_5678);
         assert_eq!(rd32(&out, 0x88), 0);
@@ -21633,10 +23395,11 @@ pub(crate) mod tests {
         assert_eq!(rd32(&out, 0x2164), 0xff);
         assert_eq!(rd32(&out, 0x2168), 0);
         for ok in [&[][..], &[0x10, 8, 22, 0]] {
-            assert!(parse(&mk(ok), &mut cp) && cp == VbiosPwrPolicyTable::EMPTY);
+            assert!(parse(&mk(ok), &mut cp).is_ok() && cp == VbiosPwrPolicyTable::EMPTY);
         }
         let (mut bad_cls, mut bad_rel, mut oob) = (rom_m10.clone(), rom_m10, mk(&[0x20, 7, 22, 1]));
-        (bad_cls[0x2c3], bad_rel[0x36f]) = (0x06, 0x02);
+        // Class 9 of a 2.0 table is not mapped; a PWM relationship needs a DCB GPIO pin.
+        (bad_cls[0x2c3], bad_rel[0x36f]) = (0x09, 0x02);
         put_u32(&mut oob, 0xac, PROM_BYTES - 8);
         let bad_h: &[&[u8]] = &[
             &[0x30, 37, 46, 0],
@@ -21649,11 +23412,28 @@ pub(crate) mod tests {
         ];
         for rom in bad_h.iter().map(|t| mk(t)).chain([oob, bad_cls, bad_rel]) {
             cp.copy_from(&tbl);
-            assert!(!parse(&rom, &mut cp) && cp == VbiosPwrPolicyTable::EMPTY);
+            assert!(parse(&rom, &mut cp).is_err() && cp == VbiosPwrPolicyTable::EMPTY);
+        }
+        // One class 4 row at the end of the PROM. Its last 6 bytes, which this row does not use, are
+        // inside with the first base only.
+        let mut one = std::vec![0u8; 31 + 41];
+        copy(
+            &mut one[..15],
+            &[0x20, 31, 41, 1, 0, 0, 0, 0, 0, 0, 0xff, 0, 0, 0xff, 0xff],
+        );
+        one[31] = 4;
+        for (base, fits) in [(PROM_BYTES - 72, true), (PROM_BYTES - 66, false)] {
+            let mut rom = mk(&[]);
+            rom.resize(PROM_BYTES as usize + 8, 0);
+            put_u32(&mut rom, 0xac, base);
+            copy(&mut rom[base as usize..][..72], &one);
+            cp.copy_from(&tbl);
+            assert_eq!((parse(&rom, &mut cp).is_ok(), cp.is_valid()), (fits, fits));
+            assert!(fits || cp == VbiosPwrPolicyTable::EMPTY);
         }
         cp.copy_from(&tbl);
         let read_fn = try_read_prom_vbios_pwr_policy_table_into;
-        assert!(!read_fn(|_| None, false, &mut cp) && cp == VbiosPwrPolicyTable::EMPTY);
+        assert!(read_fn(|_| None, false, &mut cp).is_err() && cp == VbiosPwrPolicyTable::EMPTY);
         let mut keep = std::vec![0x5au8; LEN_PMGR_PWR_POLICY_GET_INFO];
         assert_eq!(call(&cp, false, &mut keep), status::NOT_SUPPORTED);
         assert_eq!(
@@ -21661,5 +23441,1643 @@ pub(crate) mod tests {
             status::INVALID_PARAM_STRUCT
         );
         assert!(keep.iter().all(|&b| b == 0x5a));
+    }
+
+    // Offsets in a policy entry of the Power Policy Table.
+    const PWR_WORD: usize = 14;
+    const PWR_WORD2: usize = 18;
+    const PWR_WORD3: usize = 22;
+    const PWR_CAP: usize = 30;
+    const PWR_FLAGS: usize = 34;
+    const PWR_CHANNELS: usize = 35;
+    const PWR_ARB: usize = 41;
+
+    /// One policy entry: slot, class, channel, minimum, rated and maximum, then `(offset, word)`.
+    type PwrEntry<'a> = (usize, u8, u8, [u32; 3], &'a [(usize, u32)]);
+
+    /// The board identity of BIT `'i'` and BIT `'B'` that the board fix-ups look at.
+    struct PwrBoard {
+        chip: u16,
+        project: &'static [u8; 4],
+        sku: &'static [u8; 4],
+        build: u32,
+        bios: (u32, u8),
+    }
+
+    /// A PROM image with a Power Policy Table of `count` rows (`header`, `entries`, `tail` for the
+    /// relationship and violation rows), a Power Topology Table with these channels and a DCB whose
+    /// GPIO function 0x7d is a PWM output.
+    fn pwr_prom(
+        header: &[u8],
+        entries: &[PwrEntry<'_>],
+        tail: &[u8],
+        channels: &[usize],
+        board: &PwrBoard,
+    ) -> std::vec::Vec<u8> {
+        use crate::le::idx::{copy, put_u16, put_u32};
+        let mut r = std::vec![0u8; 0x1000];
+        bit_header_at(&mut r, 0x40, 12, 6, 3, true);
+        for (i, (id, size, data)) in [(b'P', 0x40, 0x100), (b'i', 0x44, 0x180), (b'B', 5, 0x1d0)]
+            .into_iter()
+            .enumerate()
+        {
+            copy(&mut r[0x4c + 6 * i..][..6], &[id, 2, size, 0, 0, 0]);
+            put_u16(&mut r, 0x4c + 6 * i + 4, data);
+        }
+        // Identity: chip bytes of the version, build number, project and board SKU.
+        put_u16(&mut r, 0x182, board.chip);
+        put_u32(&mut r, 0x187, board.build);
+        copy(&mut r[0x1b4..0x1b8], board.project);
+        copy(&mut r[0x1b8..0x1bc], board.sku);
+        put_u32(&mut r, 0x1d0, board.bios.0);
+        r[0x1d4] = board.bios.1;
+        put_u32(&mut r, 0x12c, 0x800);
+        put_u32(&mut r, 0x13c, 0x700);
+        copy(&mut r[0x700..0x704], &[0x20, 6, 1, 32]);
+        for &channel in channels {
+            r[0x706 + channel] = 1;
+        }
+        // DCB 4.1 and its GPIO table with one row: function 0x7d, output 0x59.
+        put_u16(&mut r, 0x36, 0x740);
+        copy(&mut r[0x740..0x742], &[0x41, 35]);
+        copy(&mut r[0x746..0x74a], &[0xcb, 0xbd, 0xdc, 0x4e]);
+        put_u16(&mut r, 0x74a, 0x780);
+        copy(&mut r[0x780..0x784], &[0x41, 6, 1, 5]);
+        put_u32(&mut r, 0x786, 0x0059_7d05);
+        copy(&mut r[0x800..][..header.len()], header);
+        let (size, count) = (usize::from(header[2]), usize::from(header[3]));
+        for &(slot, class, channel, limits, words) in entries {
+            let e = &mut r[0x800 + header.len() + slot * size..][..size];
+            (e[0], e[1]) = (class, channel);
+            for (i, limit) in limits.into_iter().enumerate() {
+                put_u32(e, 2 + 4 * i, limit);
+            }
+            for &(at, word) in words {
+                match at {
+                    PWR_FLAGS | PWR_ARB => e[at] = word as u8,
+                    _ => put_u32(e, at, word),
+                }
+            }
+        }
+        copy(
+            &mut r[0x800 + header.len() + count * size..][..tail.len()],
+            tail,
+        );
+        r
+    }
+
+    /// A 3.0 header as the reference Pascal boards have it: 46-byte entries, ten relationship rows
+    /// and one violation row. `indices` are those of the policies with index 1, 4 and 5.
+    fn pwr_header_v3(count: u8, relations: u8, [k1, k4, k5]: [u8; 3]) -> [u8; 37] {
+        let mut h = [0; 37];
+        crate::le::idx::copy(
+            &mut h[..14],
+            &[0x30, 37, 46, count, 20, 0, 20, 0, 10, relations],
+        );
+        (h[10], h[11], h[12], h[13]) = (k1, 0xff, 0xff, 0xff);
+        (h[30], h[31], h[32], h[33], h[34], h[35], h[36]) = (0x32, k4, k5, 0xff, 13, 1, 0xff);
+        h
+    }
+
+    /// The whole `0x2080a618` reply that has these words and zeros elsewhere.
+    fn assert_pwr_reply(rom: &[u8], words: &[(usize, u32)]) {
+        let mut table = std::boxed::Box::new(VbiosPwrPolicyTable::EMPTY);
+        let read =
+            try_read_prom_vbios_pwr_policy_table_into(try_prom_reader(rom), false, &mut table);
+        assert_eq!(read, Ok(()));
+        let mut reply = std::vec![0xa5; LEN_PMGR_PWR_POLICY_GET_INFO];
+        assert_eq!(
+            pmgr_pwr_policy_info_with_vbios(&table, false, &mut reply),
+            status::OK
+        );
+        let mut expected = std::vec![0; LEN_PMGR_PWR_POLICY_GET_INFO];
+        for &(at, word) in words {
+            crate::le::idx::put_u32(&mut expected, at, word);
+        }
+        let differ: std::vec::Vec<_> = (0..LEN_PMGR_PWR_POLICY_GET_INFO)
+            .step_by(4)
+            .map(|at| {
+                (
+                    at,
+                    crate::le::idx::u32(&reply, at),
+                    crate::le::idx::u32(&expected, at),
+                )
+            })
+            .filter(|&(_, got, want)| got != want)
+            .collect();
+        assert_eq!(differ, [], "(offset, got, expected)");
+    }
+
+    /// A 3.0 table whose policy of index 1 has no class, with a board limit at index 3.
+    pub(crate) fn pwr_index_3_rom() -> std::vec::Vec<u8> {
+        let limits = [50_000, 75_000, 100_000];
+        let entries: [PwrEntry<'_>; 1] = [(3, 0x04, 0, limits, &[(PWR_ARB, 1)])];
+        let mut header = pwr_header_v3(4, 0, [1, 0xff, 0xff]);
+        header[13] = 3;
+        let board = PwrBoard {
+            chip: 0x8604,
+            project: b"0000",
+            sku: b"0000",
+            build: 0,
+            bios: (0, 0),
+        };
+        pwr_prom(&header, &entries, &[0; 13], &[0], &board)
+    }
+
+    /// The words of the policy at `index` of the reply.
+    fn pwr_record(index: usize, words: &[(usize, u32)]) -> impl Iterator<Item = (usize, u32)> + '_ {
+        words
+            .iter()
+            .map(move |&(at, word)| (0x58 + 0xe4 * index + at, word))
+    }
+
+    /// The 2.0 table of a GM107 notebook board (two policies of class 6) and stock's reply.
+    #[test]
+    fn vbios_pwr_policy_class_6_matches_stock() {
+        let mut header = [0; 31];
+        crate::le::idx::copy(
+            &mut header[..15],
+            &[0x20, 31, 41, 2, 0, 0, 0, 10, 0, 0xff, 0xff],
+        );
+        header[13] = 0xff;
+        for limit in 0..4 {
+            header[15 + 4 * limit] = 1;
+        }
+        let sub = (PWR_WORD, 0x0001_f401);
+        let cap = (PWR_CAP, 100_000);
+        let entries: [PwrEntry<'_>; 2] = [
+            (
+                0,
+                0xc6,
+                0,
+                [7_980, 36_700, 100_000],
+                &[sub, cap, (PWR_FLAGS, 1)],
+            ),
+            (1, 0xc6, 1, [1, 100_000, 100_000], &[sub, cap]),
+        ];
+        let board = PwrBoard {
+            chip: 0x8207,
+            project: b"0000",
+            sku: b"0000",
+            build: 0,
+            bios: (0, 0),
+        };
+        let rom = pwr_prom(&header, &entries, &[], &[0, 1], &board);
+        let mut words = std::vec![
+            (0x00, 0x120),
+            (0x04, 3),
+            (0x08, 3),
+            (0x28, 0xff_ffff),
+            (0x44, 0xff_ffff),
+            (0x48, u32::MAX),
+            (0x4c, u32::MAX),
+            (0x50, u32::MAX),
+            (0x54, 0xff_ffff),
+            (0x2160, 1),
+            (0x2168, 1),
+            (0x2170, 1),
+            (0x2178, 1),
+            (0x217c, 0x7fff_ffff),
+        ];
+        words.extend(pwr_record(
+            0,
+            &[
+                (0, 0x20),
+                (4, 7),
+                (8, 7_980),
+                (0x0c, 36_700),
+                (0x10, 100_000),
+                (0x14, 100_000),
+                (0x18, 100_000),
+                (0x1c, u32::MAX),
+                (0x30, 1),
+                (0x34, 0x1_01fb),
+                (0x38, 500),
+            ],
+        ));
+        words.extend(pwr_record(
+            1,
+            &[
+                (0, 0x20),
+                (4, 0x107),
+                (8, 1),
+                (0x0c, 100_000),
+                (0x10, 100_000),
+                (0x14, 100_000),
+                (0x18, 100_000),
+                (0x1c, u32::MAX),
+                (0x34, 0x1_01fb),
+                (0x38, 500),
+            ],
+        ));
+        assert_pwr_reply(&rom, &words);
+    }
+
+    /// The 3.0 table of a Tesla P100 PCIe 16 GB (`10de:15f8`), for the reply recorded on that card.
+    pub(crate) fn pwr_p100_rom() -> std::vec::Vec<u8> {
+        let one = (PWR_ARB, 1);
+        let board_power = |slot, class| -> PwrEntry<'static> {
+            (
+                slot,
+                class,
+                1,
+                [1, 5_001_000, 5_001_000],
+                &[
+                    (PWR_WORD, 0x1000_0800),
+                    (PWR_WORD2, 1),
+                    (PWR_WORD3, 0x0102),
+                    (PWR_FLAGS, 1),
+                    (PWR_ARB, 1),
+                ],
+            )
+        };
+        let entries: [PwrEntry<'_>; 9] = [
+            board_power(0, 0x0a),
+            (
+                1,
+                0x04,
+                7,
+                [1, 1_001_000, 1_001_000],
+                &[(PWR_WORD, 0x0001_0000), one],
+            ),
+            (
+                2,
+                0x01,
+                0,
+                [125_000, 250_000, 250_000],
+                &[
+                    (PWR_WORD, 1),
+                    (PWR_FLAGS, 2),
+                    (PWR_CHANNELS, 0x0c00_072b),
+                    (PWR_CHANNELS + 4, 0x1080),
+                    one,
+                ],
+            ),
+            (3, 0x04, 3, [1_000, 66_000, 66_000], &[one]),
+            (4, 0x04, 4, [1_000, 240_000, 240_000], &[one]),
+            (7, 0x15, 4, [1_000, 35_000, 35_000], &[one]),
+            (10, 0x15, 3, [1_000, 13_000, 13_000], &[one]),
+            board_power(14, 0x2a),
+            board_power(15, 0x0a),
+        ];
+        // Relationship rows 0, 1, 5 and 6 and the one violation row.
+        let mut tail = [0; 15 * 10 + 13];
+        for (row, channel) in [(0, 0), (1, 1), (5, 7), (6, 10)] {
+            crate::le::idx::copy(&mut tail[10 * row..][..4], &[1, channel, 0, 0x10]);
+        }
+        crate::le::idx::copy(&mut tail[150..][..9], &[1, 1, 1, 0, 1, 0, 0x80, 0x1a, 6]);
+        let mut header = [0; 38];
+        crate::le::idx::copy(
+            &mut header[..14],
+            &[0x30, 38, 46, 20, 20, 0, 20, 0, 10, 15, 2, 0xff, 0xff, 0xff],
+        );
+        crate::le::idx::copy(&mut header[30..], &[0x32, 15, 14, 0xff, 13, 13, 0xff, 0]);
+        let board = PwrBoard {
+            chip: 0x8600,
+            project: b"H400",
+            sku: b"0201",
+            build: 21_654_315,
+            bios: (0x8600_4100, 6),
+        };
+        let channels = [0, 1, 3, 4, 7, 10];
+        pwr_prom(&header, &entries, &tail, &channels, &board)
+    }
+
+    /// A GTX 1060 3GB (3.0) that stock gives a default board policy, with a subset of its table
+    /// and the PWM relationship of a Titan X Pascal, and the words of stock's replies.
+    fn pwr_gp106_rom() -> std::vec::Vec<u8> {
+        let one = (PWR_ARB, 1);
+        // Slot 0 leaves words that stock copies into the TOTAL_GPU policy of slot 2.
+        let entries: [PwrEntry<'_>; 5] = [
+            (
+                0,
+                0x0a,
+                1,
+                [1, 5_001_000, 5_001_000],
+                &[
+                    (PWR_WORD, 0x1000_0800),
+                    (PWR_WORD2, 1),
+                    (PWR_WORD3, 0xffff),
+                    one,
+                ],
+            ),
+            (
+                2,
+                0x21,
+                0,
+                [60_000, 120_000, 140_000],
+                &[
+                    (PWR_WORD, 0x0704_0001),
+                    (PWR_FLAGS, 2),
+                    (PWR_CHANNELS, 0x0c00_072b),
+                    (PWR_CHANNELS + 4, 0x1080),
+                    one,
+                ],
+            ),
+            (
+                3,
+                0x04,
+                3,
+                [1_000, 66_000, 78_000],
+                &[(PWR_WORD, 0x0001_0000), one],
+            ),
+            (7, 0x15, 4, [1_000, 14_000, 17_000], &[one]),
+            (
+                13,
+                0x1a,
+                11,
+                [1_000, 86_800, 95_000],
+                &[
+                    (PWR_WORD, 0x1000_0000),
+                    (PWR_WORD2, 1),
+                    (PWR_WORD3, 0xffff),
+                    one,
+                ],
+            ),
+        ];
+        let tail = [
+            [1, 0, 0, 0x10, 0, 0, 0, 0, 0, 0],
+            [0; 10],
+            [2, 3, 5, 0x7d, 50, 3, 0x20, 0x4e, 0, 0xff],
+            [1, 1, 1, 0, 1, 0, 0x80, 0x1a, 6, 0],
+        ];
+        let board = PwrBoard {
+            chip: 0x8606,
+            project: b"G410",
+            sku: b"0020",
+            build: 0x013e_aace,
+            bios: (0x8606_1100, 0x61),
+        };
+        let header = pwr_header_v3(14, 3, [2, 15, 14]);
+        pwr_prom(
+            &header,
+            &entries,
+            tail.as_flattened(),
+            &[0, 1, 3, 4, 11],
+            &board,
+        )
+    }
+
+    /// The Power Topology Table 1.0 of a GTX 750 Ti (`_nv013044rm`): fifteen rows of 18 bytes, three of
+    /// them used, then two relationships, and the first seven header bytes of its Power Policy Table.
+    #[rustfmt::skip]
+    const GM107_TOPOLOGY: [[u8; 18]; 3] = [
+        [0x01, 0x01, 0x40, 0x42, 0x0f, 0, 0, 0x10, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0],
+        [0x03, 0xf9, 0x00, 0x1b, 0xb7, 0, 0, 0x10, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0],
+        [0x02, 0xf5, 0x00, 0x1b, 0xb7, 0, 0, 0x10, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0],
+    ];
+
+    fn gm107_topology_rom() -> std::vec::Vec<u8> {
+        use crate::le::idx::{copy, put_u32};
+        let mut r = std::vec![0u8; 0x1000];
+        bit_header_at(&mut r, 0x40, 12, 6, 1, true);
+        copy(&mut r[0x4c..0x52], &[b'P', 2, 0x40, 0, 0, 1]);
+        put_u32(&mut r, 0x12c, 0x800);
+        put_u32(&mut r, 0x13c, 0x400);
+        copy(&mut r[0x400..0x406], &[0x10, 6, 18, 15, 6, 6]);
+        copy(&mut r[0x406..][..54], GM107_TOPOLOGY.as_flattened());
+        copy(
+            &mut r[0x406 + 15 * 18..][..12],
+            &[1, 0, 0, 0x10, 0, 0, 1, 1, 0, 0x10, 0, 0],
+        );
+        copy(&mut r[0x800..0x807], &[0x20, 31, 35, 15, 33, 0, 3]);
+        r
+    }
+
+    fn topology_of(rom: &[u8]) -> Option<&'static VbiosPowerTopology> {
+        let mut t = std::boxed::Box::new(VbiosPowerTopology::EMPTY);
+        try_read_prom_vbios_power_topology_into(false, try_prom_reader(rom), &mut t)
+            .then(|| &*std::boxed::Box::leak(t))
+    }
+
+    /// The Power Topology Table 2.0 of a GeForce GTX 980M (`10de:1617`), with rows of 18 bytes: input 0
+    /// of the monitor is the whole board, input 1 the supply of the core, which is a part of it. The
+    /// board is channel 2, and channel 8 has the loss of the core regulator, with `loss` bytes in its
+    /// relationship.
+    fn gtx_980m_rom(loss: u8) -> std::vec::Vec<u8> {
+        use crate::le::idx::{copy, put_u32};
+        #[rustfmt::skip]
+        let rows: [[u8; 18]; 9] = [
+            [1, 0xfa, 0x00, 0x2d, 0x31, 1, 0x17, 0x10, 0, 0, 0xc3, 0xfe, 0xff, 0xff, 0, 0, 0, 0],
+            [1, 0xf6, 0x00, 0x2d, 0x31, 1, 0x17, 0x10, 0, 0, 0xc3, 0xfe, 0xff, 0xff, 0, 1, 0, 0],
+            [2, 0xf5, 0x00, 0x2d, 0x31, 1, 0x00, 0x10, 0, 0, 0xfa, 0, 0, 0, 0, 0, 0, 0],
+            [2, 0x01, 0x40, 0x42, 0x0f, 0, 0x1e, 0x0d, 0, 0, 0, 0, 0, 0, 1, 1, 0, 0],
+            [0; 18], [0; 18], [0; 18],
+            [2, 0xf6, 0, 0, 0, 0, 0x00, 0x10, 0, 0, 0, 0, 0, 0, 1, 1, 0, 0],
+            [2, 0x01, 0, 0, 0, 0, 0x00, 0x10, 0, 0, 0, 0, 0, 0, 7, 7, 0, 0],
+        ];
+        let mut rom = gm107_topology_rom();
+        rom[0x400..0x800].fill(0);
+        copy(&mut rom[0x400..0x406], &[0x20, 6, 18, 9, loss, 8]);
+        copy(&mut rom[0x406..][..9 * 18], rows.as_flattened());
+        let relationships = 0x406 + 9 * 18;
+        for (i, source) in [(0, 0), (1, 1)] {
+            let at = relationships + i * usize::from(loss);
+            copy(&mut rom[at..at + 6], &[1, source, 0, 0x10, 0, 0]);
+        }
+        let at = relationships + 7 * usize::from(loss);
+        copy(&mut rom[at..at + 2], &[4, 7]);
+        for (k, word) in [-41_853_308i32, 860_597, 221, -119, 176, 11]
+            .into_iter()
+            .enumerate()
+            .take(if loss < 27 { 1 } else { 6 })
+        {
+            put_u32(&mut rom, at + 2 + 4 * k, word as u32);
+        }
+        rom
+    }
+
+    /// The expected powers are those of a separate calculator, which was compared with the PMU firmware
+    /// of stock 580.178.04.
+    #[test]
+    fn a_regulator_loss_does_not_hide_the_board_power() {
+        let t = topology_of(&gtx_980m_rom(27)).unwrap();
+        let inputs = inputs_2([
+            (60_000, 3000, 20_000),
+            (40_000, 2000, 20_000),
+            (0, 0, 20_000),
+        ]);
+        let channels = [0, 1, 2, 3, 7, 8].map(|c| t.channel_power_mw(c, &inputs));
+        let known = [54_000, 33_880, 59_000, 27_780, 33_880].map(Some);
+        assert_eq!((&channels[..5], channels[5]), (&known[..], None));
+        // Without the table the board had the sum of the inputs.
+        assert_eq!(BoardPower::from_inputs(100_000, inputs, Some(t)).mw, 59_000);
+    }
+
+    /// Stock (`_nv013045rm`, `_nv058589rm`) has the type of the regulator at `+5` of the record and six
+    /// coefficients from `+8`. A relationship row of less than 27 bytes has only the first one.
+    #[test]
+    fn a_regulator_loss_is_in_the_monitor_info_as_in_stock() {
+        for (size, regulator, last) in [
+            (27, 5, [860_597, 221, -119, 176, 11]),
+            (46, 5, [860_597, 221, -119, 176, 11]),
+            (26, 0, [0; 5]),
+        ] {
+            let mut rom = gtx_980m_rom(size);
+            let at = 0x406 + 9 * 18 + 7 * usize::from(size);
+            // The four high bits of the first byte have no meaning.
+            (rom[at], rom[at + 26]) = (0x94, 0xfd);
+            let t = topology_of(&rom).unwrap();
+            let mut params = std::vec![0xa5u8; 11_680];
+            pmgr_pwr_monitor_info_with_topology(Some(t), &mut params);
+            assert_eq!(crate::le::idx::u32(&params, 0x279c), 0x83);
+            let record = &params[0x27a0 + 7 * 0x30..][..0x30];
+            assert_eq!(record[..8], [3, 7, 0, 0, 0, regulator, 0, 0]);
+            let words = core::array::from_fn(|k| crate::le::idx::u32(record, 8 + 4 * k) as i32);
+            let [a, b, c, d, e] = last;
+            assert_eq!(words, [-41_853_308, a, b, c, d, e, 0, 0, 0, 0], "{size}");
+
+            let mut copied = VbiosPowerTopology::EMPTY;
+            copy_vbios_power_topology(&mut copied, t);
+            assert_eq!(&copied, t);
+            reset_vbios_power_topology(&mut copied);
+            assert_eq!(copied, VbiosPowerTopology::EMPTY);
+        }
+    }
+
+    #[test]
+    fn a_power_topology_1_has_no_regulator_loss() {
+        let mut rom = gm107_topology_rom();
+        rom[0x406 + 15 * 18] = 4;
+        assert!(topology_of(&rom).is_none());
+    }
+
+    fn nonzero_words(reply: &[u8]) -> std::vec::Vec<(usize, u32)> {
+        (0..reply.len())
+            .step_by(4)
+            .map(|at| (at, crate::le::idx::u32(reply, at)))
+            .filter(|&(_, word)| word != 0)
+            .collect()
+    }
+
+    fn power_facts(
+        (boot0, device): (u32, u32),
+        topology: Option<&'static VbiosPowerTopology>,
+    ) -> crate::rmapi::gpu::GpuFacts {
+        let mut facts = crate::rmapi::gpu::GpuFacts::new(boot0, device << 16 | 0x10de, 0, 0xa1);
+        facts.vbios_pwr_topology = topology.map(VbiosTableRef::Static);
+        facts
+    }
+
+    /// Both replies of a GTX 750 Ti as `nvidia-smi` got them from stock 580.178.04 on the card.
+    #[test]
+    fn a_gm107_answers_its_power_channels_as_stock_does_on_the_card() {
+        let topology = topology_of(&gm107_topology_rom());
+        assert!(topology.is_some());
+        let mut facts = power_facts((0x1170_00a2, 0x1380), topology);
+        let mut info = std::vec![0xa5; 11680];
+        assert_eq!(pmgr_pwr_monitor_info_for_gpu(&facts, &mut info), status::OK);
+        #[rustfmt::skip]
+        let recorded = [
+            (0x00, 0x21_0001), (0x04, 3), (0x08, 7), (0x0c, 4), (0x10, 2),
+            (0x1c, 0x103), (0x20, 1_000_000), (0x28, 0x1000), (0x34, 0x1000),
+            (0x158, 0xf902), (0x15c, 12_000_000), (0x164, 0x1000), (0x170, 0x1000),
+            (0x294, 0xf501), (0x298, 12_000_000), (0x2a0, 0x1000), (0x2ac, 0x1000), (0x2b4, 0x1_0000),
+            (0x279c, 3), (0x27a8, 0x1000), (0x27d0, 0x100), (0x27d8, 0x1000),
+        ];
+        assert_eq!(nonzero_words(&info), recorded);
+
+        // Stock also gave the 1,317 mW of the board as channel 0. nvdriver does not measure the rails.
+        facts.live_power_mw = 1_317;
+        let mut reply = std::vec![0xa5; 16916];
+        assert_eq!(
+            pmgr_pwr_monitor_status_for_gpu(&facts, &mut reply),
+            status::OK
+        );
+        assert_eq!(
+            nonzero_words(&reply),
+            [(0x04, 7), (0x08, 1_317), (0x418, 1_317), (0x42c, 1_317)]
+        );
+        let mut short = std::vec![0xa5; 16915];
+        assert_eq!(
+            pmgr_pwr_monitor_status_for_gpu(&facts, &mut short),
+            status::INVALID_PARAM_STRUCT
+        );
+        assert!(short.iter().all(|&byte| byte == 0xa5));
+    }
+
+    /// The Power Topology Table 1.0 of a Tesla M10 (GM107, `10de:13bd`): two inputs of an INA3221, the
+    /// board as their sum plus 6 W, and a rail as 0.8 of the first input.
+    fn m10_topology() -> &'static VbiosPowerTopology {
+        use crate::le::idx::copy;
+        #[rustfmt::skip]
+        let rows: [[u8; 18]; 4] = [
+            [1, 0xf6, 0x00, 0x1b, 0xb7, 0, 0x4a, 0x10, 0, 0, 0x34, 0xfe, 0xff, 0xff, 0, 0, 0, 0],
+            [1, 0xf9, 0x00, 0x1b, 0xb7, 0, 0x4e, 0x10, 0, 0, 0x34, 0xfe, 0xff, 0xff, 0, 1, 0, 0],
+            [2, 0xf5, 0x00, 0x1b, 0xb7, 0, 0x00, 0x10, 0, 0, 0x70, 0x17, 0, 0, 0, 1, 0, 0],
+            [2, 0x01, 0x90, 0x05, 0x10, 0, 0x00, 0x10, 0, 0, 0, 0, 0, 0, 2, 2, 0, 0],
+        ];
+        let relationships = [
+            [1, 0, 0, 0x10, 0, 0],
+            [1, 1, 0, 0x10, 0, 0],
+            [1, 0, 0xcd, 0x0c, 0, 0],
+        ];
+        let mut rom = gm107_topology_rom();
+        rom[0x406..0x406 + 15 * 18 + 6 * 6].fill(0);
+        copy(&mut rom[0x406..][..72], rows.as_flattened());
+        copy(
+            &mut rom[0x406 + 15 * 18..][..18],
+            relationships.as_flattened(),
+        );
+        topology_of(&rom).unwrap()
+    }
+
+    fn m10_inputs(first: u32, second: u32) -> PowerInputs {
+        PowerInputs {
+            device: 0,
+            mw: [Some(first), Some(second), Some(0)],
+            ma: [None; 3],
+            mv: [None; 3],
+            pstate: 0,
+        }
+    }
+
+    fn channels(t: &VbiosPowerTopology, inputs: PowerInputs) -> [Option<u32>; 5] {
+        core::array::from_fn(|channel| t.channel_power_mw(channel, &inputs))
+    }
+
+    /// Replies of stock 580.196.07 to `0x2080a613` on eight dies of two Tesla M10, in P0 and in P8.
+    #[test]
+    fn a_tesla_m10_makes_its_board_power_from_two_inputs_as_stock_does() {
+        let mut sums = *m10_topology();
+        for channel in [0, 1] {
+            (sums.ch_words[channel][1], sums.ch_words[channel][2]) = (0x1000, 0);
+        }
+        for [first, second, board, rail] in [
+            [4157, 6642, 16799, 3326],
+            [3860, 6647, 16507, 3088],
+            [4360, 6751, 17111, 3488],
+            [1532, 935, 8467, 1226],
+            [1483, 886, 8369, 1186],
+            [1285, 937, 8222, 1028],
+        ] {
+            let inputs = m10_inputs(first, second);
+            let expected = [first, second, board, rail].map(Some);
+            assert_eq!(channels(&sums, inputs)[..4], expected);
+        }
+
+        // 40 and 28 steps of 4 mA at the bus voltage of the card in P8. Stock had 1530 to 1532 mW and
+        // 934 to 935 mW there.
+        let inputs = m10_inputs(1956, 1368);
+        let expected = [Some(1531), Some(934), Some(8465), Some(1225), None];
+        assert_eq!(channels(m10_topology(), inputs), expected);
+        let power = BoardPower::from_inputs(1956 + 1368, inputs, Some(m10_topology()));
+        assert_eq!((power.mw, power.inputs), (8465, Some(inputs)));
+    }
+
+    #[test]
+    fn a_channel_below_its_offset_has_no_power() {
+        let expected = [Some(0), Some(0), Some(6000), Some(0), None];
+        assert_eq!(channels(m10_topology(), m10_inputs(100, 0)), expected);
+    }
+
+    #[test]
+    fn a_table_with_an_unknown_row_or_input_leaves_the_sum_of_the_inputs() {
+        let inputs = m10_inputs(1956, 1368);
+        let board =
+            |t: &VbiosPowerTopology, inputs| BoardPower::from_inputs(3324, inputs, Some(t)).mw;
+        assert_eq!(board(m10_topology(), inputs), 8465);
+        assert_eq!(BoardPower::from_inputs(3324, inputs, None).mw, 3324);
+        for change in [
+            (|t| t.ch_meta[1][0] = 5) as fn(&mut VbiosPowerTopology),
+            |t| t.ch_meta[1][2] = 1,
+            |t| t.ch_words[1][3] = 0x1001,
+            |t| t.ch_words[2][4] = 1,
+            |t| t.ch_words[2][5] = 0x0001,
+            |t| t.ch_words[2][5] = 0x2000,
+            |t| t.ch_words[1][5] = 0x0300,
+            |t| t.rel_meta[1][0] = 1,
+            |t| t.rel_meta[1][1] = 2,
+            |t| t.rel_meta[1][1] = 32,
+            |t| t.masks[2] &= !2,
+            |t| t.masks[0] &= !2,
+            |t| t.hdr_idx[0] = 0xff,
+            // A table 2.0 takes the second pair: the first one of these rows is not neutral.
+            |t| t.hdr_words[2] = 100,
+        ] {
+            let mut table = *m10_topology();
+            change(&mut table);
+            assert_eq!(board(&table, inputs), 3324);
+        }
+        assert_eq!(
+            board(
+                m10_topology(),
+                PowerInputs {
+                    device: 1,
+                    ..inputs
+                }
+            ),
+            3324
+        );
+        let mut open = inputs;
+        open.mw[1] = None;
+        assert_eq!(board(m10_topology(), open), 3324);
+    }
+
+    #[test]
+    fn the_monitor_reply_has_the_power_of_each_known_channel() {
+        let mut facts = power_facts((0x1170_00a2, 0x13bd), Some(m10_topology()));
+        let inputs = m10_inputs(1956, 1368);
+        (facts.live_power_mw, facts.live_power_inputs) = (8465, Some(inputs));
+        let mut reply = std::vec![0xa5; 16916];
+        assert_eq!(
+            pmgr_pwr_monitor_status_for_gpu(&facts, &mut reply),
+            status::OK
+        );
+        #[rustfmt::skip]
+        let expected = [
+            (0x04, 0xf), (0x08, 8465), (0x10, 1531), (0x24, 1531), (0x214, 934), (0x228, 934),
+            (0x418, 8465), (0x42c, 8465), (0x61c, 1225), (0x630, 1225),
+        ];
+        assert_eq!(nonzero_words(&reply), expected);
+    }
+
+    /// The requests of NVML 580.178.04, each made from the reply before: the mask of the info reply is
+    /// that of the status request, and the channel of its byte `+0x10` is the record that NVML reads for
+    /// the power (`+0x24`) and the energy (`+0x30`). `stock divergence SD-268`.
+    #[test]
+    fn nvml_finds_power_and_energy_on_the_channel_that_the_info_reply_selects() {
+        use crate::le::idx::{copy, u32 as word, u64 as long};
+        let mut late = gm107_topology_rom();
+        // A 2.0 table, whose power channel is the first with rail 0xf5: here channel 3, as on a GTX TITAN X.
+        copy(&mut late[0x400..0x406], &[0x20, 6, 22, 15, 6, 0]);
+        late[0x406..0x406 + 15 * 22].fill(0);
+        for (channel, rail) in [(0, 0xff), (1, 0xfc), (3, 0xf5), (4, 0xf9)] {
+            copy(&mut late[0x406 + 22 * channel..][..2], &[2, rail]);
+        }
+        let boards = [
+            (
+                (0x1170_00a2, 0x1380),
+                topology_of(&gm107_topology_rom()),
+                Some(2),
+            ),
+            ((0x1200_00a1, 0x17c2), topology_of(&late), Some(3)),
+            ((0x1170_00a2, 0x1380), None, Some(0)),
+            ((0x1300_00a1, 0x15f8), None, Some(0)),
+            ((0x1400_00a1, 0x1db5), None, Some(0)),
+        ];
+        for (board, topology, channel) in boards {
+            let mut facts = power_facts(board, topology);
+            facts.props.is_virtual = false;
+            (facts.live_power_mw, facts.live_energy_mj) = (41_500, 0x2_1234_5678);
+            let mut info = std::vec![0; 11680];
+            assert_eq!(pmgr_pwr_monitor_info_for_gpu(&facts, &mut info), status::OK);
+            let selected = usize::from(info[0x10]);
+            assert_eq!(Some(selected), channel, "{board:x?}");
+            let mask = word(&info, 8);
+            assert_ne!(mask >> selected & 1, 0, "{board:x?}");
+            let mut reply = std::vec![0; 16916];
+            crate::le::idx::put_u32(&mut reply, 4, mask);
+            assert_eq!(
+                pmgr_pwr_monitor_status_for_gpu(&facts, &mut reply),
+                status::OK
+            );
+            assert_eq!(word(&reply, 4), mask, "{board:x?}");
+            let record = 0x204 * selected;
+            assert_eq!(
+                (word(&reply, 0x24 + record), long(&reply, 0x30 + record)),
+                (41_500, 0x2_1234_5678),
+                "{board:x?}"
+            );
+        }
+    }
+
+    /// Without a power reading the request is not supported, and a table without a power channel gives
+    /// the power of the board in the header only.
+    #[test]
+    fn the_power_monitor_status_without_a_reading_or_without_a_power_channel() {
+        let mut facts = power_facts((0x1170_00a2, 0x1380), topology_of(&gm107_topology_rom()));
+        facts.props.is_virtual = false;
+        facts.live_energy_mj = 0x1234;
+        let mut reply = std::vec![0xa5; 16916];
+        assert_eq!(
+            pmgr_pwr_monitor_status_for_gpu(&facts, &mut reply),
+            status::NOT_SUPPORTED
+        );
+        assert_eq!(nonzero_words(&reply), [(0x04, 7)]);
+
+        let mut rom = gm107_topology_rom();
+        rom[0x406 + 2 * 18 + 1] = 0xf9;
+        facts.vbios_pwr_topology = topology_of(&rom).map(VbiosTableRef::Static);
+        facts.live_power_mw = 1_317;
+        reply.fill(0xa5);
+        assert_eq!(
+            pmgr_pwr_monitor_status_for_gpu(&facts, &mut reply),
+            status::OK
+        );
+        assert_eq!(nonzero_words(&reply), [(0x04, 7), (0x08, 1_317)]);
+    }
+
+    /// A relationship names a channel of the 32-bit mask, in both table versions.
+    #[test]
+    fn a_power_relationship_past_the_channel_mask_is_refused() {
+        let v1 = gm107_topology_rom();
+        let mut v2 = v1.clone();
+        crate::le::idx::copy(&mut v2[0x400..0x406], &[0x20, 6, 22, 1, 6, 2]);
+        v2[0x406..0x41c].fill(0);
+        v2[0x406] = 2;
+        crate::le::idx::copy(
+            &mut v2[0x41c..0x428],
+            &[1, 0, 0, 0x10, 0, 0, 1, 1, 0, 0x10, 0, 0],
+        );
+        for (rom, second) in [(v1, 0x406 + 15 * 18 + 6), (v2, 0x422)] {
+            for (target, taken) in [(0, true), (31, true), (32, false), (0xff, false)] {
+                let mut rom = rom.clone();
+                rom[second + 1] = target;
+                let topology = topology_of(&rom);
+                assert_eq!(topology.is_some(), taken, "{target}");
+                assert!(topology.is_none_or(|t| t.rel_meta[1] == [0, target]));
+            }
+        }
+    }
+
+    /// A BIOS version that can't be read refuses both tables of a board whose fix-up depends on it, also
+    /// when the slots of the fix-up are in use.
+    #[test]
+    fn an_unread_bios_version_refuses_the_power_tables_of_a_listed_board() {
+        let mut rom = pwr_gp106_rom();
+        let (slot, policy) = (0x800 + 37 + 46, 0x800 + 37 + 3 * 46);
+        rom.copy_within(policy..policy + 46, slot);
+        rom[0x706 + 7] = 1;
+        let rom = widen_topology(rom);
+        let mut policies = std::boxed::Box::new(VbiosPwrPolicyTable::EMPTY);
+        let mut topology = std::boxed::Box::new(VbiosPowerTopology::EMPTY);
+        let mut read = |unread: u64| {
+            let prom = |at: u64| (at != 0x30_0000 + unread).then(|| try_prom_reader(&rom)(at))?;
+            (
+                try_read_prom_vbios_pwr_policy_table_into(prom, false, &mut policies),
+                decode_power_topology(prom, false, &mut topology),
+            )
+        };
+        assert_eq!(read(0xffc), (Ok(()), Ok(Some(()))));
+        let unread = VbiosError::Unread;
+        assert_eq!(
+            read(0x1d0),
+            (Err(PwrPolicyRefusal::Image(unread)), Err(unread))
+        );
+    }
+
+    /// A channel row of a Power Topology Table 2.0: class and mode, rail, slope and offset of the
+    /// second pair, and the sensor or relationship pair.
+    type Row2 = (u8, u8, u32, i32, [u8; 2]);
+
+    const SENSOR: u8 = 1;
+    const SUM: u8 = 2;
+
+    /// A Power Topology Table 2.0 with rows of `size` bytes and these relationships (class, source
+    /// channel and factor).
+    fn topology_2(
+        size: u8,
+        rows: &[Row2],
+        relationships: &[(u8, u8, i32)],
+    ) -> Option<&'static VbiosPowerTopology> {
+        use crate::le::idx::{copy, put_u32};
+        let mut rom = gm107_topology_rom();
+        rom[0x400..0x800].fill(0);
+        let header = [
+            0x20,
+            6,
+            size,
+            rows.len() as u8,
+            6,
+            relationships.len() as u8,
+        ];
+        copy(&mut rom[0x400..0x406], &header);
+        let mut at = 0x406;
+        for &(class, rail, slope, offset, pair) in rows {
+            let mut row = [0u8; 22];
+            (row[0], row[1]) = (class, rail);
+            put_u32(&mut row, 2, 12_000_000);
+            put_u32(&mut row, 6, slope);
+            put_u32(&mut row, 10, offset as u32);
+            copy(&mut row[14..16], &pair);
+            let len = usize::from(size).min(22);
+            copy(&mut rom[at..at + len], &row[..len]);
+            at += usize::from(size);
+        }
+        for &(class, source, factor) in relationships {
+            (rom[at], rom[at + 1]) = (class, source);
+            put_u32(&mut rom, at + 2, factor as u32);
+            at += 6;
+        }
+        topology_of(&rom)
+    }
+
+    /// The inputs of monitor 0, each as mW, mA and mV.
+    fn inputs_2(values: [(u32, u32, u32); 3]) -> PowerInputs {
+        PowerInputs {
+            device: 0,
+            mw: values.map(|v| Some(v.0)),
+            ma: values.map(|v| Some(v.1)),
+            mv: values.map(|v| Some(v.2)),
+            pstate: 0,
+        }
+    }
+
+    fn sample(t: &VbiosPowerTopology, channel: usize, inputs: PowerInputs) -> Option<PowerSample> {
+        t.channel_sample(channel, &inputs)
+    }
+
+    fn values(mw: u32, ma: u32, mv: u32) -> Option<PowerSample> {
+        Some(PowerSample {
+            mw,
+            ma: Some(ma),
+            mv: Some(mv),
+        })
+    }
+
+    /// The expected values are those of the function of stock 580.178.04, run offline.
+    #[test]
+    fn a_power_topology_2_row_corrects_the_current_as_stock_does() {
+        #[rustfmt::skip]
+        let cases = [
+            (0x0fe0, -100, (50_000, 4150, 12_048), (48_409, 4018)),
+            (0x1000, 400, (81_234, 6740, 12_052), (86_051, 7140)),
+            (0x1000, 217, (9000, 750, 12_000), (11_604, 967)),
+            (0x1000, -750, (6000, 500, 12_000), (0, 0)),
+            (0x1aab, 0, (40_000, 3333, 12_001), (66_666, 5555)),
+        ];
+        for (slope, offset, measured, (mw, ma)) in cases {
+            let rows = [(SENSOR, 0xf5, slope, offset, [0, 0])];
+            let table = topology_2(22, &rows, &[]).unwrap();
+            let inputs = inputs_2([measured; 3]);
+            assert_eq!(sample(table, 0, inputs), values(mw, ma, measured.2));
+            assert_eq!(BoardPower::from_inputs(1, inputs, Some(table)).mw, mw);
+        }
+    }
+
+    /// Two sensors, the first with a correction, and their sum as the board, with the factors 1.0 and
+    /// 0.8 and with its own correction.
+    fn sum_topology_2(slope: u32, offset: i32) -> &'static VbiosPowerTopology {
+        let rows = [
+            (SENSOR, 0xf6, 0x0fe0, -100, [0, 0]),
+            (SENSOR, 0xf9, 0x1000, 0, [0, 1]),
+            (SUM, 0xf5, slope, offset, [0, 1]),
+        ];
+        topology_2(22, &rows, &[(1, 0, 0x1000), (1, 1, 0x0ccd)]).unwrap()
+    }
+
+    #[test]
+    fn a_power_topology_2_sum_corrects_the_current_of_its_sums() {
+        let inputs = inputs_2([(50_000, 4150, 12_048), (9000, 750, 12_000), (0, 0, 0)]);
+        for (slope, offset, expected) in [
+            (0x1000, 0, values(55_609, 4618, 12_042)),
+            (0x1000, 400, values(60_427, 5018, 12_042)),
+            (0x0fe0, -100, values(53_972, 4482, 12_042)),
+        ] {
+            assert_eq!(sample(sum_topology_2(slope, offset), 2, inputs), expected);
+        }
+        let power = BoardPower::from_inputs(59_000, inputs, Some(sum_topology_2(0x1000, 400)));
+        assert_eq!(power.mw, 60_427);
+    }
+
+    /// The sum is the second input minus the first. A negative power or current is 0, and a sum
+    /// without current has no power, also when the offset of its row raises the current.
+    #[test]
+    fn a_power_topology_2_sum_below_zero_or_without_current_has_no_power() {
+        let rows = |offset| {
+            [
+                (SENSOR, 0xf6, 0x1000, 0, [0, 0]),
+                (SENSOR, 0xf9, 0x1000, 0, [0, 1]),
+                (SUM, 0xf5, 0x1000, offset, [0, 1]),
+            ]
+        };
+        let relationships = [(1, 0, -0x1000), (1, 1, 0x1000)];
+        let plain = topology_2(22, &rows(0), &relationships).unwrap();
+        let raised = topology_2(22, &rows(400), &relationships).unwrap();
+        let idle = (0, 0, 0);
+        // Both sums are negative.
+        let inputs = inputs_2([(12_000, 1000, 12_000), (6000, 500, 12_000), idle]);
+        assert_eq!(sample(plain, 2, inputs), values(0, 0, 0));
+        assert_eq!(sample(raised, 2, inputs), values(0, 400, 0));
+        // Only the power is negative: 0 mW at 100 mA, so 0 mV.
+        let inputs = inputs_2([(12_000, 1000, 12_000), (5500, 1100, 5000), idle]);
+        assert_eq!(sample(plain, 2, inputs), values(0, 100, 0));
+        assert_eq!(sample(raised, 2, inputs), values(0, 500, 0));
+        // Only the current is zero.
+        let inputs = inputs_2([(5000, 1000, 5000), (12_000, 1000, 12_000), idle]);
+        assert_eq!(sample(plain, 2, inputs), values(0, 0, 0));
+        assert_eq!(sample(raised, 2, inputs), values(0, 400, 0));
+    }
+
+    /// Stock takes 2.0 rows of 18 to 21 bytes and reads their last dword as 0 (`_nv013045rm`).
+    #[test]
+    fn a_power_topology_2_takes_rows_without_the_last_dword() {
+        let rows = [
+            (SENSOR, 0xf6, 0x0fe0, -100, [0, 0]),
+            (SENSOR, 0xf9, 0x1000, 217, [0, 1]),
+            (SUM, 0xf5, 0x1000, 0, [0, 1]),
+        ];
+        let relationships = [(1, 0, 0x1000), (1, 1, 0x1000)];
+        let inputs = inputs_2([(50_000, 4150, 12_048), (9000, 750, 12_000), (0, 0, 0)]);
+        for size in [18, 21, 22] {
+            let table = topology_2(size, &rows, &relationships).unwrap();
+            assert_eq!(table.ch_words[..3].iter().map(|w| w[6]).max(), Some(0));
+            assert_eq!(table.ch_words[1][4], 217, "{size}");
+            let channels = [0, 1, 2].map(|c| sample(table, c, inputs).map(|s| s.mw));
+            assert_eq!(
+                channels,
+                [Some(48_409), Some(11_604), Some(60_013)],
+                "{size}"
+            );
+        }
+        assert!(topology_2(17, &rows, &relationships).is_none());
+    }
+
+    #[test]
+    fn a_power_topology_2_without_a_needed_current_or_voltage_leaves_the_sum_of_the_inputs() {
+        let all = inputs_2([(50_000, 4150, 12_048), (9000, 750, 12_000), (0, 0, 0)]);
+        let channels = |inputs| {
+            let t = sum_topology_2(0x1000, 400);
+            [0, 1, 2].map(|c| sample(t, c, inputs).map(|s| s.mw))
+        };
+        let known = [Some(48_409), Some(9000), Some(60_427)];
+        assert_eq!(channels(all), known);
+        // The first row corrects the current, so it needs both values.
+        for change in [
+            (|i| i.ma[0] = None) as fn(&mut PowerInputs),
+            |i| i.mv[0] = None,
+            |i| i.mw[0] = None,
+        ] {
+            let mut inputs = all;
+            change(&mut inputs);
+            assert_eq!(channels(inputs), [None, Some(9000), None]);
+            let t = sum_topology_2(0x1000, 400);
+            assert_eq!(BoardPower::from_inputs(59_000, inputs, Some(t)).mw, 59_000);
+        }
+        // The second row changes nothing: it keeps its power, and its sum needs only its current.
+        let mut inputs = all;
+        inputs.mv[1] = None;
+        assert_eq!(channels(inputs), known);
+        inputs.ma[1] = None;
+        assert_eq!(channels(inputs), [Some(48_409), Some(9000), None]);
+    }
+
+    #[test]
+    fn a_power_topology_2_with_an_unknown_row_or_relationship_is_refused() {
+        let inputs = inputs_2([(50_000, 4150, 12_048), (9000, 750, 12_000), (0, 0, 0)]);
+        for change in [
+            (|t| t.ch_meta[0][2] = 1) as fn(&mut VbiosPowerTopology),
+            |t| t.ch_meta[0][0] = 5,
+            |t| t.ch_meta[0][0] = 1, // a sum of a sum
+            |t| t.ch_meta[2][2] = 1,
+            |t| t.ch_words[0][1] = 0x1001,
+            |t| t.ch_words[2][2] = 1,
+            |t| t.ch_words[2][5] = 0x0001,
+            |t| t.ch_words[2][5] = 0xff00,
+            |t| t.rel_meta[0][0] = 1,
+            |t| t.masks[2] &= !1,
+            // No overflow with the largest values.
+            |t| (t.ch_words[0][3], t.ch_words[0][4]) = (u32::MAX, i32::MAX as u32),
+        ] {
+            let mut table = *sum_topology_2(0x1000, 400);
+            change(&mut table);
+            assert_eq!(sample(&table, 2, inputs), None);
+        }
+        let mut table = *sum_topology_2(u32::MAX, i32::MAX);
+        table.rel_param0[..2].fill(i32::MIN as u32);
+        let largest = inputs_2([(u32::MAX, u32::MAX, u32::MAX); 3]);
+        assert_eq!(sample(&table, 2, largest), None);
+    }
+
+    /// A board whose 3.3 V supply has no sensor, as a Tesla P4 (`10de:1bb3`) and Pascal laptops have
+    /// it: input 0 is the whole 12 V supply, inputs 1 and 2 are parts of it. `estimate` is the row of
+    /// the 3.3 V supply: its class, its last words, and its offset.
+    fn board_with_an_estimate(
+        class: u8,
+        microvolts: u32,
+        [slow, fast]: [u32; 2],
+        offset: i32,
+    ) -> &'static VbiosPowerTopology {
+        use crate::le::idx::{copy, put_u32};
+        let mut rows = [[0u8; 22]; 8];
+        for (row, (class, rail, last)) in rows.iter_mut().zip([
+            (2, 0xf5, 0x0100), // the board: relationships 0 and 1
+            (1, 0xf6, 0x0100),
+            (1, 0xf0, 0x0200),
+            (1, 0xff, 0x0000),
+            (class, 0xfe, slow),
+            (0, 0, 0),
+            (0, 0, 0),
+            (2, 0xf1, 0x0604), // the rest: relationships 4 to 6
+        ]) {
+            (row[0], row[1]) = (class, rail);
+            put_u32(row, 2, 12_000_000);
+            put_u32(row, 6, 0x1000);
+            put_u32(row, 14, last);
+        }
+        put_u32(&mut rows[4], 2, microvolts);
+        put_u32(&mut rows[4], 10, offset as u32);
+        put_u32(&mut rows[4], 18, fast);
+        let mut relationships = [[0u8; 6]; 7];
+        for (at, source, factor) in [
+            (0, 3, 0x1000),
+            (1, 4, 0x1000),
+            (4, 1, -0x1000i32),
+            (5, 2, -0x1000),
+            (6, 3, 0x1000),
+        ] {
+            (relationships[at][0], relationships[at][1]) = (1, source);
+            put_u32(&mut relationships[at], 2, factor as u32);
+        }
+        let mut rom = gm107_topology_rom();
+        rom[0x400..0x600].fill(0);
+        copy(&mut rom[0x400..0x406], &[0x20, 6, 22, 8, 6, 7]);
+        copy(&mut rom[0x406..][..8 * 22], rows.as_flattened());
+        copy(
+            &mut rom[0x406 + 8 * 22..][..42],
+            relationships.as_flattened(),
+        );
+        topology_of(&rom).unwrap()
+    }
+
+    /// The VBIOS has 15 for P0 and 7 for P8.
+    fn in_pstate(state: u32, mw: u32) -> u32 {
+        mw << 8 | (15 - state)
+    }
+
+    /// The expected values of the estimate are those of the function of stock 580.178.04
+    /// (`0x1caf0`), run offline.
+    #[test]
+    fn an_estimate_for_each_pstate_gives_the_power_that_stock_gives() {
+        let measured = inputs_2([
+            (50_000, 4150, 12_048),
+            (30_000, 2500, 12_000),
+            (5000, 417, 12_000),
+        ]);
+        #[rustfmt::skip]
+        let cases = [
+            // The slower and the faster P-state of the row with their power, and the voltage.
+            ((8, 1950), (0, 3230), 3_300_000, [(8, 1950, 1000), (5, 3230, 1000), (2, 3230, 1000), (0, 3230, 1000)]),
+            ((5, 23_916), (0, 23_917), 12_000_000, [(8, 23_916, 2000), (5, 23_916, 2000), (2, 23_917, 2000), (0, 23_917, 2000)]),
+            ((8, 7000), (5, 8000), 12_000_000, [(8, 7000, 1000), (5, 8000, 1000), (2, 0, 0), (0, 0, 0)]),
+        ];
+        for ((slow, first), (fast, second), microvolts, expected) in cases {
+            let words = [in_pstate(slow, first), in_pstate(fast, second)];
+            let table = board_with_an_estimate(4, microvolts, words, 0);
+            for (pstate, mw, ma) in expected {
+                let inputs = PowerInputs { pstate, ..measured };
+                let estimate = values(mw, ma, microvolts / 1000);
+                assert_eq!(sample(table, 4, inputs), estimate, "P{pstate}");
+                let board = BoardPower::from_inputs(85_000, inputs, Some(table));
+                assert_eq!(board.mw, 50_000 + mw, "P{pstate}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_tesla_p4_does_not_count_its_gpu_core_twice() {
+        let words = [in_pstate(8, 3000), in_pstate(0, 3000)];
+        let table = board_with_an_estimate(4, 3_300_000, words, 0);
+        let inputs = inputs_2([
+            (50_000, 4150, 12_048),
+            (30_000, 2500, 12_000),
+            (5000, 417, 12_000),
+        ]);
+        let channels = [0, 1, 2, 3, 4, 7].map(|c| table.channel_power_mw(c, &inputs));
+        let expected = [53_000, 30_000, 5000, 50_000, 3000, 15_000].map(Some);
+        assert_eq!(channels, expected);
+        let board = BoardPower::from_inputs(85_000, inputs, Some(table));
+        assert_eq!(board.mw, 53_000);
+
+        let mut facts = power_facts((0x1340_00a1, 0x1bb3), Some(table));
+        (facts.live_power_mw, facts.live_power_inputs) = (board.mw, board.inputs);
+        let mut reply = std::vec![0; LEN_PMGR_PWR_MONITOR_GET_STATUS];
+        let status = pmgr_pwr_monitor_status_for_gpu(&facts, &mut reply);
+        assert_eq!(status, status::OK);
+        let word = |channel: usize| crate::le::idx::u32(&reply, 0x10 + 0x204 * channel);
+        assert_eq!([0, 1, 2, 3, 4, 7].map(word).map(Some), expected);
+    }
+
+    /// A fixed estimate has no power and no current of its own (stock `0x1caaa`), so the offset of its
+    /// row is its value: 1152 mA at 3.3 V, as on a GTX 1050.
+    #[test]
+    fn a_fixed_estimate_is_the_offset_of_its_row() {
+        let inputs = inputs_2([(50_000, 4150, 12_048), (0, 0, 0), (0, 0, 0)]);
+        let table = board_with_an_estimate(3, 3_300_000, [0; 2], 1152);
+        assert_eq!(sample(table, 4, inputs), values(3802, 1152, 3300));
+        assert_eq!(table.channel_power_mw(0, &inputs), Some(53_802));
+        let nothing = board_with_an_estimate(3, 3_300_000, [0; 2], 0);
+        assert_eq!(nothing.channel_power_mw(0, &inputs), Some(50_000));
+        // In a table 1.0 the offset is in mW: here 6 W instead of a sensor.
+        let mut table = *m10_topology();
+        (table.ch_meta[1][0], table.ch_words[1][2]) = (2, 6000);
+        let channels = channels(&table, m10_inputs(1956, 1368));
+        assert_eq!(channels[1], Some(6000));
+        assert_eq!(channels[2], Some(1531 + 6000 + 6000));
+    }
+
+    #[test]
+    fn an_estimate_that_stock_refuses_or_that_overflows_gives_no_power() {
+        let inputs = inputs_2([(50_000, 4150, 12_048), (0, 0, 0), (0, 0, 0)]);
+        let good = [in_pstate(8, 1950), in_pstate(0, 3230)];
+        for (microvolts, words) in [
+            (3_300_000, [good[1], good[0]]), // the faster P-state first
+            (3_300_000, [good[0] | 0xff, good[1]]),
+            (3_300_000, [good[0], good[1] | 0x10]),
+            (3_300_000, [good[0], 0xffff_ff0f]),
+            (0, good),
+            (u32::MAX, good),
+        ] {
+            let table = board_with_an_estimate(4, microvolts, words, 0);
+            assert_eq!(sample(table, 4, inputs), None, "{microvolts} {words:x?}");
+            let board = BoardPower::from_inputs(50_000, inputs, Some(table));
+            assert_eq!(board.mw, 50_000);
+        }
+        let table = board_with_an_estimate(3, u32::MAX, [0; 2], 1152);
+        assert_eq!(sample(table, 4, inputs), None);
+    }
+
+    /// Channel 7 that stock adds to some GP104 and GP106 boards is channel 0 minus channel 1.
+    #[test]
+    fn the_added_channel_is_the_difference_of_two_channels() {
+        use crate::le::idx::put_u32;
+        let mut rom = widen_topology(pwr_gp106_rom());
+        for (channel, input) in [(0, 0), (1, 1)] {
+            let row = 0xc06 + 22 * channel;
+            put_u32(&mut rom, row + 6, 0x1000);
+            rom[row + 15] = input;
+        }
+        let table = topology_of(&rom).unwrap();
+        let inputs = inputs_2([(48_000, 4000, 12_000), (9000, 750, 12_000), (0, 0, 0)]);
+        assert_eq!(sample(table, 7, inputs), values(39_000, 3250, 12_000));
+        let inputs = inputs_2([(9000, 750, 12_000), (48_000, 4000, 12_000), (0, 0, 0)]);
+        assert_eq!(sample(table, 7, inputs), values(0, 0, 0));
+    }
+
+    /// The raw registers of the INA3221, as the CPU's and the PMU's I2C read them, give the current
+    /// and the voltage that a table 2.0 corrects.
+    #[test]
+    fn a_reading_of_the_monitor_gives_current_and_voltage_to_the_table() {
+        use crate::gpu::pmgr_i2c::*;
+        // 1000 * 40 uV across 5 mOhm is 8000 mA, at 1500 * 8 mV. The second input has no shunt.
+        let sensor = VbiosIna3221 {
+            device: 0,
+            port: 2,
+            addr_7bit: 0x40,
+            shunts_fxp8_8: [0x0500, 0, 0x0500],
+        };
+        let reading = ina3221_read_board_power_with([0x0500, 0, 0x0500], |reg| {
+            Ok(match reg {
+                INA3221_REG_MFG_ID => INA3221_MFG_ID_TI,
+                INA3221_REG_DIE_ID => INA3221_DIE_ID_3221,
+                INA3221_REG_CH1_SHUNT => 1000 << 3,
+                INA3221_REG_CH3_SHUNT => 0xfff8, // below 0
+                _ => 1500 << 3,
+            })
+        })
+        .unwrap();
+        assert_eq!(reading.ch_ma, [8000, 0, 0]);
+        assert_eq!(reading.ch_mv, [12_000, 0, 12_000]);
+        let rows = [(SENSOR, 0xf5, 0x1000, 400, [0, 0])];
+        let table = topology_2(22, &rows, &[]).unwrap();
+        let power = BoardPower::from_reading(&sensor, &reading, 0, Some(table));
+        assert_eq!(power.mw, 12_000 * 8400 / 1000);
+        let inputs = power.inputs.unwrap();
+        assert_eq!(inputs.mw, [Some(96_000), None, Some(0)]);
+        assert_eq!(inputs.ma, [Some(8000), None, Some(0)]);
+        assert_eq!(inputs.mv, [Some(12_000), None, Some(12_000)]);
+        assert_eq!(
+            BoardPower::from_reading(&sensor, &reading, 0, None).mw,
+            96_000
+        );
+    }
+
+    /// The topology of the policy images is only channel classes; this gives its rows 22 bytes.
+    fn widen_topology(mut rom: std::vec::Vec<u8>) -> std::vec::Vec<u8> {
+        let classes: std::vec::Vec<u8> = rom[0x706..0x726].to_vec();
+        crate::le::idx::put_u32(&mut rom, 0x13c, 0xc00);
+        crate::le::idx::copy(&mut rom[0xc00..0xc06], &[0x20, 6, 22, 32, 6, 0]);
+        for (channel, class) in classes.into_iter().enumerate() {
+            rom[0xc06 + 22 * channel] = class;
+        }
+        rom
+    }
+
+    /// Every channel that a power policy names is one that the monitor reply has, also the one that
+    /// stock adds to some boards.
+    #[test]
+    fn the_monitor_reply_has_the_channel_of_every_power_policy() {
+        use crate::le::idx::u32 as word;
+        for (rom, added) in [
+            (widen_topology(pwr_index_3_rom()), false),
+            (widen_topology(pwr_gp106_rom()), true),
+        ] {
+            let mut policies = std::boxed::Box::new(VbiosPwrPolicyTable::EMPTY);
+            let read = try_read_prom_vbios_pwr_policy_table_into(
+                try_prom_reader(&rom),
+                false,
+                &mut policies,
+            );
+            assert_eq!(read, Ok(()));
+            let topology = topology_of(&rom).unwrap();
+            for slot in (0..32).filter(|&slot| policies.has(slot)) {
+                let channel = policies.reply[pwr_policy_at(usize::from(slot)) + 5];
+                assert_ne!(topology.masks[0] >> channel & 1, 0, "policy {slot}");
+            }
+            assert_eq!(topology.masks[0] >> 7 & 1 != 0, added);
+            if added {
+                let mut info = std::vec![0; 11680];
+                pmgr_pwr_monitor_info_with_topology(Some(topology), &mut info);
+                let at = 0x1c + 7 * 0x13c;
+                let channel = [0, 4, 0x0c, 0x18, 0x20].map(|k| word(&info, at + k));
+                assert_eq!(channel, [0xf101, 12_000_000, 0x1000, 0x1000, 0x6_0500]);
+                let relations = [0x2890, 0x2898, 0x28c0, 0x28c8].map(|at| word(&info, at));
+                assert_eq!(relations, [0x100, 0xffff_f000, 0, 0x1000]);
+                assert_eq!(word(&info, 0x279c), 0x60);
+            }
+        }
+    }
+
+    /// A 1.0 row keeps its slope and offset in the first pair of the reply (`_nv013044rm`), a 2.0 row
+    /// with mode 0 in the second.
+    #[test]
+    fn a_power_topology_1_row_scales_with_the_first_pair() {
+        use crate::le::idx::{put_u32, u32 as word};
+        let mut rom = gm107_topology_rom();
+        put_u32(&mut rom, 0x406 + 6, 0xfe0);
+        put_u32(&mut rom, 0x406 + 10, 0xffff_f9d0);
+        let mut info = std::vec![0; 11680];
+        pmgr_pwr_monitor_info_with_topology(topology_of(&rom), &mut info);
+        let pairs = [0x28, 0x2c, 0x34, 0x38].map(|at| word(&info, at));
+        assert_eq!(pairs, [0xfe0, 0xffff_f9d0, 0x1000, 0]);
+
+        // The last row with rail 0xf5 is the power channel.
+        rom[0x406 + 18 + 1] = 0xf5;
+        assert_eq!(topology_of(&rom).unwrap().hdr_idx[0], 2);
+
+        for (at, value) in [
+            (0x400, 0x30),
+            (0x402, 17),
+            (0x403, 33),
+            (0x406, 4),
+            (0x405, 33),
+        ] {
+            let mut bad = gm107_topology_rom();
+            bad[at] = value;
+            assert_eq!(topology_of(&bad), None, "{at:#x}");
+        }
+    }
+
+    #[test]
+    fn vbios_pwr_policy_3x_with_a_board_fix_up_matches_stock() {
+        let mut words = std::vec![
+            (0x00, 0x130),
+            (0x04, 0x208f),
+            (0x08, 0x2001),
+            (0x10, 0x8e),
+            (0x28, 0xff_ff02),
+            (0x2c, 0x14),
+            (0x30, 0x14_0014),
+            (0x34, 0x32),
+            (0x38, 0x1000),
+            (0x44, 0xffff_02ff),
+            (0x48, 0xffff_0e0f),
+            (0x4c, u32::MAX),
+            (0x50, u32::MAX),
+            (0x54, 0xff_ffff),
+            // Relationships 0, 1 (the fix-up's) and 2 (PWM).
+            (0x1cd8, 7),
+            (0x1ce0, 0x1000_0000),
+            (0x1d00, 0x100),
+            (0x1d04, 0x1000_0000),
+            (0x1d24, 0x301),
+            (0x1d28, 0x500),
+            (0x1d2c, 0x7d),
+            (0x1d30, 1),
+            (0x1d34, 20_000),
+            (0x1d38, 675),
+            (0x1d3c, 0x8000),
+            (0x1d40, 0x7ae),
+            (0x1d44, 0x1ff),
+            (0x215c, 0xff),
+            (0x2164, 0xff),
+            (0x216c, 0xff),
+            (0x2174, 0xff),
+            (0x217c, 0x7fff_ffff),
+            (0x2180, 1),
+            (0x2184, 0x101_0000),
+        ];
+        let limits = [
+            (0x14, u32::MAX),
+            (0x18, u32::MAX),
+            (0x1c, u32::MAX),
+            (0xd8, 1),
+        ];
+        for index in [0, 1, 2, 3, 7, 13] {
+            words.extend(pwr_record(index, &limits));
+        }
+        words.extend(pwr_record(
+            0,
+            &[
+                (0, 0x30),
+                (4, 0x10b),
+                (8, 1),
+                (0x0c, 5_001_000),
+                (0x10, 5_001_000),
+                (0x30, 0xff_0000),
+                (0x34, 0x1_0001),
+                (0x38, 0xffff),
+            ],
+        ));
+        words.extend(pwr_record(
+            1,
+            &[
+                (0, 0x30),
+                (4, 0x703),
+                (8, 1),
+                (0x0c, 1_001_000),
+                (0x10, 1_001_000),
+                (0x28, 0x1_0000),
+            ],
+        ));
+        words.extend(pwr_record(
+            2,
+            &[
+                (0, 0x30),
+                (8, 60_000),
+                (0x0c, 120_000),
+                (0x10, 140_000),
+                (0x20, 0x0c00_072b),
+                (0x24, 0x1080),
+                (0x34, 0xff),
+                (0x38, 0xff00_0002),
+                (0x44, 0x10ff),
+                (0x48, 2),
+                (0x54, 0xff),
+                (0x58, 0xffff_0002),
+                (0x64, 0x100),
+                (0x68, 0x4_0001),
+                (0x6c, 7),
+                (0x70, 0x1000_0000),
+                (0x74, 0x1000),
+                (0xac, 0x100),
+                (0xb0, 0x7_0004),
+                (0xb4, 0x1000_0000),
+                (0xb8, 0x1000),
+                (0xd4, 1),
+            ],
+        ));
+        words.extend(pwr_record(
+            3,
+            &[
+                (0, 0x30),
+                (4, 0x303),
+                (8, 1_000),
+                (0x0c, 66_000),
+                (0x10, 78_000),
+                (0x28, 0x1_0000),
+            ],
+        ));
+        words.extend(pwr_record(
+            7,
+            &[
+                (0, 0x30),
+                (4, 0x1_0404),
+                (8, 1_000),
+                (0x0c, 14_000),
+                (0x10, 17_000),
+                (0x2c, 0xff00_00ff),
+            ],
+        ));
+        words.extend(pwr_record(
+            13,
+            &[
+                (0, 0x30),
+                (4, 0x1_0b0b),
+                (8, 1_000),
+                (0x0c, 86_800),
+                (0x10, 95_000),
+                (0x30, 0xff_0000),
+                (0x34, 0xb_0001),
+                (0x38, 0xffff),
+            ],
+        ));
+        assert_pwr_reply(&pwr_gp106_rom(), &words);
+    }
+
+    /// A Tesla V100 board of project G503. Stock changes its policies for a build below 0x15a30dd.
+    pub(crate) fn pwr_g503_rom(build: u32) -> std::vec::Vec<u8> {
+        let entries: [PwrEntry<'_>; 3] = [
+            (0, 0x0a, 1, [1, 5_001_000, 5_001_000], &[]),
+            (2, 0x01, 0, [10_000, 20_000, 30_000], &[]),
+            (15, 0x0a, 1, [1, 5_001_000, 5_001_000], &[]),
+        ];
+        let header = pwr_header_v3(16, 0, [2, 15, 0xff]);
+        let board = PwrBoard {
+            chip: 0x8800,
+            project: b"G503",
+            sku: b"0201",
+            build,
+            bios: (0, 0),
+        };
+        pwr_prom(&header, &entries, &[], &[0, 1], &board)
+    }
+
+    /// The fix-ups of a Tesla V100 board, with the words of stock's reply.
+    #[test]
+    fn vbios_pwr_policy_gv100_fix_ups_match_stock() {
+        let decode = |build| {
+            let rom = pwr_g503_rom(build);
+            let mut table = std::boxed::Box::new(VbiosPwrPolicyTable::EMPTY);
+            let read =
+                try_read_prom_vbios_pwr_policy_table_into(try_prom_reader(&rom), false, &mut table);
+            assert_eq!(read, Ok(()));
+            table.reply
+        };
+        let word = |reply: &[u8; LEN_PMGR_PWR_POLICY_GET_INFO], at| crate::le::idx::u32(reply, at);
+        let record = |reply: &[u8; LEN_PMGR_PWR_POLICY_GET_INFO], index: usize| {
+            let at = 0x58 + 0xe4 * index;
+            std::vec::Vec::from_iter((0..0xe4).step_by(4).map(|k| word(reply, at + k)))
+        };
+        let listed = decode(0x0100_0000);
+        // The TOTAL_GPU policy 2 gives way to a board limit at index 16; policy 0 starts at 70 W.
+        let header_words = [0x04, 0x10, 0x28, 0x38, 0x44].map(|at| word(&listed, at));
+        assert_eq!(
+            header_words,
+            [0x1_8001, 0x1_0000, 0xff_ff10, 1, 0xffff_10ff]
+        );
+        assert_eq!(word(&listed, 0x60), 70_000);
+        assert!(record(&listed, 2).iter().all(|&w| w == 0));
+        let mut board_limit = std::vec![0; 0xe4 / 4];
+        for (at, value) in [
+            (0, 0x30),
+            (4, 3),
+            (8, 100_000),
+            (0x0c, 300_000),
+            (0x10, 300_000),
+            (0x14, u32::MAX),
+            (0x18, u32::MAX),
+            (0x1c, u32::MAX),
+            (0xd8, 1),
+        ] {
+            board_limit[at / 4] = value;
+        }
+        assert_eq!(record(&listed, 16), board_limit);
+        // A newer VBIOS keeps its table.
+        let newer = decode(0x0200_0000);
+        assert_eq!(
+            [0x04, 0x38, 0x60].map(|at| word(&newer, at)),
+            [0x8005, 1, 1]
+        );
+    }
+
+    /// The limits that the driver reports are those of the board policy of the same table.
+    #[test]
+    fn vbios_pwr_policy_limits_are_those_of_the_driver() {
+        let g503 = [0x0100_0000, 0x0200_0000].map(pwr_g503_rom);
+        for rom in [pwr_p100_rom(), pwr_gp106_rom()].iter().chain(&g503) {
+            let prom = |at| try_prom_reader(rom)(at);
+            let limits = read_prom_vbios_pwr_policy(|at| prom(at).unwrap_or(0));
+            let limits = limits.expect("limits").limits;
+            let mut table = std::boxed::Box::new(VbiosPwrPolicyTable::EMPTY);
+            assert_eq!(
+                try_read_prom_vbios_pwr_policy_table_into(prom, false, &mut table),
+                Ok(())
+            );
+            // The record of the policy of index 1.
+            let record = pwr_policy_at(usize::from(table.reply[0x45]));
+            assert_eq!(
+                [8, 0x0c, 0x10].map(|at| crate::le::idx::u32(&table.reply, record + at)),
+                [limits.min_mw, limits.default_mw, limits.max_mw]
+            );
+        }
+    }
+
+    /// A BIT with 8-byte tokens has 32-bit pointers. One that ends the address space at each field of the
+    /// identity table is refused by the table and names no board for the limits.
+    #[test]
+    fn vbios_pwr_policy_identity_pointer_past_the_address_space_is_refused() {
+        use crate::le::idx::{copy, put_u32};
+        for at in [
+            0xffff_fffe,
+            0xffff_fffb,
+            0xffff_ffd0,
+            0xffff_ffc9,
+            0xffff_ffc6,
+        ] {
+            let mut rom = pwr_g503_rom(0x0100_0000);
+            rom[0x40..0x100].fill(0);
+            bit_header_at(&mut rom, 0x40, 12, 8, 2, true);
+            for (i, (id, size, data)) in [(b'P', 0x40, 0x100), (b'i', 0x44, at)]
+                .into_iter()
+                .enumerate()
+            {
+                copy(&mut rom[0x4c + 8 * i..][..4], &[id, 2, size, 0]);
+                put_u32(&mut rom, 0x4c + 8 * i + 4, data);
+            }
+            let limits = read_prom_vbios_pwr_limits(prom_reader(&rom));
+            assert_eq!(limits.map(|l| l.min_mw), Some(10_000), "{at:#x}");
+            let mut table = std::boxed::Box::new(VbiosPwrPolicyTable::EMPTY);
+            let read =
+                try_read_prom_vbios_pwr_policy_table_into(try_prom_reader(&rom), false, &mut table);
+            assert!(read.is_err() && !table.is_valid(), "{at:#x}");
+        }
+    }
+
+    /// Every changed byte and every truncation is answered or refused; a refusal leaves no table.
+    #[test]
+    fn vbios_pwr_policy_changed_and_truncated_tables_fail_closed() {
+        let rom = pwr_gp106_rom();
+        let mut table = std::boxed::Box::new(VbiosPwrPolicyTable::EMPTY);
+        let mut check = |rom: &[u8], len: usize| {
+            let mut read = prom_reader(rom);
+            let read =
+                |address: u64| (address - 0x30_0000 + 4 <= len as u64).then(|| read(address));
+            let result = try_read_prom_vbios_pwr_policy_table_into(read, false, &mut table);
+            assert!(result.is_ok() || *table == VbiosPwrPolicyTable::EMPTY);
+            let mut reply = std::vec![0x5a; LEN_PMGR_PWR_POLICY_GET_INFO];
+            let status = pmgr_pwr_policy_info_with_vbios(&table, false, &mut reply);
+            if !table.is_valid() {
+                assert_eq!(status, status::NOT_SUPPORTED);
+                assert!(reply.iter().all(|&b| b == 0x5a));
+            }
+        };
+        for len in (0..0xb00).step_by(4) {
+            check(&rom, len);
+        }
+        let mut changed = rom.clone();
+        for at in (0x40..0x200).chain(0x700..0xb00) {
+            for value in [0x00, 0x01, 0x7f, 0xff] {
+                changed[at] = value;
+                check(&changed, changed.len());
+            }
+            changed[at] = rom[at];
+        }
+    }
+
+    #[test]
+    fn thermal_system_execute_v1_answers_sensor_reading_and_rejects_short_buffers() {
+        let mut params = [0u8; 32];
+        put(&mut params, 0, 1);
+        put(&mut params, 4, 0);
+        put(&mut params, 8, 0x2c);
+        put(&mut params, 20, 2);
+
+        let mut nested = [0u8; 88];
+        // instr 0: 0x500 (sensor count -> 1)
+        put(&mut nested, 8, 0x500);
+        // instr 1: 0x1500 index 0 (sensor reading -> 42 C)
+        put(&mut nested, 44 + 8, 0x1500);
+        put(&mut nested, 44 + 12, 0);
+
+        assert_eq!(
+            thermal_system_execute_v1_opt(Some(42), &mut params, &mut nested),
+            status::OK
+        );
+        assert_eq!(get(&params, 16), 2);
+        assert_eq!(get(&nested, 4), 1);
+        assert_eq!(get(&nested, 12), 1);
+        assert_eq!(get(&nested, 44 + 4), 1);
+        assert_eq!(get(&nested, 44 + 16), 42);
+
+        assert_eq!(
+            thermal_system_execute_v1_opt(Some(42), &mut [0u8; 28], &mut nested),
+            status::INVALID_PARAM_STRUCT
+        );
+        assert_eq!(
+            thermal_system_execute_v1_opt(Some(42), &mut params, &mut [0u8; 44]),
+            status::INVALID_ARGUMENT
+        );
     }
 }

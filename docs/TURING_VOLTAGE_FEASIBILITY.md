@@ -48,7 +48,7 @@ and not acceptable as a normal feature).
   non-zero offsets (NVML rc 999) and `nvmlDeviceSetClockOffsets` returns rc 3
   (Not Supported) on stock 580 and on `nvdriver`.
 - `[A]` Read-only voltage telemetry already present in this tree:
-  - VBIOS parsers, all pure functions over an in-memory VBIOS image (the hwmon path below
+  - VBIOS parsers, all pure functions over VBIOS image bytes (the hwmon path below
     does not use them):
     - `src/nvidia/src/gpu/rom_bit.rs` locates the BIT structure and its tokens.
     - `src/nvidia/src/gpu/vbios_voltage_map.rs` parses the version `0x20` voltage map table

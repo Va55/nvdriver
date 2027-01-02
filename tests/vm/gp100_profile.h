@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT
+// SPDX-License-Identifier: LicenseRef-MITNC-1.1
 /* Guest-only GP100 profile of the EDU test, see gp100_profile.c. */
 #ifndef NV_RS_VM_GP100_PROFILE_H
 #define NV_RS_VM_GP100_PROFILE_H

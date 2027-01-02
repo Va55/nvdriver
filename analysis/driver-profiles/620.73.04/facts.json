@@ -1,5 +1,7 @@
 {
  "facts": {
+  "ADDR_FBMEM": 2,
+  "ADDR_SYSMEM": 1,
   "ENGINE_INFO_TYPE_RM_ENGINE_TYPE": 2,
   "ENGINE_INFO_TYPE_RUNLIST": 3,
   "GMCAPI_CMD_EXEC_GENERIC_BOOTLOADER": 65538,
@@ -30,6 +32,8 @@
   "NV_ERR_GMCAPI_MAX_RESPONSE_SIZE_TOO_SMALL": 149,
   "NV_ERR_GMCAPI_REQUEST_SIZE_TOO_LARGE": 147,
   "NV_ERR_GMCAPI_REQUEST_SIZE_TOO_SMALL": 148,
+  "NV_MEMORY_CACHED": 0,
+  "NV_MEMORY_UNCACHED": 1,
   "NV_REG_STR_RM_RUSD_POLLING_INTERVAL_DEFAULT": 250,
   "NV_REG_STR_RM_RUSD_POLLING_INTERVAL_MIN": 100,
   "NV_REG_STR_RM_RUSD_POLLING_INTERVAL_TESLA": 100,
@@ -60,6 +64,8 @@
   "args.srInitArguments": 80,
   "args.sysmemHeapArgs": 120,
   "args.vbiosOverrideArgs": 168,
+  "bldesc.ctxDma": 32,
+  "bldesc.sizeof": 84,
   "chan.ProcessID": 304,
   "chan.cid": 140,
   "chan.engineType": 136,
@@ -114,6 +120,11 @@
   "fn.GSP_SET_SYSTEM_INFO": 72,
   "fn.SET_REGISTRY": 73,
   "fn.UNLOADING_GUEST_DRIVER": 47,
+  "genbl.addrSpace": 88,
+  "genbl.cpuCacheAttrib": 92,
+  "genbl.dmemDesc": 0,
+  "genbl.dmemDescSize": 84,
+  "genbl.sizeof": 112,
   "gmcapi.command": 0,
   "gmcapi.data": 40,
   "gmcapi.sequence": 8,
@@ -225,13 +236,14 @@
   "wpr.vgaWorkspaceSize": 192
  },
  "generation": {
-  "data/class-db.json": "f0e61d40b443a6db2f23a5e42930df35ec193bf4dca2391a270c1ebd95baeee1",
+  "data/class-db.json": "3dfd232a840e6379239bc72ef92c6576672316f829470f0f594d10e8a9472714",
   "data/keys.json": "a4e9ff5e65c54a31df138c8d426ab52dde9c479b7c6648da07428397727fbe6b",
-  "data/references.json": "a18fcb16ff9ab3eff05fe6938ce723f5d353e66455d9c1c1494a24e1c0e9c56e",
-  "data/rmapi-tables-open.json": "138903e092d78e26aa312fdf9946e40822c227de1d3b4fb7b20723d69788d2d3",
+  "data/references.json": "7165e75596493ff1163cb12d5ae8919eff5d74d76e80ef355d5250daf4becbd5",
+  "data/rmapi-tables-open.json": "60909cefdb6604eea0eab14256d7bd4fc1bfa29a3b52417549b26dbf64e80b87",
   "data/rpc.json": "dc7eb57e30775d16cd02c6e787dd3012bc97261f39e93f19571fdb327fc2f8bb",
-  "data/sources.json": "a9c2a05d0fd679ef2fd9d7dfb2c0944c7e6e3057f0c484af13d1a61756568baa",
+  "data/sources.json": "dca531de013f0b23aec57947acae17d65c49302b1c72a985f92afb4ea3c24b18",
   "data/uvm.json": "73ccc525826d94d874741a844cd1e57e70103da317c3552e1ddcb633a8c75c67",
+  "vectors/generic_bl.rs": "4ad7a10ba62c5d6df38205ba60b06a34b32ca9c79e886b98909b18bdb6330c1b",
   "vectors/gmcapi.rs": "ee7c143df1566980d94962fe5f1b73562d96cd2e57888ade33a5bd72f07c2a77",
   "vectors/hs_binary.rs": "7ca8e71ceca0f810cb7853810861ffe05c365698c42ea910674cfa6c36bdc975",
   "vectors/msgq.rs": "5b1bab273dac3a60cb6a5f07663e63ef28e8643856a667c46cfd79b63b9cd76e",
@@ -376,5 +388,6 @@
   "rusd.telemetry.temp_gpu_bytes": 16,
   "rusd.telemetry.temp_gpu_value": 2320,
   "uvm_faults.prefetch_fatal": false
- }
+ },
+ "tu_booters": "580.196.07"
 }

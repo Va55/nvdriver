@@ -205,6 +205,8 @@ static void save_area(size_t len) {
     for (size_t i = 0; i < r->num_data * (PAGE_SIZE / 4096); ++i)
         assert(nv_rs_gsp_radix3_page(r, i) == r->data_dmas[i*4096/PAGE_SIZE] + i*4096%PAGE_SIZE);
     assert(nv_rs_gsp_radix3_page(r, r->num_data * (PAGE_SIZE / 4096)) == 0);
+    assert(nv_rs_gsp_radix3_page(r, (size_t)1 << (sizeof(size_t) * 8 - 12)) == 0);
+    assert(nv_rs_gsp_radix3_page(r, SIZE_MAX) == 0);
     nv_rs_gsp_radix3_free(r);
     assert(leases == 0 && allocations == 0 && mappings == 0);
 }

@@ -16,6 +16,7 @@
 #![allow(clippy::type_complexity)]
 #![allow(clippy::manual_memcpy)]
 
+pub(crate) mod binary32;
 mod discard;
 pub mod le;
 mod note;

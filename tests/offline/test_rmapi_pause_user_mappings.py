@@ -56,6 +56,11 @@ static void unmap_mapping_range(struct address_space *m, loff_t start, loff_t le
 { assert(m && even_cows); zapped_at[zaps] = start; zapped_len[zaps++] = len; }
 static struct file *nv_rs_plat_io_try_get_file(struct file *f) { ++f->refs; return f; }
 static void fput(struct file *f) { --f->refs; }
+static int sleeps;
+static int wakes;
+static void nv_rs_idle_fault(u32 gpu_id) { assert(gpu_id == 0x100); ++wakes; }
+static void usleep_range(unsigned long min, unsigned long max)
+{ (void)min; (void)max; ++sleeps; assert(!nv_rs_rmapi_io_lock && !nv_rs_rmapi_alloc_lock && !nv_rs_dyn_bar1_lock); }
 """
 MAIN = r"""
 int main(void) {
@@ -74,9 +79,10 @@ int main(void) {
     assert(zaps == 2 && file.refs == 0);
     assert(zapped_at[0] == 1000LL << 12 && zapped_len[0] == 0x1000);
     assert(zapped_at[1] == 5000LL << 12 && zapped_len[1] == 0x3000);
-    /* no page and no signal: the access is tried again */
+    /* no page and no signal: the access is tried again, each time after a sleep without our locks */
     assert(nv_rs_rmapi_io_fault(&doorbell) == VM_FAULT_NOPAGE && inserted == 0);
-    assert(nv_rs_dyn_bar1_fault(&memory) == VM_FAULT_NOPAGE && inserted == 0);
+    assert(nv_rs_dyn_bar1_fault(&memory) == VM_FAULT_NOPAGE && inserted == 0 && sleeps == 2);
+    assert(wakes == 2); /* and each one asks for a GPU in an idle sleep */
     /* the other GPU goes on */
     assert(nv_rs_rmapi_io_fault(&second_gpu) == VM_FAULT_NOPAGE && inserted == 0xabc);
 
@@ -99,7 +105,7 @@ int main(void) {
     map.revoked = true; nv_rs_rmapi_io_paused[0] = true;
     assert(nv_rs_dyn_bar1_fault(&memory) == VM_FAULT_SIGBUS && inserted == 0);
     nv_rs_rmapi_pause_user_mappings(0x999, true); /* no such GPU */
-    assert(zaps == 2);
+    assert(zaps == 2 && sleeps == 2 && wakes == 2); /* only a pause makes an access sleep */
     return 0;
 }
 """
@@ -110,8 +116,9 @@ class PauseUserMappings(unittest.TestCase):
         source = SOURCE.read_text()
         functions = [
             re.search(rf"^(static )?\w+ {name}\([^;{{]*\)\n\{{.*?^}}\n", source, re.S | re.M).group(0)
-            for name in ("nv_rs_io_scatter_phys", "nv_rs_dyn_bar1_fault", "nv_rs_rmapi_io_fault",
-                         "nv_rs_rmapi_minor_of", "nv_rs_rmapi_fail_user_mappings", "nv_rs_rmapi_pause_user_mappings")
+            for name in ("nv_rs_io_scatter_phys", "nv_rs_rmapi_io_paused_fault", "nv_rs_dyn_bar1_fault",
+                         "nv_rs_rmapi_io_fault", "nv_rs_rmapi_minor_of", "nv_rs_rmapi_fail_user_mappings",
+                         "nv_rs_rmapi_pause_user_mappings")
         ]
         with tempfile.TemporaryDirectory() as directory:
             program = Path(directory, "test")

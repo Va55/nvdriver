@@ -109,3 +109,58 @@ fn absent_and_unsupported_input_cannot_publish_an_enable_mask() {
     assert_eq!(read(&mut io), Err(Error::Pbdma));
     assert_eq!(io.events.len(), 1);
 }
+
+#[test]
+fn pri_fault_and_bus_loss_fail_closed_with_register_error() {
+    for bad in [0xbadf_5040, 0xbad0_0005, u32::MAX] {
+        // Initial PBDMA count read.
+        let mut io = bus(14, 0, false);
+        io.registers.insert(0x2004, bad);
+        assert_eq!(read(&mut io), Err(Error::Register(NvStatus(0x40))));
+        assert_eq!(io.events.len(), 1);
+
+        // Runlist mask read.
+        let mut io = bus(14, 0, false);
+        io.registers.insert(0x2390, bad);
+        assert_eq!(read(&mut io), Err(Error::Register(NvStatus(0x40))));
+        assert_eq!(io.events.len(), 2);
+
+        // PTOP entry read.
+        let mut io = bus(14, 0, false);
+        io.registers.insert(0x22700, bad);
+        assert_eq!(read(&mut io), Err(Error::Register(NvStatus(0x40))));
+        assert_eq!(io.events.len(), 3);
+    }
+
+    // Final PBDMA count read (use a dedicated override so the first read stays valid).
+    struct FinalFault {
+        inner: Bus,
+        seen_2004: usize,
+        bad: u32,
+    }
+    impl RegisterIo for FinalFault {
+        fn read32(&mut self, offset: u32) -> Result<u32, NvStatus> {
+            if offset == 0x2004 {
+                self.seen_2004 += 1;
+                if self.seen_2004 == 2 {
+                    self.inner.events.push((offset, self.bad));
+                    return Ok(self.bad);
+                }
+            }
+            self.inner.read32(offset)
+        }
+        fn write32(&mut self, offset: u32, value: u32) -> Result<(), NvStatus> {
+            self.inner.write32(offset, value)
+        }
+    }
+    for bad in [0xbadf_5040, 0xbad0_0001, u32::MAX] {
+        let mut io = FinalFault {
+            inner: bus(14, 0, false),
+            seen_2004: 0,
+            bad,
+        };
+        assert_eq!(read(&mut io), Err(Error::Register(NvStatus(0x40))));
+        assert_eq!(io.seen_2004, 2);
+        assert_eq!(io.inner.events.len(), 67);
+    }
+}

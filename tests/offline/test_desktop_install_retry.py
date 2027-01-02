@@ -30,6 +30,7 @@ grub-set-default() { :; }
 modinfo() {
     case "$*" in
         *"-F nv_rs_profiles"*) echo 615.71.09 620.85.02 621.73.03 ;;
+        *"-F nv_rs_profile_chips"*) echo "615.71.09:ad10x,tu10x" ;;
         *"-F version"*) echo 615.71.09 ;;
         *"-F depends"*) echo "${STOCK_DEPENDS:-}" ;;
         *nvidia-modeset*) echo /work/stock/nvidia-modeset.ko ;;
@@ -94,7 +95,7 @@ HEADER = "#!/bin/sh\nexec tail -n +3 $0\n# Managed by tools/install_desktop_boot
 class DesktopInstallRetryTests(unittest.TestCase):
     def retry(self, fail_update_at=0, after_uninstall=False, source_left=False, grub_cmdline="",
               published_arguments="", allow_unsigned=False, firmware=True, ada_gpu=False, ada_ucode=False,
-              initramfs=True, custom_firmware=False, stock_depends="", missing_dep="", deleted_dep="",
+              device="", initramfs=True, custom_firmware=False, stock_depends="", missing_dep="", deleted_dep="",
               image=True, same_hook=False, installed_same=False):
         """Run the installer on the state an interrupted earlier run left, with /boot/grub/grub.cfg still offering
         Stage 2 (the menu was not regenerated). By default an interrupted install: /etc/grub.d/42_nvidia_rs already
@@ -104,8 +105,9 @@ class DesktopInstallRetryTests(unittest.TestCase):
         are on the published Stage 1 entry's command line. With allow_unsigned, NV_RS_ALLOW_UNSIGNED=1 on a running
         kernel that loads unsigned modules (lockdown none, no Secure Boot, no sig_enforce). Without firmware, the
         release's GSP-RM firmware is missing. With ada_gpu, the target is an AD102 whose 580 cold-boot ucodes are
-        installed only with ada_ucode. Without initramfs, /boot lacks the running kernel's initrd.img. With
-        custom_firmware the release firmware is only in /work/custom, the running kernel's firmware_class.path.
+        installed only with ada_ucode; DEVICE is another chip's PCI device ID. Without initramfs, /boot lacks the
+        running kernel's initrd.img. With custom_firmware the release firmware is only in /work/custom, the running
+        kernel's firmware_class.path.
         STOCK_DEPENDS is what modinfo gives as the stock modules' dependencies, MISSING_DEP one the target kernel's
         module index lacks, DELETED_DEP one it still names whose file is gone. Without image, /boot lacks the running
         kernel's vmlinuz. With same_hook the earlier hook is this install's (release, kernel and GPU), and with
@@ -130,7 +132,9 @@ class DesktopInstallRetryTests(unittest.TestCase):
             (work / "fw-path").write_text("/work/custom\n" if custom_firmware else "")
             (work / "pci" / "0000:01:00.0").mkdir(parents=True)
             if ada_gpu:
-                (work / "pci" / "0000:01:00.0" / "device").write_text("0x2684\n")
+                device = "0x2684"
+            if device:
+                (work / "pci" / "0000:01:00.0" / "device").write_text(device + "\n")
             if ada_ucode:
                 (work / "firmware" / "nvidia" / "ad102" / "gsp").mkdir(parents=True)
                 for name in ("bootloader-580.bin", "booter_load-580.bin", "booter_unload-580.bin",
@@ -280,6 +284,17 @@ class DesktopInstallRetryTests(unittest.TestCase):
         self.assertIn("nv_rs_desktop=stage2", menu)
         result, ops, menu = self.retry(ada_gpu=True, ada_ucode=True)
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+
+    def test_a_chip_the_profile_does_not_boot_is_refused_before_its_firmware_is_asked_for(self):
+        # Under 615.71.09 neither GA100 nor a pre-Turing GPU boots: installing the missing firmware would not help.
+        for device, family in (("0x20b0", "ga100"), ("0x1b80", "other")):
+            with self.subTest(device=device):
+                result, ops, menu = self.retry(device=device, firmware=False)
+                self.assertNotEqual(result.returncode, 0, result.stdout + result.stderr)
+                self.assertIn(f"cannot boot a GPU of family {family} under driver release 615.71.09", result.stderr)
+                self.assertNotIn("firmware not usable", result.stderr)
+                self.assertEqual(ops, [], ops)
+                self.assertIn("nv_rs_desktop=stage2", menu)
 
     def test_missing_initramfs_stops_before_the_entries_are_withdrawn(self):
         # The Debian/Ubuntu entries name initrd.img-KVER: without it the earlier entries stay offered.

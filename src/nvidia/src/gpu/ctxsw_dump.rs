@@ -4,6 +4,7 @@
 //! and `FECS_CTXSW_MAILBOX(0..3)` when a GR context switch times out, enabling deterministic
 //! field root-causing of GPU hangs.
 
+use crate::gpu::bar0_poll::{is_bus_loss_word, is_pri_fault_word};
 use crate::gpu::registers::RegisterIo;
 use nv_rs_abi::NvStatus;
 
@@ -29,6 +30,7 @@ pub struct CtxswTimeoutSnapshot {
 
 impl CtxswTimeoutSnapshot {
     /// Captures all key PGRAPH/FECS debug registers from hardware.
+    /// Raw words are preserved verbatim so field diagnostics retain any bus-loss or PRI-error codes.
     pub fn capture(io: &mut impl RegisterIo) -> Result<Self, NvStatus> {
         Ok(Self {
             pgraph_status: io.read32(NV_PGRAPH_STATUS)?,
@@ -50,12 +52,13 @@ impl CtxswTimeoutSnapshot {
 
     /// Returns true if the GPU appears fallen off the PCIe bus (`0xffff_ffff` reads).
     pub const fn is_gpu_lost(&self) -> bool {
-        self.pgraph_status == 0xffff_ffff || self.fecs_ctxsw_status_1 == 0xffff_ffff
+        is_bus_loss_word(self.pgraph_status) || is_bus_loss_word(self.fecs_ctxsw_status_1)
     }
 
-    /// Returns true if PGRAPH reports busy/stalled state (`NV_PGRAPH_STATUS != 0` and not bus-lost).
+    /// Returns true if PGRAPH reports busy/stalled state (`NV_PGRAPH_STATUS != 0`, not a PRI error,
+    /// and not bus-lost).
     pub const fn is_pgraph_busy(&self) -> bool {
-        self.pgraph_status != 0 && !self.is_gpu_lost()
+        self.pgraph_status != 0 && !is_pri_fault_word(self.pgraph_status) && !self.is_gpu_lost()
     }
 }
 
@@ -96,5 +99,37 @@ mod tests {
         };
         assert!(lost.is_gpu_lost());
         assert!(!lost.is_pgraph_busy());
+    }
+
+    #[test]
+    fn pgraph_busy_rejects_pri_errors_and_single_register_bus_loss() {
+        for pri_err in [0xbad0_0000, 0xbadf_5040, 0xbadf_ffff] {
+            let snap = CtxswTimeoutSnapshot {
+                pgraph_status: pri_err,
+                activity: [0; 4],
+                fecs_ctxsw_status_1: 0x42,
+                fecs_mailbox: [0; 4],
+            };
+            assert!(!snap.is_gpu_lost());
+            assert!(!snap.is_pgraph_busy());
+        }
+
+        let idle = CtxswTimeoutSnapshot {
+            pgraph_status: 0,
+            activity: [0; 4],
+            fecs_ctxsw_status_1: 0,
+            fecs_mailbox: [0; 4],
+        };
+        assert!(!idle.is_gpu_lost());
+        assert!(!idle.is_pgraph_busy());
+
+        let fecs_lost = CtxswTimeoutSnapshot {
+            pgraph_status: 1,
+            activity: [0; 4],
+            fecs_ctxsw_status_1: u32::MAX,
+            fecs_mailbox: [0; 4],
+        };
+        assert!(fecs_lost.is_gpu_lost());
+        assert!(!fecs_lost.is_pgraph_busy());
     }
 }

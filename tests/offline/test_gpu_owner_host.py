@@ -88,6 +88,7 @@ typedef unsigned short umode_t;
 #define ARRAY_SIZE(a) (sizeof(a) / sizeof((a)[0]))
 #define IS_REACHABLE(x) (x)
 #define CONFIG_CRYPTO_HASH 1
+#define PAGE_SIZE 4096UL
 
 #define READ_ONCE(x) __atomic_load_n(&(x), __ATOMIC_RELAXED)
 #define WRITE_ONCE(x, val) __atomic_store_n(&(x), (val), __ATOMIC_RELAXED)
@@ -235,6 +236,7 @@ static inline void wake_up(wait_queue_head_t *wq) {
 static inline void wake_up_all(wait_queue_head_t *wq) { wake_up(wq); }
 
 unsigned long mock_effective_timeout_ms(unsigned long jiffies_timeout);
+unsigned long mock_idle_hrtimeout_ms(unsigned long ns, int state);
 void mock_abs_deadline(struct timespec *ts, unsigned long ms);
 
 #define wait_event(wq, cond) do { \
@@ -261,6 +263,11 @@ void mock_abs_deadline(struct timespec *ts, unsigned long ms);
 })
 
 #define wait_event_idle_timeout(wq, cond, timeout) wait_event_timeout((wq), (cond), (timeout))
+#define NSEC_PER_MSEC 1000000UL
+#define TASK_IDLE 0x402
+#define ns_to_ktime(ns) (ns)
+#define __wait_event_hrtimeout(wq, cond, timeout, state) \
+    wait_event_timeout((wq), (cond), mock_idle_hrtimeout_ms((timeout), (state)))
 #endif
 """
 
@@ -303,12 +310,22 @@ struct task_struct {
     int refcount;
     bool started;
     bool joined;
+    bool should_stop;
+    bool wake_pending;
     pthread_mutex_t m;
     pthread_cond_t c;
 };
 
 struct task_struct *mock_get_current(void);
 #define current (mock_get_current())
+
+/* Scheduler states and helpers that the kernel's kthread.h exposes. */
+#define TASK_RUNNING 0
+#define TASK_INTERRUPTIBLE 1
+#define set_current_state(state) do { (void)(state); } while (0)
+#define __set_current_state(state) do { (void)(state); } while (0)
+void schedule(void);
+bool kthread_should_stop(void);
 
 struct task_struct *kthread_create(int (*threadfn)(void *data), void *data, const char *namefmt, ...);
 int wake_up_process(struct task_struct *p);
@@ -349,6 +366,8 @@ bool flush_work(struct work_struct *work);
 bool queue_delayed_work(struct workqueue_struct *wq, struct delayed_work *dw, unsigned long delay);
 bool mod_delayed_work(struct workqueue_struct *wq, struct delayed_work *dw, unsigned long delay);
 bool cancel_delayed_work_sync(struct delayed_work *dw);
+bool cancel_delayed_work(struct delayed_work *dw);
+void flush_workqueue(struct workqueue_struct *wq);
 bool delayed_work_pending(struct delayed_work *dw);
 #endif
 """
@@ -498,6 +517,8 @@ struct pci_dev {
     int cfg_size;
     u16 vendor;
     u16 device;
+    u16 subsystem_vendor;
+    u16 subsystem_device;
     u32 lnkcap;
     u16 lnkctl2;
     unsigned int lnkctl2_writes;
@@ -512,6 +533,7 @@ struct pci_dev {
 #define PCI_HEADER_TYPE_BRIDGE 1
 #define to_pci_dev(d) container_of((d), struct pci_dev, dev)
 static inline const char *dev_name(const struct device *dev) { return dev->init_name; }
+static inline const char *pci_name(const struct pci_dev *pdev) { return dev_name(&pdev->dev); }
 static inline int pci_domain_nr(struct pci_bus *bus) { return bus ? bus->domain : 0; }
 static inline struct pci_dev *pci_upstream_bridge(struct pci_dev *dev) { return dev->upstream_bridge; }
 static inline bool pci_is_pcie(const struct pci_dev *dev) { return dev->is_pcie; }
@@ -569,7 +591,6 @@ struct firmware {
     const u8 *data;
 };
 int request_firmware(const struct firmware **fw, const char *name, struct device *device);
-int request_firmware_direct(const struct firmware **fw, const char *name, struct device *device);
 void release_firmware(const struct firmware *fw);
 #endif
 """
@@ -652,6 +673,7 @@ HARNESS_C = r"""
 /* Parameter accessors emitted by our mock module_param / module_param_cb macros */
 extern void *mock_param_allow_laptop_tgp_override(void);
 extern void *mock_param_v100_p0_volt_uv(void);
+extern void *mock_param_v100_disable_dbi(void);
 extern void *mock_param_runtime_engines(void);
 extern void *mock_param_firmware_provenance(void);
 extern const struct kernel_param_ops *mock_cb_ops_gpc_clk_offset_mhz(void);
@@ -707,10 +729,6 @@ static struct {
     bool in_atomic_flag;
     bool process_ctx;
 
-    /* Crypto hash mock */
-    int crypto_alloc_err;
-    int crypto_digest_err;
-
     /* Workqueue tracking */
     struct delayed_work *last_dwork;
     unsigned long last_dwork_delay;
@@ -733,6 +751,8 @@ static struct {
     int first_open_calls;
     int first_open_ret;
     bool first_open_runs_runtime_loop;
+    bool idle_poll_first_tick;
+    bool idle_poll_timed_out;
     bool first_open_hang_gr_reset;
     bool first_open_ignore_stop_once;
     bool wait_gr_claimed_on_timeout;
@@ -781,8 +801,6 @@ static void reset_mock(void)
     __atomic_store_n(&M.timeout_cap_ms, 0UL, __ATOMIC_RELEASE);
     M.in_atomic_flag = false;
     M.process_ctx = true;
-    M.crypto_alloc_err = 0;
-    M.crypto_digest_err = 0;
     M.last_dwork = NULL;
     M.last_dwork_delay = 0;
     M.queue_dwork_calls = 0;
@@ -799,6 +817,8 @@ static void reset_mock(void)
     M.first_open_calls = 0;
     M.first_open_ret = 0;
     M.first_open_runs_runtime_loop = false;
+    M.idle_poll_first_tick = false;
+    M.idle_poll_timed_out = false;
     __atomic_store_n(&M.first_open_hang_gr_reset, false, __ATOMIC_RELEASE);
     __atomic_store_n(&M.first_open_ignore_stop_once, false, __ATOMIC_RELEASE);
     __atomic_store_n(&M.wait_gr_claimed_on_timeout, false, __ATOMIC_RELEASE);
@@ -842,6 +862,11 @@ unsigned long mock_effective_timeout_ms(unsigned long jiffies_timeout) {
     if (cap > 0 && jiffies_timeout > cap)
         return cap;
     return jiffies_timeout;
+}
+
+unsigned long mock_idle_hrtimeout_ms(unsigned long ns, int state) {
+    assert(ns == NSEC_PER_MSEC && state == TASK_IDLE);
+    return ns / NSEC_PER_MSEC;
 }
 
 void mock_abs_deadline(struct timespec *ts, unsigned long ms) {
@@ -957,9 +982,27 @@ struct task_struct *kthread_create(int (*threadfn)(void *data), void *data, cons
 int wake_up_process(struct task_struct *p) {
     pthread_mutex_lock(&p->m);
     p->started = true;
+    p->wake_pending = true;
     pthread_cond_broadcast(&p->c);
     pthread_mutex_unlock(&p->m);
     return 1;
+}
+/* Blocks the calling kthread until wake_up_process() or kthread_stop(). */
+void schedule(void) {
+    struct task_struct *t = current;
+    pthread_mutex_lock(&t->m);
+    while (!t->wake_pending && !t->should_stop)
+        pthread_cond_wait(&t->c, &t->m);
+    t->wake_pending = false;
+    pthread_mutex_unlock(&t->m);
+}
+bool kthread_should_stop(void) {
+    struct task_struct *t = current;
+    bool stop;
+    pthread_mutex_lock(&t->m);
+    stop = t->should_stop;
+    pthread_mutex_unlock(&t->m);
+    return stop;
 }
 void get_task_struct(struct task_struct *t) { __atomic_add_fetch(&t->refcount, 1, __ATOMIC_SEQ_CST); }
 void put_task_struct(struct task_struct *t) {
@@ -968,6 +1011,9 @@ void put_task_struct(struct task_struct *t) {
 }
 int kthread_stop(struct task_struct *k) {
     int r;
+    pthread_mutex_lock(&k->m);
+    k->should_stop = true;
+    pthread_mutex_unlock(&k->m);
     wake_up_process(k);
     if (!k->joined) {
         pthread_join(k->tid, NULL);
@@ -1122,6 +1168,15 @@ bool cancel_delayed_work_sync(struct delayed_work *dw) {
     M.cancel_dwork_calls++;
     return true;
 }
+bool cancel_delayed_work(struct delayed_work *dw) {
+    bool was_pending = dw->pending;
+    dw->pending = false;
+    M.cancel_dwork_calls++;
+    return was_pending;
+}
+void flush_workqueue(struct workqueue_struct *wq) {
+    assert(wq != NULL);
+}
 bool delayed_work_pending(struct delayed_work *dw) { return dw->pending; }
 
 struct pci_dev *pci_get_device(unsigned int vendor, unsigned int device, struct pci_dev *from) {
@@ -1211,26 +1266,16 @@ int request_firmware(const struct firmware **fw, const char *name, struct device
     (void)fw; (void)name; (void)device;
     return -ENOENT;
 }
-int request_firmware_direct(const struct firmware **fw, const char *name, struct device *device) {
-    (void)fw; (void)name; (void)device;
-    return -ENOENT;
-}
 void release_firmware(const struct firmware *fw) { (void)fw; }
 
 static struct crypto_shash g_tfm = { .id = 1 };
 struct crypto_shash *crypto_alloc_shash(const char *alg_name, u32 type, u32 mask) {
     (void)alg_name; (void)type; (void)mask;
-    if (M.crypto_alloc_err)
-        return ERR_PTR(M.crypto_alloc_err);
     return &g_tfm;
 }
 unsigned int crypto_shash_descsize(struct crypto_shash *tfm) { (void)tfm; return 16; }
 int crypto_shash_digest(struct shash_desc *desc, const u8 *data, unsigned int len, u8 *out) {
     (void)desc;
-    if (M.crypto_digest_err) {
-        memset(out, 0xa5, 32);
-        return M.crypto_digest_err;
-    }
     for (unsigned int i = 0; i < 32; i++)
         out[i] = (u8)((data[i % len] ^ (u8)i) + 1u);
     return 0;
@@ -1463,7 +1508,8 @@ int nv_rs_gpu_first_open(const struct nv_rs_gpu_key *key) {
     u64 ticket = nv_rs_runtime_bar1_sample_begin(M.active_pci);
     assert(ticket == 7);
     nv_rs_runtime_bar1_sample_publish(ticket, 0);
-    nv_rs_runtime_set_short_wait(M.active_pci, true);
+    bool idle_poll = M.idle_poll_first_tick;
+    nv_rs_runtime_set_short_wait(M.active_pci, true, idle_poll);
     for (;;) {
         int ev = nv_rs_runtime_park_wait(M.active_pci);
         if (ev <= 0) {
@@ -1481,6 +1527,10 @@ int nv_rs_gpu_first_open(const struct nv_rs_gpu_key *key) {
                 wait_for_completion(&M.worker_allow_gr_done);
             }
             nv_rs_runtime_gr_reset_complete(M.active_pci, 0);
+        } else if (ev == 2 && idle_poll) {
+            idle_poll = false;
+            nv_rs_runtime_set_short_wait(M.active_pci, true, idle_poll);
+            __atomic_store_n(&M.idle_poll_timed_out, true, __ATOMIC_RELEASE);
         } else if (ev == 3) {
             u32 args[4] = {0};
             nv_rs_runtime_hshub_get_args(M.active_pci, args);
@@ -1510,7 +1560,7 @@ static void test_gsp_clk_overrides(void)
     assert(kp.ops->set("210", &kp) == 0);
     assert(nv_rs_gpc_clk_max_mhz() == 210u);
     assert(nv_rs_gsp_clk_any_override_configured() == true);
-    assert(M.mod_dwork_calls == 1 && M.last_dwork_delay == 0);
+    assert(M.cancel_dwork_calls == 1 && M.queue_dwork_calls == 1 && M.last_dwork_delay == 0);
 
     /* Signed BDF map parsing: valid & invalid edge cases. */
     kp.ops = mock_cb_ops_gpc_clk_offset_map();
@@ -1802,25 +1852,25 @@ static void test_metadata_clamps_and_sha256(void)
     assert(M.pci_dev_refs == 0);
     M.pci_dev_count = 0;
 
-    /* Boot input SHA-256 validation & failure output preservation */
+    /* Boot input SHA-256 validation & known-answer digest */
     u8 input[4] = { 0xaa, 0xbb, 0xcc, 0xdd };
-    u8 sentinel[32], expected[32], out[32];
-    memset(sentinel, 0x55, sizeof(sentinel));
-    for (unsigned int i = 0; i < 32; i++)
-        expected[i] = (u8)((input[i % 4] ^ (u8)i) + 1u);
-    memcpy(out, sentinel, sizeof(out));
+    u8 abc[3] = { 'a', 'b', 'c' };
+    /* FIPS 180-4 example vector: SHA-256("abc"). */
+    static const u8 abc_digest[32] = {
+        0xba, 0x78, 0x16, 0xbf, 0x8f, 0x01, 0xcf, 0xea,
+        0x41, 0x41, 0x40, 0xde, 0x5d, 0xae, 0x22, 0x23,
+        0xb0, 0x03, 0x61, 0xa3, 0x96, 0x17, 0x7a, 0x9c,
+        0xb4, 0x10, 0xff, 0x61, 0xf2, 0x00, 0x15, 0xad,
+    };
+    u8 out[32];
     assert(nv_rs_boot_input_sha256(NULL, 4, out) == -EINVAL);
     assert(nv_rs_boot_input_sha256(input, 0, out) == -EINVAL);
     assert(nv_rs_boot_input_sha256(input, 64 * 1024 * 1024 + 1, out) == -EINVAL);
     M.process_ctx = false;
     assert(nv_rs_boot_input_sha256(input, 4, out) == -EWOULDBLOCK);
     M.process_ctx = true;
-    M.crypto_digest_err = -EIO;
-    assert(nv_rs_boot_input_sha256(input, 4, out) == -EIO);
-    assert(memcmp(out, sentinel, sizeof(out)) == 0); /* all 32 bytes unchanged on failure */
-    M.crypto_digest_err = 0;
-    assert(nv_rs_boot_input_sha256(input, 4, out) == 0);
-    assert(memcmp(out, expected, sizeof(out)) == 0); /* all 32 bytes match mock digest */
+    assert(nv_rs_boot_input_sha256(abc, sizeof(abc), out) == 0);
+    assert(memcmp(out, abc_digest, sizeof(out)) == 0);
 }
 
 static void test_owner_lifecycle_and_diag_open(void)
@@ -1962,7 +2012,11 @@ static void test_runtime_kthread_and_requests(void)
 
     /* Start live runtime worker thread */
     M.first_open_runs_runtime_loop = true;
+    M.idle_poll_first_tick = true;
     assert(nv_rs_gpu_owner_runtime_start(owner) == 0);
+    for (int i = 0; i < 100 && !__atomic_load_n(&M.idle_poll_timed_out, __ATOMIC_ACQUIRE); i++)
+        usleep(5000);
+    assert(__atomic_load_n(&M.idle_poll_timed_out, __ATOMIC_ACQUIRE));
     assert(strcmp(nv_rs_gpu_owner_worker_state(owner), "started") == 0);
     assert(nv_rs_gpu_owner_runtime_active(owner) == true);
     assert(mock_hwmon_state() == MOCK_HWMON_READY);
@@ -2111,8 +2165,34 @@ static void test_runtime_kthread_and_requests(void)
     nv_rs_gpu_owner_queue_destroy();
 }
 
+static void test_v100_dbi_admission(void)
+{
+    struct pci_dev pdev = {
+        .dev = { .init_name = "0000:61:00.0" },
+        .vendor = 0x10de, .device = 0x1db1,
+        .subsystem_vendor = 0x10de, .subsystem_device = 0x1212,
+    };
+    struct nv_rs_pci pci = { .dev = &pdev.dev };
+    char **selector = mock_param_v100_disable_dbi();
+    char *saved = *selector;
+
+    assert(!nv_rs_v100_disable_dbi(&pci));
+    *selector = "0000:61:00.0";
+    assert(nv_rs_v100_disable_dbi(&pci));
+    u16 *fields[] = { &pdev.vendor, &pdev.device, &pdev.subsystem_vendor, &pdev.subsystem_device };
+    for (size_t i = 0; i < ARRAY_SIZE(fields); ++i) {
+        *fields[i] ^= 1;
+        assert(!nv_rs_v100_disable_dbi(&pci));
+        *fields[i] ^= 1;
+    }
+    *selector = "0000:61:00.1";
+    assert(!nv_rs_v100_disable_dbi(&pci));
+    *selector = saved;
+}
+
 int main(void)
 {
+    test_v100_dbi_admission();
     test_gsp_clk_overrides();
     test_laptop_tgp_overrides();
     test_metadata_clamps_and_sha256();

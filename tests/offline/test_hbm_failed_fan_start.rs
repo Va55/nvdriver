@@ -9,6 +9,10 @@ const RAISED: u32 = 0x0001_4e02;
 thread_local! {
     static SLOT_FREE: Cell<bool> = const { Cell::new(true) };
     static SLOT_REQUESTS: Cell<usize> = const { Cell::new(0) };
+    /// Strict slot model: `has_hbm_instability_slot` reports a slot this GPU reserved, not free
+    /// capacity. Off for the older tests, which model a slot held since an earlier runtime.
+    static SLOT_OWNERSHIP: Cell<bool> = const { Cell::new(false) };
+    static SLOT_HELD: Cell<bool> = const { Cell::new(false) };
     static REQUESTED: Cell<u8> = const { Cell::new(0) };
     static UNKNOWN: Cell<bool> = const { Cell::new(false) };
     static LOGS: RefCell<Vec<(u32, u32)>> = const { RefCell::new(Vec::new()) };
@@ -17,10 +21,14 @@ thread_local! {
 mod rmapi_node {
     pub fn reserve_hbm_instability_slot(_: u32) -> bool {
         super::SLOT_REQUESTS.set(super::SLOT_REQUESTS.get() + 1);
-        super::SLOT_FREE.get()
+        let free = super::SLOT_FREE.get();
+        if free {
+            super::SLOT_HELD.set(true);
+        }
+        free
     }
     pub fn has_hbm_instability_slot(_: u32) -> bool {
-        super::SLOT_FREE.get()
+        if super::SLOT_OWNERSHIP.get() { super::SLOT_HELD.get() } else { super::SLOT_FREE.get() }
     }
     pub fn hbm_clock_unknown(_: u32) -> bool {
         super::UNKNOWN.get()
@@ -35,6 +43,9 @@ mod rmapi_node {
 
 fn nv_rs_pci_gpu_id(_: u32) -> u32 {
     0
+}
+unsafe fn nv_rs_v100_disable_dbi<T>(_: T) -> bool {
+    false
 }
 fn nv_rs_os_busy_us(_: u32) {}
 fn nv_rs_rmapi_node_trylock() -> i32 {
@@ -336,9 +347,16 @@ fn backoff_after_failed_close_respects_retained_and_surveyed_clocks() {
                     assert_eq!(session.current_khz, 1_107_000);
                 } else {
                     assert_eq!(session.current_khz, legacy_khz, "{device_id:?}, {requested}, {reason:?}");
-                    assert!(step.record_user_write(0, &mut session));
+                    // On a known 877.5 MHz board `0` goes to the factory clock, not back to the
+                    // stranded raise, and the teardown leaves that clock too. Without a device ID
+                    // the surveyed clock is kept (stock divergence SD-5492).
+                    let known = device_id.and_then(known_factory_ndiv).is_some();
+                    let (khz, coeff) = if known { (877_500, STOCK) } else { (1_107_000, HbmCoeff(STOCK).with_ndiv(82).0) };
+                    step.record_user_write(0, &mut session);
                     step.poll_and_apply(&mut session, &mut regs, true, |_| {});
-                    assert_eq!(session.current_khz, 1_107_000);
+                    assert_eq!(session.current_khz, khz);
+                    runtime_hbm_teardown(&mut regs, &mut session);
+                    assert_eq!((regs.gpu.coeff[0], UNKNOWN.get()), (coeff, false));
                 }
             }
         }
@@ -360,6 +378,31 @@ fn the_start_does_not_raise_the_hbm_clock_without_a_backoff_slot() {
     let (session, _) = runtime_hbm_startup(&mut regs, true, true);
     assert_eq!(regs.writes, [(HBMPLL_COEFF_MC, RAISED)]);
     assert_eq!(session.backoff.active_ndiv, 78);
+}
+
+/// A raise found at a start that asked for none and holds no slot (an earlier load's restore
+/// failed and its module was unloaded) is capped to the factory clock, and the start reserves a
+/// slot so the teardown restores it (stock divergence SD-5492).
+#[test]
+fn a_stranded_raise_reserves_a_slot_so_the_teardown_restores_the_factory_clock() {
+    let stranded = HbmCoeff(STOCK).with_ndiv(78).0;
+    SLOT_OWNERSHIP.set(true);
+    // With a free slot the start takes it, and only that lets the teardown write. With none
+    // free nothing is written and the raise stays (the log of the start says where it is).
+    for (free, after) in [(true, STOCK), (false, stranded)] {
+        (SLOT_FREE.set(free), SLOT_HELD.set(false), SLOT_REQUESTS.set(0));
+        REQUESTED.set(0);
+        UNKNOWN.set(false);
+        let mut regs = LockedGpuRegisters::with_stock_clock();
+        regs.gpu.coeff = [stranded; FBPA_COUNT];
+        let (mut session, _) = runtime_hbm_startup(&mut regs, true, true);
+        assert_eq!((SLOT_REQUESTS.get(), SLOT_HELD.get()), (1, free));
+        assert!(regs.writes.is_empty());
+        runtime_hbm_teardown(&mut regs, &mut session);
+        assert_eq!((regs.gpu.coeff[0], UNKNOWN.get()), (after, false), "{free}");
+        assert_eq!(regs.writes.len(), usize::from(free));
+    }
+    (SLOT_OWNERSHIP.set(false), SLOT_HELD.set(false), SLOT_FREE.set(true));
 }
 
 #[test]
@@ -393,5 +436,34 @@ fn a_retained_clock_needs_admission_and_a_slot_before_any_restore() {
                 assert_eq!((regs.retained, regs.gpu.coeff[0], UNKNOWN.get()), (Some(HbmCoeff(STOCK)), RAISED, true));
             }
         }
+    }
+}
+
+/// With DRAM ECC off (`0x9a050c` bit 0 clear, or the read fails) the start writes no raise and
+/// says why; the saved clock of an earlier failed close is still restored (stock divergence SD-5492).
+#[test]
+fn without_dram_ecc_the_start_makes_no_raise_but_restores_a_saved_clock() {
+    let ecc_off = HbmOutcome::EccOff as u32;
+    for ecc_control in [0, u32::MAX] {
+        for requested in [0, 82] {
+            REQUESTED.set(requested);
+            UNKNOWN.set(false);
+            LOGS.take();
+            let mut regs = LockedGpuRegisters::with_stock_clock();
+            regs.gpu.ecc_control = ecc_control;
+            let (mut session, _) = runtime_hbm_startup(&mut regs, true, true);
+            assert!(session.raises_refused() && regs.writes.is_empty());
+            assert_eq!(LOGS.take(), [(ecc_off, u32::from(requested))]);
+            runtime_hbm_teardown(&mut regs, &mut session);
+            assert_eq!((regs.gpu.coeff[0], UNKNOWN.get()), (STOCK, false));
+            assert!(regs.writes.iter().all(|&(_, value)| value == STOCK));
+        }
+        let mut regs = failed_restore();
+        (regs.gpu.boot0, regs.gpu.ecc_control) = (BOOT0_GV100, ecc_control);
+        REQUESTED.set(82);
+        let (mut session, _) = runtime_hbm_startup(&mut regs, true, true);
+        assert_eq!((regs.writes.as_slice(), regs.retained), (&[(HBMPLL_COEFF_MC, STOCK)][..], None));
+        runtime_hbm_teardown(&mut regs, &mut session);
+        assert_eq!((regs.gpu.coeff[0], UNKNOWN.get()), (STOCK, false));
     }
 }

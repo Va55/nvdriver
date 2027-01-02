@@ -21,9 +21,9 @@ import unittest
 from unittest import mock
 
 if __package__:
-    from ._process_group import _communicate, _owns_group, termination_as_exit
+    from ._process_group import _communicate, _owns_group, require_default_sigchld, termination_as_exit
 else:
-    from _process_group import _communicate, _owns_group, termination_as_exit
+    from _process_group import _communicate, _owns_group, require_default_sigchld, termination_as_exit
 
 ROOT = Path(__file__).resolve().parents[2]
 SUBPROCESS_TIMEOUT = 120
@@ -247,8 +247,7 @@ def _run(
     cancel_scope: _CancelScope | None = None,
     **kwargs: object,
 ) -> subprocess.CompletedProcess[str]:
-    if signal.getsignal(signal.SIGCHLD) != signal.SIG_DFL:
-        raise RuntimeError("_run requires the default SIGCHLD disposition")
+    require_default_sigchld("_run")
     if input is not None:
         if kwargs.get("stdin") is not None:
             raise ValueError("stdin and input arguments may not both be used.")

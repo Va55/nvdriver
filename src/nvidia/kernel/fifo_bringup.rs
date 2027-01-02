@@ -855,7 +855,7 @@ fn level(
     // modelled.
     let channels = guard.read(placement::FIFO_CHANNELS)?;
     notes.note(NOTE_CHANNELS, channels);
-    if channels == 0 || channels >> 20 == 0xbad {
+    if channels == 0 || nv_rs_core::gpu::bar0_poll::is_pri_error_word(channels) {
         refuse(MISSING_CHANNELS);
     }
     if heap.is_none() {

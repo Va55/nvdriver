@@ -165,6 +165,14 @@ pub const GP104_BSP_248_ELIGIBLE: bool = true;
 /// by `_nv005947rm` for chip HAL 0x1f) to populate `OBJACR+0x383`.
 pub const GP104_ACR_108_REGISTER: u32 = 0x10_e5f8;
 pub const GP104_ACR_108_MASK: u32 = 0x00f0_0000;
+/// Display-fuse word queried by GP104 `OBJACR+0x118` (`_nv016737rm`) through
+/// `OBJFUSE+0x150` (`_nv028946rm`): fuse id `0xff00_003b` is fuse word `0xc04`
+/// (register `0x2_1c04`), shift 0, mask 1. Display is present when bit 0 is
+/// clear; headless boards such as the Tesla P4 have it fused off.
+pub const GP104_DISPLAY_FUSE_REGISTER: u32 = 0x2_1c04;
+/// DPU BAR0 word GP104 `OBJACR+0x118` (`_nv016737rm`) reads when display is
+/// present; stock conditionally sets `OBJACR+0x384` from it.
+pub const GP104_DPU_BAR0_REGISTER: u32 = 0x62_7100;
 
 /// `_nv031281rm` for the features these routines ask about.
 fn feature(feature: u32) -> Option<(u32, u32)> {
@@ -446,18 +454,38 @@ pub fn gp104_acr_slot_108<S: RegisterIo>(services: &mut S) -> Result<bool, NvSta
     Ok(services.read32(GP104_ACR_108_REGISTER)? & GP104_ACR_108_MASK != 0)
 }
 
+/// GP104 `OBJACR+0x118` (`_nv016737rm`), the display-fuse gate stock's
+/// `OBJACR PreInitLocked` (`_nv016961rm`) runs between `OBJACR+0x108`
+/// (`_nv016734rm`) and `OBJACR+0x100` (`_nv016960rm`). It queries the display
+/// fuse through `OBJFUSE+0x150`, which reads the Jtag register
+/// ([`JTAG_REGISTER`]) first when Jtag+108 is set, then the display fuse
+/// ([`GP104_DISPLAY_FUSE_REGISTER`]); with bit 0 set (display fused off,
+/// as on headless boards) it returns `Ok(None)` and stock returns `NV_OK`
+/// there without touching `OBJACR+0x384`. A read failure is the non-OK fuse
+/// status stock returns before `OBJACR+0x100`. With display present it reads
+/// DPU BAR0 ([`GP104_DPU_BAR0_REGISTER`]) and returns that word; stock
+/// conditionally sets `OBJACR+0x384` from it, but the store's condition is
+/// not established in this tree (no `_nv016737rm` body), so this model
+/// returns the word instead of the store (stock divergence SD-5144).
+pub fn gp104_acr_slot_118<S: RegisterIo>(services: &mut S) -> Result<Option<u32>, NvStatus> {
+    if GP104_JTAG_108 {
+        services.read32(JTAG_REGISTER)?;
+    }
+    let fuse = services.read32(GP104_DISPLAY_FUSE_REGISTER)?;
+    if fuse & 1 != 0 {
+        return Ok(None);
+    }
+    Ok(Some(services.read32(GP104_DPU_BAR0_REGISTER)?))
+}
+
 /// GP104 `OBJACR PreInitLocked` (`_nv016961rm`) as far as `OBJACR+0x37b` is
-/// modelled: runs `OBJACR+0x108` (`_nv016734rm`, [`gp104_acr_slot_108`])
-/// before `OBJACR+0x100` (`_nv016960rm`, [`acr_pre_init_locked`]).
-///
-/// On GP104, `OBJACR+0x118` binds `_nv016737rm`, which queries `OBJFUSE+0x150`
-/// (`_nv028946rm`, fuse `0xff00_003b` at `0x2_1c04`) as a display-presence gate
-/// (returning any non-OK fuse status before `+0x100`, or when display is present
-/// reading DPU BAR0 `0x627100` and conditionally setting `OBJACR+0x384` without
-/// modifying any `Acr` field modelled here; on headless boards display is fused
-/// off and `+0x118` returns `NV_OK`). It is omitted here to avoid display/DPU
-/// BAR0 `0x627100` and fuse `0x2_1c04` reads in this pure `RegisterIo` model
-/// (stock divergence SD-5144).
+/// modelled: runs `OBJACR+0x108` (`_nv016734rm`, [`gp104_acr_slot_108`]),
+/// then `OBJACR+0x118` (`_nv016737rm`, [`gp104_acr_slot_118`]), then
+/// `OBJACR+0x100` (`_nv016960rm`, [`acr_pre_init_locked`]). A non-OK status
+/// of the display-fuse gate is returned before `OBJACR+0x100` runs, as in
+/// stock. The gate's `OBJACR+0x384` store is not modelled: its condition is
+/// not established in this tree (stock divergence SD-5144);
+/// [`gp104_acr_slot_118`] returns the DPU word it would store from.
 /// Returns `(continue_to_130, byte_383)`, where `byte_383` is the bit from
 /// [`gp104_acr_slot_108`] for the caller to use. It is not written to `acr`.
 pub fn acr_pre_init_locked_gp104<S: RegisterIo>(
@@ -466,6 +494,7 @@ pub fn acr_pre_init_locked_gp104<S: RegisterIo>(
     pmu: Option<&Pmu>,
 ) -> Result<(bool, bool), Error> {
     let byte_383 = gp104_acr_slot_108(services)?;
+    gp104_acr_slot_118(services)?;
     let continue_to_130 = acr_pre_init_locked(acr, pmu)?;
     Ok((continue_to_130, byte_383))
 }

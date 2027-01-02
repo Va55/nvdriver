@@ -310,9 +310,9 @@ gib=4 secs=50 step clippy env CARGO_TARGET_DIR=target/validate-clippy cargo clip
 lock=cargo cpus=2 gib=6 secs=80 step test cargo test --workspace
 step validate_all_summary python3 tests/offline/test_validate_all_summary.py
 secs=6 step validate_all_parallel python3 tests/offline/test_validate_all_parallel.py
-# Stock clock-gating oracle: exit 2 (SKIP) when Unicorn, pyelftools or the 580.178.04 object
+# Stock oracles: exit 2 (SKIP) when Unicorn, pyelftools or the 580.178.04 object
 # is unavailable, as tools/gp106/check.sh does; an oracle mismatch still fails (exit 1).
-clock_gating_oracle() {
+stock_oracle_preflight() {
     if ! "$ORACLE_PYTHON" -c 'import unicorn, elftools' >/dev/null 2>&1; then
         echo "SKIP: $ORACLE_PYTHON cannot import Unicorn and pyelftools (set REA_PYTHON to run)"
         return 2
@@ -321,10 +321,18 @@ clock_gating_oracle() {
         echo "SKIP: reference 580.178.04 object not found (set NV_RS_580_BINARY to run)"
         return 2
     fi
+}
+clock_gating_oracle() {
+    stock_oracle_preflight || return 2
     "$ORACLE_PYTHON" tools/check_gpu_clock_gating_binary.py --chip-hal "$1" --check || return 1
+}
+gp106_acr_oracle() {
+    stock_oracle_preflight || return 2
+    "$ORACLE_PYTHON" tools/check_gpu_gp106_acr_binary.py || return 1
 }
 optional_step gpu_clock_gating_gv100 clock_gating_oracle 0x23
 optional_step gpu_clock_gating_gm200 clock_gating_oracle 0x1a
+optional_step gpu_gp106_acr_binary gp106_acr_oracle
 step dev_health_module_state python3 tests/offline/test_dev_health_module_state.py
 step generation_contributor_map python3 -B tools/generate_generation_guide.py --check
 step test_generation_contributor_map python3 -B tests/offline/test_generation_contributor_map.py
@@ -342,6 +350,7 @@ step gsp_radix3_adapter python3 tests/offline/test_gsp_radix3_adapter.py
 step sleep_buffer_adapter python3 tests/offline/test_sleep_buffer.py
 step nano_timer_adapter python3 tests/offline/test_nano_timer_adapter.py
 step sriov_reveal_adapter python3 tests/offline/test_sriov_reveal.py
+step rmapi_hold_out python3 tests/offline/test_rmapi_hold_out.py
 step thread_state_adapter python3 tests/offline/test_thread_state_adapter.py
 step ga10x_cmdq_push python3 tools/test_ga10x_cmdq_push.py src/nvidia/kernel/ga10x_gsp.rs src/nvidia/src/gpu/ga10x_gsp.rs
 secs=15 step test_dev_reload python3 tests/offline/test_dev_loop_and_fw_extractor.py TestDevLoopScripts

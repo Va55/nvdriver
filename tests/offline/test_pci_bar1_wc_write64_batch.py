@@ -1,6 +1,6 @@
 """Offline behavioral check for BAR1 WC 64-bit batched PTE writes/zeros.
 
-Extracts `nv_rs_pci_write_pte64`, `nv_rs_pci_bar1_wc_write64_common`,
+Extracts `nv_rs_pci_wc_at`, `nv_rs_pci_bar1_wc_read64`, `nv_rs_pci_write_pte64`, `nv_rs_pci_bar1_wc_write64_common`,
 `nv_rs_pci_bar1_wc_write64`, `nv_rs_pci_bar1_wc_write64_batch`, and
 `nv_rs_pci_bar1_wc_zero64_batch` directly from `kernel-open/nvidia/pci_adapter.c`,
 compiles them against instrumented MMIO/WC-flush stubs (both `CONFIG_64BIT`
@@ -38,6 +38,10 @@ typedef uint64_t u64;
 struct nv_rs_pci {
     void __iomem *bar1_wc;
     u64 bar1_wc_length;
+    u64 bar1_wc_start;
+    void __iomem *bar2_wc;
+    u64 bar2_wc_length;
+    u64 bar2_wc_start;
     bool removed;
 };
 
@@ -79,6 +83,25 @@ static void __attribute__((unused)) writel_relaxed(u32 val, void __iomem *dst)
     g_last_op = 1;
 }
 
+static u64 __attribute__((unused)) readq(const void __iomem *src)
+{
+    u64 val;
+    memcpy(&val, src, sizeof(val));
+    return val;
+}
+
+static u32 __attribute__((unused)) readl(const void __iomem *src)
+{
+    u32 val;
+    memcpy(&val, src, sizeof(val));
+    return val;
+}
+
+static void __attribute__((unused)) memcpy_fromio(void *dst, const void __iomem *src, size_t bytes)
+{
+    memcpy(dst, src, bytes);
+}
+
 static void nv_rs_pci_context_wc_flush(void)
 {
     g_flush_calls++;
@@ -102,7 +125,7 @@ int main(void)
     const u64 GUARD = 0xfeedfacecafebeefULL;
     const u64 INIT = 0x5555aaaa12345678ULL;
     u64 backing[10];
-    struct nv_rs_pci pci;
+    struct nv_rs_pci pci = {0};
     const u64 vals[4] = {
         0x11110001aaaa0001ULL,
         0x22220002bbbb0002ULL,
@@ -221,6 +244,49 @@ int main(void)
     CHECK(backing[0] == GUARD && backing[9] == GUARD, "guards still untouched");
     CHECK(g_flush_calls == 1 && g_last_op == 2, "boundary zero single trailing flush");
 
+    /* 8. From bar2_wc_start on BAR2 is used, below it BAR1; without BAR1 the part below is refused. */
+    {
+        u64 bar2[5] = {GUARD, INIT, INIT, INIT, GUARD};
+        u64 got = 0;
+
+        for (int i = 1; i <= 8; i++)
+            backing[i] = INIT;
+        pci.bar2_wc = &bar2[1];
+        pci.bar2_wc_length = 3 * sizeof(u64);
+        pci.bar2_wc_start = 40;
+        CHECK(nv_rs_pci_bar1_wc_write64(&pci, 40, 1) == 0, "first BAR2 entry");
+        CHECK(nv_rs_pci_bar1_wc_write64_batch(&pci, 48, boundary_vals, 2) == 0, "last BAR2 entries");
+        CHECK(bar2[1] == 1 && bar2[2] == boundary_vals[0] && bar2[3] == boundary_vals[1], "in BAR2");
+        for (int i = 1; i <= 8; i++)
+            CHECK(backing[i] == INIT, "not in BAR1");
+        CHECK(nv_rs_pci_bar1_wc_read64(&pci, 56, &got) == 0 && got == boundary_vals[1], "read from BAR2");
+        CHECK(nv_rs_pci_bar1_wc_write64_batch(&pci, 56, vals, 2) == -ERANGE, "past the end of BAR2");
+        CHECK(bar2[3] == boundary_vals[1] && bar2[4] == GUARD, "a refused batch writes nothing");
+        CHECK(nv_rs_pci_bar1_wc_write64_batch(&pci, 32, vals, 2) == 0, "a range from below the start");
+        CHECK(backing[5] == vals[0] && backing[6] == vals[1] && bar2[1] == 1, "all of it in BAR1");
+        pci.bar1_wc = NULL;
+        pci.bar1_wc_length = 0;
+        CHECK(nv_rs_pci_bar1_wc_write64(&pci, 32, 1) == -ENODEV, "no BAR1 below BAR2");
+        CHECK(nv_rs_pci_bar1_wc_write64(&pci, 40, 2) == 0 && bar2[1] == 2, "BAR2 without BAR1");
+        CHECK(bar2[0] == GUARD && bar2[4] == GUARD, "BAR2 guards untouched");
+        pci.removed = true;
+        CHECK(nv_rs_pci_bar1_wc_write64(&pci, 40, 3) == -ENODEV && bar2[1] == 2, "removed GPU");
+        pci.removed = false;
+        pci.bar2_wc = NULL;
+    }
+
+    /* 9. A BAR1 mapping of only the top of the memory starts at bar1_wc_start. */
+    for (int i = 1; i <= 8; i++)
+        backing[i] = INIT;
+    pci.bar1_wc = &backing[1];
+    pci.bar1_wc_length = 64;
+    pci.bar1_wc_start = 4096;
+    CHECK(nv_rs_pci_bar1_wc_write64(&pci, 4088, 1) == -ERANGE, "below the start");
+    CHECK(nv_rs_pci_bar1_wc_write64(&pci, 4096, 1) == 0 && backing[1] == 1, "first entry");
+    CHECK(nv_rs_pci_bar1_wc_write64(&pci, 4152, 2) == 0 && backing[8] == 2, "last entry");
+    CHECK(nv_rs_pci_bar1_wc_write64(&pci, 4160, 3) == -ERANGE, "past the end");
+    CHECK(backing[0] == GUARD && backing[9] == GUARD, "guards untouched with a start");
+
     return 0;
 }
 """
@@ -230,7 +296,7 @@ class PciBar1WcWrite64BatchTests(unittest.TestCase):
     def _extract_production_slice(self) -> str:
         text = SOURCE.read_text(encoding="utf-8")
         match = re.search(
-            r"^static inline void nv_rs_pci_write_pte64\(.*?"
+            r"^static int nv_rs_pci_wc_at\(.*?"
             r"^int nv_rs_pci_bar1_wc_zero64_batch\(.*?^\}",
             text,
             re.M | re.S,

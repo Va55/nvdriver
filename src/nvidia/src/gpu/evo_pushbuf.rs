@@ -428,20 +428,7 @@ pub fn encode_evo_core_modeset(
         m.pixel_clock_hz,
     )?;
     if let Some(surf) = m.surface {
-        pb.push_one(
-            head_base + methods::EVO_HEAD_SET_CONTEXT_DMA_ISO,
-            surf.ctx_dma_iso,
-        )?;
-        pb.push_one(
-            head_base + methods::EVO_HEAD_SET_OFFSET_ISO,
-            surf.offset_256b,
-        )?;
-        pb.push_one(
-            head_base + methods::EVO_HEAD_SET_SIZE,
-            pack_xy15(surf.width, surf.height),
-        )?;
-        pb.push_one(head_base + methods::EVO_HEAD_SET_STORAGE, surf.storage)?;
-        pb.push_one(head_base + methods::EVO_HEAD_SET_PARAMS, surf.params)?;
+        push_evo_core_surface(pb, head_base, &surf)?;
     }
     let vp_out = pack_xy15(m.viewport_out_w, m.viewport_out_h);
     pb.push_one(
@@ -459,6 +446,30 @@ pub fn encode_evo_core_modeset(
     )?;
     pb.push_one(methods::EVO_CORE_UPDATE, m.update_flags)?;
     Ok(pb.byte_offset())
+}
+
+/// Emits the five primary ISO surface methods (`CONTEXT_DMA_ISO`, `OFFSET_ISO`,
+/// `SIZE`, `STORAGE`, `PARAMS`) for `head_base` without emitting `EVO_CORE_UPDATE`,
+/// so each caller preserves its own method ordering.
+pub(crate) fn push_evo_core_surface(
+    pb: &mut PushBuf<'_>,
+    head_base: u32,
+    surf: &EvoCoreSurface,
+) -> Result<(), PushBufError> {
+    pb.push_one(
+        head_base + methods::EVO_HEAD_SET_CONTEXT_DMA_ISO,
+        surf.ctx_dma_iso,
+    )?;
+    pb.push_one(
+        head_base + methods::EVO_HEAD_SET_OFFSET_ISO,
+        surf.offset_256b,
+    )?;
+    pb.push_one(
+        head_base + methods::EVO_HEAD_SET_SIZE,
+        pack_xy15(surf.width, surf.height),
+    )?;
+    pb.push_one(head_base + methods::EVO_HEAD_SET_STORAGE, surf.storage)?;
+    pb.push_one(head_base + methods::EVO_HEAD_SET_PARAMS, surf.params)
 }
 
 /// Moves the hardware cursor on an EVO `NV917A` CursorImm PIO channel, matching

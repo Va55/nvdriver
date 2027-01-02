@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT
+// SPDX-License-Identifier: LicenseRef-MITNC-1.1
 //! GP104 (`chip HAL 0x1f`) `OBJMSENC` (`NVENC0`/`NVENC1`) non-light-secure Falcon
 //! framebuffer DMA bootstrap, fuse presence, IRQ/notifier mapping, and `0xc2b7` lifecycle.
 //!
@@ -13,10 +13,16 @@
 //! - `_nv046407rm` (`+0x1e8`) -> `_nv028543rm`: `(IRQSTAT & IRQMASK) != 0`.
 //! - `_nv046354rm`: class `0xc2b7` (`NVC2B7_VIDEO_ENCODER`), 12-byte alloc params (`instance` at `+8`).
 //! - `_nv046443rm` (`+0x290`) & `_nv046446rm` (`+0x298`): StateLoad/StateUnload with fail-closed rollback.
-use super::bar0_poll::{checked, is_pri_fault_word, Wait, WaitError};
+use super::bar0_poll::{is_masked_pending, is_pri_fault_word, read32_checked};
+use super::clock_gating::{
+    self, ChipTable, Inputs as ClockGatingInputs, Services as ClockGatingServices,
+};
 use super::nvdec_hs_run as falcon;
 use super::registers::RegisterIo;
-use super::video_falcon::FALCON_IDLESTATE;
+use super::video_falcon::{
+    service_host_interrupt, set_interface_enable, wait_for_halt as falcon_wait_for_halt,
+    wait_idle as falcon_wait_idle, write_interface_enable, FalconInterruptOutcome,
+};
 use crate::le;
 use crate::rmapi::status::{
     INSUFFICIENT_RESOURCES, INVALID_ARGUMENT, INVALID_CLASS, INVALID_STATE, NOT_SUPPORTED,
@@ -49,16 +55,28 @@ pub const GP104_NVENC1_RC_ERROR_ID: u32 = 0x41;
 /// BLCG/SLCG table identifiers `(instance + 0x72) << 14` (`_nv046424rm`).
 pub const GP104_NVENC0_CG_TABLE: u32 = 0x1c_8000;
 pub const GP104_NVENC1_CG_TABLE: u32 = 0x1c_c000;
-/// Falcon interrupt status and mask offsets (`_nv028543rm`).
-pub const FALCON_IRQSTAT: u32 = 0x08;
-pub const FALCON_IRQMASK: u32 = 0x18;
+pub use super::video_falcon::{
+    FALCON_IRQDEST, FALCON_IRQMASK, FALCON_IRQSCLR, FALCON_IRQSTAT, FALCON_IRQ_ERROR_MASK,
+    FALCON_IRQ_EXTERR, FALCON_IRQ_HALT, FALCON_IRQ_SWGEN0, FALCON_IRQ_SWGEN1,
+};
 
-fn read32_checked<S: RegisterIo>(io: &mut S, register: u32) -> Result<u32, NvStatus> {
-    let word = io.read32(register)?;
-    if is_pri_fault_word(word) {
-        return Err(INVALID_STATE);
-    }
-    Ok(word)
+/// Structured outcome of servicing one GP104 `OBJMSENC` interrupt (`_nv046422rm` -> `_nv028741rm`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct NvencInterruptOutcome {
+    pub initial_pending: u32,
+    pub acked: u32,
+    pub rc_error: Option<u32>,
+    pub swgen0: bool,
+    pub swgen1: bool,
+    pub remaining_pending: Option<u32>,
+}
+
+/// Error returned by [`EngineRegisters::service_interrupt`], retaining any side effects
+/// already committed to hardware before the BAR0 failure.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct NvencInterruptError {
+    pub status: NvStatus,
+    pub partial: NvencInterruptOutcome,
 }
 
 fn validate_dma_bounds(
@@ -83,24 +101,17 @@ fn validate_dma_bounds(
     Ok(())
 }
 
-fn poll_register<S: RegisterIo, D: FnMut(u32)>(
-    io: &mut S,
-    reg: u32,
-    max_polls: u32,
-    delay_us: u32,
-    mut delay: D,
-    ready: impl FnMut(u32) -> bool,
-) -> Result<u32, NvStatus> {
-    Wait {
-        tries: max_polls,
-        step_us: delay_us,
+/// Encodes the GP104 `OBJMSENC` clock-gating table base `(instance + 0x72) << 14`
+/// (`_nv046424rm`), returning `None` if adding `0x72` or shifting left by 14 bits would
+/// overflow `u32` (stock divergence SD-5470).
+const fn encode_clock_gating_table(instance: u32) -> Option<u32> {
+    let Some(base) = instance.checked_add(0x72) else {
+        return None;
+    };
+    if base >= (1 << 18) {
+        return None;
     }
-    .until(io, |io| checked(io.read32(reg)?), |_, us| delay(us), ready)
-    .map_err(|err| match err {
-        WaitError::TimeOver(_) => falcon::TIMEOUT,
-        WaitError::ReadFailed(_) | WaitError::GpuGone => INVALID_STATE,
-        WaitError::Status(status) => status,
-    })
+    Some(base << 14)
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -161,8 +172,44 @@ impl EngineRegisters {
 
     /// Clock-gating table base `(instance + 0x72) << 14` (`_nv046424rm`).
     pub const fn clock_gating_table(self) -> u32 {
-        (self.instance + 0x72) << 14
+        match encode_clock_gating_table(self.instance) {
+            Some(table) => table,
+            None => unreachable!(),
+        }
     }
+
+    /// Loads BLCG then SLCG for this `OBJMSENC` instance (`_nv046424rm`) via `ChipTable::Gp104`.
+    pub fn load_clock_gating<S: ClockGatingServices>(
+        self,
+        services: &mut S,
+        inputs: ClockGatingInputs,
+    ) -> Result<(), NvStatus> {
+        load_clock_gating(services, inputs, self.instance)
+    }
+}
+
+/// Loads BLCG then SLCG for GP104 `OBJMSENC` `instance` (`_nv046424rm` -> `_nv030976rm`,
+/// `GPU+0x5c8` `_nv030977rm`) via `ChipTable::Gp104`, computing `table = (instance + 0x72) << 14`.
+///
+/// `NVENC0` (`0x1c_8000`) and `NVENC1` (`0x1c_c000`) apply their GP104 BLCG/SLCG tables; `NVENC2`
+/// (`0x1d_0000`) is mapped in `_nv030518rm` but has no GP104 rows so both calls are no-ops.
+///
+/// Intentional divergences from stock `_nv046424rm` (stock divergence SD-5470):
+/// - Instances that would overflow the `(instance + 0x72) << 14` table base encoding fail closed
+///   with `INVALID_ARGUMENT` instead of wrapping to alias another engine's table.
+/// - Both BLCG and SLCG are attempted (matching stock's call sequence), and the first error
+///   (BLCG if it fails, otherwise SLCG) is propagated fail-closed instead of discarding both
+///   return values (matching `nvdec_gp104::load_clock_gating`).
+pub fn load_clock_gating<S: ClockGatingServices>(
+    services: &mut S,
+    inputs: ClockGatingInputs,
+    instance: u32,
+) -> Result<(), NvStatus> {
+    let table = encode_clock_gating_table(instance).ok_or(INVALID_ARGUMENT)?;
+    // Run SLCG even if BLCG fails so a BLCG error does not skip SLCG (stock divergence SD-5470).
+    let blcg = clock_gating::load_blcg_for(services, ChipTable::Gp104, inputs, table);
+    let slcg = clock_gating::load_slcg_for(services, ChipTable::Gp104, inputs, table);
+    blcg.and(slcg)
 }
 
 /// Decoded GP104 `OBJMSENC` fuse presence (`_nv046387rm` on `0x2_1d68`).
@@ -423,7 +470,7 @@ impl EngineRegisters {
         // IRQ clear and PMC clear still run so the engine is reset.
         let itfen = io.read32(self.falcon + falcon::ITFEN)?;
         if !is_pri_fault_word(itfen) {
-            self.write_interface_enable(io, itfen, false)?;
+            write_interface_enable(io, self.falcon, itfen, false)?;
         }
         io.delay_us(1);
         io.write32(self.falcon + falcon::IRQMCLR, u32::MAX)?;
@@ -510,31 +557,52 @@ impl EngineRegisters {
 
     /// `_nv028539rm` on the GP104 engine with `Falcon+0x3a6` set.
     pub fn interface_enable<S: RegisterIo>(self, io: &mut S, enable: bool) -> Result<(), NvStatus> {
-        let old = read32_checked(io, self.falcon + falcon::ITFEN)?;
-        self.write_interface_enable(io, old, enable)
-    }
-
-    /// Writes `ITFEN` computed from an `old` value the caller already read, skipping the
-    /// write when the value would not change.
-    fn write_interface_enable<S: RegisterIo>(
-        self,
-        io: &mut S,
-        old: u32,
-        enable: bool,
-    ) -> Result<(), NvStatus> {
-        let address = self.falcon + falcon::ITFEN;
-        let value = if enable { old | 3 } else { old & !3 };
-        if value != old {
-            io.write32(address, value)?;
-        }
-        Ok(())
+        set_interface_enable(io, self.falcon, enable).map(|_| ())
     }
 
     /// `_nv046407rm` (`OBJMSENC+0x1e8`) -> `_nv028543rm`: returns `(IRQSTAT & IRQMASK) != 0`.
     pub fn is_interrupt_pending<S: RegisterIo>(self, io: &mut S) -> Result<bool, NvStatus> {
-        let stat = read32_checked(io, self.falcon + FALCON_IRQSTAT)?;
-        let mask = read32_checked(io, self.falcon + FALCON_IRQMASK)?;
-        Ok((stat & mask) != 0)
+        is_masked_pending(
+            io,
+            self.falcon + FALCON_IRQSTAT,
+            self.falcon + FALCON_IRQMASK,
+        )
+    }
+
+    /// Services host-routed Falcon interrupts for this `OBJMSENC` instance
+    /// (`_nv046422rm` -> `_nv028741rm` -> `_nv028663rm`).
+    ///
+    /// Validates `mc_engine_idx` before touching BAR0, clears only host-routed pending bits
+    /// (`IRQSTAT & IRQMASK & IRQDEST`) via `IRQSCLR`, returns early without re-reading when
+    /// idle, populates `rc_error` with `ROBUST_CHANNEL_MSENC{0,1}_ERROR` (`0x2f` / `0x41`) for
+    /// the caller to report when `HALT` or `EXTERR` fires, and re-reads the remaining pending
+    /// mask after clearing. On a mid-service BAR0 failure, returns [`NvencInterruptError`]
+    /// preserving any `initial_pending`, `acked`, and decoded flags already committed.
+    pub fn service_interrupt<S: RegisterIo>(
+        self,
+        io: &mut S,
+        mc_engine_idx: u16,
+    ) -> Result<NvencInterruptOutcome, NvencInterruptError> {
+        let map_outcome = |o: FalconInterruptOutcome| NvencInterruptOutcome {
+            initial_pending: o.initial_pending,
+            acked: o.acked,
+            rc_error: o.rc_error_id,
+            swgen0: o.swgen0,
+            swgen1: o.swgen1,
+            remaining_pending: o.remaining_pending,
+        };
+        if mc_engine_idx != self.mc_engine_idx() {
+            return Err(NvencInterruptError {
+                status: INVALID_ARGUMENT,
+                partial: map_outcome(FalconInterruptOutcome::empty()),
+            });
+        }
+        service_host_interrupt(io, self.falcon, self.rc_error_id())
+            .map(map_outcome)
+            .map_err(|e| NvencInterruptError {
+                status: e.status,
+                partial: map_outcome(e.partial),
+            })
     }
 
     /// Polls `FALCON_IDLESTATE` (`base + 0x4c`) until zero, failing closed on PRI faults.
@@ -545,14 +613,7 @@ impl EngineRegisters {
         delay_us: u32,
         delay: D,
     ) -> Result<u32, NvStatus> {
-        poll_register(
-            io,
-            self.falcon + FALCON_IDLESTATE,
-            max_polls,
-            delay_us,
-            delay,
-            |w| w == 0,
-        )
+        falcon_wait_idle(io, self.falcon, max_polls, delay_us, delay)
     }
 
     /// Polls `FALCON_CPUCTL` (`base + 0x100`) until `HALTED` (bit 4) sets (`_nv028782rm`).
@@ -563,14 +624,7 @@ impl EngineRegisters {
         delay_us: u32,
         delay: D,
     ) -> Result<u32, NvStatus> {
-        poll_register(
-            io,
-            self.falcon + falcon::CPUCTL,
-            max_polls,
-            delay_us,
-            delay,
-            |w| (w & falcon::CPUCTL_HALTED) != 0,
-        )
+        falcon_wait_for_halt(io, self.falcon, max_polls, delay_us, delay)
     }
 }
 
@@ -628,7 +682,8 @@ impl Gp104NvencEngine {
         self.alloc_count
     }
 
-    fn validate_load_args(cfg: Gp104NvencLoadConfig<'_>) -> Result<(), NvStatus> {
+    /// Non-mutating caller validation for [`Self::state_load`], safe to run before any BAR0 access.
+    pub fn validate_load_args(cfg: Gp104NvencLoadConfig<'_>) -> Result<(), NvStatus> {
         let _ = EngineRegisters::reset_mask(cfg.reset_bit)?;
         // When `cfg.version == 0`, pre-MMIO validation checks the 49-bit upper bound;
         // `state_load` re-checks `validate_dma_bounds` against the resolved `hw_version`.
@@ -775,6 +830,9 @@ mod tests {
         fuse_word: u32,
         irqstat: u32,
         irqmask: u32,
+        irqdest: u32,
+        irqstat_after_clear: Option<u32>,
+        fail_irqsclr: bool,
         idlestate_polls: u32,
         idlestate_override: Option<u32>,
         cpuctl_halt_polls: u32,
@@ -826,6 +884,7 @@ mod tests {
                 GP104_NVENC_FUSE_REG => self.fuse_word,
                 0x1c8008 | 0x1cc008 => self.irqstat,
                 0x1c8018 | 0x1cc018 => self.irqmask,
+                0x1c801c | 0x1cc01c => self.irqdest,
                 0x1c8048 | 0x1cc048 => self.itfen,
                 0x1c804c | 0x1cc04c => {
                     if let Some(word) = self.idlestate_override {
@@ -879,6 +938,14 @@ mod tests {
             self.ops.push((true, register, value));
             if register == 0x200 {
                 self.pmc_enable = value | self.pmc_sticky_mask;
+            } else if register == 0x1c8004 || register == 0x1cc004 {
+                if self.fail_irqsclr {
+                    return Err(INVALID_STATE);
+                }
+                self.irqstat = self
+                    .irqstat_after_clear
+                    .take()
+                    .unwrap_or(self.irqstat & !value);
             } else if register == 0x1c8048 || register == 0x1cc048 {
                 self.itfen = value;
             } else if register == 0x1c8118 || register == 0x1cc118 {
@@ -1704,5 +1771,424 @@ mod tests {
         eng.state_load(&mut io49, cfg49, |_, _| Ok(())).unwrap();
         assert!(eng.is_loaded() && io49.ops.contains(&(true, 0x1cc128, 0x15a)));
         eng.state_unload(&mut io49, 18).unwrap();
+    }
+
+    #[test]
+    fn gp104_nvenc_service_interrupt_matches_580_filtering_rc_and_partial_errors() {
+        let e0 = EngineRegisters::for_instance(0).unwrap();
+        let e1 = EngineRegisters::for_instance(1).unwrap();
+
+        // Wrong mc_engine_idx fails before touching BAR0.
+        let mut wrong_io = Trace::default();
+        let err = e0
+            .service_interrupt(&mut wrong_io, GP104_NVENC1_MC_ENGINE_IDX)
+            .unwrap_err();
+        assert_eq!(err.status, INVALID_ARGUMENT);
+        assert_eq!(err.partial.acked, 0);
+        assert!(wrong_io.ops.is_empty());
+
+        // Non-host bits (masked out by IRQMASK or IRQDEST) are never cleared.
+        let mut idle_io = Trace {
+            irqstat: FALCON_IRQ_HALT | FALCON_IRQ_SWGEN0 | 0x01,
+            irqmask: FALCON_IRQ_HALT | FALCON_IRQ_SWGEN0,
+            irqdest: 0x01,
+            ..Trace::default()
+        };
+        let idle = e0
+            .service_interrupt(&mut idle_io, GP104_NVENC0_MC_ENGINE_IDX)
+            .unwrap();
+        assert_eq!(
+            idle,
+            NvencInterruptOutcome {
+                initial_pending: 0,
+                acked: 0,
+                rc_error: None,
+                swgen0: false,
+                swgen1: false,
+                remaining_pending: Some(0),
+            }
+        );
+        assert!(!idle_io.ops.iter().any(|&(w, _, _)| w));
+        assert_eq!(idle_io.ops.len(), 3);
+
+        // SWGEN0/SWGEN1 clear without emitting an RC error; IRQDEST-only masked EXTERR stays set.
+        let mut sw_io = Trace {
+            irqstat: FALCON_IRQ_SWGEN0 | FALCON_IRQ_SWGEN1 | FALCON_IRQ_EXTERR,
+            irqmask: FALCON_IRQ_SWGEN0 | FALCON_IRQ_SWGEN1 | FALCON_IRQ_EXTERR,
+            irqdest: FALCON_IRQ_SWGEN0 | FALCON_IRQ_SWGEN1,
+            ..Trace::default()
+        };
+        let sw = e0
+            .service_interrupt(&mut sw_io, GP104_NVENC0_MC_ENGINE_IDX)
+            .unwrap();
+        assert_eq!(
+            sw,
+            NvencInterruptOutcome {
+                initial_pending: FALCON_IRQ_SWGEN0 | FALCON_IRQ_SWGEN1,
+                acked: FALCON_IRQ_SWGEN0 | FALCON_IRQ_SWGEN1,
+                rc_error: None,
+                swgen0: true,
+                swgen1: true,
+                remaining_pending: Some(0),
+            }
+        );
+        assert_eq!(sw_io.irqstat, FALCON_IRQ_EXTERR);
+        assert!(sw_io
+            .ops
+            .contains(&(true, 0x1c8004, FALCON_IRQ_SWGEN0 | FALCON_IRQ_SWGEN1)));
+
+        // HALT on NVENC0 reports Xid 47 (0x2f); non-zero remaining_pending is surfaced.
+        let mut h0_io = Trace {
+            irqstat: FALCON_IRQ_HALT,
+            irqmask: FALCON_IRQ_HALT | FALCON_IRQ_SWGEN0,
+            irqdest: FALCON_IRQ_HALT | FALCON_IRQ_SWGEN0,
+            irqstat_after_clear: Some(FALCON_IRQ_SWGEN0),
+            ..Trace::default()
+        };
+        let h0 = e0
+            .service_interrupt(&mut h0_io, GP104_NVENC0_MC_ENGINE_IDX)
+            .unwrap();
+        assert_eq!(
+            h0,
+            NvencInterruptOutcome {
+                initial_pending: FALCON_IRQ_HALT,
+                acked: FALCON_IRQ_HALT,
+                rc_error: Some(GP104_NVENC0_RC_ERROR_ID),
+                swgen0: false,
+                swgen1: false,
+                remaining_pending: Some(FALCON_IRQ_SWGEN0),
+            }
+        );
+        assert!(h0_io.ops.contains(&(true, 0x1c8004, FALCON_IRQ_HALT)));
+        // EXTERR on NVENC1 reports Xid 65 (0x41).
+        let mut h1_io = Trace {
+            irqstat: FALCON_IRQ_EXTERR | FALCON_IRQ_SWGEN1,
+            irqmask: FALCON_IRQ_EXTERR | FALCON_IRQ_SWGEN1,
+            irqdest: FALCON_IRQ_EXTERR | FALCON_IRQ_SWGEN1,
+            ..Trace::default()
+        };
+        let h1 = e1
+            .service_interrupt(&mut h1_io, GP104_NVENC1_MC_ENGINE_IDX)
+            .unwrap();
+        assert_eq!(h1.rc_error, Some(GP104_NVENC1_RC_ERROR_ID));
+        assert!(h1.swgen1 && h1.remaining_pending == Some(0));
+        assert!(h1_io
+            .ops
+            .contains(&(true, 0x1cc004, FALCON_IRQ_EXTERR | FALCON_IRQ_SWGEN1)));
+
+        // PRI fault on IRQSTAT, IRQMASK, or IRQDEST fails closed without clearing IRQSCLR.
+        for (stat, mask, dest) in [
+            (0xbadf_5000, u32::MAX, u32::MAX),
+            (FALCON_IRQ_HALT, u32::MAX, FALCON_IRQ_HALT),
+            (FALCON_IRQ_HALT, FALCON_IRQ_HALT, 0xbadf_5000),
+        ] {
+            let mut pre_fault = Trace {
+                irqstat: stat,
+                irqmask: mask,
+                irqdest: dest,
+                ..Trace::default()
+            };
+            let pre_err = e0
+                .service_interrupt(&mut pre_fault, GP104_NVENC0_MC_ENGINE_IDX)
+                .unwrap_err();
+            assert_eq!(pre_err.status, INVALID_STATE);
+            assert_eq!(pre_err.partial.acked, 0);
+            assert!(!pre_fault.ops.iter().any(|&(w, _, _)| w));
+        }
+
+        // Write error on IRQSCLR preserves initial_pending without claiming acked/rc_error.
+        let mut wr_fault = Trace {
+            irqstat: FALCON_IRQ_HALT,
+            irqmask: FALCON_IRQ_HALT,
+            irqdest: FALCON_IRQ_HALT,
+            fail_irqsclr: true,
+            ..Trace::default()
+        };
+        let wr_err = e0
+            .service_interrupt(&mut wr_fault, GP104_NVENC0_MC_ENGINE_IDX)
+            .unwrap_err();
+        assert_eq!(wr_err.status, INVALID_STATE);
+        assert_eq!(wr_err.partial.initial_pending, FALCON_IRQ_HALT);
+        assert_eq!(wr_err.partial.acked, 0);
+        assert_eq!(wr_err.partial.rc_error, None);
+        assert_eq!(wr_err.partial.remaining_pending, None);
+
+        // Mid-service PRI fault on remaining-pending re-read preserves acked & rc_error.
+        let mut mid_fault = Trace {
+            irqstat: FALCON_IRQ_HALT | FALCON_IRQ_SWGEN0,
+            irqmask: FALCON_IRQ_HALT | FALCON_IRQ_SWGEN0,
+            irqdest: FALCON_IRQ_HALT | FALCON_IRQ_SWGEN0,
+            irqstat_after_clear: Some(0xbadf_5000),
+            ..Trace::default()
+        };
+        let mid_err = e0
+            .service_interrupt(&mut mid_fault, GP104_NVENC0_MC_ENGINE_IDX)
+            .unwrap_err();
+        assert_eq!(mid_err.status, INVALID_STATE);
+        assert_eq!(mid_err.partial.acked, FALCON_IRQ_HALT | FALCON_IRQ_SWGEN0);
+        assert_eq!(mid_err.partial.rc_error, Some(GP104_NVENC0_RC_ERROR_ID));
+        assert!(mid_err.partial.swgen0);
+        assert_eq!(mid_err.partial.remaining_pending, None);
+    }
+
+    #[derive(Default)]
+    struct ClockGatingTrace {
+        writes: Vec<(u32, u32)>,
+        feature_queries: Vec<(u32, u32)>,
+        feature_records: Vec<(u32, u32, bool)>,
+        feature_state_val: u32,
+        fail_query: Option<(u32, u32)>,
+        fail_w: Option<u32>,
+        fail_w_status: Option<NvStatus>,
+    }
+
+    impl RegisterIo for ClockGatingTrace {
+        fn read32(&mut self, _register: u32) -> Result<u32, NvStatus> {
+            Err(INVALID_STATE)
+        }
+        fn write32(&mut self, register: u32, value: u32) -> Result<(), NvStatus> {
+            if self.fail_w == Some(register) {
+                return Err(self.fail_w_status.unwrap_or(INVALID_STATE));
+            }
+            self.writes.push((register, value));
+            Ok(())
+        }
+    }
+
+    impl ClockGatingServices for ClockGatingTrace {
+        fn feature_state(&mut self, feature: u32, descriptor: u32) -> Result<u32, NvStatus> {
+            self.feature_queries.push((feature, descriptor));
+            if self.fail_query == Some((feature, descriptor)) {
+                return Err(INVALID_STATE);
+            }
+            Ok(self.feature_state_val)
+        }
+        fn record_feature(
+            &mut self,
+            feature: u32,
+            descriptor: u32,
+            enabled: bool,
+        ) -> Result<(), NvStatus> {
+            self.feature_records.push((feature, descriptor, enabled));
+            Ok(())
+        }
+        fn nv042890(&mut self) -> Result<bool, NvStatus> {
+            Ok(false)
+        }
+        fn nv042924(&mut self) -> Result<(), NvStatus> {
+            Err(INVALID_STATE)
+        }
+        fn nv042925(&mut self) -> Result<(), NvStatus> {
+            Err(INVALID_STATE)
+        }
+        fn child_slot_118(&mut self, _enabled: bool) -> Result<(), NvStatus> {
+            Err(INVALID_STATE)
+        }
+        fn child_slot_178(&mut self, _offset: u32) -> Result<bool, NvStatus> {
+            Err(INVALID_STATE)
+        }
+        fn graphics_select(&mut self) -> Result<(), NvStatus> {
+            Err(INVALID_STATE)
+        }
+        fn graphics_write32(&mut self, _register: u32, _value: u32) -> Result<(), NvStatus> {
+            Err(INVALID_STATE)
+        }
+        fn graphics_slot_c78(&mut self) -> Result<u32, NvStatus> {
+            Err(INVALID_STATE)
+        }
+        fn graphics_slot_1038(&mut self) -> Result<(), NvStatus> {
+            Err(INVALID_STATE)
+        }
+    }
+
+    #[test]
+    fn load_clock_gating_matches_gp104_tables_and_fails_closed() {
+        let cg_in = ClockGatingInputs {
+            gpu_22c8: None,
+            gpu_6d41: false,
+        };
+        let desc = GP104_NVENC_ENGDESC_BASE;
+        let (f_blcg, f_slcg) = (clock_gating::FEATURE_BLCG, clock_gating::FEATURE_SLCG);
+
+        let enc0_blcg = [(0x1c_8f20, 0xc042)];
+        let enc0_slcg = [
+            (0x1c_8134, 0x2_0008),
+            (0x1c_8874, 0),
+            (0x1c_8f24, 0),
+            (0x1c_9200, u32::MAX),
+            (0x1c_9204, u32::MAX),
+            (0x1c_9208, u32::MAX),
+        ];
+        let enc1_blcg = [(0x1c_cf20, 0xc042)];
+        let enc1_slcg = [
+            (0x1c_c134, 0x2_0008),
+            (0x1c_c874, 0),
+            (0x1c_cf24, 0),
+            (0x1c_d200, u32::MAX),
+            (0x1c_d204, u32::MAX),
+            (0x1c_d208, u32::MAX),
+        ];
+
+        // NVENC0 and NVENC1 via EngineRegisters::load_clock_gating write BLCG then SLCG.
+        for (inst, blcg, slcg) in [
+            (0u32, enc0_blcg.as_slice(), enc0_slcg.as_slice()),
+            (1u32, enc1_blcg.as_slice(), enc1_slcg.as_slice()),
+        ] {
+            let mut cg = ClockGatingTrace::default();
+            EngineRegisters::for_instance(inst)
+                .unwrap()
+                .load_clock_gating(&mut cg, cg_in)
+                .unwrap();
+            assert_eq!(cg.writes, [blcg, slcg].concat());
+            assert_eq!(cg.feature_queries, [(f_blcg, desc), (f_slcg, desc)]);
+            assert_eq!(
+                cg.feature_records,
+                [(f_blcg, desc, true), (f_slcg, desc, true)]
+            );
+        }
+
+        // Disabled feature state (1) selects zero for BLCG and second column for SLCG.
+        let mut cg_dis = ClockGatingTrace {
+            feature_state_val: 1,
+            ..ClockGatingTrace::default()
+        };
+        load_clock_gating(&mut cg_dis, cg_in, 0).unwrap();
+        assert_eq!(
+            cg_dis.writes,
+            [
+                (0x1c_8f20, 0),
+                (0x1c_8134, 0x3_fffe),
+                (0x1c_8874, 0xf),
+                (0x1c_8f24, 0x1ffe),
+                (0x1c_9200, u32::MAX),
+                (0x1c_9204, u32::MAX),
+                (0x1c_9208, u32::MAX),
+            ]
+        );
+        assert_eq!(cg_dis.feature_records, [(f_blcg, desc, false)]);
+
+        // Suppression flags skip BLCG (byte_183) or SLCG (byte_184) independently.
+        let suppressed = |byte_183, byte_184| ClockGatingInputs {
+            gpu_22c8: Some(clock_gating::Object22c8 {
+                ptr_11c0: false,
+                byte_269: false,
+                byte_280: false,
+                child_11d8: Some(clock_gating::Child11d8 {
+                    byte_183,
+                    byte_184,
+                    byte_189: false,
+                    byte_18b: false,
+                }),
+            }),
+            gpu_6d41: false,
+        };
+        let mut cg_no_blcg = ClockGatingTrace::default();
+        load_clock_gating(&mut cg_no_blcg, suppressed(true, false), 1).unwrap();
+        assert_eq!(cg_no_blcg.writes, enc1_slcg);
+        assert_eq!(cg_no_blcg.feature_queries, [(f_slcg, desc)]);
+        assert_eq!(cg_no_blcg.feature_records, [(f_slcg, desc, true)]);
+
+        let mut cg_no_slcg = ClockGatingTrace::default();
+        load_clock_gating(&mut cg_no_slcg, suppressed(false, true), 1).unwrap();
+        assert_eq!(cg_no_slcg.writes, enc1_blcg);
+        assert_eq!(cg_no_slcg.feature_queries, [(f_blcg, desc)]);
+        assert_eq!(cg_no_slcg.feature_records, [(f_blcg, desc, true)]);
+
+        // NVENC2 (0x1d_0000) is mapped on GP104 but has no BLCG/SLCG rows: clean no-op.
+        let mut cg_enc2 = ClockGatingTrace::default();
+        load_clock_gating(&mut cg_enc2, cg_in, 2).unwrap();
+        assert!(cg_enc2.writes.is_empty());
+        assert!(cg_enc2.feature_queries.is_empty());
+        assert!(cg_enc2.feature_records.is_empty());
+
+        // Instances that would overflow `(instance + 0x72) << 14` fail closed without aliasing.
+        for bad_instance in [0x3_ff8e, 1u32 << 18, 0x4000_0000, u32::MAX] {
+            let mut cg_bad = ClockGatingTrace::default();
+            assert_eq!(
+                load_clock_gating(&mut cg_bad, cg_in, bad_instance),
+                Err(INVALID_ARGUMENT)
+            );
+            assert!(cg_bad.writes.is_empty());
+            assert!(cg_bad.feature_queries.is_empty());
+        }
+
+        // BLCG query/write errors still run SLCG, then fail closed returning the first error.
+        let mut cg_q_err = ClockGatingTrace {
+            fail_query: Some((f_blcg, desc)),
+            ..ClockGatingTrace::default()
+        };
+        assert_eq!(
+            load_clock_gating(&mut cg_q_err, cg_in, 0),
+            Err(INVALID_STATE)
+        );
+        assert_eq!(cg_q_err.writes, enc0_slcg);
+        assert_eq!(cg_q_err.feature_queries, [(f_blcg, desc), (f_slcg, desc)]);
+        assert_eq!(cg_q_err.feature_records, [(f_slcg, desc, true)]);
+
+        let mut cg_blcg_err = ClockGatingTrace {
+            fail_w: Some(0x1c_8f20),
+            ..ClockGatingTrace::default()
+        };
+        assert_eq!(
+            load_clock_gating(&mut cg_blcg_err, cg_in, 0),
+            Err(INVALID_STATE)
+        );
+        assert_eq!(cg_blcg_err.writes, enc0_slcg);
+        assert_eq!(
+            cg_blcg_err.feature_queries,
+            [(f_blcg, desc), (f_slcg, desc)]
+        );
+        assert_eq!(
+            cg_blcg_err.feature_records,
+            [(f_blcg, desc, true), (f_slcg, desc, true)]
+        );
+
+        let mut cg_slcg_err = ClockGatingTrace {
+            fail_w: Some(0x1c_c134),
+            ..ClockGatingTrace::default()
+        };
+        assert_eq!(
+            load_clock_gating(&mut cg_slcg_err, cg_in, 1),
+            Err(INVALID_STATE)
+        );
+        assert_eq!(cg_slcg_err.writes, enc1_blcg);
+        assert_eq!(
+            cg_slcg_err.feature_queries,
+            [(f_blcg, desc), (f_slcg, desc)]
+        );
+
+        // When both BLCG and SLCG fail with distinct statuses, both are attempted
+        // and the BLCG error is returned.
+        let mut cg_both_err = ClockGatingTrace {
+            fail_query: Some((f_blcg, desc)),
+            fail_w: Some(0x1c_8134),
+            fail_w_status: Some(NOT_SUPPORTED),
+            ..ClockGatingTrace::default()
+        };
+        assert_eq!(
+            load_clock_gating(&mut cg_both_err, cg_in, 0),
+            Err(INVALID_STATE)
+        );
+        assert!(cg_both_err.writes.is_empty());
+        assert_eq!(
+            cg_both_err.feature_queries,
+            [(f_blcg, desc), (f_slcg, desc)]
+        );
+
+        // EngineRegisters::clock_gating_table shares encode_clock_gating_table.
+        assert_eq!(
+            EngineRegisters::for_instance(0)
+                .unwrap()
+                .clock_gating_table(),
+            encode_clock_gating_table(0).unwrap()
+        );
+        assert_eq!(
+            EngineRegisters::for_instance(1)
+                .unwrap()
+                .clock_gating_table(),
+            encode_clock_gating_table(1).unwrap()
+        );
+        assert_eq!(encode_clock_gating_table(2), Some(0x1d_0000));
+        assert_eq!(encode_clock_gating_table(0x3_ff8e), None);
     }
 }

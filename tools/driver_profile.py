@@ -99,6 +99,7 @@ def _run_bounded(cmd, *, timeout, cwd=None, input=None):
 TOOLS = Path(__file__).resolve().parent
 ROOT = TOOLS.parent
 sys.path.insert(0, str(TOOLS))
+import extract_gsp_bindata  # noqa: E402
 import gmc_class_db  # noqa: E402
 import gmc_facts  # noqa: E402
 import gmc_keys  # noqa: E402
@@ -108,13 +109,15 @@ DATA = ROOT / "analysis/driver-profiles"
 PROFILE_RS = ROOT / "src/nvidia/src/profile.rs"
 PROFILE_DIR = ROOT / "src/nvidia/src/profile"
 KEYS_TYPE = PROFILE_DIR / "gmc_keys.rs"
-# the releases of the compiled-in profiles as nvidia_rs.ko states them (`modinfo -F nv_rs_profiles`)
+# the compiled-in profiles and the chips they boot, as nvidia_rs.ko states them (`modinfo -F nv_rs_profiles`,
+# `modinfo -F nv_rs_profile_chips` / `nv_rs_profile_gb20x_fw`)
 MODINFO_H = ROOT / "kernel-open/nvidia/nv-rs-profiles.h"
 REPORTS = ROOT / "reports/driver-profiles"
 IOCTL_RS = ROOT / "src/nvidia/src/uvm/ioctl.rs"
 # the oracle tools and the vectors file each writes (name under v<release>/vectors/)
 ORACLES = {"msgq": "msgq.rs", "msgq_elem": "msgq_elem.rs", "nvkv": "nvkv.rs", "gmcapi": "gmcapi.rs",
-           "static_info": "static_info.rs", "sysinfo": "sysinfo.rs", "hs_binary": "hs_binary.rs"}
+           "static_info": "static_info.rs", "sysinfo": "sysinfo.rs", "hs_binary": "hs_binary.rs",
+           "generic_bl": "generic_bl.rs"}
 # the data files of a release's generation besides facts.json, which records them
 GENERATION_DATA = ["class-db.json", "keys.json", "references.json", "rmapi-tables-open.json", "rpc.json",
                    "sources.json", "uvm.json"]
@@ -603,7 +606,8 @@ def cmd_add(args) -> int:
                 sources.update({k: prev[k] for k in ("run", "run_sha256", "firmware") if k in prev})
         if firmware_dir and firmware_dir.is_dir():
             sources["firmware"] = {p.name: {"bytes": p.stat().st_size, "sha256": sha256(p)}
-                                   for p in sorted(firmware_dir.glob("*_ga10x.bin"))}
+                                   for p in sorted([*firmware_dir.glob("*_tu10x.bin"),
+                                                    *firmware_dir.glob("*_ga10x.bin")])}
         print("  class database")
         class_db = gmc_class_db.extract(tree, sorted(extra_chips))
         # Validate rendering before publishing the new profile generation.
@@ -619,6 +623,8 @@ def cmd_add(args) -> int:
                 "(AGENTS.md section 1) and extend tools/gmc_facts.py")
         (out / "facts.json").write_text(json.dumps({
             "facts": facts, "profile": values, "identity": gmc_facts.identity(tree),
+            # Bundled GspFwRelease dir whose Turing Booters equal this OGKM's (sha256), or null.
+            "tu_booters": extract_gsp_bindata.turing_booters_match(tree),
             "invariant_diffs": gmc_facts.check_invariants(facts)}, indent=1, sort_keys=True) + "\n")
         print("  GMCAPI keys, engine map, command table")
         keys = gmc_keys.extract(tree)
@@ -1086,6 +1092,16 @@ def review_closes(version: str, it: dict) -> bool:
     return True
 
 
+def rust_tu_booters(match) -> str:
+    """`Option<BooterSet>` for the bundled Booter set `match` names (`580.178.04`), or `None`."""
+    if not match:
+        return "None"
+    # Named after the OGKM bindata release — not a GspFwRelease / "V"+version string.
+    if match not in extract_gsp_bindata.BUNDLED_BOOTER_SETS:
+        die(f"unknown Turing Booter set match {match!r}: extend BooterSet / BUNDLED_BOOTER_SETS")
+    return f"Some(BooterSet::Bundled{match.replace('.', '_')})"
+
+
 # The profile modules `generate` may alias to an earlier profile's: the generated file, the JSON it comes from, and
 # the statics the profile reads from it.
 ALIASABLE = {"keys": ("keys.json", ("KEYS",)),
@@ -1166,18 +1182,16 @@ def render_profile(version: str) -> str:
               f"        official_changelist: {ident['official_changelist']:#x},",
               "    },",
               f"    driver_changelist: {ident['official_changelist']},",
-              "    firmware: Firmware {",
-              f"        gsp_ga10x: {rust_bytes(f'nvidia/{version}/gsp_ga10x.bin', nul=True)},",
-              f"        ucodes_ga10x: {rust_bytes(f'nvidia/{version}/ucodes_ga10x.bin', nul=True)},"]
-    # GB20x FSP/FMC request paths from analysis/driver-profiles/<ver>/gb20x-firmware.json (NUL paths),
-    # filled when the release ships those images — never a version == '…' branch in this renderer.
-    gb20x = {}
-    gb20x_path = DATA / version / "gb20x-firmware.json"
-    if gb20x_path.is_file():
-        gb20x = json.loads(gb20x_path.read_text())
-    fmc, bootloader = (rust_bytes(gb20x[k], nul=True) if gb20x.get(k) else 'b""' for k in ("fmc", "bootloader"))
+              "    firmware: Firmware {"]
+    for kind in ("tu10x", "ga10x"):
+        lines += [f"        {kind}: FirmwareSet {{",
+                  f"            gsp: {rust_bytes(f'nvidia/{version}/gsp_{kind}.bin', nul=True)},",
+                  f"            ucodes: {rust_bytes(f'nvidia/{version}/ucodes_{kind}.bin', nul=True)},",
+                  "        },"]
+    bootloader, fmc = (rust_bytes(path, nul=True) if path else 'b""' for path in gb20x_firmware(version))
     lines += [f"        gsp_fmc_gb20x: {fmc},",
               f"        gsp_bootloader_gb20x: {bootloader},",
+              f"        tu_booters: {rust_tu_booters(facts.get('tu_booters'))},",
               "    },",
               "    layout: Layout {"]
     lines += render_struct("layout", values["layout"], 8)
@@ -1222,15 +1236,44 @@ def render_registry(versions: list) -> str:
     return "\n".join(lines)
 
 
+def gb20x_firmware(version: str) -> tuple:
+    """The GB20x (bootloader, FMC) request paths from analysis/driver-profiles/<ver>/gb20x-firmware.json, filled when
+    the release ships those images; None for a path it does not name."""
+    path = DATA / version / "gb20x-firmware.json"
+    names = json.loads(path.read_text()) if path.is_file() else {}
+    bootloader, fmc = names.get("bootloader"), names.get("fmc")
+    if bool(bootloader) != bool(fmc):
+        die(f"{path}: GB20x bootloader and FMC must be specified together")
+    return bootloader, fmc
+
+
+def profile_chips(version: str) -> list:
+    """The chip families (tools/desktop_release.sh `nv_rs_chip_family`) the profile of `version` boots: AD10x and
+    GB20x always, TU10x/TU11x with a Booter set. profile_tests.rs checks the result against `DriverProfile::boots`."""
+    facts = json.loads((DATA / version / "facts.json").read_text())
+    chips = ["ad10x"]
+    if facts.get("tu_booters"):
+        chips.append("tu10x")
+    return [*chips, "gb20x"]
+
+
 def render_modinfo_header(versions: list) -> str:
-    """The C header behind nvidia_rs.ko's `nv_rs_profiles` (MODULE_INFO in kernel-open/nvidia/diagnostic.c): the
-    releases `render_registry` compiles in, oldest first, separated by one space. The desktop scripts read it from
-    the module they install or load (tools/desktop_release.sh `nv_rs_check_core_profile`)."""
+    """The C header behind nvidia_rs.ko's `nv_rs_profiles`, `nv_rs_profile_chips` and `nv_rs_profile_gb20x_fw`
+    (MODULE_INFO in kernel-open/nvidia/diagnostic.c): the releases `render_registry` compiles in, oldest first,
+    separated by one space, and for each the chips it boots and its GB20x boot files. The desktop scripts read them
+    from the module they install or load (tools/desktop_release.sh `nv_rs_check_core_profile`,
+    `nv_rs_check_core_chip`, `nv_rs_gb20x_fw_names`)."""
+    chips = " ".join(f"{v}:{','.join(profile_chips(v))}" for v in versions)
+    gb20x = " ".join(f"{v}:{','.join(filter(None, gb20x_firmware(v)))}" for v in versions)
     return ("/* Generated by tools/driver_profile.py; do not edit. */\n"
             "#ifndef NV_RS_PROFILES_H\n"
             "#define NV_RS_PROFILES_H\n"
             "/* The releases of the driver profiles compiled into src/nvidia/src/profile.rs, oldest first. */\n"
             f'#define NV_RS_PROFILES "{" ".join(versions)}"\n'
+            "/* The chip families each of them boots (DriverProfile::boots). */\n"
+            f'#define NV_RS_PROFILE_CHIPS "{chips}"\n'
+            "/* The GB20x bootloader and FMC each of them requests; none: 580's (Firmware::gsp_bootloader_gb20x). */\n"
+            f'#define NV_RS_PROFILE_GB20X_FW "{gb20x}"\n'
             "#endif\n")
 
 

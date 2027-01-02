@@ -2,15 +2,10 @@
 # The run of tools/run_stage8b.sh, which starts this under the lock of the host. Do not start it by hand.
 set -eu
 
-[ "${1:-}" = --lock-held ] || { echo "ABORT: start tools/run_stage8b.sh, which takes the lock of the host"; exit 1; }
+[ "${1:-}" = --lock-held ] && [ -n "${NV_RS_LOCK_RUN:-}" ] || { echo "ABORT: start tools/run_stage8b.sh, which takes the lock of the host"; exit 1; }
 shift
 
-# Runs a command or function that a signal must not end, also one to the whole process group. "exit" makes the subshell
-# stay until the command is over: sudo closes the descriptor that holds the lock, the subshell keeps it open, also when
-# this script is killed. In a pipeline or $() the shell around this one would still end, so those belong into a function.
-to_end() {
-    (trap '' INT TERM HUP; "$@"; exit $?)
-}
+. tools/to_end.sh
 # For each command that changes the GPU or a module.
 root() {
     to_end sudo "$@"
@@ -26,7 +21,7 @@ END
 binding() {
     action=$1
     shift
-    root python3 tools/gpu_binding.py "$action" "$BDF" --lock-held "$@" >/dev/null
+    root python3 tools/gpu_binding.py "$action" "$BDF" --lock-held "$NV_RS_LOCK_RUN" "$@" >/dev/null
 }
 
 # In lower case like sysfs and gpu_binding.py, which refuses anything else than a whole address before the run starts.

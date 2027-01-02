@@ -213,8 +213,13 @@ MOCK_IO_H = r"""
 #ifndef _MOCK_LINUX_IO_H
 #define _MOCK_LINUX_IO_H
 #include <linux/types.h>
+void mock_record_writel(const volatile void __iomem *addr, u32 val);
 static inline u32 readl(const volatile void __iomem *addr) { return *(const volatile u32 *)addr; }
-static inline void writel(u32 val, volatile void __iomem *addr) { *(volatile u32 *)addr = val; }
+static inline void writel(u32 val, volatile void __iomem *addr)
+{
+    *(volatile u32 *)addr = val;
+    mock_record_writel(addr, val);
+}
 #endif
 """
 
@@ -302,9 +307,12 @@ void free_pages_exact(void *virt, size_t size)
     (void)size;
     free(virt);
 }
+static struct delayed_work *mock_last_dwork;
+static u64 mock_bar0_vaddr;
+
 bool schedule_delayed_work(struct delayed_work *dwork, unsigned long delay)
 {
-    (void)dwork;
+    mock_last_dwork = dwork;
     (void)delay;
     return true;
 }
@@ -392,7 +400,13 @@ u32 nv_rs_uvm_iface_get_non_replayable_faults(u64 d, u32 *c) { (void)d; (void)c;
 u32 nv_rs_uvm_iface_get_pma_object(u64 d, u64 *p) { (void)d; (void)p; return NV_OK; }
 u32 nv_rs_uvm_iface_pma_register_eviction_callbacks(size_t c) { (void)c; return NV_OK; }
 void nv_rs_uvm_iface_pma_unregister_eviction_callbacks(void) {}
-u32 nv_rs_uvm_iface_init_fault_info(u64 d, u32 *rs, u32 *ns, u64 *b, u64 *rc, u32 *h) { (void)d; (void)rs; (void)ns; (void)b; (void)rc; (void)h; return NV_OK; }
+u32 nv_rs_uvm_iface_init_fault_info(u64 d, u32 *rs, u32 *ns, u64 *b, u64 *rc, u32 *h)
+{
+    (void)d; (void)rs; (void)ns; (void)rc; (void)h;
+    if (b)
+        *b = mock_bar0_vaddr;
+    return NV_OK;
+}
 u32 nv_rs_uvm_iface_destroy_fault_info(u64 d) { (void)d; return NV_OK; }
 u32 nv_rs_uvm_iface_get_external_alloc_ptes(u64 v, u32 h, u64 o, u64 s, u32 c, u32 m, u32 f, u64 ps, u64 *pb, u64 pbb, u64 *nw, u64 *nr) { (void)v; (void)h; (void)o; (void)s; (void)c; (void)m; (void)f; (void)ps; (void)pb; (void)pbb; (void)nw; (void)nr; return NV_OK; }
 u32 nv_rs_uvm_iface_get_external_alloc_phys_addrs(u64 v, u32 h, u64 o, u64 s, u32 m, u64 ps, u64 *pb, u64 pbb, u64 *nw, u64 *nr) { (void)v; (void)h; (void)o; (void)s; (void)m; (void)ps; (void)pb; (void)pbb; (void)nw; (void)nr; return NV_OK; }
@@ -423,6 +437,30 @@ u32 nv_rs_uvm_iface_access_bits_buf_dump(u64 d, u64 h, u32 m, u64 *cb, u32 *c) {
 u32 nv_rs_uvm_iface_register_uvm_events(size_t c) { (void)c; mock_register_events_calls++; return NV_OK; }
 void nv_rs_uvm_iface_deregister_uvm_events(void) { mock_deregister_events_calls++; }
 
+struct mock_mmio_write {
+    uintptr_t addr;
+    u32 val;
+};
+static struct mock_mmio_write mock_writes[16];
+static size_t mock_write_count;
+
+void mock_record_writel(const volatile void __iomem *addr, u32 val)
+{
+    if (mock_write_count < sizeof(mock_writes) / sizeof(mock_writes[0])) {
+        mock_writes[mock_write_count].addr = (uintptr_t)addr;
+        mock_writes[mock_write_count].val = val;
+    }
+    mock_write_count++;
+}
+
+static int mock_isr_top_half_calls;
+static NV_STATUS mock_isr_top_half(const NvProcessorUuid *uuid)
+{
+    (void)uuid;
+    mock_isr_top_half_calls++;
+    return NV_OK;
+}
+
 int main(void)
 {
 #ifdef NV_RS_UVM_ABI_620
@@ -440,6 +478,7 @@ int main(void)
     /* 2. Consumer ABI guard: on an R580 bridge, RegisterUvmEvents sets consumer_abi=1 and blocks RegisterGpu/SessionCreate. */
     struct UvmEventsLinux events;
     memset(&events, 0, sizeof(events));
+    events.isrTopHalf = mock_isr_top_half;
     NvProcessorUuid uuid = { .uuid = { 1, 2, 3, 4 } };
     UvmGpuPlatformInfo gpu_info;
     uvmGpuSessionHandle sess = NULL;
@@ -457,6 +496,7 @@ int main(void)
     /* Now register matching R580 callbacks. */
     struct UvmOpsUvmEvents ops;
     memset(&ops, 0, sizeof(ops));
+    ops.isrTopHalf = mock_isr_top_half;
     assert(nvUvmInterfaceRegisterUvmCallbacks(NULL) == NV_ERR_INVALID_ARGUMENT);
     assert(nvUvmInterfaceRegisterUvmCallbacks(&ops) == NV_OK);
     assert(mock_register_cb_calls == 2);
@@ -470,17 +510,94 @@ int main(void)
     assert(nvUvmInterfaceRegisterGpu(&uuid, &gpu_info) == NV_OK); /* duplicate bumps refcount */
     assert(mock_register_gpu_calls == 2);
     assert(mock_dma_mask_calls == 2 && mock_last_dma_mask == DMA_BIT_MASK(47));
+
+    /* 3b. bridge_pbdma_poll_fn rejects PRI-error words (0xbad00000..0xbadfffff) without writing
+     *     METHOD0/INTR0 or firing spurious isrTopHalf callbacks, while handling valid words. */
+    u8 *bar0 = calloc(1, 0x101000);
+    assert(bar0 != NULL);
+    assert(nvUvmInterfaceSessionCreate(&sess, &plat_info) == NV_OK);
+    assert(mock_session_create_calls == 1);
+    assert((uintptr_t)sess == 0x5501ULL);
+    UvmGpuInfo dev_gpu_info;
+    memset(&dev_gpu_info, 0, sizeof(dev_gpu_info));
+    uvmGpuDeviceHandle dev = NULL;
+    assert(nvUvmInterfaceDeviceCreate(sess, &dev_gpu_info, &uuid, &dev, 0) == NV_OK);
+    UvmGpuFaultInfo fault_info;
+    memset(&fault_info, 0, sizeof(fault_info));
+    mock_bar0_vaddr = (u64)(uintptr_t)bar0;
+    mock_last_dwork = NULL;
+    assert(nvUvmInterfaceInitFaultInfo(dev, &fault_info) == NV_OK);
+    assert(mock_last_dwork != NULL && mock_last_dwork->work.func != NULL);
+
+    /* PRI error on pbdma_id skips both PBDMA and fault dispatch without touching MMIO. */
+    mock_write_count = 0;
+    *(u32 *)(bar0 + 0x25a0) = 0xbadf5040u;
+    *(u32 *)(bar0 + 0x40108) = 0xbadf5040u;
+    *(u32 *)(bar0 + 0x400c0) = 0xbadf5040u;
+    *(u32 *)(bar0 + 0x100e40) = 0xbadf5040u;
+    *(u32 *)(bar0 + 0x100e44) = 0xbadf5040u;
+    *(u32 *)(bar0 + 0x100a20) = 0xbadf5040u;
+    mock_last_dwork->work.func(&mock_last_dwork->work);
+    assert(mock_write_count == 0);
+    assert(*(u32 *)(bar0 + 0x400c0) == 0xbadf5040u);
+    assert(*(u32 *)(bar0 + 0x40108) == 0xbadf5040u);
+    assert(mock_isr_top_half_calls == 0);
+
+    /* Valid pbdma_id=1 with PRI error on pi0 and pmc_mmu skips writes and isrTopHalf. */
+    mock_write_count = 0;
+    *(u32 *)(bar0 + 0x25a0) = 1u;
+    *(u32 *)(bar0 + 0x40108) = 0xbadf5040u;
+    *(u32 *)(bar0 + 0x400c0) = 0x80001234u;
+    *(u32 *)(bar0 + 0x100e40) = 0u;
+    *(u32 *)(bar0 + 0x100e44) = 0u;
+    *(u32 *)(bar0 + 0x100a20) = 0xbadf5040u;
+    mock_last_dwork->work.func(&mock_last_dwork->work);
+    assert(mock_write_count == 0);
+    assert(*(u32 *)(bar0 + 0x400c0) == 0x80001234u);
+    assert(*(u32 *)(bar0 + 0x40108) == 0xbadf5040u);
+    assert(mock_isr_top_half_calls == 0);
+
+    /* Valid pi0 with PRI error on pm0 and fget skips METHOD0/INTR0 writes and isrTopHalf. */
+    mock_write_count = 0;
+    *(u32 *)(bar0 + 0x40108) = 0x00800000u;
+    *(u32 *)(bar0 + 0x400c0) = 0xbadf5040u;
+    *(u32 *)(bar0 + 0x100e40) = 0xbadf5040u;
+    *(u32 *)(bar0 + 0x100e44) = 0u;
+    *(u32 *)(bar0 + 0x100a20) = 0u;
+    mock_last_dwork->work.func(&mock_last_dwork->work);
+    assert(mock_write_count == 0);
+    assert(*(u32 *)(bar0 + 0x400c0) == 0xbadf5040u);
+    assert(*(u32 *)(bar0 + 0x40108) == 0x00800000u);
+    assert(mock_isr_top_half_calls == 0);
+
+    /* Valid SW_METHOD ack writes METHOD0 then INTR0, and valid replayable fault triggers isrTopHalf. */
+    mock_write_count = 0;
+    *(u32 *)(bar0 + 0x25a0) = 1u;
+    *(u32 *)(bar0 + 0x40108) = 0x00800000u;
+    *(u32 *)(bar0 + 0x400c0) = 0x80001234u;
+    *(u32 *)(bar0 + 0x100e40) = 1u;
+    *(u32 *)(bar0 + 0x100e44) = 2u;
+    *(u32 *)(bar0 + 0x100a20) = 0x08000000u;
+    mock_last_dwork->work.func(&mock_last_dwork->work);
+    assert(mock_write_count == 2);
+    assert(mock_writes[0].addr == (uintptr_t)(bar0 + 0x400c0) && mock_writes[0].val == 0x00001234u);
+    assert(mock_writes[1].addr == (uintptr_t)(bar0 + 0x40108) && mock_writes[1].val == 0x00800000u);
+    assert(*(u32 *)(bar0 + 0x400c0) == 0x00001234u);
+    assert(*(u32 *)(bar0 + 0x40108) == 0x00800000u);
+    assert(mock_isr_top_half_calls == 1);
+
+    assert(nvUvmInterfaceDestroyFaultInfo(dev, &fault_info) == NV_OK);
+    nvUvmInterfaceDeviceDestroy(dev);
+    assert(nvUvmInterfaceSessionDestroy(sess) == NV_OK);
+    assert(mock_session_destroy_calls == 1);
+    mock_bar0_vaddr = 0;
+
     int cancels_before_unreg = mock_cancel_delayed_calls;
     nvUvmInterfaceUnregisterGpu(&uuid);
     assert(mock_unregister_gpu_calls == 1 && mock_cancel_delayed_calls == cancels_before_unreg);
     nvUvmInterfaceUnregisterGpu(&uuid);
     assert(mock_unregister_gpu_calls == 2 && mock_cancel_delayed_calls == cancels_before_unreg + 1);
-
-    assert(nvUvmInterfaceSessionCreate(&sess, &plat_info) == NV_OK);
-    assert(mock_session_create_calls == 1);
-    assert((uintptr_t)sess == 0x5501ULL);
-    assert(nvUvmInterfaceSessionDestroy(sess) == NV_OK);
-    assert(mock_session_destroy_calls == 1);
+    free(bar0);
 
     /* 4. CSL helpers: NULL validation, >32 rotate limit, fresh IV, and authTag tail zeroing. */
     UvmCslContext csl;

@@ -133,6 +133,57 @@ impl Rtd3PmController {
     }
 }
 
+/// What keeps an open GPU from an idle sleep: bits of [`IdleSample::blockers`].
+pub mod idle_blocker {
+    /// A program has a GPU VA space in UVM. The kernel may take pages of it back while the GPU is off.
+    pub const UVM: u32 = 1 << 0;
+    /// Video memory is exported to another device.
+    pub const DMABUF: u32 = 1 << 1;
+    /// A head is lit.
+    pub const DISPLAY: u32 = 1 << 2;
+    /// A KMS buffer is reachable through BAR1, which the pause of the programs' mappings does not cover.
+    pub const KMS_BAR1: u32 = 1 << 3;
+    /// GSP-RM does not run, or cannot save its state on this GPU.
+    pub const UNSUPPORTED: u32 = 1 << 4;
+    /// The programs use more video memory than the limit.
+    pub const VRAM: u32 = 1 << 5;
+    /// An engine runs.
+    pub const ENGINE: u32 = 1 << 6;
+    /// Something other than an open keeps the GPU from runtime suspend, such as `on` in its `power/control`.
+    pub const PM_HELD: u32 = 1 << 7;
+    /// Another GPU is in such a sleep or a system sleep: the saved state of one GPU is kept at a time.
+    pub const ANOTHER_SLEEPS: u32 = 1 << 8;
+}
+
+/// One look at a GPU that programs hold open.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct IdleSample {
+    /// Counts every call into the driver and every access to a paused mapping.
+    pub activity: u64,
+    pub blockers: u32,
+}
+
+/// Decides when a GPU that programs hold open is idle. As stock's `timerCallbackForIdlePreConditions`
+/// (580.178.04 `dynamic-power.c`), one idle look makes it a candidate and a second one in a row starts the sleep;
+/// any use in between starts over.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[repr(C)]
+pub struct IdlePolicy {
+    activity: u64,
+    candidate: bool,
+}
+
+impl IdlePolicy {
+    /// Whether the GPU may start to sleep now.
+    pub fn observe(&mut self, sample: IdleSample) -> bool {
+        let unused = sample.activity == self.activity && sample.blockers == 0;
+        let ready = unused && self.candidate;
+        self.activity = sample.activity;
+        self.candidate = unused && !ready;
+        ready
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -161,5 +212,36 @@ mod tests {
         assert_eq!(pm.enter_s3(), NvStatus::OK);
         assert_eq!(pm.resume_to_d0(), 1);
         assert_eq!(pm.state, GpuPowerState::D0Active);
+    }
+
+    fn look(activity: u64, blockers: u32) -> IdleSample {
+        IdleSample { activity, blockers }
+    }
+
+    #[test]
+    fn idle_sleep_needs_two_unused_looks_in_a_row() {
+        let mut policy = IdlePolicy::default();
+        assert!(!policy.observe(look(7, 0))); // used since the last look
+        assert!(!policy.observe(look(7, 0))); // the candidate
+        assert!(policy.observe(look(7, 0)));
+        // after an attempt it starts over
+        assert!(!policy.observe(look(7, 0)));
+        assert!(policy.observe(look(7, 0)));
+    }
+
+    #[test]
+    fn use_or_a_blocker_between_two_looks_starts_over() {
+        for between in [
+            look(8, 0),
+            look(7, idle_blocker::UVM),
+            look(7, idle_blocker::ENGINE),
+        ] {
+            let mut policy = IdlePolicy::default();
+            policy.observe(look(7, 0));
+            assert!(!policy.observe(look(7, 0)));
+            assert!(!policy.observe(between));
+            assert!(!policy.observe(look(between.activity, 0)));
+            assert!(policy.observe(look(between.activity, 0)));
+        }
     }
 }

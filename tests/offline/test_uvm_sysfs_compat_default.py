@@ -72,6 +72,7 @@ static int misc_register(struct miscdevice *dev)
 
 /* The character device calls. Call number fixture_fail fails; `live` has a bit for everything not undone. */
 #define ENOMEM 12
+#define EOPNOTSUPP 95
 #define ERR_PTR(err) ((void *)(intptr_t)(err))
 #define PTR_ERR(ptr) ((int)(intptr_t)(ptr))
 #define IS_ERR(ptr) ((uintptr_t)(ptr) >= (uintptr_t)-4095)
@@ -189,6 +190,11 @@ int main(int argc, char **argv)
 """
 
 
+# The GPL-only paths (sysfs alias, character device) are opt-in. The main binary builds them; the
+# default binary builds the -EOPNOTSUPP fallbacks that an unopted build ships.
+GPL_OPT_IN = "#define NV_RS_GPL_SYSFS\n#define NV_RS_GPL_CLASS_DEVICE\n"
+
+
 def between(path, first, last):
     source = path.read_text()
     start = source.index(first)
@@ -210,20 +216,26 @@ class UvmSysfsCompatDefault(unittest.TestCase):
         cls.tmp = tempfile.TemporaryDirectory()
         cls.dir = Path(cls.tmp.name)
         c_source = cls.dir / "fixture.c"
-        c_source.write_text("#include <string.h>\n" + FIXTURE % extract_sources())
+        c_source.write_text("#include <string.h>\n" + GPL_OPT_IN + FIXTURE % extract_sources())
         cls.binary = cls.dir / "fixture"
+        default_source = cls.dir / "fixture-default.c"
+        default_source.write_text("#include <string.h>\n" + FIXTURE % extract_sources())
+        cls.default_binary = cls.dir / "fixture-default"
         compiler = shutil.which("cc")
         if not compiler:
             raise unittest.SkipTest("requires cc")
         subprocess.run([compiler, "-std=c11", "-Wall", "-Wextra", "-Werror",
                         str(c_source), "-o", str(cls.binary)], check=True)
+        # The default build leaves the GPL-only fixture helpers unused.
+        subprocess.run([compiler, "-std=c11", "-Wall", "-Wextra", "-Werror", "-Wno-unused-function",
+                        "-Wno-unused-variable", str(default_source), "-o", str(cls.default_binary)], check=True)
 
     @classmethod
     def tearDownClass(cls):
         cls.tmp.cleanup()
 
-    def run_init(self, owns, disable=False, link_result=0, misc_result=0, fail_step=0):
-        proc = subprocess.run([str(self.binary), str(int(owns)), str(int(disable)),
+    def run_init(self, owns, disable=False, link_result=0, misc_result=0, fail_step=0, binary=None):
+        proc = subprocess.run([str(binary or self.binary), str(int(owns)), str(int(disable)),
                                str(link_result), str(misc_result), str(fail_step)],
                               check=True, capture_output=True, text=True)
         fields = dict(item.split("=") for item in proc.stdout.split())
@@ -232,6 +244,11 @@ class UvmSysfsCompatDefault(unittest.TestCase):
     def test_default_links_nvidia_uvm_when_nvdriver_owns_major_195(self):
         state = self.run_init(owns=1)
         self.assertEqual(state, {"rc": 0, "linked": 1, "calls": 1, "param": 1, "mode": 0o600, "chardev": 1, "misc": 0})
+
+    def test_default_build_keeps_the_misc_device_and_no_alias(self):
+        # Without the GPL opt-ins: no character device (-EOPNOTSUPP) and no sysfs alias.
+        state = self.run_init(owns=1, binary=self.default_binary)
+        self.assertEqual(state, {"rc": 0, "linked": 0, "calls": 0, "param": 1, "mode": 0o600, "chardev": 0, "misc": 1})
 
     def test_explicit_disable_keeps_link_off(self):
         state = self.run_init(owns=1, disable=True)
@@ -266,6 +283,18 @@ class UvmSysfsCompatDefault(unittest.TestCase):
                              rf"udevadm trigger --action=add .*--subsystem-match={sub}\b")
             trigger = (ROOT / "tools/install_desktop_boot.sh").read_text().split(f"--subsystem-match={sub} ", 1)[1]
             self.assertIn("--sysname-match='nvidia-rs-uvm'", trigger.split("|| true", 1)[0])
+
+    def test_scripts_know_the_gpu_node_in_both_subsystems(self):
+        """Its own major number since it left the misc devices; an older module may still be loaded."""
+        node = "nvidia-rs-rmapi-gpu[0-9]*"
+        for name in ("tools/install_desktop_boot.sh", "packaging/arch/62-nvdriver-dev.rules"):
+            rules = re.findall(r'(?m)^SUBSYSTEM=="([^"]*)", KERNEL=="([^"]*)"', (ROOT / name).read_text())
+            subsystems = {sub for subs, kernel in rules if node in kernel.split("|") for sub in subs.split("|")}
+            self.assertEqual(subsystems, {"misc", "nvidia-rs-compat"}, name)
+        for sub in ("misc", "nvidia-rs-compat"):
+            self.assertIn(f"/sys/class/{sub}/{node}", (ROOT / "tools/dev_mode.sh").read_text())
+            trigger = (ROOT / "tools/install_desktop_boot.sh").read_text().split(f"--subsystem-match={sub} ", 1)[1]
+            self.assertIn(f"--sysname-match='{node}'", trigger.split("|| true", 1)[0])
 
     def test_dev_mode_status_reports_an_older_installed_rule(self):
         rule = self.dir / "installed.rules"

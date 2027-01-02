@@ -13,6 +13,7 @@
 //!   compares them the way `acr_load::check_regions` does: an inclusive range
 //!   for region 1 plus the write mask, and an empty region 2.
 use super::acr_wpr_region::{self, Region, Services as RegionServices};
+use super::bar0_poll::read32_checked;
 use super::registers::RegisterIo;
 use nv_rs_abi::NvStatus;
 
@@ -38,13 +39,18 @@ pub struct Mailbox {
 
 /// `_nv016730rm` with `_nv016938rm` folded in.
 ///
-/// The outer result is the register transport, the inner one the executed
-/// status: `Ok(OK)` only when `MAILBOX0 == 0`, `Ok(0xffff)` for every other
-/// value. Both mailboxes are read before the branch, exactly as the original
-/// does, so the read order does not depend on the value.
+/// The outer result is the register transport (including `INVALID_STATE` on
+/// PRI-error `0xbad0_0000..=0xbadf_ffff` or bus-loss `0xffff_ffff` readbacks),
+/// the inner one the executed status: `Ok(OK)` only when `MAILBOX0 == 0`,
+/// `Ok(0xffff)` for every other non-fault value. For non-fault values both
+/// mailboxes are read before the branch, matching the original; on a `MAILBOX0`
+/// PRI fault or bus loss we fail closed with `INVALID_STATE` before reading
+/// `MAILBOX1` (stock divergence SD-5386).
 pub fn check_mailbox<R: RegisterIo>(io: &mut R) -> Result<(NvStatus, Mailbox), NvStatus> {
-    let first = io.read32(MAILBOX0)?;
-    let second = io.read32(MAILBOX1)?;
+    // stock divergence SD-5386: fail closed with INVALID_STATE on PRI-fault or
+    // bus-loss mailbox words (returning before MAILBOX1 when MAILBOX0 faults).
+    let first = read32_checked(io, MAILBOX0)?;
+    let second = read32_checked(io, MAILBOX1)?;
     let mut observed = Mailbox {
         first,
         second,
@@ -54,7 +60,8 @@ pub fn check_mailbox<R: RegisterIo>(io: &mut R) -> Result<(NvStatus, Mailbox), N
         return Ok((NvStatus::OK, observed));
     }
     if first == SECONDARY {
-        observed.secondary = Some(io.read32(MAILBOX1)?);
+        // stock divergence SD-5386: reject PRI-fault / bus-loss on secondary MAILBOX1 read.
+        observed.secondary = Some(read32_checked(io, MAILBOX1)?);
     }
     Ok((GENERIC, observed))
 }

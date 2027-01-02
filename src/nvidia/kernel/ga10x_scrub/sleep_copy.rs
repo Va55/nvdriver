@@ -425,6 +425,13 @@ pub(crate) fn reserve(gpu_id: u32) {
     drop(discarded);
 }
 
+/// The bytes of the programs that [`save`] would store now. `None` without the memory to count them. The caller holds the
+/// RM API node's lock.
+#[cfg(not(test))]
+pub(crate) fn used_bytes(g: &Ga10xGpu) -> Option<u64> {
+    UsedPages::new(Extent { base: g.mem.client_base, last: g.mem.client_last })?.fill(g.gpu_id)
+}
+
 /// Whether the programs, now frozen, use more than [`reserve`] left room for: [`save`] would fail.
 #[cfg(not(test))]
 pub(crate) fn outgrown(gpu_id: u32) -> bool {
@@ -510,9 +517,13 @@ fn save(g: &mut Ga10xGpu) -> Result<Saved, i32> {
             Ok(())
         });
     if let Err(e) = stopped {
-        let _ = g.sleep_kernel_channels(false);
-        let _ = crate::ga10x_events::sleep(g, false);
-        let _ = g.pause_user_channels(false);
+        let channels = g.sleep_kernel_channels(false);
+        let events = crate::ga10x_events::sleep(g, false);
+        // Without them the GPU is no use to the programs, whose channels stay off: `nv_rs_ga10x_sleep_end` tells that it
+        // needs a restart.
+        if channels.and(events).is_ok() {
+            let _ = g.pause_user_channels(false);
+        }
         return Err(e);
     }
     g.sleep_gsp(true)?;
@@ -618,6 +629,13 @@ pub(crate) fn sleep(g: &mut Ga10xGpu, hibernate: bool) -> i32 {
             e
         }
     }
+}
+
+/// Whether another GPU sleeps, whose state takes the only place for one. The caller holds the RM API node's lock.
+#[cfg(not(test))]
+pub(crate) fn another_sleeps(gpu_id: u32) -> bool {
+    // SAFETY: the caller's lock.
+    unsafe { &*ASLEEP.0.get() }.as_ref().is_some_and(|(id, _)| *id != gpu_id)
 }
 
 /// Gives the memory back that holds the state of `gpu_id`, whose programs run on without it. A later [`wake`] fails, so

@@ -2,7 +2,10 @@
 /*
  * Tracepoints of nvidia_rs, nvidia_rs_modeset and nvidia_rs_drm (system "nvidia_rs").
  * Defined once, in nvidia_rs.ko (nv_rs_trace.c); the sibling modules and the Rust core reach
- * them through the plain-C emitters in common/nv_rs_trace_emit.h. Record with
+ * them through the plain-C emitters in common/nv_rs_trace_emit.h. Default module
+ * builds keep the exported emitter symbols as no-ops (stock divergence SD-5247: Linux
+ * tracepoint registration symbols are EXPORT_SYMBOL_GPL); build with
+ * -DNV_RS_GPL_TRACEPOINTS=1 (and a GPL-compatible MODULE_LICENSE) to record with
  * `trace-cmd record -e nvidia_rs`.
  */
 #undef TRACE_SYSTEM
@@ -122,6 +125,32 @@ TRACE_EVENT(rm_op,
 	),
 	TP_printk("client=0x%x escape=0x%x id=0x%x status=0x%x", __entry->client,
 		  __entry->escape, __entry->id, __entry->status)
+);
+
+/* One event per userspace RM_ALLOC with a decodable RM status at copy_top,
+ * including RM failures. The ioctl must have succeeded at that point, so
+ * dispatcher rejections such as -EINVAL are excluded. The final copy to
+ * userspace can still fail after the event. The client is hRoot, or
+ * hObjectNew for a successful root allocation with zero hRoot. */
+TRACE_EVENT(rm_alloc,
+	TP_PROTO(u32 client, u32 object, u32 class_id, u32 status, u64 size),
+	TP_ARGS(client, object, class_id, status, size),
+	TP_STRUCT__entry(
+		__field(u32, client)
+		__field(u32, object)
+		__field(u32, class_id)
+		__field(u32, status)
+		__field(u64, size)
+	),
+	TP_fast_assign(
+		__entry->client = client;
+		__entry->object = object;
+		__entry->class_id = class_id;
+		__entry->status = status;
+		__entry->size = size;
+	),
+	TP_printk("client=0x%x object=0x%x class_id=0x%x status=0x%x size=%llu", __entry->client,
+		  __entry->object, __entry->class_id, __entry->status, __entry->size)
 );
 
 /* A reported failure (NV_RS_FAIL / NV_RS_CHECK / NV_RS_WAIT_TIMEOUT): where and the value. */

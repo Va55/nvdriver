@@ -768,13 +768,14 @@ class DesktopDevnodePolicy(unittest.TestCase):
                 encoding="utf-8",
             )
             self.assertNotEqual(self.run_bash(nonroot, env=base_env).returncode, 0)
-            # Rules from before the UVM node moved to the nvidia-rs-compat subsystem.
-            older = rules_body.replace('nvidiactl|nvidia[0-9]*|nvidia-rs-uvm"', 'nvidiactl|nvidia[0-9]*"')
-            self.assertNotEqual(older, rules_body)
-            rules.write_text(older, encoding="utf-8")
-            p = self.run_bash(nonroot, env=base_env)
-            self.assertNotEqual(p.returncode, 0)
-            self.assertIn("requires updated", p.stderr)
+            # Rules from before the UVM node, and then the per-GPU nodes, moved to the nvidia-rs-compat subsystem.
+            current = 'nvidiactl|nvidia[0-9]*|nvidia-rs-rmapi-gpu[0-9]*|nvidia-rs-uvm"'
+            self.assertEqual(rules_body.count(current), 1)
+            for before in ('nvidiactl|nvidia[0-9]*"', 'nvidiactl|nvidia[0-9]*|nvidia-rs-uvm"'):
+                rules.write_text(rules_body.replace(current, before), encoding="utf-8")
+                p = self.run_bash(nonroot, env=base_env)
+                self.assertNotEqual(p.returncode, 0)
+                self.assertIn("requires updated", p.stderr)
 
             # Valid executable helper + current 72-nvidia-rs.rules passes when daemon answers ping
             # (or eudev fallback --reload-rules with --timeout=5 BEFORE the action) and queue

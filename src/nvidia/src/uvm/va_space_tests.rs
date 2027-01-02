@@ -926,6 +926,34 @@ fn map_offset<const R: usize, const C: usize>(
     ioctl::get32(&block, route.status)
 }
 
+/// UVM_MAP_EXTERNAL_ALLOCATION on an R470 file: the `0x4b0` B block with 32 GPU slots, the
+/// GPU count at `+0x498` and the RM handles at `+0x4a0..+0x4ac`. Offset 0.
+fn map_r470<const R: usize, const C: usize>(
+    file: &mut File<R, C>,
+    mock: &mut Mock,
+    base: u64,
+    length: u64,
+    entries: &[Vec<u8>],
+    count: u64,
+) -> u32 {
+    let route = ioctl::route_for_file_ext(false, true, ioctl::UVM_MAP_EXTERNAL_ALLOCATION).unwrap();
+    let mut block = vec![0u8; route.size];
+    put64(&mut block, 0, base);
+    put64(&mut block, 8, length);
+    for (index, entry) in entries.iter().enumerate() {
+        block[0x18 + 0x24 * index..0x18 + 0x24 * (index + 1)].copy_from_slice(entry);
+    }
+    put64(&mut block, 0x498, count);
+    put32(&mut block, 0x4a0, 8);
+    put32(&mut block, 0x4a4, 0xc1d0_0001);
+    put32(&mut block, 0x4a8, 0x5c00_0052);
+    assert_eq!(
+        file.ioctl(&ENV, mock, route.command, &mut block, MmTarget::NotUvm),
+        Ok(0)
+    );
+    ioctl::get32(&block, route.status)
+}
+
 fn pool(
     file: &mut TestFile,
     mock: &mut Mock,
@@ -5579,6 +5607,26 @@ fn gv11b_dma_bits_and_volta_properties() {
     assert!(props.replayable_faults_supported);
 }
 
+#[test]
+fn mmu_v1_kepler_and_maxwell_dma_bits_capped_at_40() {
+    for arch in [0x0e0, 0x0f0, 0x100, 0x110, 0x120] {
+        assert_eq!(GpuProperties::dma_bits_for_arch(arch), 40);
+    }
+    assert_eq!(GpuProperties::dma_bits_for_arch(0x130), 47);
+    for boot0 in [
+        0x0e43_40a2u32, // GK104 (Quadro K4200)
+        0x0f00_00a1u32, // GK110
+        0x1080_00a1u32, // GK208
+        0x1170_00a2u32, // GM107
+        0x1240_00a1u32, // GM204
+    ] {
+        let arch = (boot0 >> 20) & 0x1f0;
+        assert_eq!(GpuProperties::dma_bits_for_arch(arch), 40);
+    }
+    let pascal_arch = (0x1340_00a1u32 >> 20) & 0x1f0;
+    assert_eq!(GpuProperties::dma_bits_for_arch(pascal_arch), 47);
+}
+
 /// GB202 (`NV2080_CTRL_MC_ARCH_INFO` architecture `0x1b0`, implementation 2)
 /// reports `mmu_v3::NUM_VA_BITS` and the Blackwell channel limit
 /// `1 << NUM_VA_BITS`. Ampere stays on the Volta window.
@@ -5961,6 +6009,42 @@ fn external_object_finds_the_rm_memory_of_a_mapped_range() {
     assert_eq!(file.external_object(0x1000, 0x1000), None);
     assert_eq!(file.external_object(0x2_0000_0000, 0), None);
     assert_eq!(file.external_object(u64::MAX - 0xfff, 0x2000), None);
+}
+
+/// An R470 file maps with the 32-GPU `0x4b0` B layout: the count, the RM handles and the status
+/// are read from the R470 offsets, and 33 GPUs is over the R470 limit.
+#[test]
+fn r470_external_mapping_parses_the_32_gpu_layout() {
+    let (mut file, mut mock): (TestFile, Mock) = (TestFile::open(), Mock::default());
+    file.set_r470_uvm(true);
+    assert_eq!(call(&mut file, &mut mock, ioctl::UVM_INITIALIZE, &[]).0, 0);
+    assert_eq!(register_gpu(&mut file, &mut mock, &UUID_A).0, 0);
+    assert_eq!(register_va_space(&mut file, &mut mock, &UUID_A), 0);
+    mock.taken();
+    assert_eq!(
+        range(
+            &mut file,
+            &mut mock,
+            ioctl::UVM_CREATE_EXTERNAL_RANGE,
+            0x2_0000_0000,
+            0x40_0000
+        ),
+        0
+    );
+    let default = attributes(&UUID_A, [1, 0, 0, 0, 0]);
+    let one = core::slice::from_ref(&default);
+    assert_eq!(
+        map_r470(&mut file, &mut mock, 0x2_0000_0000, 0x40_0000, one, 33),
+        ARGUMENT
+    );
+    assert_eq!(
+        map_r470(&mut file, &mut mock, 0x2_0000_0000, 0x40_0000, one, 1),
+        0
+    );
+    assert_eq!(
+        file.external_object(0x2_0000_0000, 0x40_0000),
+        Some((0xc1d0_0001, 0x5c00_0052, 0))
+    );
 }
 
 /// A partial UVM_UNMAP_EXTERNAL splits a mapping (`uvm_ext_gpu_map_split`): each piece keeps the RM memory, and the

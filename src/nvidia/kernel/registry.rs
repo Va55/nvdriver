@@ -101,14 +101,14 @@ impl LinuxRegistry {
             return Err(Error::ForeignParent);
         }
         let linked = parent
-            .with_image(|image| u64::from_le_bytes(image[0x1e60..0x1e68].try_into().unwrap()))
+            .with_image(|image| nv_rs_core::le::idx::u64(image, 0x1e60))
             .map_err(Error::Parent)?;
         if linked != self.os.as_ref().ok_or(Error::Closed)?.logical_base().get() {
             return Err(Error::ForeignParent);
         }
         if let Some(expected) = self.device_context {
             let device = parent
-                .with_image(|image| u64::from_le_bytes(image[0x9d8..0x9e0].try_into().unwrap()))
+                .with_image(|image| nv_rs_core::le::idx::u64(image, 0x9d8))
                 .map_err(Error::Parent)?;
             if device != expected.get() {
                 return Err(Error::ForeignParent);
@@ -131,7 +131,7 @@ impl LinuxRegistry {
             return Err(Error::ForeignParent);
         }
         let linked = parent
-            .with_image(|image| u64::from_le_bytes(image[0x9d8..0x9e0].try_into().unwrap()))
+            .with_image(|image| nv_rs_core::le::idx::u64(image, 0x9d8))
             .map_err(Error::Parent)?;
         if linked != logical.get() {
             return Err(Error::ForeignParent);

@@ -197,6 +197,7 @@ pub mod note {
     pub const PBDMA_DEVICE: u32 = 0x4c47_03ff;
 }
 
+use super::bar0_poll::is_pri_fault_word;
 pub use crate::gpu::intr_routing::{flags, pack_seen, rate_tick, PtopError, Routing};
 
 impl Routing {
@@ -342,16 +343,21 @@ pub fn top(io: &mut impl Bar0, routing: &Routing, nonstall_mask: u32, stall_mask
     if stall == u32::MAX || raw == u32::MAX {
         return t; // the GPU is gone
     }
-    if stall_mask != 0 && stall & stall_mask != 0 {
-        io.wr(PMC_INTR_EN_CLEAR_STALL, stall_mask);
-        t.stall = true;
-        t.claimed = true;
-    }
-    if en0 != u32::MAX {
-        let foreign = stall & en0 & !stall_mask;
-        if foreign != 0 {
-            t.foreign = foreign;
+    if !is_pri_fault_word(stall) {
+        if stall_mask != 0 && stall & stall_mask != 0 {
+            io.wr(PMC_INTR_EN_CLEAR_STALL, stall_mask);
+            t.stall = true;
+            t.claimed = true;
         }
+        if !is_pri_fault_word(en0) {
+            let foreign = stall & en0 & !stall_mask;
+            if foreign != 0 {
+                t.foreign = foreign;
+            }
+        }
+    }
+    if is_pri_fault_word(raw) {
+        return t; // non-stall BAR0 read faulted; preserve stall handling above
     }
     let p = raw & nonstall_mask;
     if p == 0 {
@@ -360,7 +366,7 @@ pub fn top(io: &mut impl Bar0, routing: &Routing, nonstall_mask: u32, stall_mask
     t.claimed = true;
     if routing.gr_bit < 32 && p & (1 << routing.gr_bit) != 0 {
         let s = io.rd(GR_NONSTALL_STATUS);
-        if s != u32::MAX && s & NONSTALL_BIT != 0 {
+        if !is_pri_fault_word(s) && s & NONSTALL_BIT != 0 {
             io.wr(GR_NONSTALL_STATUS, NONSTALL_BIT);
             t.slots |= 1 << SLOT_GR0;
         } else {
@@ -373,7 +379,7 @@ pub fn top(io: &mut impl Bar0, routing: &Routing, nonstall_mask: u32, stall_mask
         }
         let r = CE_INTR_STATUS + CE_STRIDE * i as u32;
         let s = io.rd(r);
-        if s != u32::MAX && s & NONSTALL_BIT != 0 {
+        if !is_pri_fault_word(s) && s & NONSTALL_BIT != 0 {
             io.wr(r, NONSTALL_BIT);
             t.slots |= 1 << slot_of_lce(i);
         } else {
@@ -411,6 +417,16 @@ pub struct Rearm {
     pub services: u32,
     /// Times the bit was pending again after a service or after the enable.
     pub races: u32,
+    /// A non-`u32::MAX` PRI fault was read from `NV_PMC_INTR(0)`, so the bit stays masked/parked
+    /// without retrying further services.
+    pub faulted: bool,
+}
+
+impl Rearm {
+    /// Whether the rearm loop should run another service pass.
+    pub const fn should_retry(&self, rounds: u32) -> bool {
+        !self.enabled && !self.faulted && self.services < rounds
+    }
 }
 
 /// IRQ thread (or `MC_SERVICE_INTERRUPTS`), with the RM API node lock held, while our PGRAPH
@@ -438,7 +454,7 @@ pub fn service_and_rearm<B: Bar0>(
     if stall_mask == 0 {
         return r;
     }
-    while !r.enabled && r.services < rounds {
+    while r.should_retry(rounds) {
         service(io);
         service_and_rearm_after_service(io, stall_mask, &mut r);
     }
@@ -456,18 +472,27 @@ pub fn service_and_rearm_after_service<B: Bar0>(io: &mut B, stall_mask: u32, r: 
     }
     r.services += 1;
     let p = io.rd(PMC_INTR_STALL);
+    if p != u32::MAX && is_pri_fault_word(p) {
+        // Unknown stall state on a non-bus-loss PRI fault: keep masked so the caller parks it.
+        r.faulted = true;
+        return;
+    }
     if p != u32::MAX && p & stall_mask != 0 {
         r.races += 1;
         return;
     }
     io.wr(PMC_INTR_EN_SET_STALL, stall_mask);
     let p = io.rd(PMC_INTR_STALL);
-    if p == u32::MAX || p & stall_mask == 0 {
+    if p == u32::MAX || (!is_pri_fault_word(p) && p & stall_mask == 0) {
         r.enabled = true;
         return;
     }
     io.wr(PMC_INTR_EN_CLEAR_STALL, stall_mask);
-    r.races += 1;
+    if is_pri_fault_word(p) {
+        r.faulted = true;
+    } else {
+        r.races += 1;
+    }
 }
 
 /// `note::FIRST_PARK`.

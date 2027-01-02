@@ -4,6 +4,19 @@ use super::*;
 /// image SHA-256 `6c967247...e1733`): image offset `0x7828`, 3,073 bytes (13 + 90 * 34).
 const GM107_750TI: &[u8] = include_bytes!("../../tests/fixtures/gm107-750ti-voltage-map.bin");
 
+fn map_header(rom: &[u8], table: u32) -> Option<VoltageMapHeader> {
+    voltage_map20_header(table, |at| rom.get(at as usize).copied())
+}
+
+fn map_entry(
+    rom: &[u8],
+    table: u32,
+    header: &VoltageMapHeader,
+    index: u8,
+) -> Option<VoltageMapEntry> {
+    voltage_map20_entry(table, header, index, |at| rom.get(at as usize).copied())
+}
+
 /// A table of `entries` zero entries with the given header and entry size, at offset 4.
 fn table(header_size: u8, entry_size: u8, entries: u8) -> ([u8; 512], u32) {
     let mut rom = [0u8; 512];
@@ -16,12 +29,12 @@ fn table(header_size: u8, entry_size: u8, entries: u8) -> ([u8; 512], u32) {
 
 #[test]
 fn real_gm107_750ti_table() {
-    let header = voltage_map20_header(GM107_750TI, 0);
+    let found = map_header(GM107_750TI, 0);
     // Offset 0 is stock's "no table" value, so the fixture is read behind one pad byte.
-    assert_eq!(header, None);
+    assert_eq!(found, None);
     let mut rom = [0u8; 3074];
     rom[1..].copy_from_slice(GM107_750TI);
-    let header = voltage_map20_header(&rom, 1).unwrap();
+    let header = map_header(&rom, 1).unwrap();
     assert_eq!(
         header,
         VoltageMapHeader {
@@ -38,7 +51,7 @@ fn real_gm107_750ti_table() {
             word13: None,
         }
     );
-    let entry = |index| voltage_map20_entry(&rom, 1, &header, index).unwrap();
+    let entry = |index| map_entry(&rom, 1, &header, index).unwrap();
     assert_eq!(
         entry(0),
         VoltageMapEntry {
@@ -81,9 +94,9 @@ fn real_gm107_750ti_table() {
         }
     }
     assert_eq!((mode0, mode1, mode3), (77, 10, 3));
-    assert_eq!(voltage_map20_entry(&rom, 1, &header, 90), None);
+    assert_eq!(map_entry(&rom, 1, &header, 90), None);
     // One byte short of the last entry: stock's read of that entry fails, so the table fails.
-    assert_eq!(voltage_map20_header(&rom[..3073], 1), None);
+    assert_eq!(map_header(&rom[..3073], 1), None);
 }
 
 #[test]
@@ -101,7 +114,7 @@ fn header_fields_follow_the_header_size() {
         let (mut rom, at) = table(size, 0x22, 0);
         rom[4 + 4] = 0xfd;
         rom[4 + 5..4 + 15].copy_from_slice(&[0x34, 0x12, 7, 8, 9, 0x0b, 0x0a, 12, 0x0e, 0x0d]);
-        let header = voltage_map20_header(&rom, at).unwrap();
+        let header = map_header(&rom, at).unwrap();
         assert_eq!(
             (header.byte4, header.word5, header.byte7, header.byte8),
             (0xfd, 0x1234, 7, 8)
@@ -116,33 +129,26 @@ fn header_fields_follow_the_header_size() {
 #[test]
 fn tables_stock_rejects() {
     let (rom, at) = table(13, 0x22, 2);
-    assert!(voltage_map20_header(&rom, at).is_some());
-    assert_eq!(voltage_map20_header(&rom, 0), None);
-    assert_eq!(voltage_map20_header(&rom, u32::MAX), None);
+    assert!(map_header(&rom, at).is_some());
+    assert_eq!(map_header(&rom, 0), None);
+    assert_eq!(map_header(&rom, u32::MAX), None);
     for version in [0x10u8, 0x21, 0x2f, 0x30] {
         let mut other = rom;
         other[4] = version;
-        assert_eq!(
-            voltage_map20_header(&other, at),
-            None,
-            "version {version:#x}"
-        );
+        assert_eq!(map_header(&other, at), None, "version {version:#x}");
     }
-    assert_eq!(voltage_map20_header(&table(8, 0x22, 0).0, 4), None);
-    assert_eq!(voltage_map20_header(&table(13, 0x21, 0).0, 4), None);
+    assert_eq!(map_header(&table(8, 0x22, 0).0, 4), None);
+    assert_eq!(map_header(&table(13, 0x21, 0).0, 4), None);
     // A mode above 3 in any entry fails the table; bits 7:5 of the mode byte are not the mode.
     let mut bad = rom;
     bad[4 + 13 + 0x22] = 4;
-    assert_eq!(voltage_map20_header(&bad, at), None);
+    assert_eq!(map_header(&bad, at), None);
     bad[4 + 13 + 0x22] = 0xe3;
-    assert!(voltage_map20_header(&bad, at).is_some());
+    assert!(map_header(&bad, at).is_some());
     // The header and each entry must be inside the image.
-    assert_eq!(voltage_map20_header(&rom[..4 + 12], at), None);
-    assert_eq!(
-        voltage_map20_header(&rom[..4 + 13 + 2 * 0x22 - 1], at),
-        None
-    );
-    assert!(voltage_map20_header(&rom[..4 + 13 + 2 * 0x22], at).is_some());
+    assert_eq!(map_header(&rom[..4 + 12], at), None);
+    assert_eq!(map_header(&rom[..4 + 13 + 2 * 0x22 - 1], at), None);
+    assert!(map_header(&rom[..4 + 13 + 2 * 0x22], at).is_some());
 }
 
 #[test]
@@ -157,14 +163,14 @@ fn entry_size_selects_the_read_and_the_step() {
             rom[second + 2 + 4 * n..second + 6 + 4 * n]
                 .copy_from_slice(&(n as u32 + 1).to_le_bytes());
         }
-        let header = voltage_map20_header(&rom[..second + read], at).unwrap();
+        let header = map_header(&rom[..second + read], at).unwrap();
         assert_eq!(
-            voltage_map20_header(&rom[..second + read - 1], at),
+            map_header(&rom[..second + read - 1], at),
             None,
             "size {size:#x}"
         );
         assert_eq!(
-            voltage_map20_entry(&rom, at, &header, 1),
+            map_entry(&rom, at, &header, 1),
             Some(VoltageMapEntry {
                 mode: VoltageMapMode::Mode1([3, 4, 5, 6, 7, 8]),
                 byte1: 0x5a,
@@ -192,8 +198,8 @@ fn limits_are_22_bit_signed_and_coefficients_are_32_bit_signed() {
     put(&mut rom, 2, 4, 0x8000_0000);
     rom[entry(3)] = 3;
     put(&mut rom, 3, 2, 0xabcd_1234);
-    let header = voltage_map20_header(&rom, at).unwrap();
-    let read = |index| voltage_map20_entry(&rom, at, &header, index).unwrap();
+    let header = map_header(&rom, at).unwrap();
+    let read = |index| map_entry(&rom, at, &header, index).unwrap();
     assert_eq!((read(0).min, read(0).max), (0x1f_ffff, -0x20_0000));
     assert_eq!((read(1).min, read(1).max), (1, -1));
     assert_eq!(read(2).mode, VoltageMapMode::Mode2([-1, 0, i32::MIN]));

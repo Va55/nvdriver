@@ -15,7 +15,7 @@
 //! and nvgpu `hw_fifo_gp106.h` (field widths, `INFO`). All are under the MIT licence.
 use super::replayable_faults::{FaultBufferRegMap, PutStatus};
 use super::status::{INVALID_ARGUMENT, INVALID_STATE};
-use crate::gpu::gv11b_acr::is_pri_error;
+use crate::gpu::bar0_poll::{is_pri_fault_word, read32_checked};
 use crate::gpu::registers::RegisterIo;
 use crate::mmu::gp106::FAULT_BUFFER_ENTRIES;
 use nv_rs_abi::NvStatus;
@@ -40,16 +40,8 @@ pub const INFO_FAULT_WHILE_DISABLED: u32 = 1 << 28;
 /// Each of these means that there was a fault which the ring does not hold.
 pub const INFO_LOST_FAULT: u32 = INFO_OVERFLOW | INFO_WRITE_NACK | INFO_FAULT_WHILE_DISABLED;
 
-fn read(io: &mut impl RegisterIo, offset: u32) -> Result<u32, NvStatus> {
-    let value = io.read32(offset)?;
-    if is_pri_error(value) {
-        return Err(INVALID_STATE);
-    }
-    Ok(value)
-}
-
 fn read_index(io: &mut impl RegisterIo, offset: u32, entries: u32) -> Result<u32, NvStatus> {
-    let index = read(io, offset)?;
+    let index = read32_checked(io, offset)?;
     if index >= entries {
         return Err(INVALID_STATE);
     }
@@ -58,7 +50,7 @@ fn read_index(io: &mut impl RegisterIo, offset: u32, entries: u32) -> Result<u32
 
 /// Entries of 32 bytes that the hardware writes before it wraps. The ring must have this many.
 pub fn hardware_entries(io: &mut impl RegisterIo) -> Result<u32, NvStatus> {
-    let entries = read(io, FAULT_BUFFER_ENTRIES)?;
+    let entries = read32_checked(io, FAULT_BUFFER_ENTRIES)?;
     if entries == 0 || entries > INDEX_MASK {
         return Err(INVALID_STATE);
     }
@@ -72,7 +64,7 @@ pub fn check(io: &mut impl RegisterIo, bar2_va: u64, ring_entries: u32) -> Resul
     if bar2_va & 0xfff != 0
         || bar2_va >= BASE_LIMIT
         || bytes > BASE_LIMIT - bar2_va
-        || is_pri_error(bar2_va as u32)
+        || is_pri_fault_word(bar2_va as u32)
     {
         return Err(INVALID_ARGUMENT);
     }
@@ -98,7 +90,7 @@ pub fn start(
     io.write32(FAULT_BUFFER_HI, (bar2_va >> 32) as u32)?;
     io.write32(FAULT_BUFFER_LO, lo)?;
     io.write32(FAULT_BUFFER_LO, lo | LO_ENABLE)?;
-    if read(io, FAULT_BUFFER_LO)? & LO_FIELDS != lo | LO_ENABLE {
+    if read32_checked(io, FAULT_BUFFER_LO)? & LO_FIELDS != lo | LO_ENABLE {
         return Err(INVALID_STATE);
     }
     io.write32(REGS.info, INFO_LOST_FAULT)?;
@@ -116,9 +108,9 @@ pub fn start(
 /// ring, so its memory must stay mapped.
 pub fn disable(io: &mut impl RegisterIo) -> Result<(), NvStatus> {
     io.write32(REGS.intr_en_clear, REGS.replayable_mask)?;
-    let lo = read(io, FAULT_BUFFER_LO)?;
+    let lo = read32_checked(io, FAULT_BUFFER_LO)?;
     io.write32(FAULT_BUFFER_LO, lo & !LO_ENABLE)?;
-    if read(io, FAULT_BUFFER_LO)? & LO_ENABLE != 0 {
+    if read32_checked(io, FAULT_BUFFER_LO)? & LO_ENABLE != 0 {
         return Err(INVALID_STATE);
     }
     Ok(())
@@ -127,7 +119,7 @@ pub fn disable(io: &mut impl RegisterIo) -> Result<(), NvStatus> {
 /// Reads `PUT`, and reads and clears the flags of lost faults (`overflow`).
 pub fn read_put(io: &mut impl RegisterIo, entries: u32) -> Result<PutStatus, NvStatus> {
     let index = read_index(io, REGS.put, entries)?;
-    let lost = read(io, REGS.info)? & INFO_LOST_FAULT;
+    let lost = read32_checked(io, REGS.info)? & INFO_LOST_FAULT;
     if lost != 0 {
         io.write32(REGS.info, lost)?;
     }

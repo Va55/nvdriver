@@ -188,11 +188,11 @@ class FirmwareStoreTests(unittest.TestCase):
             with self.subTest(error=error):
                 self.assertEqual(self.request("nvidia/580.178.04/gsp_ga10x.bin",
                                               private_error=-error),
-                                 (-error, 1, 1, 0, -1))
+                                 (-error, 1, 2, 0, -1))
 
     def test_missing_both_images_preserves_error_and_empty_output(self):
         self.assertEqual(self.request("nvidia/620.70.06/gsp_tu10x.bin"),
-                          (-errno.ENOENT, 1, 1, 0, -1))
+                          (-errno.ENOENT, 1, 2, 0, -1))
 
     def test_overlong_private_path_is_rejected_without_truncation(self):
         name = "nvidia/" + "5" * 240 + "/gsp_ga10x.bin"
@@ -230,8 +230,8 @@ class FirmwareStoreTests(unittest.TestCase):
         self.write("nvidia/580.178.04/gsp_ga10x.bin", b"old stock")
         shutil.rmtree(self.firmware / "nvidia")
         self.write("nvidia/620.73.04/gsp_ga10x.bin", b"new stock")
-        self.assertEqual(self.request("nvidia/580.178.04/gsp_ga10x.bin")[:3], (0, 1, 1))
-        self.assertEqual(self.request("nvidia/620.70.06/gsp_tu10x.bin")[:3], (0, 1, 1))
+        self.assertEqual(self.request("nvidia/580.178.04/gsp_ga10x.bin")[:3], (0, 1, 2))
+        self.assertEqual(self.request("nvidia/620.70.06/gsp_tu10x.bin")[:3], (0, 1, 2))
 
     def test_corrupt_later_archive_does_not_replace_any_installed_file(self):
         old = self.write("nvdriver/580.178.04/gsp_ga10x.bin", b"installed")
@@ -808,7 +808,7 @@ class FirmwareStoreTests(unittest.TestCase):
                 capture_output=True, text=True, check=False, timeout=SUBPROCESS_TIMEOUT,
             )
             self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertEqual(self.request("nvidia/620.73.04/gsp_ga10x.bin")[:3], (0, 1, 1))
+        self.assertEqual(self.request("nvidia/620.73.04/gsp_ga10x.bin")[:3], (0, 1, 2))
 
     def initramfs_dropin(self):
         source = (ROOT / "packaging/arch/51-nvdriver-firmware.conf").read_text()
@@ -1073,7 +1073,7 @@ read -r signal
             self.assertEqual(destination.read_bytes(), data)
             self.assertTrue((release / INCOMPLETE_MARKER).is_file())
             self.assertEqual(self.request(f"nvidia/{version}/{destination.name}"),
-                             (0, 1, 1, len(data), data[0]))
+                             (0, 1, 2, len(data), data[0]))
             raise OSError("interrupted after a complete image was published")
 
         with mock.patch.object(installer.os, "replace", side_effect=interrupt_after_image):
@@ -1084,7 +1084,7 @@ read -r signal
             data = updated[name] if name in published else previous[name]
             self.assertEqual((release / name).read_bytes(), data)
             self.assertEqual(self.request(f"nvidia/{version}/{name}"),
-                             (0, 1, 1, len(data), data[0]))
+                             (0, 1, 2, len(data), data[0]))
         self.assertEqual(installed_manifest.read_bytes(), previous_manifest)
         self.assertNotEqual(self.initramfs_result().returncode, 0)
 

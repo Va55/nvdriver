@@ -57,6 +57,19 @@ def _fake_profiles(tmp: Path, releases: list[str], unregistered: list[str] | Non
 
 
 class DesktopProfileReleaseTests(unittest.TestCase):
+    def test_partial_gb20x_manifest_fails_generation(self):
+        from unittest.mock import patch
+
+        with tempfile.TemporaryDirectory() as tmp, patch.object(driver_profile, "DATA", Path(tmp)):
+            release = "620.73.04"
+            directory = Path(tmp) / release
+            directory.mkdir()
+            (directory / "facts.json").write_text("{}")
+            for key in ("bootloader", "fmc"):
+                (directory / "gb20x-firmware.json").write_text(f'{{"{key}": "nvidia/gb202/gsp/{key}.bin"}}')
+                with self.assertRaisesRegex(SystemExit, "bootloader and FMC"):
+                    driver_profile.render_modinfo_header([release])
+
     def test_the_tree_lists_its_own_profiles(self):
         registered = set(driver_profile.registered(PROFILE_RS))
         expected = sorted(
@@ -301,6 +314,14 @@ class DesktopProfileReleaseTests(unittest.TestCase):
         )
         self.assertIn(
             "MODULE_INFO(nv_rs_profiles, NV_RS_PROFILES);",
+            (ROOT / "kernel-open/nvidia/diagnostic.c").read_text(),
+        )
+        self.assertIn(
+            "MODULE_INFO(nv_rs_profile_chips, NV_RS_PROFILE_CHIPS);",
+            (ROOT / "kernel-open/nvidia/diagnostic.c").read_text(),
+        )
+        self.assertIn(
+            "MODULE_INFO(nv_rs_profile_gb20x_fw, NV_RS_PROFILE_GB20X_FW);",
             (ROOT / "kernel-open/nvidia/diagnostic.c").read_text(),
         )
 

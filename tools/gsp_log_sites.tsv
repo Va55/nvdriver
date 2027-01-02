@@ -1,0 +1,9 @@
+# GSP-RM log call sites: our best guess of what each prints (read by tools/gsp_log_decode.py).
+# Site addresses are metadata VAs of one firmware build, so every row names its .fwversion.
+# Columns (tab-separated): fw_version, site (hex), nargs, guess, confidence, evidence
+#   guess:      the source NV_PRINTF we believe it is (file:function and format, as far as known)
+#   confidence: confirmed | likely | guess
+#   evidence:   why: matching OGKM 580 NV_PRINTF (arg count, types, string args), the call it follows, timing
+# Keep categories honest: a row is "confirmed" only when the source call is pinned (e.g. string args or a
+# unique arg pattern matching one NV_PRINTF), never from position alone.
+580.178.04	0x6039de0	9	failed-check print (stringified condition "NV_FALSE"), args (tagged ptr 0x8000...3f91a2c8, 0x18, 0x3009d230, 0, 0x40, "NV_FALSE", 0x27, 0, 0); 0x40 may be NV_ERR_INVALID_STATE	guess	once per failed DP modeset attempt on a TU104 (3 in a 12 s poll, 5.1 s apart, matching dmesg), inside the block that follows the two DP_CTRL calls (each 0x6040ad0/0x6041328/0x6043cc8) and precedes the write record: i.e. during the NV5070 SET_SOR_FLUSH_MODE exit (bImmediate=1, headMask=head)

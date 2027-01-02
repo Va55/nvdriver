@@ -128,9 +128,78 @@ pub fn resource(class: u32) -> Option<&'static ResourceDescriptor> {
     resource_in(current(), class)
 }
 
+/// Kepler (`GK104`) engine classes absent from the R580 `resources.rs` table.
+static KEPLER_RESOURCES: [ResourceDescriptor; 4] = [
+    ResourceDescriptor {
+        class: 0xa0b5,
+        internal_class: 0x2d0ee9,
+        parameter_size: 8,
+        required: false,
+        multi_instance: true,
+        any_parent: false,
+        flags: 0xa173,
+        free_priority: 0,
+        required_rights_count: 0,
+        parents: &[0x5d8d70],
+        class_info_symbol: "_nv002997rm",
+    },
+    ResourceDescriptor {
+        class: 0xa097,
+        internal_class: 0x97648,
+        parameter_size: 16,
+        required: false,
+        multi_instance: true,
+        any_parent: false,
+        flags: 0x8173,
+        free_priority: 0,
+        required_rights_count: 0,
+        parents: &[0x5d8d70],
+        class_info_symbol: "_nv003013rm",
+    },
+    ResourceDescriptor {
+        class: 0xa0c0,
+        internal_class: 0x97648,
+        parameter_size: 16,
+        required: false,
+        multi_instance: true,
+        any_parent: false,
+        flags: 0x8173,
+        free_priority: 0,
+        required_rights_count: 0,
+        parents: &[0x5d8d70],
+        class_info_symbol: "_nv003013rm",
+    },
+    ResourceDescriptor {
+        class: 0xa040,
+        internal_class: 0x97648,
+        parameter_size: 16,
+        required: false,
+        multi_instance: true,
+        any_parent: false,
+        flags: 0x8173,
+        free_priority: 0,
+        required_rights_count: 0,
+        parents: &[0x5d8d70],
+        class_info_symbol: "_nv003013rm",
+    },
+];
+
+/// Whether the Kepler classes are admitted on the R580 interface. Off: a Kepler device is refused at admission
+/// (`-EOPNOTSUPP` under `experimental_kepler=0`, #5543), so its classes stay unknown as on stock 580.
+const KEPLER_ADMITTED: bool = false;
+
+/// The Kepler descriptor for `class` when `admitted`; `None` otherwise.
+fn kepler_resource(admitted: bool, class: u32) -> Option<&'static ResourceDescriptor> {
+    if !admitted {
+        return None;
+    }
+    KEPLER_RESOURCES.iter().find(|r| r.class == class)
+}
+
 pub fn resource_in(abi: Abi, class: u32) -> Option<&'static ResourceDescriptor> {
     match abi {
-        Abi::R580 => crate::rmapi::resource_lookup::first_by_class(class),
+        Abi::R580 => crate::rmapi::resource_lookup::first_by_class(class)
+            .or_else(|| kepler_resource(KEPLER_ADMITTED, class)),
         Abi::Gmc => tables(abi).resources.iter().find(|r| r.class == class),
     }
 }
@@ -222,23 +291,37 @@ pub fn parameter_size(class: u32, pointer_nonnull: bool) -> Result<u32, nv_rs_ab
     parameter_size_in(current(), class, pointer_nonnull)
 }
 
+/// The allocation size of `desc`: a required block is INVALID_ARGUMENT without a pointer, an optional one is
+/// 0 bytes without it.
+fn desc_parameter_size(
+    desc: &ResourceDescriptor,
+    pointer_nonnull: bool,
+) -> Result<u32, nv_rs_abi::NvStatus> {
+    if desc.required && !pointer_nonnull {
+        return Err(nv_rs_abi::NvStatus::INVALID_ARGUMENT);
+    }
+    Ok(if desc.required || pointer_nonnull {
+        desc.parameter_size
+    } else {
+        0
+    })
+}
+
 pub fn parameter_size_in(
     abi: Abi,
     class: u32,
     pointer_nonnull: bool,
 ) -> Result<u32, nv_rs_abi::NvStatus> {
     match abi {
-        Abi::R580 => resources::parameter_size(class, pointer_nonnull),
+        Abi::R580 => resources::parameter_size(class, pointer_nonnull).or_else(|err| {
+            match kepler_resource(KEPLER_ADMITTED, class) {
+                Some(desc) => desc_parameter_size(desc, pointer_nonnull),
+                None => Err(err),
+            }
+        }),
         Abi::Gmc => {
             let desc = resource_in(abi, class).ok_or(nv_rs_abi::NvStatus::INVALID_CLASS)?;
-            if desc.required && !pointer_nonnull {
-                return Err(nv_rs_abi::NvStatus::INVALID_ARGUMENT);
-            }
-            Ok(if desc.required || pointer_nonnull {
-                desc.parameter_size
-            } else {
-                0
-            })
+            desc_parameter_size(desc, pointer_nonnull)
         }
     }
 }

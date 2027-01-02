@@ -3011,6 +3011,29 @@ fn extract_vbios_vf_profile_parses_sxm2_and_pcie_and_clamps_volt_bounds() {
     assert_eq!(prof_pcie.volt_max_uv, 950_000);
 }
 
+/// Stock divergence SD-5479: without the curve of the die, the boost clock of the VBIOS holds an explicit
+/// `v100_p0_gpc_ndiv` of 190 or 204 at 1380 MHz on a V100 PCIe and leaves it alone on a V100-SXM2. The
+/// automatic request stays at 1290 MHz on both.
+#[test]
+fn vbios_boost_clock_holds_a_request_without_the_curve_on_pcie_only() {
+    use crate::gpu::gv100_p0_boost::{no_curve_gpc_limit, resolve_auto_open_loop_gpc_ndiv};
+    let boost = |rom: &[u8]| {
+        let vb = Vbios::new(rom, 0, rom.len() as u32, 0).unwrap();
+        extract_vbios_vf_profile(&vb).expect("vf profile")
+    };
+    let pcie = boost(&vf_profile_rom(1380, 1245, 650_000, 950_000));
+    let sxm2 = boost(&vf_profile_rom(1530, 1290, 650_000, 1_050_000));
+    for (vf, limit) in [(pcie, 184), (sxm2, 204)] {
+        let mhz = vf.boost_gpc_mhz;
+        assert_eq!(
+            resolve_auto_open_loop_gpc_ndiv(Some(vf.boost_gpc_ndiv)),
+            172
+        );
+        assert_eq!(no_curve_gpc_limit(false, Some(mhz)), limit, "{mhz} MHz");
+        assert_eq!(no_curve_gpc_limit(true, Some(mhz)), u16::MAX, "{mhz} MHz");
+    }
+}
+
 /// The rated clock is the entry that header byte `+6` names, not the base entry (byte `+8`). An
 /// index outside the table leaves it unknown.
 #[test]

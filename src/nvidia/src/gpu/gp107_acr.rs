@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT
+// SPDX-License-Identifier: LicenseRef-MITNC-1.1
 //! Decode the GP107 HS ACR firmware format and prepare a local load image.
 //! Format references: Linux v6.8 Nouveau include/nvfw/{acr,fw,hs}.h,
 //! nvkm/falcon/fw.c and nvkm/subdev/acr/gp102.c. This module writes host buffers.

@@ -43,10 +43,17 @@ pub static PROFILE: DriverProfile = DriverProfile {
     },
     driver_changelist: 38888698,
     firmware: Firmware {
-        gsp_ga10x: b"nvidia/615.71.09/gsp_ga10x.bin\0",
-        ucodes_ga10x: b"nvidia/615.71.09/ucodes_ga10x.bin\0",
+        tu10x: FirmwareSet {
+            gsp: b"nvidia/615.71.09/gsp_tu10x.bin\0",
+            ucodes: b"nvidia/615.71.09/ucodes_tu10x.bin\0",
+        },
+        ga10x: FirmwareSet {
+            gsp: b"nvidia/615.71.09/gsp_ga10x.bin\0",
+            ucodes: b"nvidia/615.71.09/ucodes_ga10x.bin\0",
+        },
         gsp_fmc_gb20x: b"",
         gsp_bootloader_gb20x: b"",
+        tu_booters: Some(BooterSet::Bundled580_178_04),
     },
     layout: Layout {
         fmc: FmcLayout {

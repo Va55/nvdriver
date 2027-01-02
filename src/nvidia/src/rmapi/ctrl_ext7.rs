@@ -868,8 +868,8 @@ fn subdev_0806(params: &mut [u8]) -> NvStatus {
     }
 }
 
-/// `0x2080110b` (`_nv057702rm`): `count = u32@0 == 0 || count > 0x40` -> `INVALID_PARAM_STRUCT`,
-/// else `OBJECT_NOT_FOUND`.
+/// FIFO_DISABLE_CHANNELS fallback returns INVALID_PARAM_STRUCT for a short block or word 0
+/// outside 1..=64, else OBJECT_NOT_FOUND. The GA10x route (`gsp_route`) reads the count at +4.
 #[inline(never)]
 fn subdev_110b(params: &mut [u8]) -> NvStatus {
     if params.len() < 536 {

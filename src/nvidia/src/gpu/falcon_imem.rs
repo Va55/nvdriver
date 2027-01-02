@@ -89,19 +89,44 @@ fn send<B: RegisterIo>(
     words: impl Iterator<Item = u32>,
 ) -> Result<u32, Error> {
     let control = (u32::from(transfer.port) + 0x18) * 0x10;
-    let value = (transfer.secure & 1) << 28 | (transfer.destination & 0xfffc) | 0x01000000;
     let mut written = 0;
-    let mut write = |offset, value| {
-        io.write32(offset, value)
-            .map_err(|status| Error::Transport {
-                status,
-                writes_completed: written,
-            })?;
-        written += 1;
-        Ok(())
-    };
-    write(control, value)?;
-    let mut tag = transfer.tag >> 8;
+    write_words(
+        &mut |offset, value| {
+            io.write32(offset, value)
+                .map_err(|status| Error::Transport {
+                    status,
+                    writes_completed: written,
+                })?;
+            written += 1;
+            Ok(())
+        },
+        control,
+        transfer.secure & 1 != 0,
+        transfer.destination,
+        transfer.tag,
+        words,
+    )?;
+    Ok(written)
+}
+
+/// The IMEM write sequence of `_nv028579rm` / `s_imemCopyTo_TU102`, the same on every falcon v4 core: `IMEMC`
+/// (`control`) with auto-increment and the secure bit, then `IMEMT` with the block tag (from `tag >> 8`, one more
+/// every 256 bytes) before each block's words on `IMEMD`. `words` are whole words, zero-filled by the caller where
+/// a block is padded. The callers differ in what they check first and in how a register write can fail (`E`), not
+/// in this sequence.
+pub(crate) fn write_words<E>(
+    write: &mut impl FnMut(u32, u32) -> Result<(), E>,
+    control: u32,
+    secure: bool,
+    destination: u32,
+    tag: u32,
+    words: impl Iterator<Item = u32>,
+) -> Result<(), E> {
+    write(
+        control,
+        u32::from(secure) << 28 | (destination & 0xfffc) | 0x01000000,
+    )?;
+    let mut tag = tag >> 8;
     for (index, word) in words.enumerate() {
         if index & 63 == 0 {
             write(0x188, tag & 0xffff)?;
@@ -109,7 +134,7 @@ fn send<B: RegisterIo>(
         }
         write(control + 4, word)?;
     }
-    Ok(written)
+    Ok(())
 }
 /// Original028470 derives the final IMEM placement from bootloader metadata
 /// (tag12) and the actual Falcon HWCFG read at relative108. Returns the actual

@@ -26,7 +26,8 @@ class ExtractGspBindataTest(unittest.TestCase):
     def write_labels(self, labels):
         self.source.write_text("".join(
             f'// FUNCTION: getArchive("BINDATA_LABEL_{label}")\n'
-            f"// COMPRESSION: NO\nstatic BINDATA_CONST NvU8 data{index}[] = {{0x{value:02x}}};\n"
+            "// COMPRESSION: NO\n// DATA SIZE (bytes): 1\n// COMPRESSED SIZE (bytes): N/A\n"
+            f"static BINDATA_CONST NvU8 data{index}[] = {{0x{value:02x}}};\n"
             for index, (label, value) in enumerate(labels)
         ), encoding="utf-8")
 

@@ -732,6 +732,9 @@ int main(void)
         fns = "\n\n".join(
             extract_function(source, name)
             for name in (
+                "nv_rs_kms_mod_delayed_work",
+                "kms_vblank_sem_active",
+                "kms_vblank_irq_trampoline",
                 "kms_rearm_head_vblank_irq",
                 "nv_rs_modeset_notify_vblank",
             )
@@ -778,7 +781,9 @@ static inline int atomic_cmpxchg(atomic_t *a, int oldv, int newv) {
     return cur;
 }
 static inline long long atomic64_read(const atomic64_t *a) { return a->v; }
-static inline void atomic_inc(atomic_t *a) { a->v++; }
+static inline void atomic64_inc(atomic64_t *a) { a->v++; }
+static inline void atomic_set(atomic_t *a, int v) { a->v = v; }
+static void atomic_inc(atomic_t *a);
 static void *kzalloc(size_t sz, int gfp) { (void)gfp; return calloc(1, sz); }
 static void kfree(void *p) { free(p); }
 static unsigned long copy_from_user(void *to, const void *from, unsigned long n) {
@@ -791,9 +796,13 @@ struct nv_rs_kms_ioctl_params { u32 cmd; u32 size; u64 address; };
 struct file_operations { int dummy; };
 static const struct file_operations nv_rs_modeset_fops;
 struct file { const struct file_operations *f_op; void *private_data; };
+struct delayed_work { bool pending; unsigned long delay; };
 struct nv_rs_kms_head_state {
+    struct nv_rs_kms_device *dev;
+    bool active;
+    atomic_t vblank_enabled, hw_vblank_seen;
     int vblank_work_lock;
-    int vblank_work;
+    struct delayed_work vblank_work;
     int vblank_irq_slot;
     bool vblank_irq_armed;
     atomic64_t hw_vblank_seq;
@@ -803,6 +812,7 @@ struct nv_rs_kms_head_state {
 struct nv_rs_kms_device {
     u32 num_heads, gpu_id;
     bool rm_open, has_physical_connectors;
+    atomic_t vblank_sem_count;
     struct nv_rs_kms_head_state heads[NV_RS_KMS_MAX_HEADS];
 };
 struct nv_rs_kms_device_slot {
@@ -848,17 +858,34 @@ static struct nv_rs_kms_device_slot *nv_rs_modeset_find_device_locked(struct nv_
 }
 static struct file *fget(int fd) { return fd == 9 ? &g_ev_filp : NULL; }
 static void fput(struct file *filp) { (void)filp; }
-static int g_wq_dummy;
-static void *nv_rs_kms_wq = &g_wq_dummy;
+static struct workqueue_struct { int dummy; } g_wq;
+static struct workqueue_struct *nv_rs_kms_wq = &g_wq;
 static inline void smp_mb__after_atomic(void) {}
-static inline void queue_delayed_work(void *wq, int *w, unsigned long d) {
-    (void)wq; (void)d; *w = 1;
+static bool queue_delayed_work(struct workqueue_struct *wq, struct delayed_work *w, unsigned long d) {
+    (void)wq;
+    if (w->pending) return false;
+    w->pending = true;
+    w->delay = d;
+    return true;
 }
+static void cancel_delayed_work(struct delayed_work *w) { w->pending = false; }
+#define mod_delayed_work nv_rs_kms_mod_delayed_work
 static void kms_close_device(struct nv_rs_kms_device *d) { (void)d; }
 static void kms_start_vblank_locked(struct nv_rs_kms_head_state *hs) { (void)hs; }
 """
             + fns
             + r"""
+#define WATCHDOG_DELAY 100UL
+static bool irq_before_publish;
+static void atomic_inc(atomic_t *a) {
+    if (irq_before_publish) {
+        irq_before_publish = false;
+        assert(a == &g_slot.kms_dev->heads[0].vblank_waiters_count && a->v == 0);
+        kms_vblank_irq_trampoline((unsigned long)g_slot.kms_dev, 0, 0);
+        assert(g_slot.kms_dev->heads[0].vblank_work.delay == WATCHDOG_DELAY);
+    }
+    a->v++;
+}
 static long notify_head0(struct nv_rs_modeset_file *f, struct nv_rs_kms_device *kdev) {
     u32 req[5] = { 1u, 1u, 0u, 9u, 0u };
     struct nv_rs_kms_ioctl_params p = { .size = 20u, .address = (u64)(uintptr_t)req };
@@ -878,17 +905,33 @@ int main(void) {
     kdev.gpu_id = 3u;
     kdev.rm_open = true;
     kdev.has_physical_connectors = true;
+    kdev.heads[0].dev = &kdev;
+    kdev.heads[0].active = true;
     kdev.heads[0].vblank_irq_slot = 0;
     g_slot.num_disps = 1u;
     g_slot.num_heads = 1u;
     g_slot.kms_dev = &kdev;
 
-    /* 1. Transient false -> true recovers and succeeds. */
-    kdev.heads[0].vblank_irq_armed = false;
-    mock_rearm_calls = 0u;
-    mock_rearm_rc = 0;
-    assert(notify_head0(&f, &kdev) == 0);
-    assert(mock_rearm_calls == 1u && kdev.heads[0].vblank_irq_armed);
+    /* 1. Transient false -> true recovers. A watchdog can outlive the last
+     * semaphore control. Bring it forward only if an IRQ arrives between
+     * sampling arm_seq and publishing the first waiter. */
+    struct nv_rs_kms_head_state *hs = &kdev.heads[0];
+    for (int race = 0; race <= 1; race++) {
+        hs->vblank_irq_armed = false;
+        mock_rearm_calls = 0u;
+        mock_rearm_rc = 0;
+        assert(queue_delayed_work(nv_rs_kms_wq, &hs->vblank_work, WATCHDOG_DELAY));
+        irq_before_publish = race;
+        assert(notify_head0(&f, &kdev) == 0);
+        assert(mock_rearm_calls == 1u && hs->vblank_irq_armed);
+        assert(hs->hw_vblank_seq.v == race);
+        assert(hs->vblank_work.pending && hs->vblank_work.delay == (race ? 0 : WATCHDOG_DELAY));
+        cancel_delayed_work(&hs->vblank_work);
+        assert(hs->vblank_waiters_count.v == 1);
+        free(hs->vblank_waiters.next);
+        INIT_LIST_HEAD(&hs->vblank_waiters);
+        atomic_set(&hs->vblank_waiters_count, 0);
+    }
 
     /* 2. Stale true -> false on -EBUSY rejects with -EOPNOTSUPP and clears armed state. */
     kdev.heads[0].vblank_irq_armed = true;

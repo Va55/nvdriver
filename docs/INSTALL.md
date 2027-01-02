@@ -604,8 +604,10 @@ asks `nvidia-modprobe -u` to load stock UVM, and if that cannot load (the usual 
 modules unloaded or masked) `cuInit` aborts with 999. When `nvidia_rs.ko` owns the major-195 nodes
 (through the standard registration or `compat_chardev_major=1`), it presents
 `/sys/module/nvidia_uvm` as a link to `/sys/module/nvidia_rs` so the probe sees `live` and uses the
-built-in UVM. This is on by default; load the module with `uvm_sysfs_compat=0` to turn the link off on
-a host where stock `nvidia_uvm` owns that name. Check with `cat /sys/module/nvidia_uvm/initstate`
+built-in UVM. The link is a GPL-symbol opt-in: it exists only in a build with `NV_RS_GPL_SYSFS` defined.
+The default build creates no link, whatever `uvm_sysfs_compat` is set to, so the probe above needs that
+opt-in or stock `nvidia_uvm`. With the opt-in, `uvm_sysfs_compat` is on by default; load the module with
+`uvm_sysfs_compat=0` to turn the link off on a host where stock `nvidia_uvm` owns that name. Check with `cat /sys/module/nvidia_uvm/initstate`
 (prints `live`).
 
 **Built-in UVM only.** The `/dev/nvidia-uvm` node must also reach nvdriver's UVM device
@@ -660,7 +662,10 @@ not serve that node). With `uvm_sysfs_compat=0`, or when stock `nvidia` owns maj
   themselves when they run as root. With the bind mount or the symlink it is the same node under both names.
 - The node is in the udev subsystem `nvidia-rs-compat`, not in `misc`. After an update from an older nvdriver, run
   `tools/install_desktop_boot.sh` or `tools/dev_mode.sh on` again if you use them, and let your own rules for it
-  match both: `SUBSYSTEM=="misc|nvidia-rs-compat"`.
+  match both: `SUBSYSTEM=="misc|nvidia-rs-compat"`. The same holds for the per-GPU nodes
+  `/dev/nvidia-rs-rmapi-gpu<N>`; with older rules a set `NVreg_DeviceFileUID`, `GID` or `Mode` is not applied to them.
+  A module built without `-DNV_RS_GPL_CLASS_DEVICE=1` (the default `make modules`) cannot make class devices, and its
+  per-GPU nodes stay misc devices (`/sys/class/misc/nvidia-rs-rmapi-gpu<N>`).
 - The number can change when the module is loaded again. Recreate containers that were started with
   `--device /dev/nvidia-uvm` before the update or the reload.
 

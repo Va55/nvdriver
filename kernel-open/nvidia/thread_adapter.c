@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT
+// SPDX-License-Identifier: LicenseRef-MITNC-1.1
 #include <linux/errno.h>
 #include <linux/interrupt.h>
 #include <linux/sched.h>

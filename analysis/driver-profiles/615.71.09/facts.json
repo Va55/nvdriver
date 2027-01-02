@@ -1,5 +1,7 @@
 {
  "facts": {
+  "ADDR_FBMEM": 2,
+  "ADDR_SYSMEM": 1,
   "ENGINE_INFO_TYPE_RM_ENGINE_TYPE": 2,
   "ENGINE_INFO_TYPE_RUNLIST": 3,
   "GMCAPI_CMD_EXEC_GENERIC_BOOTLOADER": 65538,
@@ -30,6 +32,8 @@
   "NV_ERR_GMCAPI_MAX_RESPONSE_SIZE_TOO_SMALL": 149,
   "NV_ERR_GMCAPI_REQUEST_SIZE_TOO_LARGE": 147,
   "NV_ERR_GMCAPI_REQUEST_SIZE_TOO_SMALL": 148,
+  "NV_MEMORY_CACHED": 0,
+  "NV_MEMORY_UNCACHED": 1,
   "NV_REG_STR_RM_RUSD_POLLING_INTERVAL_DEFAULT": 500,
   "NV_REG_STR_RM_RUSD_POLLING_INTERVAL_MIN": 100,
   "NV_REG_STR_RM_RUSD_POLLING_INTERVAL_TESLA": 100,
@@ -60,6 +64,8 @@
   "args.srInitArguments": 80,
   "args.sysmemHeapArgs": 120,
   "args.vbiosOverrideArgs": 168,
+  "bldesc.ctxDma": 32,
+  "bldesc.sizeof": 84,
   "chan.ProcessID": 304,
   "chan.cid": 140,
   "chan.engineType": 136,
@@ -113,6 +119,11 @@
   "fn.GSP_SET_SYSTEM_INFO": 72,
   "fn.SET_REGISTRY": 73,
   "fn.UNLOADING_GUEST_DRIVER": 47,
+  "genbl.addrSpace": 88,
+  "genbl.cpuCacheAttrib": 92,
+  "genbl.dmemDesc": 0,
+  "genbl.dmemDescSize": 84,
+  "genbl.sizeof": 112,
   "gmcapi.command": 0,
   "gmcapi.data": 40,
   "gmcapi.sequence": 8,
@@ -224,13 +235,14 @@
   "wpr.vgaWorkspaceSize": 192
  },
  "generation": {
-  "data/class-db.json": "b490dd0e37cb4885c3c6931c9068f9aaa483b5beae5ad84d6f3c5716e4fc0ed1",
+  "data/class-db.json": "6f431de9fd0120bc03eafbadebc9551c22c6ba2e16e055a3d6d0f6371d32b36d",
   "data/keys.json": "71677d0bfadd69f57a18c39686bacf30c74944478686c0a6f209908fad5d84f3",
   "data/references.json": "1629fc6dc63cac429d7517c187a8465e089a6391b2d7dfd8cef8780b261624ea",
   "data/rmapi-tables-open.json": "2731946e86f7fa5db0303832c49c2e8e95e86a53884f552d7e452b886f194fe1",
   "data/rpc.json": "334a4bfb64b7507e8f46f172b4576dc2ba9e17b52633e9059ad9bc180b5a6a32",
   "data/sources.json": "a8d710b1bee51489c356f416e895ca3fbf8c19958e63354c9d06a300fbf5ca7c",
   "data/uvm.json": "73ccc525826d94d874741a844cd1e57e70103da317c3552e1ddcb633a8c75c67",
+  "vectors/generic_bl.rs": "5d3f3bf27c1cbb990b9f0aa8deb41aea296cf82b70afd53427a326900ccd29f2",
   "vectors/gmcapi.rs": "cea3ed5174ead249f45fc664598ebedae4f2e2afb440b0e220a74645e2bc41d6",
   "vectors/hs_binary.rs": "84c53f08ef8de426d3e56dd88ff8d4c36a19ab1c1cba0d9ed3390756c2322961",
   "vectors/msgq.rs": "e4ee1459d71ddf730235e3313b1cb4716c7a261867f55eccb7f48c6cb7f30129",
@@ -375,5 +387,6 @@
   "rusd.telemetry.temp_gpu_bytes": 16,
   "rusd.telemetry.temp_gpu_value": 2320,
   "uvm_faults.prefetch_fatal": true
- }
+ },
+ "tu_booters": "580.178.04"
 }

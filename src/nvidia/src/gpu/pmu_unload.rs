@@ -20,8 +20,9 @@
 //!    reset sequence _nv052253rm follows.
 //! 3. _nv015277rm (nothing: PMU+42a is clear);
 //! 4. the surface's CPU mapping is removed (_nv052598rm), its mapping in the
-//!    PMU address space (_nv052624rm) and, with PMU+5c7 and PMU+42b set (they
-//!    are on this chip), the mapping of the 0x19d0-byte buffer (_nv052322rm).
+//!    PMU address space (_nv052624rm) and, with PMU+5c7 and PMU+42b set and
+//!    PMU+d8c == 0 (normal RM bootstrap mode on this chip), the mapping of
+//!    the 0x19d0-byte buffer (_nv052322rm).
 //!
 //! The Unload does not reset a PMU that detached: it is left running with
 //! its message interrupt masked.  What follows in the original's unload
@@ -48,6 +49,11 @@ pub const DETACH_BYTES: usize = 0x14;
 /// Byte of the reply that asks the driver to wait for the event.
 pub const DETACH_WAIT_OFFSET: usize = 0x10;
 pub const DETACH_WAIT_LINE: u32 = 0x7b8;
+/// Returned by `_nv052194rm` (`0xa1cae2`) when `pmu+0x80`
+/// (`ENGINE_RESET_STATUS >> 4 & 1`) is clear (`0x1b`,
+/// `NV_ERR_INSUFFICIENT_PERMISSIONS` in `nvstatuscodes.h`, matching
+/// `acr_unload::RESET_NOT_ALLOWED`).
+pub const RESET_NOT_ALLOWED: NvStatus = NvStatus(0x1b);
 pub const NOT_SUPPORTED: NvStatus = NvStatus(0x56);
 
 pub trait Io: pmu_fbq::Io {
@@ -67,7 +73,9 @@ pub struct Inputs {
     pub kernel_state: u32,
     /// PMU+9a2: the detach and the state change are skipped.
     pub pmu_9a2: bool,
-    /// PMU+5c7 and PMU+42b (both 1 on a GV100): the buffer is mapped.
+    /// PMU+5c7 && PMU+42b && PMU+d8c == 0 (true on a GV100 in normal RM
+    /// bootstrap mode 0): `_nv052517rm` (`0x9f4d97..0x9f4dce`) unmaps the
+    /// 0x19d0-byte buffer via `_nv052322rm`.
     pub buffer_mapped: bool,
 }
 
@@ -93,7 +101,7 @@ pub fn detach_request() -> [u8; DETACH_BYTES] {
 fn engine_reset<S: Io>(io: &mut S, hold: bool) -> Result<(), NvStatus> {
     io.read32(REG_1221FC)?;
     if io.read32(ENGINE_RESET_STATUS)? >> 4 & 1 == 0 {
-        return Err(NOT_SUPPORTED);
+        return Err(RESET_NOT_ALLOWED);
     }
     io.write32(ENGINE_RESET, u32::from(hold))?;
     for _ in 0..10 {

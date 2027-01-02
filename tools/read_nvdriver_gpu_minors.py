@@ -1,4 +1,4 @@
-"""Resolve live nvdriver bindings and GPU misc nodes to instance records."""
+"""Resolve live nvdriver bindings and GPU nodes to instance records."""
 
 import fcntl
 from pathlib import Path
@@ -9,7 +9,8 @@ CARD_INFO_SIZE = 72
 MAX_GPUS = 32
 CARD_INFO = 0xC00046C8 | ((CARD_INFO_SIZE * MAX_GPUS) << 16)
 DRIVER = Path("/sys/bus/pci/drivers/nvidia_rs")
-MISC = Path("/sys/class/misc")
+# The second one until the nodes got a major number of their own: an older module may still be loaded.
+NODE_CLASSES = (Path("/sys/class/nvidia-rs-compat"), Path("/sys/class/misc"))
 GPU_NODE_PREFIX = "nvidia-rs-rmapi-gpu"
 
 
@@ -36,7 +37,7 @@ def binding_records():
     records = {}
     used_minors = {}
     legacy_nodes = {}
-    for node in MISC.glob(f"{GPU_NODE_PREFIX}[0-9]*"):
+    for node in (node for cls in NODE_CLASSES for node in cls.glob(f"{GPU_NODE_PREFIX}[0-9]*")):
         minor = int(node.name[len(GPU_NODE_PREFIX):])
         node_id = identity(node)
         parent = node / "device"
@@ -44,14 +45,14 @@ def binding_records():
             bdf = by_identity.get(identity(parent))
             if bdf is not None:
                 if bdf in records:
-                    raise ValueError(f"conflicting GPU misc nodes for {bdf}: {records[bdf][1].name} and {node.name}")
+                    raise ValueError(f"conflicting GPU nodes for {bdf}: {records[bdf][1].name} and {node.name}")
                 if minor in used_minors and used_minors[minor] != bdf:
                     raise ValueError(f"conflicting BDFs for GPU minor {minor}: {used_minors[minor]} and {bdf}")
                 records[bdf] = (minor, node, node_id, "pci")
                 used_minors[minor] = bdf
         else:
             if minor in legacy_nodes:
-                raise ValueError(f"duplicate legacy GPU misc node minor {minor}")
+                raise ValueError(f"duplicate legacy GPU node minor {minor}")
             legacy_nodes[minor] = (node, node_id)
 
     if legacy_nodes:
@@ -63,7 +64,7 @@ def binding_records():
             if len(matching) == 1 and minor in legacy_nodes:
                 bdf = matching[0]
                 if bdf in records and (records[bdf][0] != minor or records[bdf][3] != "legacy"):
-                    raise ValueError(f"conflicting GPU misc nodes for {bdf}: minor {records[bdf][0]} and {minor}")
+                    raise ValueError(f"conflicting GPU nodes for {bdf}: minor {records[bdf][0]} and {minor}")
                 if minor in used_minors and used_minors[minor] != bdf:
                     raise ValueError(f"conflicting BDFs for GPU minor {minor}: {used_minors[minor]} and {bdf}")
                 records[bdf] = (minor, *legacy_nodes[minor], "legacy")

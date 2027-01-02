@@ -95,7 +95,7 @@ class FedoraPackagingTests(unittest.TestCase):
 
         self.assertEqual(fields["Name"], "nvdriver-dkms")
         self.assertEqual(fields["Version"], expected_version)
-        self.assertEqual(fields["License"], "MIT")
+        self.assertEqual(fields["License"], "LicenseRef-MITNC-1.1")
         self.assertEqual(fields["Source0"], "nvdriver-%{version}.tar.gz")
         self.assertEqual(fields["Source1"], "nvdriver.conf")
         archs = fields["ExclusiveArch"].split()

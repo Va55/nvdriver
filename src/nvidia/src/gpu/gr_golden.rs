@@ -733,7 +733,14 @@ fn wait_fe_bundle_ready<I: Io>(io: &mut I) -> NvStatus {
         }
         io.delay_us(1);
     }
-    TIMEOUT
+    // `_nv033739rm` (`0x698a75 -> 0x698a00`): re-read GR_STATUS once after timeout.
+    // Still fail closed on PRI error or busy (Bucket 2: do not continue to next VEID).
+    let st = io.read32(GR_STATUS);
+    if !is_pri_error(st) && (st & 4) == 0 {
+        NvStatus::OK
+    } else {
+        TIMEOUT
+    }
 }
 
 fn replay_bundle_list<I: Io>(io: &mut I, list: &[u8]) -> NvStatus {
@@ -864,6 +871,37 @@ fn replay_bundles_with_clk_gate<I: Io>(
     NvStatus::OK
 }
 
+/// `_nv033574rm` (GR slot `+0xbb0`, `0x41_9bd8` / device reg `0x3d8` bits 10:8):
+/// computes `GPCS_TPCS_SM_TEXIO_CONTROL` from `gpu+0xd7c` (`OOR_ARCH`):
+/// `0` (x86_64) -> `0x000`, `1` -> `0x300`, `2 | 3` (aarch64) -> `0x100`,
+/// `4` (none) -> `| 0x700`, `> 4` -> `None` (no write; stock logs/asserts `0xdcc`).
+pub const fn texio_oor_addr_check_value(current: u32, oor_arch: u8) -> Option<u32> {
+    match oor_arch {
+        0 => Some(current & 0xffff_f8ff),
+        1 => Some((current & 0xffff_f8ff) | 0x300),
+        2 | 3 => Some((current & 0xffff_f8ff) | 0x100),
+        4 => Some(current | 0x700),
+        _ => None,
+    }
+}
+
+/// Host `OOR_ARCH` matching 580.178.04 `_nv031364rm` (`gpu+0xd7c = 0` on x86_64)
+/// and `GspSystemInfo.oorArch` (`0` = x86_64, `3` = aarch64, `4` = none).
+const fn host_oor_arch() -> u8 {
+    #[cfg(target_arch = "x86_64")]
+    {
+        0
+    }
+    #[cfg(target_arch = "aarch64")]
+    {
+        3
+    }
+    #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
+    {
+        4
+    }
+}
+
 /// `_nv033275rm`: replays `sw_ctx_load`, global CBs, `sw_bundle_init`,
 /// `sw_veid_bundle_init`, and `sw_method_init` onto the bound Graphics context.
 pub fn replay_init_lists<I: Io>(
@@ -884,7 +922,9 @@ pub fn replay_init_lists<I: Io>(
     if is_pri_error(r) {
         return TIMEOUT;
     }
-    io.write32(0x41_9bd8, (r & 0xffff_f8ff) | 0x300);
+    if let Some(val) = texio_oor_addr_check_value(r, host_oor_arch()) {
+        io.write32(0x41_9bd8, val);
+    }
 
     let st = wait_gr_idle(io);
     if st != NvStatus::OK {
@@ -3644,5 +3684,152 @@ mod tests {
         assert_eq!(out.step, 0);
         assert!(!out.unload_failed);
         assert!(bad_gr.writes.is_empty());
+    }
+
+    #[test]
+    fn texio_oor_addr_check_value_matches_nv033574rm_and_replay_uses_host_arch() {
+        for (mode, init, want) in [
+            (0, 0xffff_ffff, Some(0xffff_f8ff)),
+            (1, 0xaaaa_a7aa, Some(0xaaaa_a3aa)),
+            (2, 0x1234_5678, Some(0x1234_5178)),
+            (3, 0xffff_ffff, Some(0xffff_f9ff)),
+            (4, 0xa5a5_5056, Some(0xa5a5_5756)),
+            (5, 0x1234_5678, None),
+        ] {
+            assert_eq!(
+                texio_oor_addr_check_value(init, mode),
+                want,
+                "mode {mode} mismatch"
+            );
+        }
+
+        struct TexioGr {
+            inner: FakeGr,
+            texio: u32,
+        }
+        impl Io for TexioGr {
+            fn read32(&mut self, offset: u32) -> u32 {
+                if offset == 0x41_9bd8 {
+                    self.texio
+                } else {
+                    self.inner.read32(offset)
+                }
+            }
+            fn write32(&mut self, offset: u32, value: u32) {
+                self.inner.write32(offset, value);
+            }
+            fn delay_us(&mut self, us: u32) {
+                self.inner.delay_us(us);
+            }
+        }
+
+        let mut gr = TexioGr {
+            inner: FakeGr::new(),
+            texio: 0xaaaa_a7aa,
+        };
+        assert_eq!(
+            replay_init_lists(
+                &mut gr,
+                &GoldenRegions::default(),
+                &GlobalCtxBuffers::default()
+            ),
+            NvStatus::OK
+        );
+        let expected = texio_oor_addr_check_value(0xaaaa_a7aa, host_oor_arch()).unwrap();
+        #[cfg(target_arch = "x86_64")]
+        assert_eq!(expected, 0xaaaa_a0aa);
+        #[cfg(target_arch = "aarch64")]
+        assert_eq!(expected, 0xaaaa_a1aa);
+        assert_eq!(
+            gr.inner.writes.iter().find(|&&(r, _)| r == 0x41_9bd8),
+            Some(&(0x41_9bd8, expected))
+        );
+
+        let mut pri_gr = TexioGr {
+            inner: FakeGr::new(),
+            texio: 0xbad0_0001,
+        };
+        assert_eq!(
+            replay_init_lists(
+                &mut pri_gr,
+                &GoldenRegions::default(),
+                &GlobalCtxBuffers::default()
+            ),
+            TIMEOUT
+        );
+        assert!(!pri_gr.inner.writes.iter().any(|&(r, _)| r == 0x41_9bd8));
+    }
+
+    #[test]
+    fn veid_bundle_ready_rereads_gr_status_once_after_timeout_and_fails_closed() {
+        struct FinalCheckGr {
+            reads: u32,
+            delays: u32,
+            final_status: u32,
+            writes: Vec<(u32, u32)>,
+        }
+        impl Io for FinalCheckGr {
+            fn read32(&mut self, offset: u32) -> u32 {
+                if offset == GR_STATUS {
+                    self.reads += 1;
+                    if self.reads <= MAX_POLLS {
+                        0x04
+                    } else {
+                        self.final_status
+                    }
+                } else {
+                    0
+                }
+            }
+            fn write32(&mut self, offset: u32, value: u32) {
+                self.writes.push((offset, value));
+            }
+            fn delay_us(&mut self, us: u32) {
+                self.delays += us;
+            }
+        }
+
+        let mut list = [0u8; 8];
+        crate::le::idx::put_u32(&mut list, 0, 0x0000_0789);
+
+        // Final re-read clears busy bit 2 -> OK and proceeds through all 64 VEIDs.
+        let mut ok_gr = FinalCheckGr {
+            reads: 0,
+            delays: 0,
+            final_status: 0,
+            writes: Vec::new(),
+        };
+        assert_eq!(replay_veid_bundle_list(&mut ok_gr, &list), NvStatus::OK);
+        assert_eq!(ok_gr.reads, MAX_POLLS + 64);
+        assert_eq!(ok_gr.delays, MAX_POLLS);
+        assert_eq!(
+            ok_gr
+                .writes
+                .iter()
+                .filter(|&&(r, _)| r == FE_BUNDLE_ADDR)
+                .count(),
+            64
+        );
+
+        // Final re-read still busy or PRI error -> TIMEOUT without issuing next VEID.
+        for final_status in [0x04, 0xbad0_0001] {
+            let mut fail_gr = FinalCheckGr {
+                reads: 0,
+                delays: 0,
+                final_status,
+                writes: Vec::new(),
+            };
+            assert_eq!(replay_veid_bundle_list(&mut fail_gr, &list), TIMEOUT);
+            assert_eq!(fail_gr.reads, MAX_POLLS + 1);
+            assert_eq!(fail_gr.delays, MAX_POLLS);
+            assert_eq!(
+                fail_gr
+                    .writes
+                    .iter()
+                    .filter(|&&(r, _)| r == FE_BUNDLE_ADDR)
+                    .count(),
+                1
+            );
+        }
     }
 }

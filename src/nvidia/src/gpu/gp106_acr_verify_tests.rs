@@ -8,6 +8,7 @@ use std::vec::Vec;
 /// access, so the read order of `_nv016730rm`/`_nv016938rm` is asserted.
 struct Bus {
     mailboxes: [u32; 2],
+    secondary_mailbox1: Option<u32>,
     reads: Vec<u32>,
     writes: Vec<(u32, u32)>,
     fail_at: Option<u32>,
@@ -16,6 +17,7 @@ impl Bus {
     fn new(first: u32, second: u32) -> Self {
         Self {
             mailboxes: [first, second],
+            secondary_mailbox1: None,
             reads: Vec::new(),
             writes: Vec::new(),
             fail_at: None,
@@ -27,10 +29,18 @@ impl RegisterIo for Bus {
         if self.fail_at == Some(offset) {
             return Err(NvStatus(0x43));
         }
+        let prior_mailbox1_reads = self.reads.iter().filter(|&&r| r == MAILBOX1).count();
         self.reads.push(offset);
         Ok(match offset {
             MAILBOX0 => self.mailboxes[0],
-            MAILBOX1 => self.mailboxes[1],
+            MAILBOX1 => {
+                if prior_mailbox1_reads >= 1 {
+                    if let Some(val) = self.secondary_mailbox1 {
+                        return Ok(val);
+                    }
+                }
+                self.mailboxes[1]
+            }
             other => panic!("unexpected read {other:x}"),
         })
     }
@@ -70,7 +80,7 @@ fn zero_b_reads_mailbox1_again_and_still_fails() {
 
 #[test]
 fn every_other_nonzero_mailbox_reads_mailbox1_once_and_fails() {
-    for value in [0xfe, 1, 0xffff_ffffu32, 0xcafe_beef] {
+    for value in [0xfe, 1, 0xcafe_beef] {
         let mut bus = Bus::new(value, 0);
         let (status, seen) = check_mailbox(&mut bus).unwrap();
         // Nouveau's 0xcafebeef sentinel is not a success here either.
@@ -78,6 +88,56 @@ fn every_other_nonzero_mailbox_reads_mailbox1_once_and_fails() {
         assert_eq!(bus.reads.as_slice(), &[MAILBOX0, MAILBOX1]);
         assert_eq!(seen.secondary, None);
         assert_eq!(seen.first, value);
+    }
+}
+
+#[test]
+fn pri_fault_and_bus_loss_on_mailbox0_fail_closed_without_reading_mailbox1() {
+    for fault in [0xbad0_0001u32, 0xffff_ffffu32] {
+        let mut bus = Bus::new(fault, 0);
+        assert_eq!(
+            check_mailbox(&mut bus),
+            Err(crate::rmapi::status::INVALID_STATE),
+            "fault={fault:#x}"
+        );
+        assert_eq!(bus.reads.as_slice(), &[MAILBOX0], "fault={fault:#x}");
+    }
+}
+
+#[test]
+fn pri_fault_and_bus_loss_on_mailbox1_fail_closed_without_secondary_read() {
+    for first in [0, SECONDARY] {
+        for fault in [0xbad0_0001u32, 0xffff_ffffu32] {
+            let mut bus = Bus::new(first, fault);
+            assert_eq!(
+                check_mailbox(&mut bus),
+                Err(crate::rmapi::status::INVALID_STATE),
+                "first={first:#x} fault={fault:#x}"
+            );
+            assert_eq!(
+                bus.reads.as_slice(),
+                &[MAILBOX0, MAILBOX1],
+                "first={first:#x} fault={fault:#x}"
+            );
+        }
+    }
+}
+
+#[test]
+fn pri_fault_and_bus_loss_on_secondary_mailbox1_fail_closed() {
+    for fault in [0xbad0_0001u32, 0xffff_ffffu32] {
+        let mut bus = Bus::new(SECONDARY, 0x7);
+        bus.secondary_mailbox1 = Some(fault);
+        assert_eq!(
+            check_mailbox(&mut bus),
+            Err(crate::rmapi::status::INVALID_STATE),
+            "fault={fault:#x}"
+        );
+        assert_eq!(
+            bus.reads.as_slice(),
+            &[MAILBOX0, MAILBOX1, MAILBOX1],
+            "fault={fault:#x}"
+        );
     }
 }
 

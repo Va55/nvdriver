@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT
+// SPDX-License-Identifier: LicenseRef-MITNC-1.1
 /* Selected Linux registry base ownership. Behavioral reference: exact580
  * unix/src/registry.c RmReadRegistryDword/regFindRegistryEntry and osapi.c
  * rm_parse_option_string. This does not implement the required NBSI fallback. */

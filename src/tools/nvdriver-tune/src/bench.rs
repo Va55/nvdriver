@@ -532,6 +532,9 @@ type NvmlInitFn = unsafe extern "C" fn() -> c_int;
 type NvmlShutdownFn = unsafe extern "C" fn() -> c_int;
 type NvmlDevByBusFn = unsafe extern "C" fn(*const c_char, *mut *mut c_void) -> c_int;
 type NvmlTotalEccFn = unsafe extern "C" fn(*mut c_void, c_int, c_int, *mut c_ulonglong) -> c_int;
+type NvmlMaxClockFn = unsafe extern "C" fn(*mut c_void, c_int, *mut c_uint) -> c_int;
+/// `NVML_CLOCK_SM` in `nvmlClockType_t`.
+const NVML_CLOCK_SM: c_int = 1;
 
 /// Snapshot of volatile single-bit + double-bit ECC counters from NVML (when installed).
 /// Each counter tracks its own validity (`Option<u64>`) so a failed read is never treated as 0.
@@ -565,6 +568,8 @@ struct NvmlApi {
     shutdown: NvmlShutdownFn,
     dev_by_bus: NvmlDevByBusFn,
     total_ecc: NvmlTotalEccFn,
+    /// `nvmlDeviceGetMaxClockInfo`, optional so a library without it still serves ECC reads.
+    max_clock: Option<NvmlMaxClockFn>,
     // Dropped AFTER `Drop::drop` calls `shutdown`.
     _lib: DlHandle,
 }
@@ -588,6 +593,10 @@ impl NvmlApi {
                     lib.load_sym(c"nvmlDeviceGetTotalEccErrors")?,
                 )
             };
+        // SAFETY: `nvmlDeviceGetMaxClockInfo` is part of the stable `libnvidia-ml.so.1` C ABI
+        // matching `NvmlMaxClockFn`, and `lib` stays alive inside `Self`.
+        let max_clock: Option<NvmlMaxClockFn> =
+            unsafe { lib.load_sym(c"nvmlDeviceGetMaxClockInfo") };
         // SAFETY: `init` is `nvmlInit_v2` loaded from `libnvidia-ml.so.1` and takes no arguments.
         if unsafe { init() } != 0 {
             // `lib` drops here and calls `dlclose`.
@@ -597,11 +606,12 @@ impl NvmlApi {
             shutdown,
             dev_by_bus,
             total_ecc,
+            max_clock,
             _lib: lib,
         })
     }
 
-    fn read_volatile_ecc(&self, bdf: &str) -> Option<EccSnapshot> {
+    fn device(&self, bdf: &str) -> Option<*mut c_void> {
         let c_bdf = CString::new(bdf).ok()?;
         let mut dev: *mut c_void = ptr::null_mut();
         // SAFETY: NVML is initialized for the lifetime of `self`, `c_bdf` is NUL-terminated, and
@@ -609,6 +619,21 @@ impl NvmlApi {
         if unsafe { (self.dev_by_bus)(c_bdf.as_ptr(), &mut dev) } != 0 || dev.is_null() {
             return None;
         }
+        Some(dev)
+    }
+
+    /// The card's maximum SM clock as NVML reports it (the VBIOS boost clock), in MHz.
+    fn read_max_sm_clock_mhz(&self, bdf: &str) -> Option<u32> {
+        let max_clock = self.max_clock?;
+        let dev = self.device(bdf)?;
+        let mut mhz: c_uint = 0;
+        // SAFETY: `dev` is a valid NVML device handle returned above and `mhz` is a valid out-pointer.
+        let rc = unsafe { max_clock(dev, NVML_CLOCK_SM, &mut mhz) };
+        (rc == 0 && mhz != 0).then_some(mhz)
+    }
+
+    fn read_volatile_ecc(&self, bdf: &str) -> Option<EccSnapshot> {
+        let dev = self.device(bdf)?;
         let mut sbe: c_ulonglong = 0;
         let mut dbe: c_ulonglong = 0;
         // NVML_MEMORY_ERROR_TYPE_CORRECTED = 0, UNCORRECTED = 1; NVML_VOLATILE_ECC = 0.
@@ -633,6 +658,12 @@ impl Drop for NvmlApi {
             (self.shutdown)();
         }
     }
+}
+
+/// The card's rated maximum SM (GPC) clock in MHz from `nvmlDeviceGetMaxClockInfo`, which the
+/// driver answers from the card's own VBIOS. `None` when NVML or the query is unavailable.
+pub fn read_max_sm_clock_mhz(bdf: &str) -> Option<u32> {
+    NvmlApi::open()?.read_max_sm_clock_mhz(bdf)
 }
 
 struct TeardownHandles {

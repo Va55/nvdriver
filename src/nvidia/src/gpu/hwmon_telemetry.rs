@@ -61,9 +61,23 @@ pub const UTIL_DOMAIN_FB: u32 = 0x0000_0010;
 pub const CMD_PERF_GET_CURRENT_PSTATE: u32 = 0x2080_2068;
 pub const LEN_PERF_GET_CURRENT_PSTATE: usize = 4;
 
-/// `NV2080_CTRL_CMD_VOLT_RAILS_GET_INFO` (2188 B).
+/// `NV2080_CTRL_CMD_VOLT_RAILS_GET_INFO` (2188 B = `0x0c + 32 * 0x44`).
 pub const CMD_VOLT_RAILS_GET_INFO: u32 = 0x2080_b201;
 pub const LEN_VOLT_RAILS_GET_INFO: usize = 2188;
+/// Header size (`params[0..4]` super, `[4..8]` objMask, `[8]` voltageDomainHAL, `[9..12]` pad).
+pub const VOLT_RAIL_INFO_BASE: usize = 0x0c;
+/// `NV2080_CTRL_VOLT_VOLT_RAIL_INFO` stride (`0x0c + 32 * 0x44 = 0x88c = 2188`).
+pub const VOLT_RAIL_INFO_STRIDE: usize = 0x44;
+/// `voltDomain` offset inside one `NV2080_CTRL_VOLT_VOLT_RAIL_INFO` entry (`0x0c + 0x3d = 0x49`).
+///
+/// Verified against stock `580.178.04` `nv-kernel.o_binary`: `_nv000915rm` (`0x2a55ab`) stores
+/// `_nv060958rm()`'s `voltDomain` at `[rbp+0x101]` (`obj+0x89` relative to struct base `rbp+0x78`),
+/// `_nv060735rm` (`0x9ccb38..0x9ccb47`) copies `obj+0x89`, and `_nv060754rm` (`0x9ceaf0`,
+/// `VOLT_RAIL::getInfo`, stride `0x44` via `_nv060786rm` `0x9cf08b` `rdi + idx * 0x44 + 0x0c`)
+/// writes `obj+0x88 -> +0x3c` (`0x9ceba6`), `obj+0x89 -> +0x3d` (`0x9cebb2..0x9cebbb`), and
+/// `obj+0x8a -> +0x3e` (`0x9cebbe`). The prior `0x3f` (`0x0c + 0x33`) confused `GET_INFO` with the
+/// PMU `BOARDOBJ_SET` serializer `_nv060766rm` (`0x9cf1d1..0x9cf1d9`: `obj+0x89 -> +0x33`).
+pub const VOLT_RAIL_INFO_DOMAIN_OFF: usize = 0x3d;
 
 /// `NV2080_CTRL_CMD_VOLT_RAILS_GET_STATUS` (3232 B).
 pub const CMD_VOLT_RAILS_GET_STATUS: u32 = 0x2080_b202;
@@ -135,6 +149,16 @@ pub struct HwmonSample {
 }
 const _: () = assert!(core::mem::size_of::<HwmonSample>() == 128);
 
+/// Validates a whole-degree temperature returned by GSP-RM `0x2080_0513` (`1..=150 °C`)
+/// and converts it to signed Celsius for `HwmonSample` and `GpuFacts::set_temp_celsius`.
+pub const fn gsp_valid_temp_c(c: u32) -> Option<i32> {
+    if matches!(c, 1..=150) {
+        Some(c as i32)
+    } else {
+        None
+    }
+}
+
 /// A `CLOCK_MONOTONIC` time in nanoseconds as the low 32 bits of its milliseconds ([`HwmonSample::source_time_ms`]).
 pub const fn monotonic_ms(ns: u64) -> u32 {
     (ns / 1_000_000) as u32
@@ -154,7 +178,7 @@ impl HwmonSample {
     /// bit cleared so `/sys/class/hwmon` returns `-ENODATA` instead of publishing
     /// cached fallback defaults (such as 30 C / 830 mV).
     pub fn from_optional_readings(
-        temp_c: Option<u32>,
+        temp_c: Option<i32>,
         power_mw: Option<u32>,
         gpc_khz: Option<u32>,
         mclk_khz: Option<u32>,
@@ -211,10 +235,10 @@ impl HwmonSample {
         }
     }
 
-    /// Populates `temp_mc` and `VALID_TEMP` in-place when `c` is in `1..=150` °C.
-    pub fn set_temp_c(&mut self, c: u32) {
-        if c > 0 && c <= 150 {
-            self.temp_mc = (c * 1000) as i32;
+    /// Populates `temp_mc` and `VALID_TEMP` in-place when `c` is in `-40..=150` °C.
+    pub fn set_temp_c(&mut self, c: i32) {
+        if (super::thermal_power::DIE_TEMP_MIN_C..=150).contains(&c) {
+            self.temp_mc = c * 1000;
             self.valid_mask |= VALID_TEMP;
         }
     }
@@ -985,7 +1009,10 @@ impl VoltRailMap {
         }
         let logic = (0..32u8).find(|&idx| {
             super::gv100_pmu_tables::e32_contains(mask, idx)
-                && buf[0x3f + usize::from(idx) * 0x44] == VOLT_RAIL_DOMAIN_LOGIC
+                && buf[VOLT_RAIL_INFO_BASE
+                    + usize::from(idx) * VOLT_RAIL_INFO_STRIDE
+                    + VOLT_RAIL_INFO_DOMAIN_OFF]
+                    == VOLT_RAIL_DOMAIN_LOGIC
         });
         Some(Self {
             mask,
@@ -1654,6 +1681,19 @@ mod tests {
         assert_eq!(full.gpu_util_pct, 0);
         assert_eq!(full.mem_util_pct, 100);
         assert_eq!(full.valid_mask & VALID_VOLT, 0);
+
+        // Zero and sub-zero cold-ambient temperatures publish valid millidegrees C;
+        // readings outside -40..=150 C stay masked out.
+        let cold_zero = HwmonSample::from_optional_readings(Some(0), None, None, None, None, None);
+        assert_eq!(cold_zero.valid_mask, VALID_TEMP);
+        assert_eq!(cold_zero.temp_mc, 0);
+        let cold_neg = HwmonSample::from_optional_readings(Some(-12), None, None, None, None, None);
+        assert_eq!(cold_neg.valid_mask, VALID_TEMP);
+        assert_eq!(cold_neg.temp_mc, -12_000);
+        let too_cold = HwmonSample::from_optional_readings(Some(-41), None, None, None, None, None);
+        assert_eq!(too_cold.valid_mask, 0);
+        let too_hot = HwmonSample::from_optional_readings(Some(151), None, None, None, None, None);
+        assert_eq!(too_hot.valid_mask, 0);
     }
 
     /// A RUSD buffer of the active profile's size in host memory.
@@ -1898,7 +1938,7 @@ mod tests {
 
         // GET_INFO prefers the logic rail, falling back to its lowest rail if unlabelled.
         for (domain, expected_idx, mv) in [(VOLT_RAIL_DOMAIN_LOGIC, 1, 670), (0, 0, 700)] {
-            info[0x3f + 0x44] = domain;
+            info[VOLT_RAIL_INFO_BASE + VOLT_RAIL_INFO_STRIDE + VOLT_RAIL_INFO_DOMAIN_OFF] = domain;
             let (mask, primary) = parse_volt_rails_info(&info).unwrap();
             assert_eq!((mask, primary), (0b11, expected_idx));
             assert_eq!(decode_volt_rails_status_mv(&st, Some(primary)), Some(mv));

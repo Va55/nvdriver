@@ -9,14 +9,14 @@ import unittest
 from unittest.mock import Mock, call, patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "tools"))
-import oracle_gmc_hs_binary as oracle  # noqa: E402
+import oracle_gmc_falcon as oracle  # noqa: E402
 
 
 class OracleProcessTests(unittest.TestCase):
     def test_sigterm_stops_oracle_child_and_descendant(self):
         wrapper = (
-            "import sys, oracle_gmc_hs_binary as oracle; "
-            "oracle._run_bounded([sys.executable, '-c', *sys.argv[1:]], timeout=30)"
+            "import sys, oracle_gmc_falcon as oracle; "
+            "oracle.run_bounded([sys.executable, '-c', *sys.argv[1:]], timeout=30)"
         )
         child = """
 import os, signal, subprocess, sys
@@ -63,7 +63,7 @@ descendant.wait(timeout=6)
             patch.object(subprocess, "Popen", side_effect=spawn),
             self.assertRaises(SystemExit) as raised,
         ):
-            oracle._run_bounded([sys.executable, "-c", "import time; time.sleep(5)"], timeout=3)
+            oracle.run_bounded([sys.executable, "-c", "import time; time.sleep(5)"], timeout=3)
         self.assertEqual(raised.exception.code, 128 + signal.SIGTERM)
         self.assertIn(self.child.returncode, (-signal.SIGTERM, -signal.SIGKILL))
 
@@ -76,7 +76,7 @@ descendant.wait(timeout=6)
             patch.object(subprocess, "Popen", side_effect=fail_spawn),
             self.assertRaises(SystemExit) as raised,
         ):
-            oracle._run_bounded(["missing-gcc"], timeout=3)
+            oracle.run_bounded(["missing-gcc"], timeout=3)
         self.assertEqual(raised.exception.code, 128 + signal.SIGTERM)
 
     def test_returning_sigterm_before_sigint_during_startup_replays_sigint(self):
@@ -196,7 +196,7 @@ descendant.wait(timeout=6)
 
     def test_sigterm_during_grace_still_sigkills_group(self):
         exc, events = self._run_sigterm_during_grace(
-            lambda: oracle._run_bounded(["gcc"], timeout=120),
+            lambda: oracle.run_bounded(["gcc"], timeout=120),
             SystemExit,
         )
         self.assertEqual(exc.code, 128 + signal.SIGTERM)
@@ -277,7 +277,7 @@ descendant.wait(timeout=6)
             patch.object(os, "killpg") as kill,
             self.assertRaises(type(interrupt)) as raised,
         ):
-            oracle._run_bounded(["gcc"], timeout=120)
+            oracle.run_bounded(["gcc"], timeout=120)
         self.assertIs(raised.exception, interrupt)
         self.assertTrue(popen.call_args.kwargs["start_new_session"])
         self.assertEqual(kill.call_args_list, [call(1234, signal.SIGTERM), call(1234, signal.SIGKILL)])

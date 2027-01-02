@@ -122,14 +122,6 @@ if [ "${NV_RS_FORM}" != 580 ]; then
     for module in "${STOCK_MODESET}" "${STOCK_DRM}"; do
         nv_rs_stock_deps_installed "${KVER}" "${module}" || exit 1
     done
-    # Neither stage can boot the GPU without the release's GSP-RM firmware: checked before the entries are withdrawn
-    # (1b), so the operator can install it and run again with the earlier desktop entry still offered.
-    MISSING_RELEASE_FW="$(nv_rs_release_fw_missing "${KVER}" "${NV_RS_FORM}" "${NV_RS_RELEASE}")"
-    if [ -n "${MISSING_RELEASE_FW}" ]; then
-        echo "error: GSP-RM ${NV_RS_RELEASE} firmware not usable under /lib/firmware:${MISSING_RELEASE_FW}" \
-            "(installed by the ${NV_RS_RELEASE} driver itself); neither stage can boot the GPU without it" >&2
-        exit 1
-    fi
     STOCK_DESC="$(dirname "${STOCK_MODESET}")"
 else
     # The bridge Stage 1 loads must be of the 580 form (NV_RS_MODESET_RELEASE 580.x, its MODULE_VERSION): a bridge built
@@ -186,10 +178,19 @@ nv_rs_check_module_pair "${STAGE}/nvidia_rs_drm.ko" "${STAGE}/nvidia_rs.ko" \
     "the Stage 2 nvidia_rs_drm.ko and nvidia_rs.ko this install installs (with nvidia_rs_modeset.ko)" \
     "${STAGE}/nvidia_rs_modeset.ko" || exit 1
 
-# What a Stage 1 boot needs besides the release files, checked before any entry is withdrawn (1b) so that the earlier
-# desktop entry stays offered while the operator fixes it: the chip's cold-boot ucodes, and the target kernel's image
-# and initramfs, which the entries name (Debian/Ubuntu: initrd.img-KVER; the generic path also takes initramfs-KVER.img).
-nv_rs_boot_ucode_ok "${KVER}" "${PCI_BDF}" "${NV_RS_RELEASE}" "${REPO_ROOT}" "withdrawing the desktop entries" || exit 1
+# What a boot needs besides the modules, checked before any entry is withdrawn (1b) so that the earlier
+# desktop entry stays offered while the operator fixes it: the chip's cold-boot ucodes, the release's GSP-RM firmware,
+# and the target kernel's image and initramfs, which the entries name (Debian/Ubuntu: initrd.img-KVER; the generic
+# path also takes initramfs-KVER.img).
+nv_rs_boot_ucode_ok "${KVER}" "${PCI_BDF}" "${NV_RS_RELEASE}" "${REPO_ROOT}" "withdrawing the desktop entries" \
+    "${STAGE}/nvidia_rs.ko" || exit 1
+# After the check above: installing a driver profile's GSP-RM firmware does not help a chip that profile does not boot.
+MISSING_RELEASE_FW="$(nv_rs_release_fw_missing "${KVER}" "${NV_RS_FORM}" "${NV_RS_RELEASE}" "${PCI_BDF}")"
+if [ -n "${MISSING_RELEASE_FW}" ]; then
+    echo "error: GSP-RM ${NV_RS_RELEASE} firmware not usable under /lib/firmware:${MISSING_RELEASE_FW}" \
+        "(installed by the ${NV_RS_RELEASE} driver itself); neither stage can boot the GPU without it" >&2
+    exit 1
+fi
 # the kernel image the entries name (linux ${BOOT_PREFIX}/vmlinuz-KVER)
 if [ ! -f "/boot/vmlinuz-${KVER}" ]; then
     echo "error: no kernel image /boot/vmlinuz-${KVER}, which the entries boot" >&2
@@ -341,7 +342,7 @@ cat > /etc/udev/rules.d/72-nvidia-rs.rules <<'EOF'
 # evaluates all later admin rules (73-..99-*.rules) before touching the node once;
 # covers boot, install-time refresh, reload, and subsequent PCI rebinds.
 ACTION!="add", GOTO="nv_rs_devnode_policy_end"
-SUBSYSTEM=="nvidia-rs-compat", KERNEL=="nvidiactl|nvidia[0-9]*|nvidia-rs-uvm", GOTO="nv_rs_devnode_policy_apply"
+SUBSYSTEM=="nvidia-rs-compat", KERNEL=="nvidiactl|nvidia[0-9]*|nvidia-rs-rmapi-gpu[0-9]*|nvidia-rs-uvm", GOTO="nv_rs_devnode_policy_apply"
 SUBSYSTEM=="misc", KERNEL=="nvidia-rs-rmapi-ctl|nvidia-rs-rmapi-gpu[0-9]*|nvidia-rs-uvm|nvidia-rs-modeset|nvidia-modeset", GOTO="nv_rs_devnode_policy_apply"
 GOTO="nv_rs_devnode_policy_end"
 LABEL="nv_rs_devnode_policy_apply"
@@ -364,6 +365,7 @@ if [ -d /sys/module/nvidia_rs ]; then
         --subsystem-match=nvidia-rs-compat \
         --sysname-match='nvidiactl' \
         --sysname-match='nvidia[0-9]*' \
+        --sysname-match='nvidia-rs-rmapi-gpu[0-9]*' \
         --sysname-match='nvidia-rs-uvm' || true
     udevadm trigger --action=add \
         --subsystem-match=misc \
@@ -404,7 +406,7 @@ EOF
     declare -f nv_rs_release_args nv_rs_stock_deps nv_rs_load_stock_deps
     if [ "${NV_RS_FORM}" = 580 ]; then
         declare -f nv_rs_stock_580_dkms_ko nv_rs_stock_580_ko nv_rs_stock_580_pair_ko nv_rs_fw_suffixes fw_file_exists \
-            nv_rs_gsp_image_present
+            nv_rs_fw_container nv_rs_chip_family nv_rs_gsp_image_present
         cat <<'EOF'
 if [ "$STAGE" = "stage2" ]; then
     STOCK_MODESET="$(nv_rs_stock_580_ko "$KVER" nvidia-modeset)"

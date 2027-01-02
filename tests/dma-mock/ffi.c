@@ -1,6 +1,7 @@
 #define NV_RS_DMA_HOST_FIXTURE
 #include <stdatomic.h>
 #define nv_rs_dma_context_close fixture_dma_context_close_inner
+#define nv_rs_dma_map fixture_dma_map_inner
 #define nv_rs_dma_unmap fixture_dma_unmap_inner
 #define nv_rs_dma_release fixture_dma_release_inner
 #define nv_rs_dma_sync_cpu fixture_dma_sync_cpu_inner
@@ -8,6 +9,7 @@
 #define nv_rs_pci_put fixture_pci_put
 #include "../../kernel-open/nvidia/dma_adapter.c"
 #undef nv_rs_dma_context_close
+#undef nv_rs_dma_map
 #undef nv_rs_dma_unmap
 #undef nv_rs_dma_release
 #undef nv_rs_dma_sync_cpu
@@ -15,6 +17,7 @@
 #undef nv_rs_pci_put
 
 bool nv_rs_pci_is_removed(struct nv_rs_pci *pci) { return !pci || fixture_pci_is_removed(pci); }
+bool nv_rs_pci_is_disconnected(struct nv_rs_pci *pci) { return !pci || pci->disconnected; }
 void nv_rs_pci_put(struct nv_rs_pci *pci) { if (pci) fixture_pci_put(pci); }
 static atomic_bool fixture_dma_revoked;
 
@@ -49,6 +52,21 @@ void fixture_pci_set_suspend_dma_revoked(struct nv_rs_pci *pci, bool revoked)
 }
 static unsigned fixture_close_failures, fixture_unmap_failures;
 static unsigned fixture_dma_unmaps, fixture_dma_release_calls, fixture_dma_closes, fixture_dma_sync_cpus;
+static int fixture_next_map_error;
+int nv_rs_dma_map(struct nv_rs_dma_context *context,
+                  const struct nv_rs_dma_backing *backing,
+                  struct nv_rs_dma_mapping *result)
+{
+    int rc;
+    if (fixture_next_map_error) {
+        rc = fixture_next_map_error;
+        fixture_next_map_error = 0;
+        return rc;
+    }
+    return fixture_dma_map_inner(context, backing, result);
+}
+void fixture_fail_next_dma_map(int err) { fixture_next_map_error = err; }
+void fixture_next_dma_zero(void) { mock_address_zero = true; }
 int nv_rs_dma_context_close(struct nv_rs_dma_context *context)
 {
     fixture_dma_closes++;
@@ -90,6 +108,8 @@ void fixture_fail_unmaps(unsigned count){fixture_unmap_failures=count;}
 bool nv_rs_pci_is_aer_mmio_blocked(struct nv_rs_pci *p) { return p && p->aer_mmio_blocked; }
 void fixture_pci_set_aer_mmio_blocked(struct nv_rs_pci *p, bool blocked) { p->aer_mmio_blocked = blocked; }
 void fixture_pci_remove(void *value){((struct nv_rs_pci*)value)->removed=true;}
+/* Unplugged, not only unbound. */
+void fixture_pci_disconnect(void *value){struct nv_rs_pci*p=value;p->removed=p->disconnected=true;}
 static bool fixture_dma_pending;
 void fixture_set_dma_pending(bool pending){fixture_dma_pending=pending;}
 void nv_rs_pci_retain_devinit_dma(struct nv_rs_pci *pci){assert(!pci->removed);}
@@ -114,6 +134,8 @@ void fixture_fail_module_gets(unsigned n){atomic_store(&fixture_failed_module_ge
 void *fixture_pci_create(void){struct nv_rs_pci*p=calloc(1,sizeof(*p));if(!p)return NULL;p->refs=1;p->mask=DMA_BIT_MASK(40);p->dev.dma_mask=&p->mask;p->dev.coherent_dma_mask=p->mask;mock_pci=p;return p;}
 int fixture_pci_close(void *value){struct nv_rs_pci*p=value;if(p->refs!=1||p->dma_users||mock_live_allocations)return -EBUSY;free(p);return 0;}
 unsigned fixture_live_dma(void){return mock_live_allocations;}
+/* What the PCI claim frees once the GPU is unplugged. */
+unsigned fixture_free_retained(void *value){struct nv_rs_pci*p=value;unsigned n=nv_rs_dma_context_reap_abandoned(p->abandoned_dma);p->abandoned_dma=NULL;return n;}
 
 unsigned fixture_full_barriers(void){return mock_full_barriers;}
 /* MMIO dispatch mocks for GPU lifetime integration. Actual PCI adapter access
@@ -566,6 +588,7 @@ int fixture_fault_word(unsigned index, unsigned word, u32 *value)
  if(!mock_last_cpu || word>=8 || offset>mock_last_bytes || mock_last_bytes-offset<4)return -EINVAL;
  *value=READ_ONCE(*(u32*)((char*)mock_last_cpu+offset));return 0;
 }
+void fixture_on_dma_rmb(void (*hook)(void)){mock_on_dma_rmb=hook;}
 unsigned fixture_dma_acquires(void){return mock_cpu_barriers;}
 unsigned fixture_dma_releases(void){return mock_device_barriers;}
 

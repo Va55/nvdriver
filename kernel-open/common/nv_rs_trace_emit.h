@@ -50,11 +50,13 @@ enum nv_rs_flip_kind {
 void nv_rs_trace_semsurf(u32 kind, u64 obj, u64 index, u64 a, u64 b, s32 status);
 void nv_rs_trace_kms_flip(u32 kind, u32 head, u64 a, u64 b, s32 status);
 void nv_rs_trace_rm_op(u32 client, u32 escape, u32 id, u32 status);
+void nv_rs_trace_rm_alloc(u32 client, u32 object, u32 class_id, u32 status, u64 size);
 void nv_rs_trace_fail(const char *module, const char *func, s64 value, u32 budget_ms);
 #else
 #define nv_rs_trace_semsurf(...) ((void)0)
 #define nv_rs_trace_kms_flip(...) ((void)0)
 #define nv_rs_trace_rm_op(...) ((void)0)
+#define nv_rs_trace_rm_alloc(...) ((void)0)
 #endif
 
 #define NV_RS_FAIL(module, rc, fmt, ...)                                                    \

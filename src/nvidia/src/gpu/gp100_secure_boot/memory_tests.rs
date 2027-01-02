@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT
+// SPDX-License-Identifier: LicenseRef-MITNC-1.1
 extern crate std;
 use super::{
     super::card::{with_images, Card, PMU, VRAM},

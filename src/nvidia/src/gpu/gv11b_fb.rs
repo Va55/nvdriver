@@ -13,6 +13,7 @@
 //! The polls are bounded by a caller-supplied count; this crate cannot sleep,
 //! so the caller's `RegisterIo` owns any inter-read delay.
 
+use crate::gpu::bar0_poll::{checked, is_pri_fault_word, Wait, WaitError};
 use crate::gpu::registers::RegisterIo;
 use crate::mmu::ramin::Aperture;
 use nv_rs_abi::NvStatus;
@@ -82,8 +83,8 @@ impl Gv11bFbSysmem {
         check_addr(self.flush_phys, FLUSH_ALIGN)?;
         check_addr(self.debug_wr_phys, PAGE_ALIGN)?;
         check_addr(self.debug_rd_phys, PAGE_ALIGN)?;
-        if crate::gpu::gv11b_acr::is_pri_error(debug_buffer(self.debug_wr_phys, aperture))
-            || crate::gpu::gv11b_acr::is_pri_error(debug_buffer(self.debug_rd_phys, aperture))
+        if is_pri_fault_word(debug_buffer(self.debug_wr_phys, aperture))
+            || is_pri_fault_word(debug_buffer(self.debug_rd_phys, aperture))
         {
             return Err(Error::AddressRange);
         }
@@ -124,10 +125,34 @@ fn sys_aperture(aperture: Aperture) -> Result<u32, Error> {
 
 fn read_checked<R: RegisterIo>(io: &mut R, reg: u32) -> Result<u32, Error> {
     let value = io.read32(reg)?;
-    if crate::gpu::gv11b_acr::is_pri_error(value) {
+    if is_pri_fault_word(value) {
         return Err(Error::Io(NvStatus(0xffff)));
     }
     Ok(value)
+}
+
+fn wait_reg<R: RegisterIo, D: FnMut(u32)>(
+    io: &mut R,
+    reg: u32,
+    polls: u32,
+    step_us: u32,
+    mut delay: D,
+    ready: impl FnMut(u32) -> bool,
+) -> Result<(), Error> {
+    if polls == 0 {
+        return Err(Error::Timeout);
+    }
+    Wait {
+        tries: polls,
+        step_us,
+    }
+    .until(io, |io| checked(io.read32(reg)?), |_, us| delay(us), ready)
+    .map(|_| ())
+    .map_err(|err| match err {
+        WaitError::TimeOver(_) => Error::Timeout,
+        WaitError::GpuGone | WaitError::ReadFailed(_) => Error::Io(NvStatus(0xffff)),
+        WaitError::Status(status) => Error::Io(status),
+    })
 }
 
 /// Reads `reg` up to `polls` times until `reg & mask` is non-zero (`set`)
@@ -139,12 +164,7 @@ fn poll<R: RegisterIo>(
     set: bool,
     polls: u32,
 ) -> Result<(), Error> {
-    for _ in 0..polls {
-        if (read_checked(io, reg)? & mask != 0) == set {
-            return Ok(());
-        }
-    }
-    Err(Error::Timeout)
+    wait_reg(io, reg, polls, 0, |_| {}, |v| (v & mask != 0) == set)
 }
 
 fn set_bits<R: RegisterIo>(io: &mut R, reg: u32, mask: u32, bits: u32) -> Result<(), Error> {
@@ -158,18 +178,17 @@ fn set_bits<R: RegisterIo>(io: &mut R, reg: u32, mask: u32, bits: u32) -> Result
 pub fn privring_enumerate_with_delay<R: RegisterIo, D: FnMut(u32)>(
     io: &mut R,
     polls: u32,
-    mut delay: D,
+    delay: D,
 ) -> Result<(), Error> {
     io.write32(PRI_RINGMASTER_COMMAND, PRI_RINGMASTER_ENUMERATE_AND_START)?;
-    for i in 0..polls {
-        if read_checked(io, PRI_RINGMASTER_COMMAND)? == 0 {
-            return Ok(());
-        }
-        if i + 1 < polls {
-            delay(PRIVRING_POLL_DELAY_US);
-        }
-    }
-    Err(Error::Timeout)
+    wait_reg(
+        io,
+        PRI_RINGMASTER_COMMAND,
+        polls,
+        PRIVRING_POLL_DELAY_US,
+        delay,
+        |v| v == 0,
+    )
 }
 
 /// Starts privring enumeration and waits for the command to clear.

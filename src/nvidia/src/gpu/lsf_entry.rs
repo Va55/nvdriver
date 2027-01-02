@@ -60,6 +60,42 @@ pub struct Placement {
     /// and, for a loader client, the reservation that follows it.
     pub span_bytes: u32,
 }
+
+impl Placement {
+    pub(super) fn calculate(
+        cursor: u32,
+        image_bytes: u32,
+        embedded_boot_data: Option<u32>,
+    ) -> Result<Self, Error> {
+        let lsb_offset = align(cursor, 256)?;
+        let image_offset = align(lsb_offset.checked_add(240).ok_or(Error::Overflow)?, 4096)?;
+        let image_end = image_offset
+            .checked_add(image_bytes)
+            .ok_or(Error::Overflow)?;
+        Ok(match embedded_boot_data {
+            None => {
+                let bootloader_data_offset = align(image_end, 256)?;
+                let next_offset = bootloader_data_offset
+                    .checked_add(256)
+                    .ok_or(Error::Overflow)?;
+                Placement {
+                    lsb_offset,
+                    image_offset,
+                    bootloader_data_offset,
+                    next_offset,
+                    span_bytes: next_offset - image_offset,
+                }
+            }
+            Some(offset) => Placement {
+                lsb_offset,
+                image_offset,
+                bootloader_data_offset: image_offset.checked_add(offset).ok_or(Error::Overflow)?,
+                next_offset: image_end,
+                span_bytes: image_bytes,
+            },
+        })
+    }
+}
 /// The words of a loader descriptor that043182 and028607 read, named by their
 /// offset in the 0x28c-byte layout.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -142,26 +178,109 @@ impl Segments {
     /// 6, then `n` more, then one word. The sums are the original's, wrapping
     /// as its 32-bit arithmetic does.
     pub fn parse(record: &[u8]) -> Result<Self, Error> {
+        Self::parse_inner(record, None)
+    }
+
+    /// Checked variant of [`Self::parse`] that rejects 32-bit wrap-around in the
+    /// accumulated ucode/data sizes and verifies every segment `(offset, size)` range
+    /// fits within `image_bytes` (including zero-sized offsets).
+    ///
+    /// Intentional hardening (stock divergence SD-3844): stock `_nv043182rm` uses wrapping
+    /// 32-bit addition (`Self::parse`), whereas WPR preflight rejects overflow/OOB descriptors.
+    pub fn parse_checked(record: &[u8], image_bytes: u32) -> Result<Self, Error> {
+        Self::parse_inner(record, Some(image_bytes))
+    }
+
+    fn parse_inner(record: &[u8], image_bytes: Option<u32>) -> Result<Self, Error> {
         let word = |index: usize| field(record, index * 4);
+        let add = |acc: u32, term: u32| {
+            if image_bytes.is_some() {
+                acc.checked_add(term).ok_or(Error::Descriptor)
+            } else {
+                Ok(acc.wrapping_add(term))
+            }
+        };
+        let check_range = |offset: u32, size: u32| -> Result<(), Error> {
+            if let Some(limit) = image_bytes {
+                if offset.checked_add(size).is_none_or(|end| end > limit) {
+                    return Err(Error::Descriptor);
+                }
+            }
+            Ok(())
+        };
         let count = word(4)? as usize;
         let last = count
             .checked_mul(4)
             .and_then(|n| n.checked_add(6))
             .filter(|index| index.checked_mul(4).is_some_and(|end| end < record.len()))
             .ok_or(Error::Descriptor)?;
-        let bootloader_code_size = word(1)?;
+        // Intentional hardening (SD-3844): cap checked application descriptors so the
+        // pairwise overlap check below is bounded: at most 3 + 2 * 32 = 67 segments, i.e.
+        // at most 2,211 pair comparisons. The check is O(n^2) in the segment count, not O(1).
+        const MAX_CHECKED_APPLICATIONS: usize = 32;
+        if image_bytes.is_some() && count > MAX_CHECKED_APPLICATIONS {
+            return Err(Error::Descriptor);
+        }
+        let seg_at = |k: usize| -> Result<(u32, u32), Error> {
+            match k {
+                0 => Ok((word(0)?, word(1)?)),
+                1 => Ok((word(2)?, word(3)?)),
+                n if n < 2 + 2 * count => {
+                    let i = n - 2;
+                    Ok((word(5 + 2 * i)?, word(6 + 2 * i)?))
+                }
+                n if n == 2 + 2 * count => Ok((word(last - 1)?, word(last)?)),
+                _ => Err(Error::Descriptor),
+            }
+        };
+        let (bootloader_code_offset, bootloader_code_size) = seg_at(0)?;
+        let (bootloader_data_offset, bootloader_data_size) = seg_at(1)?;
+        if image_bytes.is_some() && (bootloader_code_offset != 0 || bootloader_code_size == 0) {
+            return Err(Error::Descriptor);
+        }
+        check_range(bootloader_code_offset, bootloader_code_size)?;
+        check_range(bootloader_data_offset, bootloader_data_size)?;
         let mut ucode_size = bootloader_code_size;
-        let mut data_size = word(3)?;
+        let mut data_size = bootloader_data_size;
         for index in 0..count {
-            ucode_size = ucode_size.wrapping_add(word(6 + 2 * index)?);
-            data_size = data_size.wrapping_add(word(2 * count + 6 + 2 * index)?);
+            let (code_off, code_size) = seg_at(2 + index)?;
+            check_range(code_off, code_size)?;
+            ucode_size = add(ucode_size, code_size)?;
+            let (data_off, seg_data_size) = seg_at(2 + count + index)?;
+            check_range(data_off, seg_data_size)?;
+            data_size = add(data_size, seg_data_size)?;
+        }
+        // Range-check the trailing segment here; tail_size is added to ucode_size once in Ok(Self).
+        let (tail_off, tail_size) = seg_at(2 + 2 * count)?;
+        check_range(tail_off, tail_size)?;
+        if image_bytes.is_some() {
+            // Intentional hardening (SD-3844): reject overlapping non-empty segments in
+            // preflight so malformed descriptors cannot alias bootloader and application ranges.
+            let total_segs = 3 + 2 * count;
+            for a in 0..total_segs {
+                let (a_off, a_sz) = seg_at(a)?;
+                if a_sz == 0 {
+                    continue;
+                }
+                let a_end = a_off.checked_add(a_sz).ok_or(Error::Descriptor)?;
+                for b in (a + 1)..total_segs {
+                    let (b_off, b_sz) = seg_at(b)?;
+                    if b_sz == 0 {
+                        continue;
+                    }
+                    let b_end = b_off.checked_add(b_sz).ok_or(Error::Descriptor)?;
+                    if a_off < b_end && b_off < a_end {
+                        return Err(Error::Descriptor);
+                    }
+                }
+            }
         }
         Ok(Self {
-            ucode_size: ucode_size.wrapping_add(word(last)?),
+            ucode_size: add(ucode_size, tail_size)?,
             data_size,
             bootloader_code_size,
-            bootloader_data_offset: word(2)?,
-            bootloader_data_size: word(3)?,
+            bootloader_data_offset,
+            bootloader_data_size,
         })
     }
 }
@@ -177,7 +296,7 @@ pub struct Entry<'a> {
     policy: Policy,
     placement: Option<Placement>,
 }
-fn align(value: u32, alignment: u32) -> Result<u32, Error> {
+pub(super) fn align(value: u32, alignment: u32) -> Result<u32, Error> {
     value
         .checked_add(alignment - 1)
         .map(|n| n & !(alignment - 1))
@@ -249,35 +368,11 @@ impl<'a> Entry<'a> {
     /// 256-byte bootloader-data area after its image; a segment-table client
     /// keeps the bootloader data inside the image and reserves nothing.
     pub fn place(&mut self, cursor: u32) -> Result<Placement, Error> {
-        let lsb_offset = align(cursor, 256)?;
-        let image_offset = align(lsb_offset.checked_add(240).ok_or(Error::Overflow)?, 4096)?;
-        let image_end = image_offset
-            .checked_add(self.image_bytes)
-            .ok_or(Error::Overflow)?;
-        let placement = match self.format {
-            Format::Loader(_) => {
-                let bootloader_data_offset = align(image_end, 256)?;
-                let next_offset = bootloader_data_offset
-                    .checked_add(256)
-                    .ok_or(Error::Overflow)?;
-                Placement {
-                    lsb_offset,
-                    image_offset,
-                    bootloader_data_offset,
-                    next_offset,
-                    span_bytes: next_offset - image_offset,
-                }
-            }
-            Format::Segments(segments) => Placement {
-                lsb_offset,
-                image_offset,
-                bootloader_data_offset: image_offset
-                    .checked_add(segments.bootloader_data_offset)
-                    .ok_or(Error::Overflow)?,
-                next_offset: image_end,
-                span_bytes: self.image_bytes,
-            },
+        let embedded = match self.format {
+            Format::Loader(_) => None,
+            Format::Segments(segments) => Some(segments.bootloader_data_offset),
         };
+        let placement = Placement::calculate(cursor, self.image_bytes, embedded)?;
         self.placement = Some(placement);
         Ok(placement)
     }

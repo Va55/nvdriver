@@ -53,9 +53,53 @@ pub const PRECHARGE_SEQUENCE: [u32; 14] = [
     0,
 ];
 
+/// stock divergence SD-5459. Experimental V100 DBI workaround. Preserve the precharge
+/// script's traffic stop, resume, timestamp slots and termination.
+/// The tested VBIOS has these addresses at offsets 0x8fad and 0x8a22.
+/// Their DBI roles are inferred from paired readback and data tests.
+pub const V100_MR: u32 = 0x009a_0300;
+pub const V100_FBIO: u32 = 0x009a_0594;
+/// In the decoded GV100 PMU image from 580.178.04, the three-word
+/// 0x21 path at 0xdbde passes its operands to 0xe019. Opcode 0x2e at
+/// 0xdc00 passes the delay to 0x1b07. Both 1000 counts are experimental.
+/// We have no stock trace of this pair or a specified minimum delay.
+pub const V100_DBI_SEQUENCE: [u32; 22] = [
+    0x0002_0034,
+    10,
+    0x0003_0020,
+    1,
+    0,
+    0x0003_0021,
+    V100_MR,
+    0,
+    0x0002_002e,
+    1000,
+    0x0003_0021,
+    V100_FBIO,
+    0,
+    0x0002_002e,
+    1000,
+    0x0003_0020,
+    0,
+    0,
+    0x0002_0034,
+    11,
+    0x0002_0016,
+    0,
+];
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn v100_dbi_writes_only_the_two_observed_words_while_stopped() {
+        let s = V100_DBI_SEQUENCE;
+        assert_eq!(&s[..5], &PRECHARGE_SEQUENCE[..5]);
+        assert_eq!(&s[5..10], &[0x30021, 0x9a0300, 0, 0x2002e, 1000]);
+        assert_eq!(&s[10..15], &[0x30021, 0x9a0594, 0, 0x2002e, 1000]);
+        assert_eq!(&s[15..], &PRECHARGE_SEQUENCE[7..]);
+    }
 
     /// `CONFIG0` as read on a Tesla V100 PCIe (VBIOS value and after stock) and on a Quadro GV100.
     #[test]

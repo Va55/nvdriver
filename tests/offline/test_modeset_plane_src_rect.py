@@ -91,6 +91,7 @@ struct drm_framebuffer {
     u64 modifier;
     const struct drm_format_info *format;
     struct drm_gem_object *obj[4];
+    struct { u32 id; } base;
 };
 struct scatterlist { u64 len; };
 struct sg_table { unsigned int nents; struct scatterlist *sgl; };
@@ -102,9 +103,13 @@ struct nv_rs_kms_memory {
     u32 surface_layout;
     u32 log2_gobs_per_block_y;
     u32 pitch_in_blocks;
+    u8 no_scanout;
+    u32 rm_ctxdma_handle;
 };
 #include "nv_rs_surface_valid.h"
 #define DRM_FORMAT_MOD_INVALID NV_RS_DRM_MOD_INVALID
+#define READ_ONCE(x) (x)
+#define smp_load_acquire(p) (*(p))
 struct nv_rs_gem_object {
     struct drm_gem_object base;
     enum nv_rs_gem_kind kind;
@@ -138,7 +143,8 @@ static inline struct nv_rs_gem_object *to_nv_gem(struct drm_gem_object *obj) {
 }
 struct drm_crtc { int id; };
 struct drm_crtc_state { int dummy; };
-struct drm_plane { enum drm_plane_type type; struct drm_device *dev; };
+struct drm_plane { enum drm_plane_type type; struct drm_device *dev; struct { u32 id; } base; };
+#define pr_warn_ratelimited(...) ((void)0)
 #define to_nv_drm_dev(dev) (&(dev)->nv)
 #define sg_dma_len(sg) ((sg)->len)
 static u64 drm_format_info_min_pitch(const struct drm_format_info *fmt,
@@ -467,6 +473,14 @@ int main(void) {
     nv_rs_drm_atomic_state_t st = { .ps = &ps, .cs = &cs };
     assert(nv_rs_plane_atomic_check(&primary, &st) == 0);
 
+    /* Memory that display cannot reach is refused, but not once its ContextDma is published. */
+    struct nv_rs_kms_memory mem = { .no_scanout = 1 };
+    struct nv_rs_gem_object gem = { .base = direct_gem.base, .kind = NV_RS_GEM_NVKMS, .kms_mem = &mem };
+    fb.nv_gem = &gem;
+    assert(nv_rs_plane_atomic_check(&primary, &st) == -EINVAL);
+    mem.rm_ctxdma_handle = 1;
+    assert(nv_rs_plane_atomic_check(&primary, &st) == 0);
+
     /* Fractional src_x is rejected. */
     ps.src_x = (1920U << 16) | 0x8000U;
     assert(nv_rs_plane_atomic_check(&primary, &st) == -EINVAL);
@@ -698,6 +712,7 @@ int main(void) {
 
         detached_dev.nv.kms_dev = NULL;
 
+        /* Every atomic check below enters once more, for no_scanout, and leaves kms_mem alone without a device. */
         /* Implicit NV_RS_GEM_NVKMS on detached device: -ENODEV, balanced enter/exit, ref=0. */
         reset_kms_counters();
         dfb = nv_rs_fb_create(&detached_dev, &file, &fmt, &cmd);
@@ -707,16 +722,16 @@ int main(void) {
 
         reset_kms_counters();
         assert(nv_rs_plane_atomic_check(&det_primary, &det_st) == -ENODEV);
-        assert(kms_depth == 0 && kms_enter_calls == 1 && kms_exit_calls == 1);
+        assert(kms_depth == 0 && kms_enter_calls == 2 && kms_exit_calls == 2);
 
         reset_kms_counters();
         assert(nv_rs_plane_atomic_check(&det_cursor, &det_cst) == -ENODEV);
-        assert(kms_depth == 0 && kms_enter_calls == 1 && kms_exit_calls == 1);
+        assert(kms_depth == 0 && kms_enter_calls == 2 && kms_exit_calls == 2);
 
         det_cs.fb = &det_cursor_explicit_fb.base;
         reset_kms_counters();
         assert(nv_rs_plane_atomic_check(&det_cursor, &det_cst) == 0);
-        assert(kms_depth == 0 && kms_enter_calls == 0 && kms_exit_calls == 0);
+        assert(kms_depth == 0 && kms_enter_calls == 1 && kms_exit_calls == 1);
 
         /* Explicit modifier never enters SRCU in layout resolution or touches poisoned kms_mem. */
         cmd.flags = DRM_MODE_FB_MODIFIERS;
@@ -737,7 +752,7 @@ int main(void) {
         det_ps.fb = &det_explicit_fb.base;
         reset_kms_counters();
         assert(nv_rs_plane_atomic_check(&det_primary, &det_st) == 0);
-        assert(kms_depth == 0 && kms_enter_calls == 0 && kms_exit_calls == 0);
+        assert(kms_depth == 0 && kms_enter_calls == 1 && kms_exit_calls == 1);
 
         /* Foreign scannable dma-buf stays separate: no SRCU enter, succeeds cleanly. */
         cmd.handles[0] = 2U;
@@ -746,7 +761,7 @@ int main(void) {
         assert(!IS_ERR(dfb));
         det_ps.fb = dfb;
         assert(nv_rs_plane_atomic_check(&det_primary, &det_st) == 0);
-        assert(kms_depth == 0 && kms_enter_calls == 0 && kms_exit_calls == 0);
+        assert(kms_depth == 0 && kms_enter_calls == 1 && kms_exit_calls == 1);
         drm_gem_object_put(dfb->obj[0]);
         free(dfb);
         assert(dmabuf.base.refs == 0);

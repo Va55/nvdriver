@@ -1,6 +1,6 @@
 {
 "object": "nv-kernel.o_binary",
-"sha256": "1457a5aafe7d7bba72d036eb432a04e6cda927cf39b9081f2d5131da8a02be5a",
+"sha256": "c8b97a974b05d6566d8c4f8aad48e9364ea34fdd6f242c23ad05c69fe1a70cbb",
 "class_def_name_field": true,
 "resource_list": {
 "section": ".data",

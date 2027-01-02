@@ -4,12 +4,20 @@
    "bytes": 18278552,
    "sha256": "db14c665049472a75bc2f1f1ba8f96345da76188aa9debc287c694445a3f19f2"
   },
+  "gsp_tu10x.bin": {
+   "bytes": 16700304,
+   "sha256": "29e794f2826c441390a24d92b65476e18000e256a036b075a98b14002fc4693d"
+  },
   "ucodes_ga10x.bin": {
    "bytes": 56128512,
    "sha256": "bbd68cb1b51f074e2d91107ed3dd10e813bbeadc6947859690f92331625cf58c"
+  },
+  "ucodes_tu10x.bin": {
+   "bytes": 12532480,
+   "sha256": "ea49202bbab8edd513d532d6b6c5ca1d88475311fb224e0ac9bdba61035060b5"
   }
  },
- "nv_kernel_sha256": "1457a5aafe7d7bba72d036eb432a04e6cda927cf39b9081f2d5131da8a02be5a",
+ "nv_kernel_sha256": "c8b97a974b05d6566d8c4f8aad48e9364ea34fdd6f242c23ad05c69fe1a70cbb",
  "ogkm": "open-gpu-kernel-modules@620.73.04",
  "version": "620.73.04"
 }

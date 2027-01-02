@@ -132,6 +132,34 @@ pub trait FlushServices: RegisterIo {
     fn flush_page(&mut self) -> Result<Result<u64, NvStatus>, NvStatus>;
 }
 
+/// Puts the page of system memory at `address` in [`FLUSH_ADDRESS_REGISTER`] and reads it back
+/// (`kmemsysProgramSysmemFlushBuffer_GM107`: bits 39:8).
+pub fn set_flush_address<S: RegisterIo>(io: &mut S, address: u64) -> Result<(), NvStatus> {
+    write_flush_register(io, flush_register_value(address)?)
+}
+
+/// What [`FLUSH_ADDRESS_REGISTER`] holds for a page at `address`, if it can.
+pub fn flush_register_value(address: u64) -> Result<u32, NvStatus> {
+    if address == 0 || !address.is_multiple_of(FLUSH_BYTES) || address > FLUSH_ADDRESS_LIMIT {
+        return Err(crate::rmapi::status::INVALID_ADDRESS);
+    }
+    Ok((address >> FLUSH_ADDRESS_SHIFT) as u32)
+}
+
+/// Takes the page out of [`FLUSH_ADDRESS_REGISTER`]. The page may be freed only after `Ok`: until
+/// the register reads 0 the GPU may still use it.
+pub fn clear_flush_address<S: RegisterIo>(io: &mut S) -> Result<(), NvStatus> {
+    write_flush_register(io, 0)
+}
+
+fn write_flush_register<S: RegisterIo>(io: &mut S, value: u32) -> Result<(), NvStatus> {
+    io.write32(FLUSH_ADDRESS_REGISTER, value)?;
+    if io.read32(FLUSH_ADDRESS_REGISTER)? != value {
+        return Err(crate::rmapi::status::INVALID_STATE);
+    }
+    Ok(())
+}
+
 /// `_nv041589rm` with the GV100 KernelMemorySystem function at +160,
 /// `_nv041625rm`: programs the address of a page of system memory into
 /// `FLUSH_ADDRESS_REGISTER`, allocating the page on the first call.
@@ -312,6 +340,69 @@ pub fn acr_construct_gv100(inputs: AcrConstruct) -> AcrBytes {
         acr.byte_37b = true;
     }
     acr
+}
+
+#[cfg(test)]
+mod flush_address_tests {
+    use super::*;
+    use crate::rmapi::status;
+
+    struct Io {
+        value: u32,
+        ignore_writes: bool,
+    }
+
+    impl RegisterIo for Io {
+        fn read32(&mut self, offset: u32) -> Result<u32, NvStatus> {
+            assert_eq!(offset, FLUSH_ADDRESS_REGISTER);
+            Ok(self.value)
+        }
+        fn write32(&mut self, offset: u32, value: u32) -> Result<(), NvStatus> {
+            assert_eq!(offset, FLUSH_ADDRESS_REGISTER);
+            if !self.ignore_writes {
+                self.value = value;
+            }
+            Ok(())
+        }
+    }
+
+    /// Stock 580.178.04 on a Tesla M10 [T] finds the last driver's 0xff2240 and writes 0xff3790.
+    #[test]
+    fn the_flush_address_replaces_the_last_drivers_and_is_confirmed() {
+        let mut io = Io {
+            value: 0xff_2240,
+            ignore_writes: false,
+        };
+        assert_eq!(set_flush_address(&mut io, 0xff37_9000), Ok(()));
+        assert_eq!(io.value, 0xff_3790);
+        assert_eq!(clear_flush_address(&mut io), Ok(()));
+        assert_eq!(io.value, 0);
+
+        let mut stuck = Io {
+            value: 0xff_2240,
+            ignore_writes: true,
+        };
+        assert_eq!(
+            set_flush_address(&mut stuck, 0xff37_9000),
+            Err(status::INVALID_STATE)
+        );
+        assert_eq!(clear_flush_address(&mut stuck), Err(status::INVALID_STATE));
+    }
+
+    #[test]
+    fn a_flush_address_the_register_cannot_hold_is_not_written() {
+        for address in [0, 0xff37_9100, 1 << 40] {
+            let mut io = Io {
+                value: 0xff_2240,
+                ignore_writes: false,
+            };
+            assert_eq!(
+                set_flush_address(&mut io, address),
+                Err(status::INVALID_ADDRESS)
+            );
+            assert_eq!(io.value, 0xff_2240);
+        }
+    }
 }
 
 #[cfg(test)]

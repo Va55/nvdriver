@@ -468,7 +468,7 @@ impl Entry {
             return false;
         }
         let mut r = ns::Rearm::default();
-        while !r.enabled && r.services < ns::STALL_REARM_ROUNDS {
+        while r.should_retry(ns::STALL_REARM_ROUNDS) {
             // SAFETY: Caller holds `nv_rs_rmapi_lock`; `EventsLock` is not held.
             unsafe { crate::rmapi_node::service_gpu_interrupts(gpu) };
             let (stop, race_log) = {

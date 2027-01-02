@@ -27,17 +27,24 @@ def main():
     fixture = root / 'tests/file-cleanup/libos_oom_fixture.rs'
     text = source.read_text()
     method = re.search(r'^    fn libos_init\([^{}]*\{.*?^    \}', text, re.M | re.S)
-    logs = re.search(r'^const LOGS_GMC:.*?^\];', text, re.M | re.S)
+    # the per-LibOS-version log tables (each ends at the first line ending in `;`) and their selector
+    logs = [re.search(rf'^const {name}:.*?;$', text, re.M | re.S) for name in ('LOGS_GMC_LIBOS2', 'LOGS_GMC_LIBOS3')]
+    # the 580 path's ring-name tables and the mirror size that libos_init uses
+    ring_names = re.findall(r'^const (?:LOGS_TU|LOGS_580|LOG_MIRROR_RINGS|LOG_MIRROR_BYTES):[^\n]+;', text, re.M)
+    # the methods libos_init calls besides the fixture's stand-ins
+    helpers = [re.search(rf'^    fn {name}\(.*?^    \}}', text, re.M | re.S)
+               for name in ('logs_gmc', 'stat_queue_offset_gmc')]
     zfb_heap = re.search(r'^const ZERO_FB_GSP_HEAP_BYTES:[^\n]+;', text, re.M)
     uses_heap = method is not None and 'ZERO_FB_GSP_HEAP_BYTES' in method[0]
-    if method is None or logs is None or (uses_heap and zfb_heap is None):
-        raise RuntimeError('Actual native LibOS method/log table/heap constant missing')
+    if method is None or None in logs or None in helpers or len(ring_names) != 4 or (uses_heap and zfb_heap is None):
+        raise RuntimeError('Actual native LibOS method/log tables/helpers/heap constant missing')
     # the OOM report region and its setup helper; absence is allowed only to execute the original
     # missing-buffer regression
     extra = [re.search(rf'^    fn {name}\([^{{}}]*\{{.*?^    \}}', text, re.M | re.S)
              for name in ('append_oom_report', 'setup_oom_report')]
-    code = ((zfb_heap[0] if uses_heap else '') + '\n' + logs[0] + '\nimpl Ga10xGsp {\n'
-            + method[0] + '\n' + '\n'.join(m[0] for m in extra if m) + '\n}\n')
+    code = ((zfb_heap[0] if uses_heap else '') + '\n' + '\n'.join([m[0] for m in logs] + ring_names)
+            + '\nimpl Ga10xGsp {\n' + '\n'.join(m[0] for m in helpers) + '\n' + method[0] + '\n'
+            + '\n'.join(m[0] for m in extra if m) + '\n}\n')
     build = run_process_group(
         ['cargo', 'build', '--offline', '-p', 'nv-rs-core', '--message-format=json'],
         cwd=root,

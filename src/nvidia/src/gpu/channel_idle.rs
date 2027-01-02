@@ -9,15 +9,45 @@
 
 use crate::mmu::gv100_channel::channel_status_flags;
 
-/// The busy bit of `NV_PCCSR_CHANNEL` (`0x800004 + 8 * ChID`), up to Turing.
-pub fn ccsr_busy(status: u32) -> bool {
-    channel_status_flags(status) & 2 != 0
+/// What a channel's status register says.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Status {
+    /// The channel runs or has work that waits.
+    pub busy: bool,
+    /// It is on a PBDMA or an engine.
+    pub loaded: bool,
+    /// It can get onto the hardware.
+    pub enabled: bool,
 }
 
-/// `NV_CHRAM_CHANNEL_BUSY` (hwref/ampere/ga100/dev_runlist.h). `ENG_BUSY` (bit 11) is clear while the channel waits for
-/// its turn: measured on GA103 with two CUDA programs, each kept `BUSY` set all the time and `ENG_BUSY` half of it.
-pub const fn chram_busy(status: u32) -> bool {
-    status >> 3 & 1 != 0
+impl Status {
+    /// The channel does no work and cannot start any. A hung kernel's channel stays busy for good after GSP-RM took it
+    /// off the hardware and disabled it (measured on an RTX 2080 with 580.178.04 and 620.85.02 firmware).
+    pub const fn ended(self) -> bool {
+        !self.enabled && !(self.busy && self.loaded)
+    }
+}
+
+/// `NV_PCCSR_CHANNEL` (`0x800004 + 8 * ChID`), up to Turing. Its `STATUS` is idle (0), one of four pending states, or
+/// from `ON_PBDMA` (5) on one on the hardware (open-gpu-doc, manuals/turing/tu104/dev_fifo.ref.txt).
+pub fn ccsr_status(word: u32) -> Status {
+    let flags = channel_status_flags(word);
+    Status {
+        busy: flags & 2 != 0,
+        loaded: word >> 24 & 15 >= 5,
+        enabled: flags & 1 != 0,
+    }
+}
+
+/// `NV_CHRAM_CHANNEL`, its `ENABLE`, `BUSY`, `ON_PBDMA` and `ON_ENG` (hwref/ampere/ga100/dev_runlist.h). `ENG_BUSY`
+/// (bit 11) is clear while the channel waits for its turn: measured on GA103 with two CUDA programs, each kept `BUSY` set
+/// all the time and `ENG_BUSY` half of it.
+pub const fn chram_status(word: u32) -> Status {
+    Status {
+        busy: word >> 3 & 1 != 0,
+        loaded: word >> 6 & 3 != 0,
+        enabled: word >> 1 & 1 != 0,
+    }
 }
 
 /// A program that sent no work for this long, with none unfinished, is idle.
@@ -43,7 +73,7 @@ impl Activity {
         }
     }
 
-    /// `put`: the channel's `GP_PUT`; `busy`: the busy bit of its status ([`ccsr_busy`], [`chram_busy`]). `None`, not
+    /// `put`: the channel's `GP_PUT`; `busy`: the busy bit of its status ([`Status::busy`]). `None`, not
     /// readable, is neither idle nor seen in use: its memory stays where it is.
     pub fn sample(&mut self, now_ns: u64, put: Option<u32>, busy: Option<bool>) {
         if busy == Some(true) {
@@ -85,7 +115,8 @@ mod tests {
             (0x1a00_0003, true), // waits for the engine
             (0x0000_0003, false),
         ] {
-            assert_eq!(ccsr_busy(word), busy, "{word:#x}");
+            let status = ccsr_status(word);
+            assert_eq!((status.busy, status.enabled), (busy, true), "{word:#x}");
         }
         for (word, busy) in [
             (0x88a, true),  // runs
@@ -93,8 +124,29 @@ mod tests {
             (0x0c6, false), // done, still loaded
             (0x002, false), // enabled only
         ] {
-            assert_eq!(chram_busy(word), busy, "{word:#x}");
+            let status = chram_status(word);
+            assert_eq!((status.busy, status.enabled), (busy, true), "{word:#x}");
         }
+    }
+
+    #[test]
+    fn a_channel_has_ended_when_it_is_disabled_and_does_not_run() {
+        // Recorded on an RTX 2080 after GSP-RM ended a hung kernel: busy, but only pending.
+        assert!(ccsr_status(0x1200_0000).ended());
+        // Not recorded: the words above without their enable bit, and the last pending and the first loaded state.
+        for (word, ended) in [
+            (0x0000_0002, true),
+            (0x1400_0000, true),
+            (0x1500_0000, false),
+            (0x1700_0002, false),
+        ] {
+            assert_eq!(ccsr_status(word).ended(), ended, "{word:#x}");
+        }
+        for (word, ended) in [(0x0c4, true), (0x108, true), (0x888, false), (0x64c, false)] {
+            assert_eq!(chram_status(word).ended(), ended, "{word:#x}");
+        }
+        assert!(!ccsr_status(0x0000_0003).ended(), "idle but enabled");
+        assert!(!chram_status(0x002).ended(), "idle but enabled");
     }
 
     fn idle_after(steps: &[(u64, Option<u32>, Option<bool>)]) -> bool {

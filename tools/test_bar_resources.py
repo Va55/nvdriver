@@ -22,7 +22,7 @@ TOOL_TIMEOUT = 60
 
 
 def function(text, name):
-    match = re.search(r"^(?:static )?int " + re.escape(name) + r"\([^;]*?\)\n\{", text, re.M)
+    match = re.search(r"^(?:static )?(?:inline )?(?:int|u32|void) " + re.escape(name) + r"\([^;]*?\)\n\{", text, re.M)
     if match is None:
         raise ValueError("Missing actual method: " + name)
     depth, at = 1, match.end()

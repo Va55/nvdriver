@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT
+// SPDX-License-Identifier: LicenseRef-MITNC-1.1
 /* Linux primitives only; exact580 delay/schedule policy is implemented in Rust. */
 #include <linux/delay.h>
 #include <linux/interrupt.h>

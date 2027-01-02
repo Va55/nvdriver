@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT
+// SPDX-License-Identifier: LicenseRef-MITNC-1.1
 /* Native control protocol with opt-in owned PCI/GPU preparation. */
 #include <linux/init.h>
 #include <linux/module.h>
@@ -297,3 +297,7 @@ MODULE_AUTHOR("nvdriver");
 MODULE_VERSION("0.5.0");
 /* The releases of the compiled-in driver profiles, for the desktop scripts (`modinfo -F nv_rs_profiles`). */
 MODULE_INFO(nv_rs_profiles, NV_RS_PROFILES);
+/* The chip families each of them boots (`modinfo -F nv_rs_profile_chips`). */
+MODULE_INFO(nv_rs_profile_chips, NV_RS_PROFILE_CHIPS);
+/* The GB20x FSP/FMC files each of them requests (`modinfo -F nv_rs_profile_gb20x_fw`). */
+MODULE_INFO(nv_rs_profile_gb20x_fw, NV_RS_PROFILE_GB20X_FW);

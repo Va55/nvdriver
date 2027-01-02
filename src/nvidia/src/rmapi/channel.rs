@@ -43,19 +43,24 @@ use nv_rs_abi::NvStatus;
 pub const CLASS_GROUP: u32 = 0xa06c;
 pub const CLASS_SHARE: u32 = 0x9067;
 pub const CLASS_CHANNEL: u32 = 0xc36f;
+pub const CLASS_CHANNEL_KEPLER: u32 = 0xa06f;
 pub const CLASS_CHANNEL_MAXWELL: u32 = 0xb06f;
 pub const CLASS_CHANNEL_PASCAL: u32 = 0xc06f;
 pub const CLASS_COMPUTE: u32 = 0xc3c0;
+pub const CLASS_COMPUTE_KEPLER_A: u32 = 0xa0c0;
 pub const CLASS_COMPUTE_MAXWELL_A: u32 = 0xb0c0;
 pub const CLASS_COMPUTE_MAXWELL_B: u32 = 0xb1c0;
 pub const CLASS_COMPUTE_PASCAL_A: u32 = 0xc0c0;
 pub const CLASS_COMPUTE_PASCAL_B: u32 = 0xc1c0;
 pub const CLASS_COPY: u32 = 0xc3b5;
+pub const CLASS_COPY_KEPLER: u32 = 0xa0b5;
 pub const CLASS_COPY_MAXWELL: u32 = 0xb0b5;
 pub const CLASS_COPY_PASCAL_A: u32 = 0xc0b5;
 pub const CLASS_COPY_PASCAL_B: u32 = 0xc1b5;
 pub const CLASS_FAULT_BUFFER_MAXWELL: u32 = 0xb069;
+pub const CLASS_3D_KEPLER: u32 = 0xa097;
 pub const CLASS_3D_VOLTA: u32 = 0xc397;
+pub const CLASS_I2M_KEPLER: u32 = 0xa040;
 pub const CLASS_TWOD: u32 = 0x902d;
 /// `KEPLER_INLINE_TO_MEMORY_B`: a graphics engine class, as `0x902d` (stock class database, `ENG_GR`).
 pub const CLASS_I2M: u32 = 0xa140;
@@ -67,12 +72,18 @@ pub const CLASS_NVDEC: u32 = 0xc3b0;
 pub const CLASS_NVENC_GP100: u32 = 0xc1b7;
 pub const CLASS_NVENC_GP104: u32 = 0xc2b7;
 pub const CLASS_NVENC: u32 = 0xc3b7;
+pub const CTXSW_PREEMPT_FLAGS_COMPUTE: u32 = 1;
+pub const CTXSW_PREEMPT_FLAGS_GFX: u32 = 2;
+pub const CTXSW_PREEMPT_PARAMS: usize = 32;
+/// Byte offset of the compute preemption mode in the GV100 GR MAIN image.
+pub const MAIN_COMPUTE_PREEMPT_OFFSET: u32 = 0x84;
 
 #[inline]
 pub const fn is_compute_class(class: u32) -> bool {
     matches!(
         class,
         CLASS_COMPUTE
+            | CLASS_COMPUTE_KEPLER_A
             | CLASS_COMPUTE_MAXWELL_A
             | CLASS_COMPUTE_MAXWELL_B
             | CLASS_COMPUTE_PASCAL_A
@@ -93,14 +104,22 @@ pub const fn is_compute_mmio_class(class: u32) -> bool {
 
 #[inline]
 pub const fn is_gr_class(class: u32) -> bool {
-    is_compute_class(class) || matches!(class, CLASS_3D_VOLTA | CLASS_TWOD | CLASS_I2M)
+    is_compute_class(class)
+        || matches!(
+            class,
+            CLASS_3D_KEPLER | CLASS_3D_VOLTA | CLASS_TWOD | CLASS_I2M_KEPLER | CLASS_I2M
+        )
 }
 
 #[inline]
 pub const fn is_copy_class(class: u32) -> bool {
     matches!(
         class,
-        CLASS_COPY | CLASS_COPY_MAXWELL | CLASS_COPY_PASCAL_A | CLASS_COPY_PASCAL_B
+        CLASS_COPY
+            | CLASS_COPY_KEPLER
+            | CLASS_COPY_MAXWELL
+            | CLASS_COPY_PASCAL_A
+            | CLASS_COPY_PASCAL_B
     )
 }
 /// Internal classes the constructors allocate themselves: the two graphics context
@@ -206,6 +225,7 @@ pub fn group_status(result: NvStatus, failure: NvStatus) -> NvStatus {
 /// Runs `op` with `channels`, all of one group, disabled, as stock's preempt does (OBJFIFO+0x650,
 /// then +0x658): the host would load a group with an enabled channel again, and the wait for it to
 /// leave could not end. Enables `staying` afterwards. Every channel is tried, also after a failure.
+/// `op` gets the status of the disables.
 ///
 /// Returns the status of the stop and that of the enables. The stop is the first failed disable,
 /// else `op`'s own status: after a failed disable the host can load the group again, so neither a
@@ -215,13 +235,13 @@ pub fn with_channels_disabled<E: Engine + ?Sized>(
     gpu: u32,
     channels: impl Iterator<Item = u32>,
     staying: impl Iterator<Item = (u32, Instance)>,
-    op: impl FnOnce(&mut E) -> NvStatus,
+    op: impl FnOnce(&mut E, NvStatus) -> NvStatus,
 ) -> (NvStatus, NvStatus) {
     let mut disabled = status::OK;
     for channel in channels {
         disabled = group_status(engine.disable(gpu, channel), disabled);
     }
-    let stopped = group_status(op(engine), disabled);
+    let stopped = group_status(op(engine, disabled), disabled);
     let mut enabled = status::OK;
     for (channel, instance) in staying {
         enabled = group_status(engine.enable(gpu, channel, instance), enabled);
@@ -331,6 +351,9 @@ pub struct GrObject {
     /// True when a channel is joining an already-scheduled group (`schedule_joined`) and
     /// requires a saved golden GR context to share the live group's RM-managed GR context.
     pub joining_scheduled_group: bool,
+    /// The compute preemption mode that 0x20801210 stored on the group. The join of a scheduled
+    /// group can make the group's MAIN image, which then starts with this mode.
+    pub compute_preempt_mode: u32,
 }
 
 /// One phase of the channel construction during which the instance block is mapped.
@@ -595,6 +618,9 @@ pub trait Engine {
     /// engine (REA notes Q3.2). Never skipped for framebuffer USERD on a GV100. Level 4.
     fn userd_clear(&mut self, gpu: u32, address: u64, bytes: u32) -> NvStatus;
 
+    /// Optional pre-bind hook for Kepler (`GK104`) `NV_PCCSR_CHANNEL` (`0x800004`) bits 19:16.
+    fn set_channel_runlist(&mut self, _gpu: u32, _channel: u32, _runlist: u32) {}
+
     /// `kfifoChannelBind` slot OBJFIFO+0x360 (`_nv027684rm`): W `0x800000 + 8 * channel`
     /// = `word` (`fifo::ccsr_binding`: `0x80000000 | target << 28 | instance >> 12`).
     /// Level 6.
@@ -731,8 +757,9 @@ pub trait Engine {
         false
     }
 
-    /// Reports whether the signed Pascal graphics owner has allocated this group's MAIN
-    /// context image. `NOT_SUPPORTED` when it has no such owner.
+    /// Reports whether this group has its own MAIN context image (signed Pascal graphics owner,
+    /// GV100). `NOT_SUPPORTED` when the engine keeps no such images, `STATE_IN_USE` while the image
+    /// is being retired: it must not be written then.
     fn gp107_has_gr_main(&self, _gpu: u32, _group: u32) -> Result<bool, NvStatus> {
         Err(status::NOT_SUPPORTED)
     }
@@ -743,7 +770,7 @@ pub trait Engine {
         false
     }
 
-    /// Changes the compute mode of a private Pascal MAIN image after the caller has
+    /// Changes the compute mode of a private MAIN image (Pascal, GV100) after the caller has
     /// stopped and preempted the resident group.
     fn gp107_write_compute_preemption(
         &mut self,
@@ -2220,8 +2247,8 @@ pub struct Group {
     /// chip that has none ([`legacy_share_count`]). `None`: no channel without
     /// a context share was made under this handle.
     pub legacy_shares: Option<[u32; 2]>,
-    /// Effective compute preemption mode of the group's MAIN image (`0x20801210`). CILP is
-    /// stored only when `Engine::gp100_cilp` allows it; otherwise a CILP request is CTA.
+    /// Effective compute preemption mode of the group's MAIN image (`0x20801210`; stock's context
+    /// +0x24). CILP is stored only when `Engine::gp100_cilp` or, on a GV100, `v100_cilp` allows it.
     pub compute_preemption: ComputePreemptMode,
     /// A compute-preemption write reached MAIN but its rollback could not be verified, so
     /// members stay disabled until a later write confirms the mode.
@@ -3585,7 +3612,12 @@ impl<A: RmAlloc> Table<A> {
         owner_of: &dyn Fn(u32) -> Option<u64>,
         request: &mut ChannelRequest,
     ) -> NvStatus {
-        if request.params.len() < CHANNEL_PARAMS {
+        let min_params = if request.class == CLASS_CHANNEL_KEPLER {
+            super::r470_compat::CHANNEL_ALLOC_SIZE
+        } else {
+            CHANNEL_PARAMS
+        };
+        if request.params.len() < min_params {
             return status::INVALID_ARGUMENT;
         }
         let flags = word(request.params, 0x14);
@@ -3629,7 +3661,12 @@ impl<A: RmAlloc> Table<A> {
             let mut group_params = [0u8; GROUP_PARAMS];
             put(&mut group_params, 0, error);
             put(&mut group_params, 8, space_handle);
-            put(&mut group_params, 12, word(request.params, 0x16c));
+            let engine_type = if request.params.len() >= 0x170 {
+                word(request.params, 0x16c)
+            } else {
+                word(request.params, 0x80)
+            };
+            put(&mut group_params, 12, engine_type);
             let result = self.group_alloc(
                 engine,
                 resolver,
@@ -3862,22 +3899,21 @@ impl<A: RmAlloc> Table<A> {
         let mut pascal_bar1_userd = false;
         let (base, userd, userd_aperture, userd_memory, userd_pages, userd_sysmem) =
             if userd_memory == 0 {
-                if matches!(request.class, CLASS_CHANNEL_MAXWELL | CLASS_CHANNEL_PASCAL) {
+                if matches!(
+                    request.class,
+                    CLASS_CHANNEL_KEPLER | CLASS_CHANNEL_MAXWELL | CLASS_CHANNEL_PASCAL
+                ) {
                     let slot_off = u64::from(id) * (fifo::USERD_BYTES as u64);
-                    let (base, userd) = if request.class == CLASS_CHANNEL_PASCAL {
-                        match engine.pascal_userd_slot(request.gpu, id) {
-                            Ok(Some(slot)) => {
-                                pascal_bar1_userd = true;
-                                slot
-                            }
-                            Ok(None) => (slot_off, slot_off),
-                            Err(error) => {
-                                cleanup_rm_group(self, engine);
-                                return error;
-                            }
+                    let (base, userd) = match engine.pascal_userd_slot(request.gpu, id) {
+                        Ok(Some(slot)) => {
+                            pascal_bar1_userd = true;
+                            slot
                         }
-                    } else {
-                        (slot_off, slot_off)
+                        Ok(None) => (slot_off, slot_off),
+                        Err(error) => {
+                            cleanup_rm_group(self, engine);
+                            return error;
+                        }
                     };
                     (base, userd, Aperture::Video, 0, 0, None)
                 } else {
@@ -4124,7 +4160,8 @@ impl<A: RmAlloc> Table<A> {
         put(request.params, 0x84, cid);
         // Reserved output fields: hPhysChannelGroup, internalFlags, the two notifier
         // descriptors, ProcessID, SubProcessID and the confidential-compute words.
-        for byte in request.params[0xf0..0x168].iter_mut() {
+        let zero_end = request.params.len().min(0x168);
+        for byte in request.params[0xf0..zero_end].iter_mut() {
             *byte = core::hint::black_box(0);
         }
         status::OK
@@ -4166,6 +4203,7 @@ impl<A: RmAlloc> Table<A> {
     }
 
     fn sibling_gr_object(
+        &self,
         group_id: u32,
         channel: &Channel,
         external_space: bool,
@@ -4184,6 +4222,9 @@ impl<A: RmAlloc> Table<A> {
             release_rm_ctx: false,
             restore_enable,
             joining_scheduled_group,
+            compute_preempt_mode: self
+                .group(channel.client, channel.group)
+                .map_or(0, |group| group.compute_preemption as u32),
         }
     }
 
@@ -4237,7 +4278,7 @@ impl<A: RmAlloc> Table<A> {
         let joined_gr =
             if graphics && !external && self.has_group_rm_gr_object(client, channel.group) {
                 let gr_obj =
-                    Self::sibling_gr_object(channel.group_id, &channel, false, true, false, true);
+                    self.sibling_gr_object(channel.group_id, &channel, false, true, false, true);
                 engine.retry_retained_rm_gr_ctxs(channel.gpu, self);
                 let result = engine.gr_object_alloc(channel.gpu, &gr_obj);
                 if result != status::OK {
@@ -4260,6 +4301,7 @@ impl<A: RmAlloc> Table<A> {
             channel.flag_3b0 = false;
             channel.number_start();
         }
+        engine.set_channel_runlist(channel.gpu, channel.id, channel.runlist);
         let result = engine.bind(channel.gpu, channel.id, word);
         if result != status::OK {
             if let Some(gr_obj) = joined_gr.as_ref() {
@@ -4691,15 +4733,14 @@ impl<A: RmAlloc> Table<A> {
         if !(request.class_on)(request.class, descriptor) {
             return status::INVALID_CLASS;
         }
-        // GM107 and the Pascal chips advertise these classes, but have no supported video constructor.
+        // Stock _nv046354rm requires a 12-byte parameter block for 0xc2b7 (param_bytes == 0x0c).
+        if request.class == CLASS_NVENC_GP104 && request.params.len() != 12 {
+            return status::INVALID_ARGUMENT;
+        }
+        // GM107 and GP100 advertise these classes, but have no supported video constructor.
         if matches!(
             request.class,
-            CLASS_NVDEC_GM107
-                | CLASS_NVENC_GM107
-                | CLASS_NVDEC_GP100
-                | CLASS_NVENC_GP100
-                | CLASS_NVDEC_GP104
-                | CLASS_NVENC_GP104
+            CLASS_NVDEC_GM107 | CLASS_NVENC_GM107 | CLASS_NVDEC_GP100 | CLASS_NVENC_GP100
         ) {
             return status::NOT_SUPPORTED;
         }
@@ -4749,6 +4790,7 @@ impl<A: RmAlloc> Table<A> {
                 release_rm_ctx: false,
                 restore_enable: ch_enabled,
                 joining_scheduled_group: false,
+                compute_preempt_mode: group.compute_preemption as u32,
             };
             let result = engine.gr_object_alloc(ch_gpu, &primary);
             if result != status::OK {
@@ -4767,7 +4809,7 @@ impl<A: RmAlloc> Table<A> {
                         continue;
                     }
                     let gr_obj =
-                        Self::sibling_gr_object(group.id, other, false, true, other.enabled, false);
+                        self.sibling_gr_object(group.id, other, false, true, other.enabled, false);
                     let sibling_st = engine.gr_object_alloc(ch_gpu, &gr_obj);
                     if sibling_st != status::OK {
                         failed_sibling = Some((other.handle, sibling_st));
@@ -4788,7 +4830,7 @@ impl<A: RmAlloc> Table<A> {
                         if other_ext {
                             continue;
                         }
-                        let gr_obj = Self::sibling_gr_object(
+                        let gr_obj = self.sibling_gr_object(
                             group.id,
                             other,
                             false,
@@ -4805,7 +4847,10 @@ impl<A: RmAlloc> Table<A> {
                     return sibling_st;
                 }
             }
-        } else if request.class == CLASS_NVDEC || request.class == CLASS_NVENC {
+        } else if matches!(
+            request.class,
+            CLASS_NVDEC_GP104 | CLASS_NVENC_GP104 | CLASS_NVDEC | CLASS_NVENC
+        ) {
             let result =
                 engine.video_object_alloc(ch_gpu, ch_id, runlist, ch_instance, request.class);
             if result != status::OK {
@@ -4868,7 +4913,7 @@ impl<A: RmAlloc> Table<A> {
                     continue;
                 }
                 let gr_obj =
-                    Self::sibling_gr_object(group.id, other, false, true, other.enabled, false);
+                    self.sibling_gr_object(group.id, other, false, true, other.enabled, false);
                 engine.gr_object_free(channel.gpu, &gr_obj);
             }
         }
@@ -4885,6 +4930,7 @@ impl<A: RmAlloc> Table<A> {
                 release_rm_ctx: false,
                 restore_enable: channel.enabled,
                 joining_scheduled_group: false,
+                compute_preempt_mode: group.compute_preemption as u32,
             },
         );
         if release_rm_ctx {
@@ -5426,11 +5472,23 @@ impl<A: RmAlloc> Table<A> {
         params: &[u8],
         target: Option<u32>,
     ) -> NvStatus {
-        let Some((enable, skip_submit, skip_enable)) = schedule_param_values(params) else {
-            return status::INVALID_PARAM_STRUCT;
-        };
         let Some(group) = self.group(client, handle) else {
-            return status::INVALID_OBJECT;
+            return if params.len() < 3 {
+                status::INVALID_PARAM_STRUCT
+            } else {
+                status::INVALID_OBJECT
+            };
+        };
+        let Some((enable, skip_submit, skip_enable)) =
+            schedule_param_values(params).or_else(|| {
+                if params.len() == super::r470_compat::GPFIFO_SCHEDULE_SIZE {
+                    Some((params[0] != 0, params[1] != 0, false))
+                } else {
+                    None
+                }
+            })
+        else {
+            return status::INVALID_PARAM_STRUCT;
         };
         if group.compute_preemption_unverified {
             return status::INVALID_STATE;
@@ -5582,6 +5640,7 @@ impl<A: RmAlloc> Table<A> {
                     bind_err = Some(status::INVALID_STATE);
                     break;
                 };
+                engine.set_channel_runlist(channel.gpu, channel.id, channel.runlist);
                 let result = engine.bind(channel.gpu, channel.id, word);
                 if result != status::OK {
                     bind_err = Some(result);
@@ -6062,12 +6121,117 @@ impl<A: RmAlloc> Table<A> {
         if !wait {
             return engine.preempt_group(group.gpu, group.id, false, manual.then_some(timeout));
         }
-        let (stopped, enabled) = self.with_group_disabled(engine, client, handle, |engine| {
+        self.preempt_waited_group(engine, client, handle, |engine, _| {
             engine.preempt_group(group.gpu, group.id, true, manual.then_some(timeout))
-        });
-        // A member that could not be enabled again is the failure to report: the preempt may have
-        // succeeded, but the group is not whole.
+        })
+    }
+
+    /// Runs an operation while a group is disabled and reports a failed re-enable as part of the
+    /// result. Shared by the 0xa06c preempt control and controls that update a stopped GR image.
+    fn preempt_waited_group<E: Engine + ?Sized>(
+        &mut self,
+        engine: &mut E,
+        client: u32,
+        handle: u32,
+        op: impl FnOnce(&mut E, NvStatus) -> NvStatus,
+    ) -> NvStatus {
+        let (stopped, enabled) = self.with_group_disabled(engine, client, handle, op);
         group_status(stopped, enabled)
+    }
+
+    /// 0x20801210 on a GV100 Subdevice when the `v100_cilp` option is enabled.
+    /// The stored mode is applied to a new MAIN image at its first context creation.
+    pub fn set_ctxsw_preemption_mode(
+        &mut self,
+        engine: &mut dyn Engine,
+        client: u32,
+        subdevice_gpu: u32,
+        params: &[u8],
+    ) -> NvStatus {
+        if params.len() < 16 {
+            return status::INVALID_PARAM_STRUCT;
+        }
+        let (flags, object_handle, gfxp, cilp) = (
+            word(params, 0),
+            word(params, 4),
+            word(params, 8),
+            word(params, 12),
+        );
+        // A second handle of a group has no state of its own.
+        let key = self
+            .channel(client, object_handle)
+            .map_or(object_handle, |channel| channel.group);
+        let Some(group) = self.group(client, self.group_key(client, key)) else {
+            return status::OBJECT_NOT_FOUND;
+        };
+        if group.gpu != subdevice_gpu {
+            return if cilp > 2 {
+                status::INVALID_ARGUMENT
+            } else {
+                status::OK
+            };
+        }
+        if group.in_use && group.runlist == 0 && engine.gr_reset_in_flight(group.gpu) {
+            return status::BUSY_RETRY;
+        }
+        if flags & CTXSW_PREEMPT_FLAGS_COMPUTE != 0 && cilp > 2 {
+            return status::INVALID_ARGUMENT;
+        }
+        if flags & CTXSW_PREEMPT_FLAGS_GFX != 0 {
+            if gfxp > 1 {
+                return status::INVALID_ARGUMENT;
+            }
+            if gfxp != 0 {
+                // stock divergence SD-2373: nvdriver has no GFXP preemption buffers.
+                return status::NOT_SUPPORTED;
+            }
+        }
+        let mode = if flags & CTXSW_PREEMPT_FLAGS_COMPUTE != 0 {
+            match crate::gpu::pascal_cilp::requested_compute_mode(cilp, true) {
+                Some(mode) => mode,
+                None => return status::INVALID_ARGUMENT,
+            }
+        } else {
+            group.compute_preemption
+        };
+        // A freed channel whose stop was not confirmed can still load the image of its group, and it is
+        // no member that the bracket below turns off.
+        if self.has_retiring_group_member(group.gpu, group.id) {
+            self.recover_retired_channels(engine, group.gpu);
+            if self.has_retiring_group_member(group.gpu, group.id) {
+                return status::BUSY_RETRY;
+            }
+        }
+        // An image that is being retired must not be written: the request is refused before anything
+        // changes. An engine without images has nothing to write.
+        let has_main = match engine.gp107_has_gr_main(group.gpu, group.id) {
+            Ok(has_main) => has_main,
+            Err(status::NOT_SUPPORTED) => false,
+            Err(refused) => return refused,
+        };
+        // Stored before the write, as stock does (SD-2373). If the write below fails, the group
+        // keeps the new mode while MAIN+0x84 keeps the old one, until a later 0x20801210 request
+        // on this group writes it again.
+        if let Some(slot) = self.group_mut(client, group.handle) {
+            slot.compute_preemption = mode;
+        }
+        if !has_main {
+            // The image gets the stored mode when it is made, so the group keeps running.
+            return status::OK;
+        }
+        if !group.in_use {
+            return engine.gp107_write_compute_preemption(group.gpu, group.id, mode);
+        }
+        // Keep the image write inside the same disable, waited preemption and re-enable
+        // bracket as 0xa06c. The checked wait uses the current GV100 PTOP/runlist rules.
+        self.preempt_waited_group(engine, client, group.handle, |engine, disabled| {
+            let stopped = engine.preempt_group(group.gpu, group.id, true, None);
+            // After a failed disable the host can load the group again during the write.
+            if stopped != status::OK || disabled != status::OK {
+                return stopped;
+            }
+            engine.gp107_write_compute_preemption(group.gpu, group.id, mode)
+        })
     }
 
     /// [`with_channels_disabled`] for a whole group; the members that are still `enabled` stay. An
@@ -6078,10 +6242,10 @@ impl<A: RmAlloc> Table<A> {
         engine: &mut E,
         client: u32,
         group: u32,
-        op: impl FnOnce(&mut E) -> NvStatus,
+        op: impl FnOnce(&mut E, NvStatus) -> NvStatus,
     ) -> (NvStatus, NvStatus) {
         let Some(gpu) = self.members(client, group).next().map(|member| member.gpu) else {
-            return (op(engine), status::OK);
+            return (op(engine, status::OK), status::OK);
         };
         let members = || self.members(client, group).take(MAX_GROUP_CHANNELS);
         let (stopped, enabled) = with_channels_disabled(
@@ -6143,6 +6307,8 @@ impl<A: RmAlloc> Table<A> {
     }
 
     /// 0xa06f0103 `NVA06F_CTRL_CMD_GPFIFO_SCHEDULE` (`_nv039940rm`, 3 bytes) on a channel.
+    // Out of line: the frame of `channel_control` is at the limit of the module check.
+    #[inline(never)]
     pub fn channel_schedule(
         &mut self,
         engine: &mut dyn Engine,
@@ -6158,7 +6324,15 @@ impl<A: RmAlloc> Table<A> {
         }) else {
             return status::OBJECT_NOT_FOUND;
         };
-        let Some((enable, skip_submit, skip_enable)) = schedule_param_values(params) else {
+        let Some((enable, skip_submit, skip_enable)) =
+            schedule_param_values(params).or_else(|| {
+                if params.len() == super::r470_compat::GPFIFO_SCHEDULE_SIZE {
+                    Some((params[0] != 0, params[1] != 0, false))
+                } else {
+                    None
+                }
+            })
+        else {
             return status::INVALID_PARAM_STRUCT;
         };
         let Some(group) = self.group(client, group_handle) else {
@@ -6399,6 +6573,13 @@ impl<A: RmAlloc> Table<A> {
     /// `instance_address` and resolves to an active TSG.
     pub fn has_live_instance(&self, gpu: u32, instance_address: u64) -> bool {
         self.live_instance_tsg(gpu, instance_address).is_some()
+    }
+
+    /// Whether a client still owns a FIFO channel that can submit work on this GPU.
+    pub fn has_live_user_channel(&self, gpu: u32) -> bool {
+        self.channels.iter().flatten().any(|ch| {
+            ch.gpu == gpu && ch.client != 0 && !ch.retire_pending && ch.enabled && ch.disables == 0
+        })
     }
 
     /// Visits one enabled live channel per uncovered group on `gpu`, marking it with `Some(xid)`.
@@ -6889,7 +7070,7 @@ impl<A: RmAlloc> Table<A> {
             }
             return disabled;
         }
-        let (written, enabled) = self.with_group_disabled(engine, client, group, |engine| {
+        let (written, enabled) = self.with_group_disabled(engine, client, group, |engine, _| {
             let stopped = engine.preempt_group(gpu, group_id, true, None);
             if stopped == status::OK {
                 write(engine)
@@ -7110,7 +7291,7 @@ impl<A: RmAlloc> Table<A> {
             ch.set_enabled(false);
         }
         let (stopped, enabled) =
-            self.with_group_disabled(engine, target_client, group_handle, |engine| {
+            self.with_group_disabled(engine, target_client, group_handle, |engine, _| {
                 engine.evict_ctx(gpu_id, group_id, ch_id, ch_inst)
             });
         let result = group_status(stopped, enabled);
@@ -7228,7 +7409,7 @@ impl<A: RmAlloc> Table<A> {
             gpu,
             members().map(|member| member.id),
             core::iter::empty(),
-            |engine| engine.preempt_group(gpu, group_id, true, None),
+            |engine, _| engine.preempt_group(gpu, group_id, true, None),
         );
         if stopped == status::OK {
             self.unbind_retired(engine, gpu, runlist, group_id);
@@ -10277,7 +10458,7 @@ mod unit_tests {
         params[16..20].copy_from_slice(&first.to_le_bytes());
         assert_eq!(table.evict_ctx(&mut eng, client, &params), status::OK);
         assert_eq!(
-            table.with_group_disabled(&mut eng, client, group, |_| status::OK),
+            table.with_group_disabled(&mut eng, client, group, |_, _| status::OK),
             (status::OK, status::OK)
         );
         assert_eq!(eng.enables, 2, "the sibling, once each");
@@ -10350,7 +10531,7 @@ mod unit_tests {
         for st in [status::OK, NvStatus(0x65)] {
             let (mut table, mut eng) = two();
             assert_eq!(
-                table.with_group_disabled(&mut eng, client, group, |_| st),
+                table.with_group_disabled(&mut eng, client, group, |_, _| st),
                 (status::INVALID_STATE, status::OK)
             );
             assert_eq!(eng.enables, 2, "both run again");
@@ -11466,6 +11647,87 @@ mod unit_tests {
         assert_eq!(
             table.group(client, group).unwrap().schedule_pending,
             SchedulePending::None
+        );
+    }
+
+    #[test]
+    fn kepler_r470_short_channel_and_schedule_buffers_are_accepted() {
+        use crate::rmapi::memory::NoOs;
+
+        assert!(is_compute_class(CLASS_COMPUTE_KEPLER_A));
+        assert!(is_gr_class(CLASS_3D_KEPLER));
+        assert!(is_gr_class(CLASS_I2M_KEPLER));
+        assert!(is_copy_class(CLASS_COPY_KEPLER));
+
+        let (client, group, channel) = (0xc1d0_0001u32, 0xa06c_0001u32, 0xa06f_0001u32);
+        let resolver = DummyResolver;
+        let mut os = NoOs;
+        let mut table = Table::new();
+        seed_group_and_channel(&mut table, client, group, channel);
+        let mut eng = ScheduleRetryEngine::new(None);
+
+        // R470 NVA06C/NVA06F GPFIFO_SCHEDULE is 2 bytes (`{ bEnable, bSkipSubmit }`) on Kepler.
+        assert_eq!(
+            table.schedule(&mut eng, &resolver, client, group, &[1u8, 0]),
+            status::OK
+        );
+        assert_eq!(
+            table.channel_schedule(&mut eng, &resolver, client, channel, &[1u8, 0]),
+            status::OK
+        );
+        assert_eq!(
+            table.channel_schedule(&mut eng, &resolver, client, channel, &[1u8]),
+            status::INVALID_PARAM_STRUCT
+        );
+        // 1-byte buffer is still rejected.
+        assert_eq!(
+            table.schedule(&mut eng, &resolver, client, group, &[1u8]),
+            status::INVALID_PARAM_STRUCT
+        );
+
+        let no_internal = |_: u32, _: u32| None;
+        let no_owner = |_: u32| None;
+        // Kepler `0xa06f` rejects buffers shorter than 304 bytes.
+        let mut short_kepler = [0u8; 300];
+        let mut req_short = ChannelRequest {
+            class: CLASS_CHANNEL_KEPLER,
+            client,
+            handle: 0xa06f_0002,
+            parent: group,
+            parent_is_group: true,
+            va_mode: 0,
+            gpu: 0,
+            admin: false,
+            allow_sysmem_userd: false,
+            owner: IsolationId(1),
+            userd_owner: UserdFileOwner(1),
+            params: &mut short_kepler,
+            internal: &no_internal,
+        };
+        assert_eq!(
+            table.channel_alloc(&mut eng, &mut os, &resolver, &no_owner, &mut req_short),
+            status::INVALID_ARGUMENT
+        );
+        // Same 304-byte buffer on non-Kepler `CLASS_CHANNEL` fails the length check directly.
+        let mut r470_volta = [0u8; 304];
+        let mut req_volta = ChannelRequest {
+            class: CLASS_CHANNEL,
+            client,
+            handle: 0xc36f_0002,
+            parent: group,
+            parent_is_group: true,
+            va_mode: 0,
+            gpu: 0,
+            admin: false,
+            allow_sysmem_userd: false,
+            owner: IsolationId(1),
+            userd_owner: UserdFileOwner(1),
+            params: &mut r470_volta,
+            internal: &no_internal,
+        };
+        assert_eq!(
+            table.channel_alloc(&mut eng, &mut os, &resolver, &no_owner, &mut req_volta),
+            status::INVALID_ARGUMENT
         );
     }
 }

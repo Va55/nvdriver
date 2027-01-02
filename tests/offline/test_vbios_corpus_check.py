@@ -272,7 +272,7 @@ def parsed(base=0, ok=True, pmgr0=0, links_crt=0):
                    {"idx": 1, "raw": CCB40[1], "pmgr": -1, "aux": 1, "khz": 100}]}
     perf = {"perf": 0x400, "memory_clock": 0x410, "voltage": 0x420, "thermal": 0x430,
             "power_sensors": 0x450, "power_capping": 0x460}
-    return {"dcb": dcb if ok else {"ok": False}, "enum": {"count": 2, "same": True},
+    return {"dcb": dcb if ok else {"ok": False},
             "bit": {"offset": base + 0x100, "tokens": [[80, 2, 0x68, 0x200]], "perf": perf}}
 
 

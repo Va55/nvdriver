@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT
+// SPDX-License-Identifier: LicenseRef-MITNC-1.1
 /* Exact Linux _ROM leaf used by580049576, with retained driver-owned PCI. */
 #ifdef NV_RS_ROM_ACPI_HOST_FIXTURE
 #include "rom_acpi_mock.h"

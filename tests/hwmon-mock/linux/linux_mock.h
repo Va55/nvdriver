@@ -3,6 +3,7 @@
 
 #include <assert.h>
 #include <limits.h>
+#include <stdarg.h>
 #include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>
@@ -161,6 +162,23 @@ struct device_attribute {
     static const struct attribute_group *const _name##_groups[] = { &_name##_group, NULL }
 
 #define sysfs_emit(buf, fmt, ...) snprintf(buf, 4096, fmt, __VA_ARGS__)
+#define PAGE_SIZE 4096UL
+/* Kernel scnprintf: returns the bytes stored, never more than size - 1. */
+static inline __attribute__((format(printf, 3, 4), unused))
+int scnprintf(char *buf, size_t size, const char *fmt, ...)
+{
+    va_list ap;
+    int n;
+
+    if (!size)
+        return 0;
+    va_start(ap, fmt);
+    n = vsnprintf(buf, size, fmt, ap);
+    va_end(ap);
+    if (n < 0)
+        return 0;
+    return (size_t)n >= size ? (int)(size - 1) : n;
+}
 
 enum hwmon_sensor_types {
     hwmon_temp, hwmon_in, hwmon_curr, hwmon_power, hwmon_energy,

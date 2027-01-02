@@ -120,6 +120,40 @@ fn failed_interrupt_clear_does_not_redispatch_a_consumed_message() {
 }
 
 #[test]
+fn pending_and_mailbox_reads_fail_closed_on_bus_loss_and_pri_errors() {
+    let lost = crate::gpu::stage::GPU_IS_LOST;
+    let pri_err = crate::rmapi::status::INVALID_STATE;
+
+    for (events, expected) in [
+        ("r:10a008:ffffffff", lost),
+        ("r:10a008:badf5040", pri_err),
+        ("r:10a008:40 r:10a018:ffffffff", lost),
+        ("r:10a008:40 r:10a018:badf5040", pri_err),
+        ("r:10a008:40 r:10a018:40 r:10a01c:ffffffff", lost),
+        ("r:10a008:40 r:10a018:40 r:10a01c:badf5040", pri_err),
+        (
+            "r:10a008:40 r:10a018:40 r:10a01c:40 r:10a094:ffffffff",
+            lost,
+        ),
+        (
+            "r:10a008:40 r:10a018:40 r:10a01c:40 r:10a094:badf5040",
+            pri_err,
+        ),
+    ] {
+        let trace = Trace(RefCell::new(events.split_whitespace().collect()));
+        let mut state = Service::default();
+        for _ in 0..2 {
+            assert_eq!(
+                run_case(&trace, &mut state, true, false),
+                Err(Error::Access(expected)),
+                "{events}"
+            );
+        }
+        assert!(trace.0.borrow().is_empty(), "{events}");
+    }
+}
+
+#[test]
 #[ignore = "requires the original GV100 inline PMU IRQ instruction transcript"]
 fn compare_original_pmu_irq_service() {
     let path = std::env::var_os("NV_RS_PMU_IRQ_CLEAR_ORACLE").unwrap();

@@ -2075,6 +2075,7 @@ class TestRmapiAmdv1Nl7Guard(unittest.TestCase):
             "nv_rs_rmapi_dma_unmap_whole_discard",
             "nv_rs_dma_sync_range",
             "nv_rs_dev_dma_skip_sync_safe",
+            "nv_rs_dma_mapped_addr_needs_sync",
             "nv_rs_dma_check_needs_sync",
             "nv_rs_dma_check_whole_sg_sync",
             "nv_rs_rmapi_dma_map_free_locked",

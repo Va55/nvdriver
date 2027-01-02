@@ -16,6 +16,55 @@ pub(crate) const fn dcb40_42_layout_len(declared_len: usize) -> Option<usize> {
     }
 }
 
+/// Whether stock makes an I2C device for a row of this type in the DCB I2C devices table (`_nv060134rm`).
+pub(super) const fn has_i2c_device(device_type: u8) -> bool {
+    !matches!(device_type, 0xa1 | 0xd0 | 0xd2 | 0xd3 | 0xff)
+}
+
+/// Whether stock leaves out the sensor with the first two bytes `[class, index]` of a row in the thermal device table
+/// (`_nv013051rm`), and with it the temperature channels of the sensor (`_nv000263rm`). It does so on GM107 to GP108
+/// for an I2C sensor when row `index` of the DCB I2C devices table has no device. The sensor stays when the DCB or the
+/// table has a version or a size that these chips do not have: what stock does then is not known.
+pub(crate) fn thermal_sensor_left_out<E>(
+    [class, index]: [u8; 2],
+    read: &mut impl FnMut(u32) -> Result<u8, E>,
+) -> Result<bool, E> {
+    if !matches!(class, 0x41 | 0x43..=0x46) {
+        return Ok(false);
+    }
+    let mut word = |at: u32| Ok(u32::from(read(at)?) | u32::from(read(at + 1)?) << 8);
+    let dcb = word(0x36)?;
+    if dcb == 0 {
+        return Ok(true);
+    }
+    let header = word(dcb)?;
+    if !matches!(header & 0xff, 0x40..=0x42) || dcb40_42_layout_len(header as usize >> 8).is_none()
+    {
+        return Ok(false);
+    }
+    if word(dcb + 6)? | word(dcb + 8)? << 16 != DCB_SIGNATURE {
+        return Ok(true);
+    }
+    let table = word(dcb + 0x12)?;
+    if table == 0 {
+        return Ok(true);
+    }
+    let [version, header_size, count, entry_size] = [
+        read(table)?,
+        read(table + 1)?,
+        read(table + 2)?,
+        read(table + 3)?,
+    ];
+    if version != 0x40 || header_size < 4 || entry_size < 4 {
+        return Ok(false);
+    }
+    if index >= count {
+        return Ok(true);
+    }
+    let row = table + u32::from(header_size) + u32::from(index) * u32::from(entry_size);
+    Ok(!has_i2c_device(read(row)?))
+}
+
 /// Stock `_nv000059rm` enters the InfoROM SPI setup path for header versions >= 0x40.
 pub const INFOROM_MIN_VERSION: u8 = 0x40;
 
@@ -793,5 +842,50 @@ mod tests {
                 DcbI2cEntry::decode_v41(0x1000_0066)
             );
         }
+    }
+
+    #[test]
+    fn an_i2c_sensor_needs_a_device_in_the_dcb() {
+        let mut rom = [0u8; 0x100];
+        let left_out = |rom: &[u8], row| {
+            thermal_sensor_left_out(row, &mut |at| rom.get(at as usize).copied().ok_or(()))
+        };
+        assert_eq!(left_out(&rom, [0x45, 0]), Ok(true));
+        rom[0x36] = 0x40;
+        rom[0x40..0x42].copy_from_slice(&[0x41, 35]);
+        rom[0x46..0x4a].copy_from_slice(&[0xcb, 0xbd, 0xdc, 0x4e]);
+        assert_eq!(left_out(&rom, [0x45, 0]), Ok(true));
+        rom[0x52] = 0x80;
+        rom[0x80..0x84].copy_from_slice(&[0x40, 5, 7, 4]);
+        for (index, kind) in [0x02, 0xff, 0xa1, 0xd0, 0xd2, 0xd3, 0x4e]
+            .into_iter()
+            .enumerate()
+        {
+            rom[0x85 + index * 4] = kind;
+        }
+        let rows = [0, 1, 2, 3, 4, 5, 6, 7].map(|index| left_out(&rom, [0x45, index]));
+        assert_eq!(
+            rows,
+            [false, true, true, true, true, true, false, true].map(Ok)
+        );
+        let classes = (0..=0xff).filter(|&class| left_out(&rom, [class, 7]) == Ok(true));
+        assert!(classes.eq([0x41, 0x43, 0x44, 0x45, 0x46]));
+        // Other versions and sizes of the DCB and of the table: the sensor stays.
+        for (at, good, other) in [
+            (0x40, 0x41, 0x3f),
+            (0x40, 0x41, 0x43),
+            (0x41, 35, 22),
+            (0x80, 0x40, 0x30),
+            (0x81, 5, 3),
+            (0x83, 4, 3),
+        ] {
+            rom[at] = other;
+            assert_eq!(left_out(&rom, [0x45, 1]), Ok(false), "{at:#x}");
+            rom[at] = good;
+            assert_eq!(left_out(&rom, [0x45, 1]), Ok(true), "{at:#x}");
+        }
+        // A failed read is an error, not a missing device.
+        rom[0x52] = 0xfe;
+        assert_eq!(left_out(&rom, [0x45, 0]), Err(()));
     }
 }

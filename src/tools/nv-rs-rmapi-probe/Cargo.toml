@@ -2,7 +2,7 @@
 name = "nv-rs-rmapi-probe"
 version.workspace = true
 edition.workspace = true
-license.workspace = true
+license-file.workspace = true
 rust-version.workspace = true
 description = "Live-hardware first-client probe for the nvidia_rs RMAPI GPU session node"
 

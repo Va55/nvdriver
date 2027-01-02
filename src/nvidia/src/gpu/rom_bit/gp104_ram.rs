@@ -1,8 +1,8 @@
 //! GP104 posted physical function, single memory group (580.178.04).
 use super::{find_bit_token, locate, table_slice, BitTokenEntry, BitTokenId};
 use crate::gpu::{
-    display::REG_PDISP_FUSE_1373A0, gddr5x_timings::DramType, gddr5x_timings::FBPA_FBIO_BROADCAST,
-    gr_golden::is_pri_error, registers::RegisterIo,
+    bar0_poll::read32_checked, display::REG_PDISP_FUSE_1373A0, gddr5x_timings::DramType,
+    gddr5x_timings::FBPA_FBIO_BROADCAST, registers::RegisterIo,
 };
 use crate::le;
 use nv_rs_abi::NvStatus;
@@ -33,12 +33,6 @@ impl<'a> VirtualFields<'a> {
         self.records.get(off..)?.get(..width)
     }
 }
-fn read_register(io: &mut impl RegisterIo, address: u32) -> Result<u32, NvStatus> {
-    let v = io.read32(address)?;
-    (!is_pri_error(v))
-        .then_some(v)
-        .ok_or(crate::rmapi::status::INVALID_STATE)
-}
 // _nv000354rm reads the V1 Virtual Fields token. With no decoded selector 5,
 // the GP104 HAL _nv060177rm returns the low five bits of the memory strap.
 fn read_strap(
@@ -46,7 +40,7 @@ fn read_strap(
     token: Option<BitTokenEntry>,
     io: &mut impl RegisterIo,
 ) -> Result<u32, NvStatus> {
-    let direct = |io: &mut _| read_register(io, STRAP).map(|word| word & 31);
+    let direct = |io: &mut _| read32_checked(io, STRAP).map(|word| word & 31);
     // _nv037435rm reads the packed payload even when V1 declares fewer bytes.
     let pointers = token.and_then(|t| match (t.data_version, t.data_size) {
         (1, _) => token_data(rom, t, 6)
@@ -84,9 +78,9 @@ fn read_strap(
                 let addr = le::idx::u32(reg, 1);
                 // _nv029027rm / _nv029045rm: check JTAG status before reading FUSE aperture.
                 if (0x21001..0x22000).contains(&addr) {
-                    read_register(io, REG_PDISP_FUSE_1373A0)?;
+                    read32_checked(io, REG_PDISP_FUSE_1373A0)?;
                 }
-                read_register(io, addr)?
+                read32_checked(io, addr)?
             }
             // Selectors that return 0 in _nv000919rm.
             (0 | 3 | 6 | 7, _) | (_, 3) | (4 | 5, 1 | 2) => 0,
@@ -135,7 +129,7 @@ pub fn gp104_ram_type(rom: &[u8], io: &mut impl RegisterIo) -> Result<u32, NvSta
         let strap = read_strap(rom, virtual_token, io)?;
         return Ok(group_zero_ram_type(entries, stride, strap));
     }
-    let mode = (read_register(io, FBPA_FBIO_BROADCAST)? & 15) as u8;
+    let mode = (read32_checked(io, FBPA_FBIO_BROADCAST)? & 15) as u8;
     // The GP104 binder stops at _nv045288rm; later chips add modes 12..15.
     Ok(if mode < 12 {
         DramType::from_fbio_ddr_mode(mode).nv2080_ram_type()

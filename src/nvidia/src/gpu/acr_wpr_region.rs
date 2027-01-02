@@ -4,6 +4,7 @@
 //! function at OBJACR+148, on both chips the constant body _nv016916rm.
 //!
 //! The first-open trace of the original driver shows it for region 1.
+use crate::gpu::bar0_poll::read32_checked;
 use crate::gpu::registers::RegisterIo;
 use nv_rs_abi::NvStatus;
 
@@ -38,7 +39,8 @@ pub trait Services: RegisterIo {
 
 fn data<S: Services>(services: &mut S, index: u32) -> Result<u32, NvStatus> {
     services.write32(INDEXED_REGISTER, index)?;
-    Ok(services.read32(INDEXED_REGISTER)? >> 4)
+    // stock divergence SD-5385: fail closed on PRI-fault / bus-loss words before >> 4.
+    Ok(read32_checked(services, INDEXED_REGISTER)? >> 4)
 }
 
 /// The inner error is the executed original status: the status of
@@ -172,6 +174,57 @@ mod tests {
     }
 
     #[test]
+    fn data_fails_closed_on_pri_fault_and_bus_loss_before_shift() {
+        let healthy = [0x0001_2342, 0x0001_2353, 0xa50, 0x5a1];
+        for fault_word in [0xbad0_0001, u32::MAX] {
+            for fault_idx in 0..healthy.len() {
+                let mut reads = healthy;
+                reads[fault_idx] = fault_word;
+                let mut model = Model {
+                    reads: reads.into(),
+                    trace: Vec::new(),
+                    check: 0,
+                };
+                assert_eq!(
+                    read_region(&mut model, 2),
+                    Err(crate::rmapi::status::INVALID_STATE),
+                    "fault_word={fault_word:#010x} fault_idx={fault_idx}"
+                );
+                // Stops immediately after the faulted read without issuing later reads or index writes.
+                assert_eq!(model.reads.len(), healthy.len() - fault_idx - 1);
+                let mut expected_trace = std::vec![String::from("nv031156:0")];
+                for (i, idx) in [4u32, 5, 0, 1][..=fault_idx].iter().enumerate() {
+                    expected_trace.push(format!("w:{INDEXED_REGISTER:x}:{idx:x}"));
+                    expected_trace.push(format!("r:{INDEXED_REGISTER:x}:{:x}", reads[i]));
+                }
+                assert_eq!(
+                    model.trace, expected_trace,
+                    "fault_word={fault_word:#010x} fault_idx={fault_idx}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn data_preserves_healthy_shifted_values_near_pri_range() {
+        // 0xbacf_ffff >> 4 == 0x0bac_ffff; 0xbae0_0000 >> 4 == 0x0bae_0000.
+        let mut model = Model {
+            reads: [0xbacf_ffff, 0xbae0_0000, 0x0000_0030, 0x0000_00c0].into(),
+            trace: Vec::new(),
+            check: 0,
+        };
+        assert_eq!(
+            read_region(&mut model, 1),
+            Ok(Ok(Region {
+                start: u64::from(0x0bac_ffffu32) << 12,
+                end: (u64::from(0x0bae_0000u32) << 12) + 0x1_ffff,
+                third: 0x3,
+                fourth: 0xc,
+            }))
+        );
+    }
+
+    #[test]
     #[ignore = "requires the hash-pinned original OBJACR +150 oracle"]
     fn compare_original_acr_wpr_region() {
         let path =
@@ -181,7 +234,7 @@ mod tests {
             .join(path);
         let fixture = std::fs::read_to_string(path).unwrap();
         let hex = |word: &str| u64::from_str_radix(word, 16).unwrap();
-        let (mut count, mut read) = (0, 0);
+        let (mut count, mut read, mut faulted) = (0, 0, 0);
         for line in fixture.lines() {
             let fields: Vec<&str> = line.split(';').collect();
             let [inputs, reads, status, outputs, expected] = fields.as_slice() else {
@@ -191,14 +244,38 @@ mod tests {
             let [region, check] = words.as_slice() else {
                 panic!("malformed OBJACR oracle");
             };
+            let raw_reads: Vec<u32> = reads.split_whitespace().map(|w| hex(w) as u32).collect();
+            let first_fault = raw_reads
+                .iter()
+                .position(|&w| w == u32::MAX || (0xbad0_0000..=0xbadf_ffff).contains(&w));
             let mut model = Model {
-                reads: reads.split_whitespace().map(|w| hex(w) as u32).collect(),
+                reads: raw_reads.clone(),
                 trace: Vec::new(),
                 check: *check as u32,
             };
             // The oracle's outputs start from a fill pattern; the last two
             // are dword stores into it.
-            let (actual_status, actual) = match read_region(&mut model, *region as u32).unwrap() {
+            let inner = match read_region(&mut model, *region as u32) {
+                Ok(inner) => {
+                    assert!(
+                        first_fault.is_none(),
+                        "expected INVALID_STATE on fault read: {line}"
+                    );
+                    inner
+                }
+                Err(err) => {
+                    let fault_idx = first_fault.expect("unexpected error on healthy row");
+                    assert_eq!(err, crate::rmapi::status::INVALID_STATE, "{line}");
+                    assert_eq!(model.reads.len(), raw_reads.len() - fault_idx - 1, "{line}");
+                    let expected_tokens: Vec<&str> = expected.split_whitespace().collect();
+                    let fault_trace_len = 1 + 2 * (fault_idx + 1);
+                    assert_eq!(model.trace, expected_tokens[..fault_trace_len], "{line}");
+                    faulted += 1;
+                    count += 1;
+                    continue;
+                }
+            };
+            let (actual_status, actual) = match inner {
                 Ok(found) => {
                     read += 1;
                     let high = FILL & !0xffff_ffff;
@@ -245,6 +322,6 @@ mod tests {
             }
             count += 1;
         }
-        assert_eq!((count, read), (4081, 4051));
+        assert_eq!((count, read, faulted), (4081, 2049, 2002));
     }
 }

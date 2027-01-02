@@ -83,7 +83,7 @@ use nv_rs_core::rmapi::node::nvos46;
 pub(crate) mod ga102_boot;
 #[cfg(not(nv_rs_edu_guest))]
 #[path = "gsp_bringup/vf_session.rs"]
-mod vf_session;
+pub(crate) mod vf_session;
 
 const GSP_RING_PAGES: u32 = 4;
 const GSP_RING_BYTES: usize = (GSP_RING_PAGES as usize) * MSG_PAGE_BYTES;
@@ -1514,6 +1514,12 @@ impl GspRpcEngine {
         cmd: u32,
         params: &mut [u8],
     ) -> Result<NvStatus, (NvStatus, bool)> {
+        // Only ga10x_gsp=1 translates resized setters and accepts header-only replies.
+        if gsp_abi() == GspAbiVersion::R580
+            && nv_rs_core::rmapi::r620_translate::resized_setter(cmd, params.len())
+        {
+            return Err((nv_rs_core::rmapi::status::NOT_SUPPORTED, false));
+        }
         let total = put_rm_control(tx_buf, rx_buf.len(), client, object, cmd, params).map_err(|st| (st, false))?;
         let (st, rx_len) = self.rpc_call_with_abi_staged(
             host,
@@ -3133,6 +3139,18 @@ pub extern "C" fn nv_rs_gpu_pm_quarantine_state(gpu_id: u32) -> u32 {
         }
     }
     PM_QUARANTINE_NONE
+}
+
+/// Quarantine-state entry point for the AER wait helpers (`pci_aer.h`). It does not use the PCI lease or
+/// the nonblocking flag yet and returns `nv_rs_gpu_pm_quarantine_state(gpu_id)`.
+#[unsafe(no_mangle)]
+#[inline(never)]
+pub extern "C" fn nv_rs_gpu_pm_quarantine_state_for_pci(
+    gpu_id: u32,
+    _pci: *mut c_void,
+    _nonblocking: bool,
+) -> u32 {
+    nv_rs_gpu_pm_quarantine_state(gpu_id)
 }
 
 /// Whether the GSP-RM of `gpu_id` ended without a confirmed stop: the GPU may still reach memory it was given.

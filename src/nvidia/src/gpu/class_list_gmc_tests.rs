@@ -82,6 +82,41 @@ fn every_ad10x_chip_has_a_database() {
 }
 
 #[test]
+fn tu104_class_list_is_turing() {
+    // engines of a TU104 GeForce under GSP-RM: GR0, COPY0..COPY4 in FIFO, NVDEC0 (NV2080 type 19) and NVENC0
+    // (type 27) in the caps; illustrative until a stock 615 capture on the card exists
+    struct Tu104;
+    impl Engines for Tu104 {
+        fn in_fifo(&self, t: u32) -> bool {
+            matches!(t, 1 | 9..=13)
+        }
+        fn in_caps(&self, t: u32) -> bool {
+            matches!(t, 1 | 9..=13 | 19 | 27)
+        }
+    }
+    let profile = crate::profile::PROFILES
+        .iter()
+        .find(|p| p.version == "615.71.09")
+        .copied()
+        .unwrap();
+    let db = local_class_db(profile, 0x160, 4).expect("TU104 admitted");
+    let mut out = [0u32; CLASSLIST_MAX];
+    let n = class_list(db, &Tu104, &mut out).unwrap();
+    let list = &out[..n];
+    for turing in [
+        0xc597, 0xc5c0, 0xc5b5, 0xc46f, 0xc57d, 0xc57e, 0xc570, 0xc4b0, 0xc4b7,
+    ] {
+        assert!(list.contains(&turing), "{turing:#x}");
+    }
+    for ada in [0xc997, 0xc9c0, 0xc7b5, 0xc56f, 0xc77d] {
+        assert!(!list.contains(&ada), "{ada:#x}");
+    }
+    for implementation in [2, 4, 6, 7, 8] {
+        assert!(local_class_db(profile, 0x160, implementation).is_some());
+    }
+}
+
+#[test]
 fn exact_profile_lookup_preserves_all_current_databases() {
     for profile in crate::profile::PROFILES {
         for row in profile.class_db {
@@ -256,26 +291,35 @@ fn repeated_emitted_class_skips_redundant_engine_queries() {
 }
 
 #[test]
-fn local_class_route_matches_admitted_chips_for_all_boot42_tuples() {
+fn local_class_route_admits_exactly_the_reviewed_chips_for_all_boot42_tuples() {
+    // PMC_BOOT_42 architecture | implementation: AD102..AD107 and TU102/TU104/TU106/TU116/TU117 in every profile,
+    // GB202..GB207 in those whose class database has them
+    const EVERYWHERE: [u32; 10] = [
+        0x192, 0x193, 0x194, 0x196, 0x197, 0x162, 0x164, 0x166, 0x168, 0x167,
+    ];
+    const WHERE_EXTRACTED: [u32; 5] = [0x1b2, 0x1b3, 0x1b5, 0x1b6, 0x1b7];
     for profile in crate::profile::PROFILES {
         for arch in 0..64u32 {
             for implementation in 0..16u32 {
                 let chip = (arch << 4) | implementation;
-                let expected = if LOCAL_CLASS_CHIPS.contains(&chip) {
-                    profile
-                        .class_db
-                        .iter()
-                        .find(|r| r.chip_id == chip)
-                        .map(|r| r.classes)
-                } else {
-                    None
-                };
+                let row = profile.class_db.iter().find(|r| r.chip_id == chip);
+                let got = local_class_db(profile, arch << 4, implementation);
+                let admitted = EVERYWHERE.contains(&chip)
+                    || (WHERE_EXTRACTED.contains(&chip) && row.is_some());
                 assert_eq!(
-                    local_class_db(profile, arch << 4, implementation),
-                    expected,
-                    "profile={} chip={chip:#x}",
+                    got.is_some(),
+                    admitted,
+                    "{} chip {chip:#x}",
                     profile.version
                 );
+                if got.is_some() {
+                    assert_eq!(
+                        got,
+                        row.map(|r| r.classes),
+                        "{} chip {chip:#x}",
+                        profile.version
+                    );
+                }
             }
         }
     }

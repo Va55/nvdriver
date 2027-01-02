@@ -1183,6 +1183,22 @@ impl VfMapMemoryDma {
         idx::put_u64(out, Self::DMA_OFFSET, dma_offset);
         Ok(())
     }
+
+    /// Sends this block through `forward` (the VF's escape to the PF) and, once the PF answered, reads back the
+    /// offset it chose into `dma_offset`. `None` is a request the PF did not complete.
+    pub fn exchange<S>(
+        &self,
+        dma_offset: &mut u64,
+        forward: impl FnOnce(&mut [u8]) -> Option<S>,
+    ) -> Result<Option<S>, Error> {
+        let mut top = [0u8; VF_MAP_MEMORY_DMA_BYTES];
+        self.encode(&mut top)?;
+        let Some(status) = forward(&mut top) else {
+            return Ok(None);
+        };
+        *dma_offset = Self::dma_offset(&top)?;
+        Ok(Some(status))
+    }
 }
 
 /// Exact `UNLOADING_GUEST_DRIVER` payload (`func::UNLOADING_GUEST_DRIVER = 0x2f`):
@@ -2394,5 +2410,33 @@ mod tests {
             Err(Error::BufferTooSmall)
         );
         assert_eq!(short, [0x5au8; VF_MAP_MEMORY_DMA_BYTES - 1]);
+    }
+
+    #[test]
+    fn a_vf_map_memory_dma_exchange_reaches_the_pf_in_the_layout_it_decodes() {
+        let map = MapMemoryDmaPayload {
+            client: 1,
+            device: 2,
+            dma: 3,
+            memory: 4,
+            offset: 0x1000,
+            length: 0x2000,
+            flags: 0x55,
+            dma_offset: 0x7f_0000_0000,
+        };
+        let block = VfMapMemoryDma {
+            map,
+            flags2: 0x1357_2468,
+            kind_override: 6,
+        };
+        let mut dma_offset = map.dma_offset;
+        let reply = block.exchange(&mut dma_offset, |top| {
+            assert_eq!(VfMapMemoryDma::decode(top), Ok(block));
+            VfMapMemoryDma::set_dma_offset(top, 0x40_0000).unwrap();
+            Some(0u32)
+        });
+        assert_eq!((reply, dma_offset), (Ok(Some(0)), 0x40_0000));
+        assert_eq!(block.exchange(&mut dma_offset, |_| None::<u32>), Ok(None));
+        assert_eq!(dma_offset, 0x40_0000);
     }
 }

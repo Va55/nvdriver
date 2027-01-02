@@ -13,6 +13,7 @@ import runpy
 import signal
 import subprocess
 import sys
+import tempfile
 import unittest
 from unittest.mock import patch
 
@@ -29,7 +30,7 @@ class FirstOpenVerdict(unittest.TestCase):
                  failed_release=None, helper_there=False, refused=None, claim=None,
                  missing=None, dirty=False, override='(null)', rival=False, at_unbind=None, ends=SystemExit, times_out=None, no_node=False, open_hangs=None,
                  foreign_mark=False, unbind_failed=False, health=((0, None),), answer=None, stop=None, link_error=None, mark_error=None,
-                 step_stuck=False):
+                 step_stuck=False, report_errors=()):
         # `refused` is an insmod or rmmod of a module that fails, or the unbind, `times_out` one that is ended after its time. `claim` says since when the helper
         # module holds a retained PCI claim: 'before' the run or from the 'unbind' on. `rival`: another tool loads
         # nvidia_rs 'before' the run, or for this GPU first, 'late' so that only the driver of the GPU shows it, or
@@ -43,13 +44,14 @@ class FirstOpenVerdict(unittest.TestCase):
         # instead of its own. `stop`: the step in which a signal arrives, or 'open', or 'health 1' for the first look
         # at the health and so on, and that signal.
         # `link_error`, `mark_error`: what a look at the driver of the GPU raises, and a look at the mark after the restore.
-        # `step_stuck`: SIGKILL does not end a step that timed out.
+        # `step_stuck`: SIGKILL does not end a step that timed out, or cannot be sent when it is 'kill'.
+        # `report_errors`: for each write of the report what it raises, or None, and when: 'create', 'write' or 'replace'.
         # `unbind_failed`: the release that failed after its first write left the GPU with the original driver.
         # No real child process, device open, sysfs access or file write is allowed.
         expected_python = python_executable or sys.executable
         core, helper = 'nvidia_rs', 'nvidia_rs_dma_retention'
         state = {'driver': 'nvidia', 'modules': [helper] * helper_there + [core] * (rival == 'before'), 'claim': claim == 'before',
-                 'logs': 0, 'calls': [], 'report': None}
+                 'logs': 0, 'calls': [], 'report': None, 'new': {}, 'writes': 0}
         mark = gpu_binding.dirty_sentinel('0000:ee:00.0')
         trace = self.trace = []
         self.marks, looks = {mark} if dirty else set(), list(health)
@@ -107,9 +109,28 @@ class FirstOpenVerdict(unittest.TestCase):
             if path == Path('/dev/kmsg'):
                 state['marker'] = text.strip()
                 return len(text)
+            self.fail(f'unexpected write: {path}')
+        def fail_report(step):
+            error, when = (*report_errors, *[(None, '')] * 2)[state['writes'] - 1]
+            if when == step:
+                raise error
+        def mkstemp(dir, prefix):
+            self.assertEqual((dir, prefix), (ROOT / 'reports', '.first-open-'))
+            state['writes'] += 1
+            fail_report('create')
+            handle, name = os.memfd_create('report'), f"{dir}/{prefix}{state['writes']}"
+            state['new'][name] = open(os.dup(handle), 'rb')
+            return handle, name
+        def fchmod(_handle, _mode):
+            fail_report('write')
+        def replace(new, path):
             self.assertEqual(path, ROOT / 'reports/hardware-first-open-fixture.json')
-            state['report'] = json.loads(text)
-            return len(text)
+            fail_report('replace')
+            with state['new'].pop(new) as file:
+                file.seek(0)
+                state['report'] = json.load(file)
+        def unlink(new):
+            state['new'].pop(new).close()  # only what this write made
         def run(command, **kwargs):
             command = list(command)
             state['calls'].append(command)
@@ -159,7 +180,7 @@ class FirstOpenVerdict(unittest.TestCase):
                     state['claim'] = state['claim'] or claim == 'unbind'
             elif command[:2] == [expected_python, str(ROOT / 'tools/gpu_binding.py')]:
                 self.assertIn(command[2], ('release', 'restore'))
-                self.assertEqual(command[4:], ['--lock-held', *(['--after-teardown', *tokens] if command[2] == 'restore' else [])])
+                self.assertEqual(command[4:], ['--lock-held', 'RUN', *(['--after-teardown', *tokens] if command[2] == 'restore' else [])])
                 self.assertEqual((self.locked, self.marks), (True, {mark}))
                 self.assertGreater(kwargs['timeout'], gpu_binding.LOCK_WAIT + 120)  # a restore can wait, then rmmod
                 rc = int(bool(restore_error) and command[2] == 'restore')
@@ -213,6 +234,8 @@ class FirstOpenVerdict(unittest.TestCase):
 
             def kill(child):
                 child.killed = True
+                if step_stuck == 'kill':
+                    raise PermissionError(1, 'kill')
 
             def poll(child):
                 return child.returncode
@@ -266,11 +289,12 @@ class FirstOpenVerdict(unittest.TestCase):
                 ('gpu_binding.set_mark', set_mark),
                 ('gpu_binding.kernel_health', kernel_health),
                 ('gpu_binding.take_mark', take_mark), ('pathlib.Path.unlink', lambda *a, **k: self.fail('unexpected unlink')),
-                ('gpu_binding.lock_host', lambda: setattr(self, 'locked', True)),
+                ('tempfile.mkstemp', mkstemp), ('os.fchmod', fchmod), ('os.replace', replace), ('os.unlink', unlink),
+                ('gpu_binding.lock_host', lambda: setattr(self, 'locked', True)), ('gpu_binding.lock_run', lambda _lock: 'RUN'),
                 ('dma_retention.state', lambda *_: 'retained' if state['claim'] and helper in state['modules'] else 'free'),
             ):
                 stack.enter_context(patch(target, replacement))
-            stack.enter_context(contextlib.redirect_stdout(io.StringIO()))
+            stdout = stack.enter_context(contextlib.redirect_stdout(io.StringIO()))
             for stopping in gpu_binding.STOP_SIGNALS:  # whatever goes wrong
                 stack.callback(signal.signal, stopping, signal.getsignal(stopping))
             stderr = stack.enter_context(contextlib.redirect_stderr(io.StringIO()))
@@ -278,15 +302,23 @@ class FirstOpenVerdict(unittest.TestCase):
             with self.assertRaises(ends) as result:
                 runpy.run_path(str(SCRIPT), run_name='__main__')
             self.assertEqual([signal.getsignal(stopping) for stopping in gpu_binding.STOP_SIGNALS], handlers)
-        self.stderr = stderr.getvalue()
+        self.stderr, self.stdout, self.report = stderr.getvalue(), stdout.getvalue(), state['report']
+        self.assertEqual(state['new'], {})  # nothing is left beside the report
         self.steps = [step for step in trace if step.startswith(('unbind', 'insmod ', 'rmmod '))]
         self.restored = [str(ROOT / 'tools/gpu_binding.py'), 'restore'] in [call[1:3] for call in state['calls']]
         self.assertLessEqual(self.marks, {mark})
         self.modules, self.driver = state['modules'], state['driver']
-        if claim == 'before' or rival == 'before' or dirty or override != '(null)' or ends is not SystemExit:
+        if report_errors:
+            return result.exception
+        if claim == 'before' or rival == 'before' or dirty or override != '(null)' or ends not in (SystemExit, KeyboardInterrupt):
             self.assertIsNone(state['report'])
             return result.exception
         self.assertIsNotNone(state['report'])
+        if ends is KeyboardInterrupt:  # the report from before the evaluation
+            self.assertEqual((state['report']['passed'], state['report']['driver_final']), (False, self.driver))
+            self.assertTrue(state['report']['error'])
+            self.assertEqual('NOT RESTORED: ' in state['report']['error'], 'NOT RESTORED: ' in self.stderr)
+            return state['report']
         if failed_release is not None:
             self.assertEqual(self.steps, [])
             self.assertEqual(bool(self.marks), foreign_mark or 'NOT RESTORED: ' in state['report']['error'])
@@ -303,6 +335,28 @@ class FirstOpenVerdict(unittest.TestCase):
         report = self.exercise(runtime=True)
         self.assertTrue(report['passed'])
         self.assertEqual(report['helper_file_sha256'], hashlib.sha256(b'fixture module').hexdigest())
+
+    def test_a_report_that_cannot_be_written_fails_the_run_and_keeps_the_earlier_one(self):
+        self.usual_stops()
+        full = OSError(errno.ENOSPC, 'No space left on device')
+        for when in ('create', 'write', 'replace'):
+            with self.subTest(when=when):
+                # The first one: the evaluation still runs, and its report says so.
+                ended = self.exercise(runtime=True, report_errors=((full, when),))
+                self.assertEqual((ended.code, self.report['passed'], self.restored), (1, False, True))
+                self.assertIn('module_loaded_final', self.report)
+                for said in (self.report['error'], self.stderr):
+                    self.assertIn('No space left on device', said)
+                # Only the second one.
+                ended = self.exercise(runtime=True, report_errors=((None, ''), (full, when)))
+                self.assertEqual((ended.code, self.report['error']), (1, 'the run ended before its evaluation'))
+                self.assertIn('No space left on device', self.stdout)
+                # Both, and a Ctrl-C in the second one.
+                self.assertEqual(self.exercise(runtime=True, report_errors=((full, when), (full, when))).code, 1)
+                self.assertIsNone(self.report)
+                self.assertEqual(self.stdout.count('cannot write'), 2)
+                self.exercise(runtime=True, report_errors=((None, ''), (KeyboardInterrupt(), when)), ends=KeyboardInterrupt)
+                self.assertEqual((self.report['passed'], self.report['error']), (False, 'the run ended before its evaluation'))
 
     def test_a_helper_module_that_was_there_stays(self):
         report = self.exercise(runtime=True, helper_there=True)
@@ -334,10 +388,10 @@ class FirstOpenVerdict(unittest.TestCase):
 
     def test_nothing_is_torn_down_while_a_step_that_timed_out_is_still_there(self):
         load_helper, load_core = 'insmod nvidia_rs_dma_retention', 'insmod nvidia_rs'
-        for times_out, steps, ours in ((load_helper, [load_helper], 'nothing'),
-                                       (load_core, [load_helper, load_core], 'nvidia_rs_dma_retention')):
-            with self.subTest(times_out=times_out):
-                self.exercise(runtime=True, times_out=times_out, step_stuck=True)
+        for (times_out, steps, ours), step_stuck in itertools.product((
+                (load_helper, [load_helper], 'nothing'), (load_core, [load_helper, load_core], 'nvidia_rs_dma_retention')), (True, 'kill')):
+            with self.subTest(times_out=times_out, step_stuck=step_stuck):
+                self.exercise(runtime=True, times_out=times_out, step_stuck=step_stuck)
                 self.assertEqual((self.steps, self.restored), (steps, False))
                 self.assertIn('NOT RESTORED: process 4343 of a step that timed out is still there, so nothing was torn down '
                               f'(loaded by this run: {ours})', self.stderr)
@@ -476,6 +530,7 @@ class FirstOpenVerdict(unittest.TestCase):
             with self.subTest(unbind_failed=unbind_failed, step_stuck=step_stuck, stop=stop):
                 ended = self.exercise(runtime=True, failed_release=timeout, unbind_failed=unbind_failed, step_stuck=step_stuck,
                                       **({'stop': ('release', stop), 'ends': KeyboardInterrupt} if stop else {}))
+                self.assertIn('NOT RESTORED: a step timed out', ended['error'])  # in the report
                 if not stop:
                     self.assertIn('timed out after 900 seconds', ended['error'])  # not after the wait for the killed process
                 self.assertEqual((self.steps, self.restored, self.trace), ([], False, []))
@@ -530,7 +585,8 @@ class FirstOpenVerdict(unittest.TestCase):
             self.addCleanup(signal.signal, stop, before)
 
     def assert_restore_by_hand_is_refused(self):
-        with patch('gpu_binding.lexists', lambda path: path in self.marks), \
+        with tempfile.TemporaryDirectory() as old, patch('gpu_binding.OLD_MARK_DIR', Path(old)), \
+                patch('gpu_binding.lexists', lambda path: path in self.marks), \
                 self.assertRaisesRegex(SystemExit, 'reboot before rebinding'):
             gpu_binding.refuse_dirty('0000:ee:00.0')
 

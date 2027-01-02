@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT
+// SPDX-License-Identifier: LicenseRef-MITNC-1.1
 //! GP100's high-secure ACR firmware for the PMU: the load records of driver 580.178.04 in
 //! `gp100.fw`, and linux-firmware's `nvidia/gp100/acr/{bl,ucode_unload}`. Parses both and prepares
 //! the images the falcon bootloader loads. `gp100_secure_boot` runs them.
@@ -77,6 +77,22 @@ fn container(data: &[u8], header_len: u32) -> Result<Container<'_>, Error> {
         image,
         early_release,
     })
+}
+
+/// Pascal graphics bootloaders carry a 24-byte `nvfw_bin_hdr` and a 24-byte `nvfw_bl_desc`.
+/// Real `linux-firmware` `gp102`/`gp107` `fecs_bl.bin` and `gpccs_bl.bin` use the early-release
+/// (`0x3b1d14f0`) container with word 2 (`bin_size`) = 0; versioned (`0x10de`) containers are
+/// also accepted by `container`.
+pub(super) fn graphics_bootloader(data: &[u8]) -> Result<(&[u8], &[u8]), Error> {
+    let boot = container(data, 24)?;
+    if word(data, 12)? < 24 || word(data, 16)? < 24 {
+        return Err(Error::Firmware);
+    }
+    let code = segment(boot.header, 8, boot.image)?;
+    Ok((
+        boot.header,
+        slice(boot.image, code.start, code.end - code.start)?,
+    ))
 }
 
 /// A non-empty part of `image`, from its offset and length at `field` of `header`.

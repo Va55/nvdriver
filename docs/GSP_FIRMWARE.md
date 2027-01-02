@@ -21,7 +21,7 @@ Each release keeps its full version number:
 For an existing request such as `nvidia/580.178.04/gsp_ga10x.bin`, the Linux
 adapter first tries that stock name with the original `request_firmware` API,
 including its configured userspace helper. Only `-ENOENT` tries the retained
-`nvdriver/580.178.04/gsp_ga10x.bin` name with `request_firmware_direct`.
+`nvdriver/580.178.04/gsp_ga10x.bin` name with `request_firmware`.
 Stock firmware therefore takes precedence whether it comes from the firmware
 search path or the helper. Other errors are returned to the caller. A configured
 helper can delay the retained lookup; its complete request must finish first.

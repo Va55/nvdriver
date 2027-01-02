@@ -156,6 +156,7 @@ fn set_parts_budget(state: &State, budget: Option<level_guard::Budget>) {
 
 const GPC_REQUEST: u32 = NAFLL_GPC + NAFLL_OFF_SW_FREQ_REQ;
 const GR_BUSY: u32 = 0x10_a518;
+const FB_BUSY: u32 = 0x10_a528;
 
 struct Reg {
     retained_volt: Vec<gpu::PendingPmuVoltRestore>,
@@ -217,7 +218,7 @@ impl RegisterIo for Reg {
             self.p0_register_writes.push(offset);
         }
         if value == pmu_pmgr::PMU_IDLE_COUNT_RESET && (0x10_a508..=0x10_a578).contains(&offset) {
-            if offset == GR_BUSY { self.clocks.insert(GR_BUSY, 0); }
+            if matches!(offset, GR_BUSY | FB_BUSY) { self.clocks.insert(offset, 0); }
             return Ok(());
         }
         if offset == GPC_REQUEST {
@@ -276,6 +277,7 @@ impl Reg {
             (gv100_p0_boost::THERM_TEMP_C, 50),
             (0x2_0460, 0),
             (GR_BUSY, 0),
+            (FB_BUSY, 0),
         ]);
         for base in [NAFLL_XBAR, NAFLL_NVD, NAFLL_SYS, NAFLL_GPC] {
             self.clocks.insert(base, gv100_p0_boost::NAFLL_LOCKED_MASK);
@@ -368,6 +370,9 @@ fn nv_rs_pci_gpu_id(_: u32) -> u32 {
 
 thread_local! {
     static SHORT_WAIT: Cell<bool> = const { Cell::new(false) };
+    static NVLINK_READY: Cell<bool> = const { Cell::new(false) };
+    static IDLE_POLL: Cell<bool> = const { Cell::new(false) };
+    static IDLE_POLL_DEMAND: Cell<bool> = const { Cell::new(false) };
     static POWER_LOGS: RefCell<Vec<(u32, u32, u32, u32)>> = const { RefCell::new(Vec::new()) };
     static FLOOR_LOGS: RefCell<Vec<(u32, bool, bool)>> = const { RefCell::new(Vec::new()) };
     static SCALE_LOGS: RefCell<Vec<(u32, u32, u32, u32, u32)>> = const { RefCell::new(Vec::new()) };
@@ -571,8 +576,8 @@ fn nv_rs_power_floor_log(_: u32, floor_khz: u32, held: bool, input_limits_unknow
     FLOOR_LOGS.with(|v| v.borrow_mut().push((floor_khz, held, input_limits_unknown)));
 }
 
-fn nv_rs_runtime_set_short_wait(_: u32, fast: bool) {
-    assert_ne!(SHORT_WAIT.replace(fast), fast);
+fn nv_rs_runtime_set_short_wait(_: u32, fast: bool, idle_poll: bool) {
+    assert_ne!((SHORT_WAIT.replace(fast), IDLE_POLL.replace(idle_poll)), (fast, idle_poll));
 }
 fn nv_rs_pmu_power_log(_: u32, stage: u32, a: u32, b: u32, c: u32) {
     POWER_LOGS.with(|v| v.borrow_mut().push((stage, a, b, c)));
@@ -634,6 +639,8 @@ thread_local! {
     static FIXED_UV: Cell<u32> = const { Cell::new(0) };
     /// The highest rail that the PMU accepts at a start on the curve.
     static RAIL_LIMIT: Cell<u32> = const { Cell::new(1_050_000) };
+    /// The VBIOS boost clock of a start on the curve: a V100-SXM2 unless a test says otherwise (SD-5479).
+    static VBIOS_BOOST_MHZ: Cell<Option<u32>> = const { Cell::new(Some(1_530)) };
 }
 
 fn ask(change: impl FnOnce(&mut Asked)) {
@@ -720,6 +727,9 @@ mod rmapi_node {
     }
     pub fn gpu_activity_epoch(_: u32) -> u32 {
         ASKED.get().activity
+    }
+    pub fn gpu_idle_poll_demand(_: u32) -> bool {
+        crate::IDLE_POLL_DEMAND.get()
     }
     pub fn set_live_clock_state(_: u32, _: bool, _: u32) {}
     pub fn add_live_power_cap_time(_: u32, _: u64) {}
@@ -941,6 +951,7 @@ struct PmuIo<'a, 'b> {
     /// The GPC clock when the last fan status query came, and whether the PMU halts at the next one.
     gpc_at_fan_status: Option<u16>,
     halt_at_fan_status: bool,
+    fb_busy_on_fan_status: u32,
 }
 
 // Standalone host fixture linked against non-test `libnv_rs_core.rlib`, which
@@ -1064,6 +1075,7 @@ impl<'a, 'b> PmuIo<'a, 'b> {
             fan_row: fan_row(2, 0x469),
             gpc_at_fan_status: None,
             halt_at_fan_status: false,
+            fb_busy_on_fan_status: 0,
         };
         io.map_surface();
         let init = init_message(command_bytes);
@@ -1467,6 +1479,9 @@ impl Io for PmuIo<'_, '_> {
                 .copy_from_slice(&self.max_limit_uv.to_le_bytes());
         }
         if self.surface[at + 1..at + 3] == FAN_STATUS[..2] && self.surface[at + 0x10..at + 0x12] == FAN_STATUS[2..] {
+            if self.fb_busy_on_fan_status != 0 {
+                *self.registers.clocks.get_mut(&FB_BUSY).unwrap() += self.fb_busy_on_fan_status;
+            }
             self.gpc_at_fan_status =
                 self.registers.clocks.contains_key(&GPC_REQUEST).then(|| self.registers.gpc_ndiv());
             if self.halt_at_fan_status {
@@ -2682,7 +2697,8 @@ fn a_pmu_halt_after_fan_start_fails_active_open_and_keeps_passive_fallback() {
                 clamp_notice: nv_rs_core::gpu::gv100_p0_boost::P0GpcClampNotice::new(),
                 card: None,
                 start_ndiv: 0,
-                no_curve_said: false,
+                no_curve_said: 0,
+                gpc_limit: u16::MAX,
             };
             POWER_ACCEPTED.set(Some(Some((1, 1, gv100_pmu_tables::GROUPS.len() as u32))));
             FAN_CONTROL.set(control);
@@ -4049,7 +4065,8 @@ fn start_up_with(io: &mut PmuIo<'_, '_>, target_uv: u32) -> (RuntimeP0State, boo
         clamp_notice: P0GpcClampNotice::new(),
         card: None,
         start_ndiv: 0,
-        no_curve_said: false,
+        no_curve_said: 0,
+        gpc_limit: u16::MAX,
     };
     let (raised, live) = runtime_startup_pmu_volt_and_pmgr(io, target_uv, true, &mut st, &mut Ok(()));
     (st, raised, live)
@@ -4277,9 +4294,12 @@ fn runtime_from(
     ina3221_loc: Option<(u32, u8)>,
 ) -> Runtime {
     SHORT_WAIT.set(false);
+    IDLE_POLL.set(false);
     let mut tick_aux = TickAux {
         tick_pace: Default::default(),
         busy_watch: Default::default(),
+        idle_wake_watch: Default::default(),
+        idle_poll_deadline_ns: 0,
         wake_pending: false,
         wake_fallback_cap: u16::MAX,
         pending_idle_volt_ndiv: 0,
@@ -5547,18 +5567,106 @@ fn active_retune_latches_the_failed_pmu_cap_and_requires_clock_preflight() {
 }
 
 #[test]
+fn nvlink_copy_wakes_p8_before_the_next_governor_tick() {
+    for counter in [GR_BUSY, FB_BUSY] {
+        runtime_case(718_750, |io| {
+            NVLINK_READY.set(true);
+            let mut run = started(io, 750_000);
+            ask(|asked| (asked.gpu_pct, asked.power_limit_mw) = (0, 0));
+            seconds(io, &mut run, 4);
+            assert_eq!(run.tick_aux.idle_gov.mode(), pmu_pmgr::IdlePstateMode::LowPower);
+            assert!(!IDLE_POLL.get());
+            IDLE_POLL_DEMAND.set(true);
+            tick_once(io, &mut run);
+            assert!(IDLE_POLL.get());
+            let deadline = run.tick_aux.idle_poll_deadline_ns;
+
+            clock::NS.set(clock::NS.get() + S / 1_000);
+            tick(io, &mut run);
+            assert_eq!(run.tick_aux.idle_poll_deadline_ns, deadline);
+            assert_eq!(run.tick_aux.idle_gov.mode(), pmu_pmgr::IdlePstateMode::LowPower);
+
+            io.set_synced_uv(750_000);
+            *io.registers.clocks.entry(counter).or_default() += 1;
+            clock::NS.set(clock::NS.get() + S / 1_000);
+            assert!(clock::NS.get() < deadline);
+            tick(io, &mut run);
+            assert_eq!(run.tick_aux.idle_gov.mode(), pmu_pmgr::IdlePstateMode::Active,
+                "counter {counter:#x}, wake pending {}, GPU NDIV {}",
+                run.tick_aux.wake_pending, io.registers.gpc_ndiv());
+            assert!(!IDLE_POLL.get());
+            assert_eq!(run.tick_aux.idle_poll_deadline_ns, 0);
+            NVLINK_READY.set(false);
+            IDLE_POLL_DEMAND.set(false);
+            unload(io, &run);
+        });
+    }
+}
+
+#[test]
+fn p8_poll_rebaselines_after_the_fan_rpc_and_the_one_hz_counter_reset() {
+    with_running_fan(|io| {
+        clock::NS.set(0);
+        io.sync_pwm = true;
+        io.set_synced_uv(718_750);
+        let mut run = started(io, 750_000);
+        NVLINK_READY.set(true);
+        IDLE_POLL_DEMAND.set(true);
+        ask(|asked| (asked.gpu_pct, asked.power_limit_mw) = (0, 0));
+        seconds(io, &mut run, 4);
+        assert!(IDLE_POLL.get());
+
+        io.fb_busy_on_fan_status = 31;
+        let before = fan_queries(io);
+        for _ in 0..5 {
+            tick_once(io, &mut run);
+            if fan_queries(io) > before {
+                break;
+            }
+        }
+        assert_eq!(fan_queries(io), before + 1);
+        assert_eq!(io.registers.clocks[&FB_BUSY], 31);
+        let deadline = run.tick_aux.idle_poll_deadline_ns;
+        clock::NS.set(clock::NS.get() + S / 1_000);
+        tick(io, &mut run);
+        assert_eq!(run.tick_aux.idle_poll_deadline_ns, deadline);
+        assert_eq!(run.tick_aux.idle_gov.mode(), pmu_pmgr::IdlePstateMode::LowPower);
+
+        io.fb_busy_on_fan_status = 1;
+        seconds(io, &mut run, 1);
+        assert_eq!(io.registers.clocks[&FB_BUSY], 1);
+        let deadline = run.tick_aux.idle_poll_deadline_ns;
+        clock::NS.set(clock::NS.get() + S / 1_000);
+        tick(io, &mut run);
+        assert_eq!(run.tick_aux.idle_poll_deadline_ns, deadline);
+        assert_eq!(run.tick_aux.idle_gov.mode(), pmu_pmgr::IdlePstateMode::LowPower);
+
+        IDLE_POLL_DEMAND.set(false);
+        tick_once(io, &mut run);
+        assert!(!IDLE_POLL.get());
+        NVLINK_READY.set(false);
+        unload(io, &run);
+    });
+}
+
+#[test]
 fn idle_wake_retries_unreadable_pwm_and_obeys_the_saved_cap() {
     runtime_case(718_750, |io| {
         let mut run = started(io, 750_000);
+        NVLINK_READY.set(true);
+        IDLE_POLL_DEMAND.set(true);
         ask(|asked| (asked.gpu_pct, asked.power_limit_mw) = (0, 0));
         seconds(io, &mut run, 4);
         assert_eq!(run.tick_aux.idle_gov.mode(), pmu_pmgr::IdlePstateMode::LowPower);
+        assert!(IDLE_POLL.get());
         io.state.transport.borrow_mut().mark_falcon_halted();
         run.tick_aux.wake_fallback_cap = 74;
         io.registers.fail_read = Some(VID0_PWM_0);
         ask(|asked| asked.gpu_pct = 100);
         seconds(io, &mut run, 2);
         assert!(run.tick_aux.wake_pending);
+        assert!(!IDLE_POLL.get());
+        assert_eq!(run.tick_aux.idle_poll_deadline_ns, 0);
 
         io.registers.fail_read = None;
         io.set_synced_uv(750_000);
@@ -5568,6 +5676,8 @@ fn idle_wake_retries_unreadable_pwm_and_obeys_the_saved_cap() {
         assert_eq!(run.tick_aux.idle_gov.mode(), pmu_pmgr::IdlePstateMode::Active);
         assert_eq!((run.tick_aux.wake_fallback_cap, io.registers.gpc_ndiv()), (74, 74));
         no_write_above(io, 74);
+        NVLINK_READY.set(false);
+        IDLE_POLL_DEMAND.set(false);
     });
 }
 
@@ -6681,7 +6791,7 @@ fn startup_and_reload_use_the_board_limit_without_clock_tables() {
             io.registers.set_boot_clocks(); let base = gv100_p0_boost::snapshot_gv100_p0_baseline(&mut io.registers);
             let pending = debt.map(|(cur_uv, target_uv)| gpu::PendingPmuVoltRestore { cur_uv, target_uv }); if let Some(d) = pending { io.registers.retain_gv100_pmu_volt(d); }
             io.set_synced_uv(live); io.state.vbios_volt_bounds.replace(Some((lo, 825_000)));
-            let mut st = RuntimeP0State { baseline: base, touched: false, boost_dirty: false, pending_pmu_volt: None, pmu_volt_loaded: false, start_volt_missed: false, start_volt_tries: 0, start_volt_pacing: pmu_volt::VoltAskPacing::new(), restore: None, clamp_notice: P0GpcClampNotice::new(), card: None, start_ndiv: 0, no_curve_said: false };
+            let mut st = RuntimeP0State { baseline: base, touched: false, boost_dirty: false, pending_pmu_volt: None, pmu_volt_loaded: false, start_volt_missed: false, start_volt_tries: 0, start_volt_pacing: pmu_volt::VoltAskPacing::new(), restore: None, clamp_notice: P0GpcClampNotice::new(), card: None, start_ndiv: 0, no_curve_said: 0, gpc_limit: u16::MAX };
             assert_eq!((runtime_startup_pmu_volt_and_pmgr(io, target, true, &mut st, &mut Ok(())).0, io.set_rpcs.is_empty()), (ok, !ok), "{saved}/{live}/{lo}/{debt:?}");
             if let Some(d) = pending.filter(|_| !ok) { assert_eq!((io.registers.retained_gv100_pmu_volt(), pmu_exec_volt_set_strict(io, 0, d.target_uv), io.set_rpcs.is_empty()), (Some(d), (Err(pmu_fbq::INVALID_STATE), false, false), true)); }
             else { teardown_gv100_p0_and_volt(io, None, st.baseline.as_ref(), st.touched, st.pending_pmu_volt.as_ref(), st.pmu_volt_loaded); assert_eq!((io.registers.rail_uv(), io.registers.retained_gv100_pmu_volt()), (debt.map_or(live, |d| d.1), None)); }
@@ -6966,7 +7076,9 @@ fn started_on_curve(io: &mut PmuIo<'_, '_>, parameter: u16, fuse: Option<u32>, m
     io.registers.fan_source = 0;
     io.max_limit_uv = RAIL_LIMIT.get();
     let boot_volt_cap = gv100_p0_boost::boot_volt_max_gpc_ndiv_for_pwm(io.registers.pwm0.get(), io.registers.pwm1.get());
-    let ndiv = effective_v100_p0_gpc_ndiv(0, None);
+    // As `run_runtime_engines`: until the curve is in use, not above the VBIOS boost clock (SD-5479).
+    let gpc_limit = gv100_p0_boost::no_curve_gpc_limit(FIXED_UV.get() != 0, VBIOS_BOOST_MHZ.get());
+    let ndiv = effective_v100_p0_gpc_ndiv(0, None).min(gpc_limit);
     // What `compute_startup_gpc_and_volt` asks for: the fixed voltage, else the line above the cap of the boot rail.
     let target_uv = match FIXED_UV.get() {
         0 if ndiv > boot_volt_cap => pmu_volt::target_volt_uv_for_ndiv(ndiv),
@@ -6985,12 +7097,13 @@ fn started_on_curve(io: &mut PmuIo<'_, '_>, parameter: u16, fuse: Option<u32>, m
         clamp_notice: P0GpcClampNotice::new(),
         card: None,
         start_ndiv: ndiv,
-        no_curve_said: false,
+        no_curve_said: 0,
+        gpc_limit,
     };
     POWER_ACCEPTED.set(Some(Some((1, 1, u32::MAX))));
     let (raised, live) = runtime_startup_pmu_volt_and_pmgr(io, target_uv, true, &mut p0_state, &mut Ok(()));
     POWER_ACCEPTED.set(None);
-    let start = cap_on_rail(&mut io.registers, p0_state.card.as_ref(), ndiv, p0_state.pmu_volt_loaded, live);
+    let start = cap_on_rail(&mut io.registers, p0_state.card.as_ref(), ndiv, p0_state.pmu_volt_loaded, live, p0_state.gpc_limit);
     let supported = rail_supports_ndiv(raised, live, start);
     let step = runtime_startup_p0_boost(&mut io.registers, start, supported, boot_volt_cap, &mut p0_state, &mut None);
     runtime_from(io, (p0_state, raised, live), step.applied, ndiv, boot_volt_cap, Some((0, 0x40)))
@@ -7038,6 +7151,63 @@ fn a_start_has_the_rail_of_the_curve_before_the_requested_clock() {
             assert_eq!(unused_curve_logs(), usize::from(!known && ndiv > 172), "{parameter} {fuse:?}");
         });
     }
+}
+
+/// Stock divergence SD-5479: a V100 PCIe (VBIOS boost 1380 MHz) without the curve of the die holds 190 and 204 at
+/// 184, also under a lock floor of 1530 MHz, and says so once for each request. With the curve it goes on to 190.
+#[test]
+fn without_the_curve_a_pcie_card_stays_at_its_vbios_boost_clock() {
+    for parameter in [190, 204] {
+        runtime_case(693_750, |io| {
+            VBIOS_BOOST_MHZ.set(Some(1_380));
+            let mut run = started_on_curve(io, parameter, None, 1_050_000);
+            assert!(run.p0_state.card.is_none());
+            assert_eq!(run.p0_state.gpc_limit, 184);
+            let line = pmu_volt::target_volt_uv_for_ndiv(184);
+            assert_eq!((io.registers.rail_uv(), io.registers.gpc_ndiv()), (line, 184), "{parameter}");
+            ticks_within_the_curve(io, &mut run, 5);
+            assert_eq!((io.registers.rail_uv(), io.registers.gpc_ndiv()), (line, 184), "{parameter}");
+            let said = |ndiv: u32| POWER_LOGS.with(|logs| logs.borrow().iter().filter(|log| **log == (28, ndiv, 184, 0)).count());
+            assert_eq!(said(u32::from(parameter)), 1, "{parameter}");
+            // A clock lock whose floor is above the limit does not lift it.
+            ask(|asked| asked.lock = (GpcClockLock { min_ndiv: 204, max_ndiv: 204 }, 1));
+            ticks_within_the_curve(io, &mut run, 5);
+            assert!(io.registers.gpc_ndiv() <= 184, "{parameter}: {}", io.registers.gpc_ndiv());
+            // With a power limit the governor does not chase the floor: no more voltage requests once it settled.
+            let (sets, writes) = (io.set_rpcs.len(), io.registers.pwm_writes);
+            ticks_within_the_curve(io, &mut run, 5);
+            assert_eq!((io.set_rpcs.len(), io.registers.pwm_writes), (sets, writes), "{parameter}");
+            // Idle, then the same lock wakes the card, without a power limit: neither the wake nor the thermal
+            // ticks after it lift the clock above the limit.
+            ask(|asked| (asked.lock, asked.gpu_pct, asked.idle_khz) = ((GpcClockLock::UNLOCKED, 2), 0, 0));
+            ticks_within_the_curve(io, &mut run, 10);
+            assert!(io.registers.gpc_ndiv() <= 74);
+            ask(|asked| (asked.power_limit_mw, asked.ina3221_mw) = (0, None));
+            ask(|asked| asked.lock = (GpcClockLock { min_ndiv: 190, max_ndiv: 204 }, 3));
+            for tick in 0..50 {
+                tick_once(io, &mut run);
+                assert!(io.registers.gpc_ndiv() <= 184, "{parameter} tick {tick}: {}", io.registers.gpc_ndiv());
+            }
+            ask(|asked| (asked.lock, asked.gpu_pct) = ((GpcClockLock::UNLOCKED, 4), 100));
+            for tick in 0..50 {
+                tick_once(io, &mut run);
+                assert!(io.registers.gpc_ndiv() <= 184, "{parameter} tick {tick}: {}", io.registers.gpc_ndiv());
+            }
+            assert_eq!(io.registers.gpc_ndiv(), 184, "{parameter}");
+            VBIOS_BOOST_MHZ.set(Some(1_530));
+        });
+    }
+    // With the fuse of the die the curve gives the rail, and the clock goes above the VBIOS boost clock.
+    runtime_case(693_750, |io| {
+        VBIOS_BOOST_MHZ.set(Some(1_380));
+        let mut run = started_on_curve(io, 190, Some(1949), 1_050_000);
+        assert!(run.p0_state.card.is_some());
+        assert_eq!(run.p0_state.gpc_limit, u16::MAX);
+        ticks_within_the_curve(io, &mut run, 10);
+        assert_eq!((io.registers.rail_uv(), io.registers.gpc_ndiv()), (912_500, 190));
+        assert_eq!(unused_curve_logs(), 0);
+        VBIOS_BOOST_MHZ.set(Some(1_530));
+    });
 }
 
 #[test]

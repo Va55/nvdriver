@@ -24,6 +24,8 @@ fn refresh_rm_fan(f: &mut GpuFacts, mut read: impl FnMut(u64, &mut u32) -> i32) 
 }
 
 fn sample(f: &GpuFacts, cur_gpc_khz: Option<u32>) -> HwmonSample {
+    // No die-sensor read is replayed here, so the temperature is unavailable.
+    let temp_reading: Option<i32> = None;
     /* SAMPLE */
 }
 

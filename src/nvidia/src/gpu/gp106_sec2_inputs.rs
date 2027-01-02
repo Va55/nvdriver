@@ -2,7 +2,7 @@
 //! Reads the native table-build register sequence, without constructing FIFO,
 //! allocating channels or requiring GR objects. Only valid host SEC2 instance
 //! zero records are supported; other engine records are not published here.
-use super::registers::RegisterIo;
+use super::{bar0_poll::read32_checked, registers::RegisterIo};
 use nv_rs_abi::NvStatus;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -32,20 +32,21 @@ pub struct Sec2 {
 /// Read the configured physical PF's PTOP/FIFO inputs under its register lease.
 /// MC index 0x2f comes from the GP106 metadata selected for device type 13;
 /// its PMC enable bit comes from ENUM, never from a chip-independent constant.
+/// Fails closed with `Error::Register(INVALID_STATE)` on PRI-fault or bus-loss reads.
 pub fn read<R: RegisterIo>(io: &mut R) -> Result<Sec2, Error> {
-    let count = io.read32(0x2004)? & 255;
+    let count = read32_checked(io, 0x2004)? & 255;
     if count > 16 {
         return Err(Error::Pbdma);
     }
     let mut masks = [0; 16];
     for i in 0..count {
-        masks[i as usize] = io.read32(0x2390 + i * 4)?;
+        masks[i as usize] = read32_checked(io, 0x2390 + i * 4)?;
     }
     let (mut data, mut device, mut enumeration) = (None, None, None);
     let mut selected = None;
     let mut malformed = false;
     for index in 0..64 {
-        let word = io.read32(0x22700 + index * 4)?;
+        let word = read32_checked(io, 0x22700 + index * 4)?;
         match word & 3 {
             0 => continue,
             1 => data = Some(word),
@@ -88,7 +89,7 @@ pub fn read<R: RegisterIo>(io: &mut R) -> Result<Sec2, Error> {
     }
     // The original builder's final SOFTWARE row reads CFG again. Keep the
     // observable order, and refuse a changed topology before publishing input.
-    if io.read32(0x2004)? & 255 != count {
+    if read32_checked(io, 0x2004)? & 255 != count {
         return Err(Error::Changed);
     }
     if malformed || device == Some(13) {

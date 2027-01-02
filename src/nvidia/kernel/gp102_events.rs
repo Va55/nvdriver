@@ -1122,6 +1122,51 @@ pub(crate) fn awaits_release(pci: *mut c_void) -> bool {
     unsafe { entry_mut(&lock, idx) }.closed
 }
 
+/// Whether the PMC interrupt enables of this GPU belong to this module: from `start` until
+/// `release_stopped`. A recovery then leaves them alone.
+pub(crate) fn owns_enables(pci: *mut c_void) -> bool {
+    !pci.is_null() && find_idx_locked(&EventsLock::acquire(), pci).is_some()
+}
+
+/// Claims or frees the slot of `pci` for a test of the recovery, without an interrupt.
+#[cfg(test)]
+pub(crate) fn own_enables_for_test(pci: *mut c_void, own: bool) {
+    let lock = EventsLock::acquire();
+    if own {
+        assert!(matches!(claim_idx_locked(&lock, pci), ClaimResult::Claimed(_)));
+    } else if let Some(idx) = find_idx_locked(&lock, pci) {
+        // SAFETY: `lock` is held and `idx < MAX_GP102`.
+        unsafe { entry_mut(&lock, idx) }.release_locked();
+    }
+}
+
+#[cfg(test)]
+unsafe extern "C" {
+    fn fixture_gsp_regs(on: bool);
+    fn fixture_gsp_regs_of_mark(mark: *mut c_void);
+}
+
+/// Runs the interrupt thread for a graphics interrupt of `pci`, whose slot [`own_enables_for_test`] claimed.
+#[cfg(test)]
+pub(crate) fn run_stall_thread_for_test(pci: *mut c_void, gpu: u32) {
+    let idx = {
+        let lock = EventsLock::acquire();
+        let idx = find_idx_locked(&lock, pci).unwrap();
+        // SAFETY: `lock` is held and `idx < MAX_GP102`.
+        let e = unsafe { entry_mut(&lock, idx) };
+        (e.gpu, e.on, e.stall_pending, e.owned_stall) = (gpu, true, true, 1 << 12);
+        idx
+    };
+    // SAFETY: the fixture calls only switch the register window of the test; the slot is claimed and static.
+    unsafe {
+        fixture_gsp_regs(true);
+        fixture_gsp_regs_of_mark(pci);
+        gp102_thread(GP102.0[idx].get().cast(), 0);
+        fixture_gsp_regs_of_mark(core::ptr::null_mut());
+        fixture_gsp_regs(false);
+    }
+}
+
 /// Rate-limited recheck of a parked GR stall source, called from the runtime kthread wake loop
 /// (`adapter_start.rs`). In stall-only mode no unrelated interrupt wakes `gp102_thread`, so a
 /// source parked after exhausted deferred retries would otherwise stay masked after clearing.
@@ -1234,7 +1279,6 @@ mod tests {
     unsafe extern "C" {
         fn fixture_pci_create() -> *mut c_void;
         fn fixture_pci_close(pci: *mut c_void) -> i32;
-        fn fixture_gsp_regs(on: bool);
         fn fixture_gsp_regs_of(pci: *mut c_void);
         fn fixture_gsp_read_fails_once(offset: u64, rc: i32);
         fn fixture_clock_advance(ns: u64);

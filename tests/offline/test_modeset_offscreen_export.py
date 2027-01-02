@@ -58,6 +58,8 @@ typedef u64 dma_addr_t;
 #define PAGE_SIZE 4096ULL
 #define PAGE_ALIGN(x) (((x) + PAGE_SIZE - 1ULL) & ~(PAGE_SIZE - 1ULL))
 #define NV_RS_KMS_ALLOC_FORCE_SYSMEM (1U << 31)
+#define NV_RS_KMS_ALLOC_STATIC_BAR1 (1U << 30)
+#define kms_fail(rc, ...) (rc)
 #define NV_RS_KMS_MAX_HEADS 4
 #define NV_KMS_H_DEVICE 0x80001U
 #define NV_KMS_H_SUBDEVICE 0x80002U

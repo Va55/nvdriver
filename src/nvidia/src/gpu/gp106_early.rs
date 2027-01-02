@@ -13,7 +13,7 @@
 //! `0x1580 + 0x1e * 4`. Only the first timeout queues the recovery action
 //! (`GPU+0x198` -> `_nv031146rm` -> `_nv031135rm(gpu, 0)` -> `_nv013555rm`);
 //! a later one still writes the bit but must not count a second request.
-use super::{registers::RegisterIo, timeout::GpuId};
+use super::{bar0_poll::read32_checked, registers::RegisterIo, timeout::GpuId};
 use nv_rs_abi::NvStatus;
 
 /// BAR0 register `0x1580 + 0x1e * 4`.
@@ -52,9 +52,11 @@ impl EarlyHooks {
         _gpu: GpuId,
     ) -> Result<(), NvStatus> {
         // _nv030690rm: old = read(0x15f8) & 1, returned through a byte.
-        let previous = registers.read32(FLUSH_RECOVERY)? & 1;
+        // stock divergence SD-5362: fail closed on PRI faults / bus loss before
+        // touching recovery state or issuing the unconditional 0x15f8 write.
+        let previous = read32_checked(registers, FLUSH_RECOVERY)? & 1;
         // _nv031191rm: read again, set the bit unconditionally, write it back.
-        let value = registers.read32(FLUSH_RECOVERY)?;
+        let value = read32_checked(registers, FLUSH_RECOVERY)?;
         registers.write32(FLUSH_RECOVERY, value | 1)?;
         if previous == 0 {
             self.audit.recovery_requested = self.audit.recovery_requested.saturating_add(1);
@@ -69,11 +71,13 @@ impl EarlyHooks {
 mod tests {
     extern crate std;
     use super::*;
+    use crate::rmapi::status::INVALID_STATE;
     use std::vec::Vec;
 
     #[derive(Default)]
     struct Bus {
         value: u32,
+        read_sequence: Vec<u32>,
         reads: u32,
         writes: Vec<(u32, u32)>,
         fail: bool,
@@ -81,9 +85,13 @@ mod tests {
     impl RegisterIo for Bus {
         fn read32(&mut self, address: u32) -> Result<u32, NvStatus> {
             assert_eq!(address, FLUSH_RECOVERY);
+            let idx = self.reads as usize;
             self.reads += 1;
             if self.fail {
                 return Err(NvStatus(0x43));
+            }
+            if let Some(&val) = self.read_sequence.get(idx) {
+                return Ok(val);
             }
             Ok(self.value)
         }
@@ -153,5 +161,63 @@ mod tests {
         hooks.journal_timeout(Some(GpuId(0)), 0x2a3).unwrap();
         assert_eq!(hooks.audit.journal_absent, 2);
         assert_eq!(hooks.audit.last_journal_line, 0x2a3);
+    }
+
+    #[test]
+    fn first_read_pri_fault_and_bus_loss_fail_closed() {
+        for fault in [0xffff_ffff, 0xbad0_0000, 0xbadf_5040, 0xbadf_ffff] {
+            let mut hooks = EarlyHooks::default();
+            let mut bus = Bus {
+                value: fault,
+                ..Bus::default()
+            };
+            assert_eq!(
+                hooks.flush_timeout_diagnostic(&mut bus, GpuId(0)),
+                Err(INVALID_STATE)
+            );
+            assert_eq!(bus.reads, 1);
+            assert!(bus.writes.is_empty());
+            assert_eq!(hooks.audit.recovery_requested, 0);
+            assert_eq!(hooks.audit.recovery_already_set, 0);
+        }
+    }
+
+    #[test]
+    fn second_read_pri_fault_and_bus_loss_fail_closed() {
+        for first in [0, 1] {
+            for fault in [0xffff_ffff, 0xbad0_0000, 0xbadf_5041, 0xbadf_ffff] {
+                let mut hooks = EarlyHooks::default();
+                let mut bus = Bus {
+                    read_sequence: std::vec![first, fault],
+                    ..Bus::default()
+                };
+                assert_eq!(
+                    hooks.flush_timeout_diagnostic(&mut bus, GpuId(0)),
+                    Err(INVALID_STATE)
+                );
+                assert_eq!(bus.reads, 2);
+                assert!(bus.writes.is_empty());
+                assert_eq!(hooks.audit.recovery_requested, 0);
+                assert_eq!(hooks.audit.recovery_already_set, 0);
+            }
+        }
+    }
+
+    #[test]
+    fn non_fault_values_adjacent_to_pri_error_range_still_proceed() {
+        for ok_val in [0xbacf_ffff, 0xbae0_0000] {
+            let mut hooks = EarlyHooks::default();
+            let mut bus = Bus {
+                value: ok_val,
+                ..Bus::default()
+            };
+            hooks.flush_timeout_diagnostic(&mut bus, GpuId(0)).unwrap();
+            assert_eq!(bus.reads, 2);
+            assert_eq!(bus.writes.as_slice(), &[(FLUSH_RECOVERY, ok_val | 1)]);
+            let expected_req = u32::from((ok_val & 1) == 0);
+            let expected_set = u32::from((ok_val & 1) != 0);
+            assert_eq!(hooks.audit.recovery_requested, expected_req);
+            assert_eq!(hooks.audit.recovery_already_set, expected_set);
+        }
     }
 }

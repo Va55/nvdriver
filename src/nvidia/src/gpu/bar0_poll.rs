@@ -1,7 +1,7 @@
 //! Shared `no_std` BAR0/MMIO PRI-fault classification and bounded polling helpers.
 
 use super::registers::RegisterIo;
-use crate::rmapi::status::INVALID_STATE;
+use crate::rmapi::status::{INVALID_ARGUMENT, INVALID_STATE, TIMEOUT};
 use nv_rs_abi::NvStatus;
 
 /// Returns `true` for PCIe bus-loss (`0xffff_ffff`), indicating the GPU has
@@ -33,14 +33,47 @@ pub const fn is_pri_fault_word(v: u32) -> bool {
     v == u32::MAX || (v & 0xfff0_0000) == 0xbad0_0000
 }
 
-/// Reads a BAR0 register via `io` and fails closed with `INVALID_STATE` on
-/// PCIe bus-loss or NVIDIA PRI-error words ([`is_pri_fault_word`]).
-pub fn read32_checked<R: RegisterIo>(io: &mut R, offset: u32) -> Result<u32, NvStatus> {
-    let val = io.read32(offset)?;
+/// Runs `read` and fails closed with `INVALID_STATE` on PCIe bus-loss or
+/// NVIDIA PRI-error words ([`is_pri_fault_word`]). For callers whose `Io`
+/// trait is not [`RegisterIo`].
+pub fn checked_read(read: impl FnOnce() -> Result<u32, NvStatus>) -> Result<u32, NvStatus> {
+    let val = read()?;
     if is_pri_fault_word(val) {
         return Err(INVALID_STATE);
     }
     Ok(val)
+}
+
+/// Reads a BAR0 register via `io` and fails closed with `INVALID_STATE` on
+/// PCIe bus-loss or NVIDIA PRI-error words ([`is_pri_fault_word`]).
+pub fn read32_checked<R: RegisterIo>(io: &mut R, offset: u32) -> Result<u32, NvStatus> {
+    checked_read(|| io.read32(offset))
+}
+
+/// Reads a BAR0 register via `io`, failing closed with `GPU_IS_LOST` (`0x0f`) on
+/// PCIe bus loss (`0xffff_ffff`) and `INVALID_STATE` (`0x40`) on NVIDIA PRI errors
+/// (`0xbad0_0000..=0xbadf_ffff`).
+pub fn read32_checked_gpu_lost<R: RegisterIo>(io: &mut R, offset: u32) -> Result<u32, NvStatus> {
+    let val = io.read32(offset)?;
+    match checked(val) {
+        Ok(v) => Ok(v),
+        Err(WaitError::GpuGone) => Err(super::stage::GPU_IS_LOST),
+        Err(WaitError::ReadFailed(_)) => Err(INVALID_STATE),
+        Err(WaitError::Status(status)) => Err(status),
+        Err(WaitError::TimeOver(_)) => Err(TIMEOUT),
+    }
+}
+
+/// Returns `(read(stat_reg) & read(mask_reg)) != 0` via [`read32_checked`] on both reads,
+/// failing closed on PRI faults and bus loss (`_nv028543rm`, shared by NVENC and NVDEC).
+pub fn is_masked_pending<R: RegisterIo>(
+    io: &mut R,
+    stat_reg: u32,
+    mask_reg: u32,
+) -> Result<bool, NvStatus> {
+    let stat = read32_checked(io, stat_reg)?;
+    let mask = read32_checked(io, mask_reg)?;
+    Ok((stat & mask) != 0)
 }
 
 /// Why a wait ended without the awaited word.
@@ -109,6 +142,38 @@ impl Wait {
         }
         last
     }
+}
+
+/// Polls the BAR0 register `reg` with [`read32_checked`] until `ready` accepts it.
+///
+/// Zero `max_polls` is `INVALID_ARGUMENT` and touches no register. A timeout is `TIMEOUT`,
+/// and a PRI fault or bus loss on any read is `INVALID_STATE`.
+pub fn poll_register<R: RegisterIo, D: FnMut(u32)>(
+    io: &mut R,
+    reg: u32,
+    max_polls: u32,
+    delay_us: u32,
+    mut delay: D,
+    ready: impl FnMut(u32) -> bool,
+) -> Result<u32, NvStatus> {
+    if max_polls == 0 {
+        return Err(INVALID_ARGUMENT);
+    }
+    Wait {
+        tries: max_polls,
+        step_us: delay_us,
+    }
+    .until(
+        io,
+        |io| Ok(read32_checked(io, reg)?),
+        |_, us| delay(us),
+        ready,
+    )
+    .map_err(|error| match error {
+        WaitError::Status(status) => status,
+        WaitError::TimeOver(_) => TIMEOUT,
+        WaitError::ReadFailed(_) | WaitError::GpuGone => INVALID_STATE,
+    })
 }
 
 #[cfg(test)]
@@ -248,5 +313,37 @@ mod tests {
         );
         assert_eq!(result, Ok(0x10));
         assert_eq!(seen, [0xbadf_1100, u32::MAX, 0x10]);
+    }
+
+    #[test]
+    fn read32_checked_gpu_lost_separates_bus_loss_from_pri_error() {
+        struct OneWord(Result<u32, NvStatus>);
+        impl RegisterIo for OneWord {
+            fn read32(&mut self, _offset: u32) -> Result<u32, NvStatus> {
+                self.0
+            }
+            fn write32(&mut self, _offset: u32, _value: u32) -> Result<(), NvStatus> {
+                Ok(())
+            }
+        }
+
+        assert_eq!(
+            read32_checked_gpu_lost(&mut OneWord(Ok(0x1234)), 0),
+            Ok(0x1234)
+        );
+        assert_eq!(
+            read32_checked_gpu_lost(&mut OneWord(Ok(u32::MAX)), 0),
+            Err(GPU_IS_LOST)
+        );
+        for pri in [0xbad0_0000, 0xbadf_5040] {
+            assert_eq!(
+                read32_checked_gpu_lost(&mut OneWord(Ok(pri)), 0),
+                Err(INVALID_STATE)
+            );
+        }
+        assert_eq!(
+            read32_checked_gpu_lost(&mut OneWord(Err(NvStatus(0x55))), 0),
+            Err(NvStatus(0x55))
+        );
     }
 }

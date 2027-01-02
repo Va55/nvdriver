@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT
+// SPDX-License-Identifier: LicenseRef-MITNC-1.1
 /* Host render of kernel-open/nvidia/procfs_params.h; tests/offline/test_procfs_params.py compares the output
  * against the goldens next to this file. */
 #define NV_RS_PROCFS_PARAMS_FIXTURE

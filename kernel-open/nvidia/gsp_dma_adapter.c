@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT
+// SPDX-License-Identifier: LicenseRef-MITNC-1.1
 #include <linux/device.h>
 #include <linux/dma-mapping.h>
 #include <linux/errno.h>
@@ -102,11 +102,17 @@ void nv_rs_gsp_radix3_abandon_pci(void *handle)
 u64 nv_rs_gsp_radix3_page(const void *handle, size_t index)
 {
 	const struct nv_rs_gsp_radix3 *r = handle;
-	size_t offset = index << NV_GSP_PAGE_SHIFT;
+	size_t host_idx, page_off;
 
-	if (!r || (offset >> PAGE_SHIFT) >= r->num_data)
+	BUILD_BUG_ON(PAGE_SIZE < NV_GSP_PAGE_SIZE ||
+		     (PAGE_SIZE & (NV_GSP_PAGE_SIZE - 1)));
+	if (!r)
 		return 0;
-	return (u64)r->data_dmas[offset >> PAGE_SHIFT] + (offset & (PAGE_SIZE - 1));
+	host_idx = index >> (PAGE_SHIFT - NV_GSP_PAGE_SHIFT);
+	if (host_idx >= r->num_data)
+		return 0;
+	page_off = (index & ((PAGE_SIZE >> NV_GSP_PAGE_SHIFT) - 1)) << NV_GSP_PAGE_SHIFT;
+	return (u64)r->data_dmas[host_idx] + (u64)page_off;
 }
 
 /* Without `fw_bytes` the pages are zeroed and the device may write them. */

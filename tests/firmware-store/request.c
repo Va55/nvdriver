@@ -6,7 +6,7 @@
 struct device { int unused; };
 struct firmware { size_t size; const unsigned char *data; };
 static const char *root;
-static int direct_calls, standard_calls, stock_error, private_error;
+static int private_calls, standard_calls, stock_error, private_error;
 static struct firmware storage;
 
 static int load(const struct firmware **firmware, const char *name)
@@ -43,15 +43,6 @@ static int load(const struct firmware **firmware, const char *name)
     return 0;
 }
 
-static int request_firmware_direct(const struct firmware **firmware,
-                                   const char *name, struct device *device)
-{
-    int error = strncmp(name, "nvdriver/", 9) ? stock_error : private_error;
-    (void)device;
-    direct_calls++;
-    return error ? error : load(firmware, name);
-}
-
 static int request_firmware(const struct firmware **firmware,
                             const char *name, struct device *device)
 {
@@ -59,6 +50,11 @@ static int request_firmware(const struct firmware **firmware,
     int error, length;
     (void)device;
     standard_calls++;
+    /* The private store is requested through the same API as stock firmware. */
+    if (!strncmp(name, "nvdriver/", 9)) {
+        private_calls++;
+        return private_error ? private_error : load(firmware, name);
+    }
     if (stock_error)
         return stock_error;
     error = load(firmware, name);
@@ -84,7 +80,7 @@ int main(int argc, char **argv)
     stock_error = atoi(argv[3]);
     private_error = atoi(argv[4]);
     error = nv_rs_request_gsp_firmware(&firmware, argv[2], &device);
-    printf("%d %d %d %zu %d\n", error, direct_calls, standard_calls,
+    printf("%d %d %d %zu %d\n", error, private_calls, standard_calls,
            firmware ? firmware->size : 0,
            firmware && firmware->size ? firmware->data[0] : -1);
     if (firmware)

@@ -78,6 +78,7 @@ MOCK_TRACEPOINT_H = r"""
 void mock_record_semsurf(u32 kind, u64 obj, u64 index, u64 a, u64 b, s32 status);
 void mock_record_kms_flip(u32 kind, u32 head, u64 a, u64 b, s32 status);
 void mock_record_rm_op(u32 client, u32 escape, u32 id, u32 status);
+void mock_record_rm_alloc(u32 client, u32 object, u32 class_id, u32 status, u64 size);
 void mock_record_fail(const char *module, const char *func, s64 value, u32 budget_ms);
 
 /* Expand TRACE_EVENT(name, proto, args, struct_entry, fast_assign, printk) into
@@ -120,6 +121,7 @@ HARNESS_KERNEL_C_HEAD = r"""
 void mock_record_semsurf(u32 kind, u64 obj, u64 index, u64 a, u64 b, s32 status);
 void mock_record_kms_flip(u32 kind, u32 head, u64 a, u64 b, s32 status);
 void mock_record_rm_op(u32 client, u32 escape, u32 id, u32 status);
+void mock_record_rm_alloc(u32 client, u32 object, u32 class_id, u32 status, u64 size);
 void mock_record_fail(const char *module, const char *func, s64 value, u32 budget_ms);
 
 static int warn_calls = 0;
@@ -176,6 +178,22 @@ void mock_record_rm_op(u32 client, u32 escape, u32 id, u32 status)
     last_rm.escape = escape;
     last_rm.id = id;
     last_rm.status = status;
+}
+
+static struct {
+    int calls;
+    u32 client, object, class_id, status;
+    u64 size;
+} last_alloc;
+
+void mock_record_rm_alloc(u32 client, u32 object, u32 class_id, u32 status, u64 size)
+{
+    last_alloc.calls++;
+    last_alloc.client = client;
+    last_alloc.object = object;
+    last_alloc.class_id = class_id;
+    last_alloc.status = status;
+    last_alloc.size = size;
 }
 
 static struct {
@@ -266,6 +284,10 @@ int main(void)
     assert(last_rm.calls == 1 && last_rm.client == 0xc1d00001u && last_rm.escape == 0x2au);
     assert(last_rm.id == 0x20800101u && last_rm.status == 0x56u);
 
+    nv_rs_trace_rm_alloc(0xc1d00001u, 0x5c000001u, 0x40u, 0x51u, 0x123456789ULL);
+    assert(last_alloc.calls == 1 && last_alloc.client == 0xc1d00001u && last_alloc.object == 0x5c000001u);
+    assert(last_alloc.class_id == 0x40u && last_alloc.status == 0x51u && last_alloc.size == 0x123456789ULL);
+
     nv_rs_trace_fail("nvidia_rs", "probe", -22, 250u);
     assert(last_fail.calls == 1 && strcmp(last_fail.module, "nvidia_rs") == 0);
     assert(strcmp(last_fail.func, "probe") == 0 && last_fail.value == -22 && last_fail.budget_ms == 250u);
@@ -298,6 +320,7 @@ int main(void)
     nv_rs_trace_semsurf(NV_RS_SEMSURF_ATTACH, 1, 2, 3, 4, 0);
     nv_rs_trace_kms_flip(NV_RS_FLIP_DONE, 0, 0, 0, 0);
     nv_rs_trace_rm_op(1, 2, 3, 0);
+    nv_rs_trace_rm_alloc(1, 2, 3, 0, 4);
 
     side_effect_count = 0;
     assert(NV_RS_FAIL("host", eval_once(-12), "oom") == -12);
@@ -394,6 +417,49 @@ class NvRsTraceTests(unittest.TestCase):
     def test_kernel_emitters_one_arg_assign_str(self) -> None:
         self._compile_and_run_kernel(["-DNV_RS_ASSIGN_STR_ONE_ARG=1"])
 
+    def test_default_module_build_compiles_without_tracepoints(self) -> None:
+        # Default module builds define KBUILD_MODNAME and leave the tracepoint header out; every emitter must still compile.
+        compiler = shutil.which("cc")
+        if not compiler:
+            self.skipTest("requires cc")
+        with tempfile.TemporaryDirectory() as tmp:
+            td = Path(tmp)
+            inc_dir = td / "include"
+            _write_mock_headers(inc_dir)
+            # A default build must never reach the tracepoint machinery: poison both headers so any inclusion fails.
+            (inc_dir / "linux/tracepoint.h").write_text('#error "tracepoint.h included in default build"\n', encoding="utf-8")
+            (inc_dir / "trace/define_trace.h").write_text('#error "define_trace.h included in default build"\n', encoding="utf-8")
+            obj = td / "nv_rs_trace.o"
+            cmd = [
+                compiler,
+                "-std=gnu11",
+                "-O2",
+                "-Wall",
+                "-Wextra",
+                "-Werror",
+                "-Wmissing-prototypes",
+                "-Wstrict-prototypes",
+                "-D__KERNEL__",
+                '-DKBUILD_MODNAME="nvidia_rs"',
+                "-I",
+                str(inc_dir),
+                "-I",
+                str(COMMON_DIR),
+                "-I",
+                str(NVIDIA_DIR),
+                "-c",
+                str(TRACE_C),
+                "-o",
+                str(obj),
+            ]
+            subprocess.run(cmd, check=True, timeout=SUBPROCESS_TIMEOUT)
+            nm = shutil.which("nm")
+            if nm:
+                res = subprocess.run([nm, "-u", str(obj)], check=True, capture_output=True, text=True, timeout=SUBPROCESS_TIMEOUT)
+                undefined = [line.split()[-1] for line in res.stdout.splitlines() if line.strip()]
+                leaked = [sym for sym in undefined if re.search(r"tracepoint|traceiter|do_trace", sym)]
+                self.assertEqual(leaked, [], "default build references kernel tracepoint symbols")
+
     def test_nonkernel_host_fixture_stubs_and_macros(self) -> None:
         compiler = shutil.which("cc")
         if not compiler:
@@ -434,7 +500,7 @@ class NvRsTraceTests(unittest.TestCase):
         self.assertEqual(exported, declared)
         self.assertEqual(exported, stubbed)
         self.assertEqual(exported, {f"nv_rs_trace_{e}" for e in events})
-        self.assertEqual(len(exported), 4)
+        self.assertEqual(len(exported), 5)
 
         semsurf_enums = _parse_enum_members(emit_h, "nv_rs_semsurf_kind")
         flip_enums = _parse_enum_members(emit_h, "nv_rs_flip_kind")

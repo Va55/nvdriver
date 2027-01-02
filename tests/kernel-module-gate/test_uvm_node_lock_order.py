@@ -1279,7 +1279,11 @@ class TestNodeLockOrder(unittest.TestCase):
         self.assertIsNotNone(unlock)
         self.assertIsNotNone(commit)
         self.assertLess(commit.start(), unlock.start())
-        self.assertEqual(len(re.findall(raw, self.rmapi)), 1)
+        # A caller that is held out gives the lock back at once: it has changed nothing.
+        held_out = r"if \(!nv_rs_rmapi_is_held_out\(\)\)\s*return[ 0]*;\s*" + raw
+        for name in ("nv_rs_rmapi_lock_acquire", "nv_rs_rmapi_lock_acquire_interruptible"):
+            self.assertEqual(len(re.findall(held_out, c_body(self.rmapi, name))), 1, name)
+        self.assertEqual(len(re.findall(raw, self.rmapi)), 3)
 
     def test_procfs_client_vram_uses_only_the_snapshot_read_path(self):
         show = c_body(self.rmapi, "nv_rs_proc_gpu_client_vram_show")
@@ -2192,6 +2196,10 @@ static int nv_rs_uvm_release_entry(struct inode *inode, struct file *file);
 static int g_gate_depth;
 static void nv_rs_gate_enter_release(void) { assert(!nv_rs_uvm_lock.locked && !g_rmapi_lock); g_gate_depth++; }
 static void nv_rs_gate_exit(void) { assert(g_gate_depth > 0); g_gate_depth--; }
+/* may wait for the GPU, whose wake-up takes these locks */
+static u32 nv_rs_idle_get_all(void) { assert(!nv_rs_uvm_lock.locked && !g_rmapi_lock); return 1; }
+static void nv_rs_idle_put_all(u32 taken) { assert(taken == 1); }
+static int nv_rs_idle_enter(u32 *taken) { *taken = nv_rs_idle_get_all(); return 0; }
 static void mmdrop(struct mm_struct *mm) {
     assert(!nv_rs_uvm_lock.locked && !g_rmapi_lock && mm->mm_count > 0);
     mm->mm_count--;
@@ -3571,6 +3579,9 @@ int main(void) {
 #include <stdlib.h>
 #include <string.h>
 
+/* Opt-in: the mm reference counts this harness checks exist only with the GPL mm helpers. */
+#define NV_RS_GPL_MM_REF
+
 typedef uint8_t u8;
 typedef uint32_t u32;
 typedef int32_t s32;
@@ -4200,6 +4211,30 @@ int main(void) {{
 }}
 """
         run_c_harness("ioctl_fi", fi_harness)
+        # The default build (KBUILD_MODNAME, no NV_RS_GPL_MM_REF) takes and drops no mm reference and publishes none.
+        default_mm_check = """static void default_mm_references(void) {
+    for (int escalate = 0; escalate < 2; escalate++) {
+        open_files(escalate);
+        initialize_va_space();
+        assert(rm_lock_calls == escalate);
+        assert(!handle_of(&mock_target_file)->mm && !handle_of(&mock_target_file)->mm_alive);
+        assert(mock_mm.grabs == 1 && mm_gets == 0);
+        bind_mm_file();
+        assert(!handle_of(&mock_target_file)->mm_alive && mm_gets == 0);
+        close_file(&mm_file);
+        close_file(&second_mm_file);
+        close_file(&mock_target_file);
+        assert(mm_gets == 0 && mock_mm.grabs == 1);
+    }
+}
+
+"""
+        default_harness = (
+            fi_harness.replace("#define NV_RS_GPL_MM_REF\n", '#define KBUILD_MODNAME "nvidia_rs"\n', 1)
+            .replace("static void mm_references(void) {", default_mm_check + "static void mm_references(void) {", 1)
+            .replace("int main(void) {\n", "int main(void) {\n    default_mm_references();\n    return 0;\n", 1)
+        )
+        run_c_harness("ioctl_fi_default", default_harness, extra_cflags=("-Wno-unused-function",))
 
     def test_uvm_cmd_needs_rm_lock_guards_rm_and_two_phase_opcodes(self):
         uvm_c_raw = (ROOT / "kernel-open/nvidia/uvm_node.c").read_text(encoding="utf-8")

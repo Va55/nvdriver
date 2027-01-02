@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT
+// SPDX-License-Identifier: LicenseRef-MITNC-1.1
 //! The settings of the board's two voltage regulators, which are read and compared while the PMU's
 //! firmware runs. Nothing here writes them.
 use super::{note, pmu, read_twice, Error, Host};

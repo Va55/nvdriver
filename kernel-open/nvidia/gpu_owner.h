@@ -57,6 +57,8 @@ int nv_rs_boot_input_sha256(const void *buffer, size_t bytes, u8 out[32]);
 /* Opt-in storm-guarded PGRAPH-only PCI IRQ arming (`live_pci_irq=1`). */
 bool nv_rs_live_pci_irq(void);
 bool nv_rs_uvm_pma_window_enabled(void);
+/* Opt-in GV100 clock gating: stock 580.178.04 OBJBUS Load clock-gating tables for the bus unit (#1803). */
+u32 nv_rs_gv100_cg(void);
 bool nv_rs_unlock_ada_tensor(void);
 bool nv_rs_gsp_sleep_selftest(void);
 void nv_rs_ada_tensor_unlock_log(u32 gpu_id, u8 status, u32 plm, u32 ss0, u32 ss1);
@@ -103,7 +105,9 @@ void nv_rs_laptop_tgp_schedule_retry(bool reset_delay);
 void nv_rs_laptop_tgp_on_power_transition(bool reset_budget, bool queue_immediate,
                                           bool force_rollback);
 void nv_rs_laptop_tgp_exit(void);
+bool nv_rs_v100_disable_dbi(struct nv_rs_pci *pci);
 u32 nv_rs_v100_hbm_ndiv(void);
+u32 nv_rs_v100_cilp(void);
 size_t nv_rs_v100_hbm_ndiv_map_copy(u8 *out, size_t cap);
 void nv_rs_hbm_clock_log(u32 from_khz, u32 to_khz, u32 from_ndiv, u32 to_ndiv, u32 lock_us);
 void nv_rs_hbm_clock_backoff_log(u32 from_khz, u32 to_khz, u32 from_ndiv, u32 to_ndiv,
@@ -126,6 +130,8 @@ bool nv_rs_v100_pmu_power(void);
 bool nv_rs_v100_power_balance(void);
 void nv_rs_pmu_power_log(u32 gpu_id, u32 stage, u32 a, u32 b, u32 c);
 u32 nv_rs_force_pcie_gen(void);
+u32 nv_rs_p4_gpc_ndiv(void);
+void nv_rs_p4_clock_log(struct nv_rs_pci *pci, const char *what, u32 first, u32 second, bool hex);
 bool nv_rs_idle_pstate(void);
 u32 nv_rs_idle_pstate_delay_s(void);
 u32 nv_rs_idle_pstate_gpc_khz(void);
@@ -178,7 +184,7 @@ void nv_rs_gpu_owner_set_aer_drain_ok(struct nv_rs_gpu_owner *owner, bool ok);
 bool nv_rs_gpu_owner_aer_drain_ok(struct nv_rs_gpu_owner *owner);
 int nv_rs_runtime_park(struct nv_rs_pci *pci);
 int nv_rs_runtime_park_wait(struct nv_rs_pci *pci);
-void nv_rs_runtime_set_short_wait(struct nv_rs_pci *pci, bool fast);
+void nv_rs_runtime_set_short_wait(struct nv_rs_pci *pci, bool fast, bool idle_poll);
 int nv_rs_runtime_publish_ready(struct nv_rs_pci *pci);
 void nv_rs_runtime_wait_stop(struct nv_rs_pci *pci);
 void nv_rs_runtime_gr_reset_complete(struct nv_rs_pci *pci, int rc);
@@ -212,6 +218,7 @@ int nv_rs_pci_upstream_restore_target_gen(struct nv_rs_pci *pci, u32 target_gen,
 u32 nv_rs_gddr5x_timing_profile(void);
 u32 nv_rs_gm107_cg(void);
 u32 nv_rs_gm107_gddr5_profile(void);
+u32 nv_rs_gp104_mclk_p0(void);
 size_t nv_rs_gddr5x_timing_map_copy(u8 *out, size_t cap);
 void nv_rs_gddr5x_timing_log(u32 profile, u32 from_t0, u32 to_t0, u32 from_t1, u32 to_t1);
 unsigned int nv_rs_gp102_events(void);

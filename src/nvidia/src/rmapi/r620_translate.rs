@@ -7,6 +7,10 @@
 //! causes `NV_ERR_INVALID_ARGUMENT` (`0x1f`) because R580 GSP-RM checks `paramsSize`
 //! against its own 580 struct sizes.
 //!
+//! R620 power-limit and manual/default fan-speed changes on R580 GSP-RM require
+//! `ga10x_gsp=1`. With `ga10x_gsp=0 gsp_abi=580`, the staged transport returns
+//! `NV_ERR_NOT_SUPPORTED` for both resized setters before publishing an RPC.
+//!
 //! Every struct layout below is derived from the MIT-licensed `open-gpu-kernel-modules`
 //! SDK headers at tags `580.178.04` and `620.73.04` (`[A]`), except `0x2081_0108` which
 //! only translates the all-zero unlicensed/bare-metal payload verified against both
@@ -49,6 +53,7 @@ pub const CMD_NVLINK_GET_PLATFORM_INFO: u32 = 0x2080_3083;
 pub const CMD_FAN_COOLER_GET_INFO: u32 = 0x2080_852e;
 pub const CMD_FAN_COOLER_GET_STATUS: u32 = 0x2080_852f;
 pub const CMD_FAN_COOLER_GET_CONTROL: u32 = 0x2080_8530;
+pub const CMD_FAN_COOLER_SET_CONTROL: u32 = 0x2080_c531;
 pub const CMD_PMGR_PWR_POLICY_GET_INFO: u32 = 0x2080_a618;
 pub const CMD_BINARY_API_108: u32 = 0x2081_0108;
 
@@ -258,6 +263,7 @@ pub const CMD_PMGR_PWR_MONITOR_GET_STATUS: u32 = 0x2080_a613;
 pub const SIZE_580_PMGR_PWR_MONITOR_GET_STATUS: usize = 16_916;
 pub const SIZE_610_PMGR_PWR_MONITOR_GET_STATUS: usize = 79_936;
 pub const CMD_PMGR_PWR_POLICY_GET_CONTROL: u32 = 0x2080_a61a;
+pub const CMD_PMGR_PWR_POLICY_SET_CONTROL: u32 = 0x2080_e61b;
 pub const SIZE_580_PMGR_PWR_POLICY_GET_CONTROL: usize = 4_432;
 pub const SIZE_610_PMGR_PWR_POLICY_GET_CONTROL: usize = 13_840;
 /// 620.85.02 `0x2080_a61a` (registered by `nvidia-smi -q` on a CMP 50HX).
@@ -758,7 +764,7 @@ pub const fn target_580_size(cmd: u32, params_len: usize) -> Option<usize> {
             Some(SIZE_580_FAN_COOLER_INFO)
         }
         (CMD_FAN_COOLER_GET_STATUS, SIZE_620_FAN_COOLER_STATUS) => Some(SIZE_580_FAN_COOLER_STATUS),
-        (CMD_FAN_COOLER_GET_CONTROL, SIZE_595_FAN_COOLER_CONTROL) => {
+        (CMD_FAN_COOLER_GET_CONTROL | CMD_FAN_COOLER_SET_CONTROL, SIZE_595_FAN_COOLER_CONTROL) => {
             Some(SIZE_580_FAN_COOLER_CONTROL)
         }
         (CMD_PMGR_PWR_MONITOR_GET_INFO, SIZE_620_PMGR_PWR_MONITOR_INFO) => {
@@ -779,6 +785,9 @@ pub const fn target_580_size(cmd: u32, params_len: usize) -> Option<usize> {
             | SIZE_610_PMGR_PWR_POLICY_GET_CONTROL
             | SIZE_595_PMGR_PWR_POLICY_GET_CONTROL,
         ) => Some(SIZE_580_PMGR_PWR_POLICY_GET_CONTROL),
+        (CMD_PMGR_PWR_POLICY_SET_CONTROL, SIZE_620_PMGR_PWR_POLICY_GET_CONTROL) => {
+            Some(SIZE_580_PMGR_PWR_POLICY_GET_CONTROL)
+        }
         (CMD_CLK_DOMAINS_GET_INFO, SIZE_610_CLK_DOMAINS_GET_INFO) => {
             Some(SIZE_580_CLK_DOMAINS_GET_INFO)
         }
@@ -844,6 +853,41 @@ const fn skyline_entry(len: usize) -> Option<usize> {
     }
 }
 
+#[cfg(test)]
+#[test]
+fn resized_control_header_only_reply() {
+    for (cmd, size) in [
+        (CMD_FAN_COOLER_SET_CONTROL, SIZE_595_FAN_COOLER_CONTROL),
+        (
+            CMD_PMGR_PWR_POLICY_SET_CONTROL,
+            SIZE_620_PMGR_PWR_POLICY_GET_CONTROL,
+        ),
+    ] {
+        let h = crate::gpu::gsp_rpc::RM_CONTROL_HEADER_BYTES;
+        let reply = [0u8; crate::gpu::gsp_rpc::RM_CONTROL_HEADER_BYTES + 1];
+        let len = target_580_size(cmd, size).unwrap();
+        assert!(resized_setter(cmd, size));
+        assert!(!resized_setter(cmd, len));
+        let header = scratch_control_body(cmd, 0, len, &reply[..h]);
+        assert_eq!(route_resized_reply(cmd, Ok((0, header))), Some(Ok(None)));
+        let partial = scratch_control_body(cmd, 0, len, &reply);
+        assert_eq!(
+            route_resized_reply(cmd, Ok((0, partial))),
+            Some(Err(status::NOT_SUPPORTED.0))
+        );
+        assert_eq!(
+            route_resized_reply(cmd, Ok((status::INVALID_ARGUMENT.0, None))),
+            Some(Err(status::INVALID_ARGUMENT.0))
+        );
+    }
+    for cmd in [CMD_FAN_COOLER_GET_CONTROL, CMD_PMGR_PWR_POLICY_GET_CONTROL] {
+        assert_eq!(
+            route_resized_reply(cmd, Ok((0, None))),
+            Some(Err(status::NOT_SUPPORTED.0))
+        );
+    }
+}
+
 #[inline(never)]
 fn all_zero(buf: &[u8]) -> bool {
     for &b in buf {
@@ -852,6 +896,49 @@ fn all_zero(buf: &[u8]) -> bool {
         }
     }
     true
+}
+
+fn r620_policy_index(mask: u32) -> Result<usize, u32> {
+    match mask {
+        0x1 => Ok(0),
+        0x4 => Ok(2),
+        _ => Err(status::NOT_SUPPORTED.0),
+    }
+}
+
+fn is_control_setter(cmd: u32) -> bool {
+    matches!(
+        cmd,
+        CMD_FAN_COOLER_SET_CONTROL | CMD_PMGR_PWR_POLICY_SET_CONTROL
+    )
+}
+
+pub fn resized_setter(cmd: u32, len: usize) -> bool {
+    is_control_setter(cmd) && target_580_size(cmd, len).is_some()
+}
+
+/// Preserve an exact header-only setter reply as an empty slice. A short
+/// parameter block remains missing, as for other scratch controls.
+pub fn scratch_control_body(cmd: u32, st: u32, len: usize, reply: &[u8]) -> Option<&[u8]> {
+    let h = crate::gpu::gsp_rpc::RM_CONTROL_HEADER_BYTES;
+    if st != 0 || len == 0 {
+        return None;
+    }
+    let body = reply.get(h..)?;
+    if body.is_empty() && is_control_setter(cmd) {
+        return Some(body);
+    }
+    body.get(..len)
+}
+
+/// Preserve the caller's parameters for a header-only setter reply.
+pub fn route_resized_reply(
+    cmd: u32,
+    reply: Result<(u32, Option<&[u8]>), (i32, bool)>,
+) -> Option<Result<Option<&[u8]>, u32>> {
+    crate::gpu::ga10x_gsp::route_control_reply(reply).map(|result| {
+        result.map(|body| (!body.is_empty() || !is_control_setter(cmd)).then_some(body))
+    })
 }
 
 /// Encodes a single-RPC R620 request into an R580 request buffer (already zeroed or will
@@ -990,12 +1077,43 @@ pub fn encode_single_req(cmd: u32, r620_in: &[u8], v580_out: &mut [u8]) -> Resul
             // Output-only control.
             Ok(())
         }
-        CMD_FAN_COOLER_GET_CONTROL
+        CMD_FAN_COOLER_GET_CONTROL | CMD_FAN_COOLER_SET_CONTROL
             if r620_in.len() == SIZE_595_FAN_COOLER_CONTROL
                 && v580_out.len() == SIZE_580_FAN_COOLER_CONTROL =>
         {
-            // The mask of the wanted coolers.
-            wr32(v580_out, 0x08, rd32(r620_in, 0x0c));
+            let mask = rd32(r620_in, 0x0c);
+            let group_mask = rd32(r620_in, 0x04);
+            let active = mask | group_mask;
+            if cmd == CMD_FAN_COOLER_SET_CONTROL && (active >> FAN_COOLER_COUNT) != 0 {
+                return Err(status::INVALID_ARGUMENT.0);
+            }
+            wr32(v580_out, 0x08, mask);
+            copy(&mut v580_out[0x0c..0x0d], &r620_in[0x10..0x11]);
+            if cmd == CMD_FAN_COOLER_GET_CONTROL {
+                return Ok(());
+            }
+            // R595/R620 `SET_CONTROL` (`0x2080_c531`, 980 B -> 912 B): narrow the 20-byte
+            // BOARDOBJGRP_E32 + `bDefault` header to 16 bytes and each active cooler record
+            // from 60 B (`type=3`, +4 B pad, 52 B body) to 56 B (`type=2`, 52 B body).
+            // Preserve both selections and populate every record named by either.
+            if active != 0 {
+                v580_out[0x00] = 0xff;
+            }
+            wr32(v580_out, 0x04, group_mask);
+            let mut i = 0usize;
+            while i < FAN_COOLER_COUNT {
+                if active & (1 << i) != 0 {
+                    let s = 0x10 + i * FAN_COOLER_CONTROL_ENTRY_580;
+                    let d = 0x14 + i * FAN_COOLER_CONTROL_ENTRY_595;
+                    if rd32(r620_in, d) != FAN_COOLER_TYPE_595 {
+                        zero(v580_out);
+                        return Err(status::NOT_SUPPORTED.0);
+                    }
+                    wr32(v580_out, s, FAN_COOLER_TYPE_580);
+                    copy(&mut v580_out[s + 4..s + 56], &r620_in[d + 8..d + 60]);
+                }
+                i += 1;
+            }
             Ok(())
         }
         CMD_PMGR_PWR_POLICY_GET_CONTROL
@@ -1026,12 +1144,30 @@ pub fn encode_single_req(cmd: u32, r620_in: &[u8], v580_out: &mut [u8]) -> Resul
         {
             // Observed 620 selections: 0x1 (module power limit, policy 0) and 0x4
             // (GPU power limit, policy 2). Reject other masks instead of returning an
-            // incomplete successful reply.
-            let mask = rd32(r620_in, 0x10);
-            if mask != 1 && mask != 1 << 2 {
-                return Err(status::NOT_SUPPORTED.0);
-            }
+            // incomplete successful reply. `policyRelMask` sits at `+0x3114` (`0x14 + 64*0xc4`)
+            // vs `+0xf94` (`0x14 + 32*0x7c`) in R580.
+            r620_policy_index(rd32(r620_in, 0x10))?;
             copy(&mut v580_out[..0x14], &r620_in[..0x14]);
+            copy(&mut v580_out[0xf94..0xf98], &r620_in[0x3114..0x3118]);
+            Ok(())
+        }
+        CMD_PMGR_PWR_POLICY_SET_CONTROL
+            if r620_in.len() == SIZE_620_PMGR_PWR_POLICY_GET_CONTROL
+                && v580_out.len() == SIZE_580_PMGR_PWR_POLICY_GET_CONTROL =>
+        {
+            // R620 `SET_CONTROL` (`0x2080_e61b`, 13,876 B -> 4,432 B): narrow the selected
+            // policy entry (`0xc4` B -> `0x7c` B from `+0x14`) and `policyRelMask` + 32 rel
+            // records (`+0x3114` -> `+0xf94`) for the observed NVML selections (`0x1`, `0x4`).
+            let idx = r620_policy_index(rd32(r620_in, 0x10))?;
+            copy(&mut v580_out[..0x14], &r620_in[..0x14]);
+            copy(
+                &mut v580_out[0x14 + idx * 0x7c..][..0x7c],
+                &r620_in[0x14 + idx * 0xc4..][..0x7c],
+            );
+            copy(
+                &mut v580_out[0xf94..0xf98 + 32 * 0x0c],
+                &r620_in[0x3114..0x3118 + 32 * 0x0c],
+            );
             Ok(())
         }
         CMD_CLK_DOMAINS_GET_INFO
@@ -1548,18 +1684,22 @@ pub fn decode_single_reply(cmd: u32, v580_in: &[u8], r620_out: &mut [u8]) -> Res
             }
             Ok(())
         }
-        CMD_FAN_COOLER_GET_CONTROL
+        CMD_FAN_COOLER_GET_CONTROL | CMD_FAN_COOLER_SET_CONTROL
             if v580_in.len() == SIZE_580_FAN_COOLER_CONTROL
                 && r620_out.len() == SIZE_595_FAN_COOLER_CONTROL =>
         {
             zero(r620_out);
             let mask = rd32(v580_in, 0x08);
+            let group_mask = rd32(v580_in, 0x04);
+            // Widen every record named by either mask, the same set `SET_CONTROL` narrows.
+            let active = mask | group_mask;
             wr32(r620_out, 0, 1);
-            copy(&mut r620_out[0x04..0x08], &v580_in[0x04..0x08]);
+            wr32(r620_out, 0x04, group_mask);
             wr32(r620_out, 0x0c, mask);
+            copy(&mut r620_out[0x10..0x11], &v580_in[0x0c..0x0d]);
             let mut i = 0usize;
             while i < FAN_COOLER_COUNT {
-                if mask & (1 << i) != 0 {
+                if active & (1 << i) != 0 {
                     let s = 0x10 + i * FAN_COOLER_CONTROL_ENTRY_580;
                     let d = 0x14 + i * FAN_COOLER_CONTROL_ENTRY_595;
                     // The 595 numbers of the other types are not known.
@@ -1594,32 +1734,42 @@ pub fn decode_single_reply(cmd: u32, v580_in: &[u8], r620_out: &mut [u8]) -> Res
             wr32(r620_out, 0x188, rd32(v580_in, 0x110));
             Ok(())
         }
+        CMD_PMGR_PWR_POLICY_GET_CONTROL | CMD_PMGR_PWR_POLICY_SET_CONTROL
+            if v580_in.len() == SIZE_580_PMGR_PWR_POLICY_GET_CONTROL
+                && r620_out.len() == SIZE_620_PMGR_PWR_POLICY_GET_CONTROL =>
+        {
+            // R620 (`0x3634` B): 20-byte header (`+0x0c`, `+0x10` `policyMask`), 64 policy
+            // entries of `0xc4` B from `+0x14` (vs 32 of `0x7c` B in R580), followed by
+            // `policyRelMask` at `+0x3114` and 32 12-byte rel entries at `+0x3118`. Widening
+            // the full `0x7c`-byte record of the selected policy (`0x1` -> policy 0 at `+0x14`,
+            // `0x4` -> policy 2 at `+0x19c`, with `limitCurr` at `+0x18` / `+0x1a0`) preserves
+            // `bSuper.type` and control state across NVML's `GET_CONTROL` -> `SET_CONTROL`
+            // (`nvidia-smi -pl`) read-modify-write cycle.
+            let idx = r620_policy_index(rd32(v580_in, 0x10))?;
+            zero(r620_out);
+            copy(&mut r620_out[..0x14], &v580_in[..0x14]);
+            copy(
+                &mut r620_out[0x14 + idx * 0xc4..][..0x7c],
+                &v580_in[0x14 + idx * 0x7c..][..0x7c],
+            );
+            copy(
+                &mut r620_out[0x3114..0x3118 + 32 * 0x0c],
+                &v580_in[0xf94..0xf98 + 32 * 0x0c],
+            );
+            Ok(())
+        }
         CMD_PMGR_PWR_POLICY_GET_CONTROL
             if v580_in.len() == SIZE_580_PMGR_PWR_POLICY_GET_CONTROL
-                && matches!(
-                    r620_out.len(),
-                    SIZE_620_PMGR_PWR_POLICY_GET_CONTROL | SIZE_610_PMGR_PWR_POLICY_GET_CONTROL
-                ) =>
+                && r620_out.len() == SIZE_610_PMGR_PWR_POLICY_GET_CONTROL =>
         {
-            // The 580 reply lays policy entries out from +0x14 with a 0x7c stride (`type`
-            // word at +0x14, Requested Power Limit mW at +0x18; policy 2 is +0x110).
-            // 610 and 620 NVML read the limit at +0x18 + index*0xc4 (policy 2 = +0x1a0,
-            // policy 0 = +0x18). Only the stock-observed selections are mapped by policy
-            // index: 0x1 (module, policy 0) and 0x4 (GPU, policy 2). R620 requests with any
-            // other mask are already rejected by the encoder; R610 requests forward every
-            // mask, and unverified masks (multi-bit, empty, or any other single bit) keep
-            // the original R610 mapping +0x110 -> +0x1a0.
+            // R610 requests forward every mask; observed selections (`0x1` -> `+0x18`,
+            // `0x4` -> `+0x1a0`) and unverified masks keep the original R610 mapping.
             let mask = rd32(v580_in, 0x10);
             let (src, dst) = match mask {
                 0x1 => (0x18, 0x18),
-                // 0x4 (GPU, policy 2) and every unverified mask (only reachable from an
-                // R610 request, since the R620 encoder rejects them) keep the original
-                // policy 2 mapping.
                 _ => (0x110, 0x1a0),
             };
             zero(r620_out);
-            // Echo the 580 reply header, including the `policyMask` at +0x10 that NVML
-            // reads back to know which policy limit is populated.
             copy(&mut r620_out[0x0c..0x14], &v580_in[0x0c..0x14]);
             wr32(r620_out, dst, rd32(v580_in, src));
             Ok(())
@@ -2312,6 +2462,102 @@ mod tests {
             decode_single_reply(cmd, &last, &mut out),
             Err(status::NOT_SUPPORTED.0)
         );
+
+        // `bDefault` (+0x10 in 595/620 -> +0x0c in 580) and `SET_CONTROL` (`0x2080_c531`)
+        // round-trip for `nvmlDeviceSetFanSpeed_v2` (`bLevelSimActive` at entry+0x10,
+        // `levelSim` at entry+0x14) and `nvmlDeviceSetDefaultFanSpeed_v2` (`bDefault = 1`).
+        assert_eq!(target_580_size(CMD_FAN_COOLER_SET_CONTROL, 980), Some(912));
+        assert_eq!(target_580_size(CMD_FAN_COOLER_SET_CONTROL, 912), None);
+        let mut def_req = vec![0u8; SIZE_595_FAN_COOLER_CONTROL];
+        wr32(&mut def_req, 0x0c, 0x3);
+        def_req[0x10] = 1;
+        let mut def_580 = vec![0u8; SIZE_580_FAN_COOLER_CONTROL];
+        encode_single_req(CMD_FAN_COOLER_GET_CONTROL, &def_req, &mut def_580).unwrap();
+        assert_eq!(rd32(&def_580, 0x08), 0x3);
+        assert_eq!(def_580[0x0c], 1);
+
+        let mut def_set = stock.clone();
+        def_set[0x10] = 1;
+        let mut def_out = vec![0u8; SIZE_595_FAN_COOLER_CONTROL];
+        let mut set_580 = vec![0u8; SIZE_580_FAN_COOLER_CONTROL];
+        encode_single_req(CMD_FAN_COOLER_SET_CONTROL, &def_set, &mut set_580).unwrap();
+        assert_eq!(set_580[0x0c], 1);
+        decode_single_reply(CMD_FAN_COOLER_SET_CONTROL, &set_580, &mut def_out).unwrap();
+        assert_eq!(def_out[0x10], 1);
+
+        let mut set_req = stock.clone();
+        set_req[0x14 + 0x10] = 1; // bLevelSimActive = 1
+        wr32(&mut set_req, 0x14 + 0x14, 0xa666); // ~65% FXP16.16
+        encode_single_req(CMD_FAN_COOLER_SET_CONTROL, &set_req, &mut set_580).unwrap();
+        assert_eq!(set_580[0x00], 0xff);
+        assert_eq!(rd32(&set_580, 0x08), 1);
+        assert_eq!(rd32(&set_580, 0x10), FAN_COOLER_TYPE_580);
+        assert_eq!(set_580[0x10 + 0x0c], 1);
+        assert_eq!(rd32(&set_580, 0x10 + 0x10), 0xa666);
+        let mut set_out = vec![0u8; SIZE_595_FAN_COOLER_CONTROL];
+        decode_single_reply(CMD_FAN_COOLER_SET_CONTROL, &set_580, &mut set_out).unwrap();
+        assert_eq!(set_out[0x14 + 0x10], 1);
+        assert_eq!(rd32(&set_out, 0x14 + 0x14), 0xa666);
+
+        // High cooler bits (>= 16) -> INVALID_ARGUMENT; unknown cooler type -> NOT_SUPPORTED.
+        for (group, selected) in [(1, 0), (0, 1)] {
+            wr32(&mut set_req, 0x04, group);
+            wr32(&mut set_req, 0x0c, selected);
+            encode_single_req(CMD_FAN_COOLER_SET_CONTROL, &set_req, &mut set_580).unwrap();
+            assert_eq!(rd32(&set_580, 0x04), group);
+            assert_eq!(rd32(&set_580, 0x08), selected);
+            assert_eq!(rd32(&set_580, 0x10), FAN_COOLER_TYPE_580);
+            assert_eq!(rd32(&set_580, 0x20), 0xa666);
+        }
+        for offset in [0x04, 0x0c] {
+            let mut bad_mask = stock.clone();
+            wr32(&mut bad_mask, offset, 1 << 16);
+            assert_eq!(
+                encode_single_req(CMD_FAN_COOLER_SET_CONTROL, &bad_mask, &mut set_580),
+                Err(status::INVALID_ARGUMENT.0)
+            );
+        }
+        let mut bad_type = stock.clone();
+        wr32(&mut bad_type, 0x14, 1);
+        assert_eq!(
+            encode_single_req(CMD_FAN_COOLER_SET_CONTROL, &bad_type, &mut set_580),
+            Err(status::NOT_SUPPORTED.0)
+        );
+    }
+
+    /// A cooler named by only one of the two masks survives `GET_CONTROL` -> `SET_CONTROL`.
+    #[test]
+    fn r595_fan_control_round_trips_records_named_by_either_mask() {
+        for (group, selected) in [(1, 0), (0, 1), (0b01, 0b10), (0b11, 0b01), (1 << 15, 0)] {
+            let mut v580 = reply(
+                SIZE_580_FAN_COOLER_CONTROL,
+                &[(0x00, 0xff), (0x04, group), (0x08, selected)],
+            );
+            let active = group | selected;
+            for i in (0..FAN_COOLER_COUNT).filter(|i| active & (1 << i) != 0) {
+                let at = 0x10 + i * FAN_COOLER_CONTROL_ENTRY_580;
+                wr32(&mut v580, at, FAN_COOLER_TYPE_580);
+                for word in 1..FAN_COOLER_CONTROL_ENTRY_580 / 4 {
+                    wr32(&mut v580, at + word * 4, (i * 0x100 + word) as u32);
+                }
+            }
+
+            let mut r620 = vec![0u8; SIZE_595_FAN_COOLER_CONTROL];
+            decode_single_reply(CMD_FAN_COOLER_GET_CONTROL, &v580, &mut r620).unwrap();
+            assert_eq!(rd32(&r620, 0x04), group);
+            assert_eq!(rd32(&r620, 0x0c), selected);
+            for i in 0..FAN_COOLER_COUNT {
+                let named = active & (1 << i) != 0;
+                assert_eq!(
+                    rd32(&r620, 0x14 + i * FAN_COOLER_CONTROL_ENTRY_595),
+                    if named { FAN_COOLER_TYPE_595 } else { 0 }
+                );
+            }
+
+            let mut back = vec![0u8; SIZE_580_FAN_COOLER_CONTROL];
+            encode_single_req(CMD_FAN_COOLER_SET_CONTROL, &r620, &mut back).unwrap();
+            assert_eq!(back, v580);
+        }
     }
 
     include!("r595_reply_vectors.rs");
@@ -4227,6 +4473,72 @@ mod tests {
             let mut v580 = vec![0u8; SIZE_580_PMGR_PWR_POLICY_GET_CONTROL];
             encode_single_req(CMD_PMGR_PWR_POLICY_GET_CONTROL, &req610, &mut v580).unwrap();
             assert_eq!(rd32(&v580, 0x10), mask);
+        }
+
+        // `0x2080_e61b` (`CMD_PMGR_PWR_POLICY_SET_CONTROL`, 13,876 B -> 4,432 B): full
+        // `GET_CONTROL` -> modify `limitCurr` -> `SET_CONTROL` (`nvidia-smi -pl`) round-trip
+        // preserves the selected policy's `bSuper.type`, updated mW limit, and `policyRelMask`.
+        assert_eq!(
+            target_580_size(CMD_PMGR_PWR_POLICY_SET_CONTROL, 13_876),
+            Some(4_432)
+        );
+        assert_eq!(
+            target_580_size(CMD_PMGR_PWR_POLICY_SET_CONTROL, 4_432),
+            None
+        );
+        for (mask, idx, old_mw, new_mw) in [
+            (0x1u32, 0usize, 100_000u32, 95_000u32),
+            (0x4, 2, 360_000, 280_000),
+        ] {
+            let mut v580_get = vec![0u8; SIZE_580_PMGR_PWR_POLICY_GET_CONTROL];
+            wr32(&mut v580_get, 0x0c, 0xff);
+            wr32(&mut v580_get, 0x10, mask);
+            wr32(&mut v580_get, 0x14 + idx * 0x7c, 0x04); // policy BOARDOBJ `bSuper.type`
+            wr32(&mut v580_get, 0x14 + idx * 0x7c + 0x04, old_mw);
+            wr32(&mut v580_get, 0x14 + idx * 0x7c + 0x78, 0x55aa_1122); // tail word of 0x7c entry
+            wr32(&mut v580_get, 0xf94, 0x3); // policyRelMask
+            wr32(&mut v580_get, 0xf98, 0xdead_beef);
+            let mut r620_buf = vec![0u8; SIZE_620_PMGR_PWR_POLICY_GET_CONTROL];
+            decode_single_reply(CMD_PMGR_PWR_POLICY_GET_CONTROL, &v580_get, &mut r620_buf).unwrap();
+            assert_eq!(rd32(&r620_buf, 0x14 + idx * 0xc4), 0x04);
+            assert_eq!(rd32(&r620_buf, 0x14 + idx * 0xc4 + 0x04), old_mw);
+            assert_eq!(rd32(&r620_buf, 0x3114), 0x3);
+
+            // NVML updates `limitCurr` in-place and submits `SET_CONTROL` (`0x2080_e61b`).
+            wr32(&mut r620_buf, 0x14 + idx * 0xc4 + 0x04, new_mw);
+            let mut v580_set = vec![0u8; SIZE_580_PMGR_PWR_POLICY_GET_CONTROL];
+            encode_single_req(CMD_PMGR_PWR_POLICY_SET_CONTROL, &r620_buf, &mut v580_set).unwrap();
+            assert_eq!(rd32(&v580_set, 0x10), mask);
+            assert_eq!(rd32(&v580_set, 0x14 + idx * 0x7c), 0x04);
+            assert_eq!(rd32(&v580_set, 0x14 + idx * 0x7c + 0x04), new_mw);
+            assert_eq!(rd32(&v580_set, 0x14 + idx * 0x7c + 0x78), 0x55aa_1122);
+            assert_eq!(rd32(&v580_set, 0xf94), 0x3);
+            assert_eq!(rd32(&v580_set, 0xf98), 0xdead_beef);
+
+            let mut r620_reply = vec![0xffu8; SIZE_620_PMGR_PWR_POLICY_GET_CONTROL];
+            decode_single_reply(CMD_PMGR_PWR_POLICY_SET_CONTROL, &v580_set, &mut r620_reply)
+                .unwrap();
+            assert_eq!(rd32(&r620_reply, 0x14 + idx * 0xc4 + 0x04), new_mw);
+        }
+        for mask in [0u32, 2, 5, 8, 0x10] {
+            let mut bad_set = vec![0u8; SIZE_620_PMGR_PWR_POLICY_GET_CONTROL];
+            let mut reply = vec![0u8; SIZE_580_PMGR_PWR_POLICY_GET_CONTROL];
+            wr32(&mut reply, 0x10, mask);
+            for cmd in [
+                CMD_PMGR_PWR_POLICY_GET_CONTROL,
+                CMD_PMGR_PWR_POLICY_SET_CONTROL,
+            ] {
+                assert_eq!(
+                    decode_single_reply(cmd, &reply, &mut bad_set),
+                    Err(status::NOT_SUPPORTED.0)
+                );
+            }
+            wr32(&mut bad_set, 0x10, mask);
+            let mut v580_set = vec![0u8; SIZE_580_PMGR_PWR_POLICY_GET_CONTROL];
+            assert_eq!(
+                encode_single_req(CMD_PMGR_PWR_POLICY_SET_CONTROL, &bad_set, &mut v580_set),
+                Err(status::NOT_SUPPORTED.0)
+            );
         }
     }
 

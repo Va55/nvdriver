@@ -308,7 +308,7 @@ pub fn gp104_devinit_bus_ready(io: &mut impl RegisterIo) -> Result<bool, NvStatu
         (TIMEOUT_ADDRESS, u32::MAX, 0),
     ] {
         let value = io.read32(reg)?;
-        if value == u32::MAX || value >> 20 == 0xbad {
+        if super::bar0_poll::is_pri_fault_word(value) {
             return Err(INVALID_STATE);
         }
         ready &= value & mask == expected;

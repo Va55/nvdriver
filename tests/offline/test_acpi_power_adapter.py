@@ -6,7 +6,7 @@ Compiles acpi_power_adapter.c in both configurations:
    post-powerstate DSM callback probing across NBCI/NVHG/MXM/GPS), initial and
    event-driven _PSR sync (including fail-closed TGP rollback on -EIO, retry
    exhaustion, recovery, and gpu invalidation), D-notifier (0xD1..0xD5) work
-   delivery and retries, GPS REQUESTDXSTATE, NVPCF notify/DSM evaluation, and
+   delivery, retries and replay at a GPU start, GPS REQUESTDXSTATE, NVPCF notify/DSM evaluation, and
    fail-closed nv_rs_acpi_is_ac_online().
 2. Disabled (#else) stub configuration, verifying every fallback compiles
    cleanly and returns its documented default.
@@ -592,6 +592,7 @@ static int mock_gps1_probe_calls = 0;
 static int mock_dsm_post_cb_calls = 0;
 static u32 mock_last_post_cb_arg = 0;
 static int mock_req_dnot_calls = 0;
+static int mock_mod_delayed_at_request = 0;
 
 static u32 mock_nvpcf_reply_type = ACPI_TYPE_BUFFER;
 static u8 mock_nvpcf_reply_buf[16];
@@ -684,6 +685,7 @@ union acpi_object *acpi_evaluate_dsm(acpi_handle handle, const guid_t *guid, u64
         }
         if (rev == 0x200u && func == 0x12u) {
             mock_req_dnot_calls++;
+            mock_mod_delayed_at_request = mock_mod_delayed_calls;
             return alloc_int_obj(0);
         }
     }
@@ -966,6 +968,32 @@ static void test_register_psr_sync_and_dnotifier(void)
     assert(mock_set_aux_calls == 5); /* 1 initial + 4 retries */
     assert(mock_queue_delayed_calls == 4);
 
+    /* A GPU start applies the last level again, before it asks the firmware: here nothing answers. */
+    mock_set_aux_rc = 0;
+    mock_set_aux_calls = 0;
+    mock_mod_delayed_calls = 0;
+    nv_rs_acpi_request_dnotifier(&pci);
+    assert(mock_mod_delayed_calls == 1 && mock_mod_delayed_at_request == 1 && mock_last_delayed_work == dnot_dw);
+    dnot_dw->work.func(&dnot_dw->work);
+    assert(mock_set_aux_calls == 1 && mock_last_aux_req == 4);
+
+    /* A level that arrives while the GPU is off (-ENODEV) is not retried, and the next start applies it. */
+    mock_set_aux_rc = -ENODEV;
+    mock_queue_delayed_calls = 0;
+    mock_dev_notify_fn(&mock_gpu_dev_tok, 0xd2u, mock_dev_notify_ctx);
+    dnot_dw->work.func(&dnot_dw->work);
+    assert(mock_set_aux_calls == 2 && mock_queue_delayed_calls == 0);
+    mock_set_aux_rc = 0;
+    nv_rs_acpi_request_dnotifier(&pci);
+    dnot_dw->work.func(&dnot_dw->work);
+    assert(mock_set_aux_calls == 3 && mock_last_aux_req == 1);
+
+    /* An answer of the firmware replaces the old level before the work runs. */
+    nv_rs_acpi_request_dnotifier(&pci);
+    mock_dev_notify_fn(&mock_gpu_dev_tok, 0xd1u, mock_dev_notify_ctx);
+    dnot_dw->work.func(&dnot_dw->work);
+    assert(mock_set_aux_calls == 4 && mock_last_aux_req == 0);
+
     /* Fill remaining 31 slots; 33rd registration must return -ENOSPC. */
     struct pci_dev extras[32];
     for (int i = 0; i < 31; i++) {
@@ -982,8 +1010,12 @@ static void test_register_psr_sync_and_dnotifier(void)
         nv_rs_acpi_power_unregister(&extras[i]);
     nv_rs_acpi_power_unregister(&pdev);
 
-    /* Unregistering must release slots so another device can register before exit. */
+    /* Unregistering must release slots so another device can register before exit, without the old level. */
+    extras[31].dev.acpi_handle = &mock_gpu_dev_tok;
     assert(nv_rs_acpi_power_register(&extras[31]) == 0);
+    mock_mod_delayed_calls = 0;
+    nv_rs_acpi_request_dnotifier(&(struct nv_rs_pci){ .pdev = &extras[31] });
+    assert(mock_mod_delayed_calls == 0);
     nv_rs_acpi_power_unregister(&extras[31]);
     assert(extras[31].refcount == 0);
 

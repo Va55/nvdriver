@@ -35,6 +35,13 @@ struct nv_rs_pci { int id; }; struct task_struct { int id; };
 #define smp_load_acquire(p) __atomic_load_n((p), __ATOMIC_ACQUIRE)
 #define NV_RS_WAIT_TIMEOUT(mod, exp, ...) (exp)
 #define wait_event_idle_timeout(wq, cond, ms) do { (void)(wq); (void)(cond); (void)(ms); } while (0)
+#define NSEC_PER_MSEC 1000000UL
+#define TASK_IDLE 0x402
+#define ns_to_ktime(ns) (ns)
+#define __wait_event_hrtimeout(wq, cond, ns, state) do { \
+    assert((ns) == NSEC_PER_MSEC && (state) == TASK_IDLE); \
+    wait_event_idle_timeout(wq, cond, (ns) / NSEC_PER_MSEC); \
+} while (0)
 static int atomic_read(atomic_t *p) { return __atomic_load_n(&p->v, 0); }
 static int atomic_read_acquire(atomic_t *p) { return __atomic_load_n(&p->v, 2); }
 static void atomic_set_release(atomic_t *p, int v) { __atomic_store_n(&p->v, v, 3); }
@@ -94,6 +101,7 @@ int main(int argc, char **argv) {
     g_owner = (struct nv_rs_gpu_owner){ .pci = &g_pci, .runtime_task = &g_worker, .runtime_parked = true };
     nv_rs_runtime_owners[0] = &g_owner; current = &g_worker; u32 got[4] = { 0 };
     if (!strcmp(argv[1], "timeout")) {
+        g_owner.runtime_idle_poll = true;
         mode = 1; waits = 0; assert(H(0x11, 0x22, 0x33, 0x66) == -ETIMEDOUT && waits == 1 && PW() == 3);
         GA(got); assert(got[0] == 0x11 && got[1] == 0x22 && got[2] == 0x33 && got[3] == 0x66); HC(0); assert(PW() == 2);
         mode = 0; struct req c = { { 0x71, 0x72, 0x73, 0x76 }, 0, 0 }; pthread_t tc; assert(!pthread_create(&tc, NULL, thr, &c));
@@ -139,7 +147,7 @@ class GpuOwnerHshubRaceTests(unittest.TestCase):
         owner = (ROOT / "kernel-open/nvidia/gpu_owner.c").read_text(encoding="utf-8")
         i = owner.index("enum nv_rs_worker_state {")
         fn_s = owner.index("static struct nv_rs_gpu_owner *find_runtime_owner(")
-        s_end = owner.index("\n", owner.index("NV_RS_RUNTIME_FAST_TICK_MS", i))
+        s_end = owner.index("\n", owner.index("NV_RS_RUNTIME_IDLE_POLL_NS", i))
         fn_e = owner.index("\n}\n", owner.index("int nv_rs_runtime_request_gr_reset(", fn_s)) + 3
         aer = extract_function(owner, "bool nv_rs_gpu_owner_aer_recovering(")
         allowed = extract_function(owner, "static bool nv_rs_runtime_hwmon_allowed(")

@@ -484,6 +484,19 @@ static u32 readl(const void *address)
     return *(const u32 *)address;
 #endif
 }
+static u8 readb(const void *address)
+{
+    mmio_reads++;
+    assert(address >= (void *)mmio && (const char *)address < (const char *)mmio + sizeof mmio);
+    return *(const u8 *)address;
+}
+static void writeb(u8 value, void *address)
+{
+    mmio_writes++;
+    assert(address >= (void *)mmio && (char *)address < (char *)mmio + sizeof mmio);
+    *(u8 *)address = value;
+}
+static inline void memcpy_toio(void *dst, const void *src, size_t len) { memcpy(dst, src, len); }
 static void writel(u32 value,void*address){mmio_writes++;assert(address>=(void*)mmio&&(char*)address<(char*)mmio+sizeof mmio);*(u32*)address=value;}
 static inline void writel_relaxed(u32 value, void *address) { writel(value, address); }
 static inline void iounmap(void *addr) { (void)addr; }

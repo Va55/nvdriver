@@ -108,6 +108,40 @@ impl PcieGenRegs {
     }
 }
 
+/// `NV_PCFG` + `NV_XVE_LINK_CAPABILITIES` (`0x84`): the GPU's PCIe Link Capabilities in the BAR0 mirror of its own
+/// config space (`DEVICE_BASE(NV_PCFG)` = `0x88000`).
+pub const NV_PCFG_LINK_CAPS: u32 = 0x8_8084;
+/// `NV_PCFG` + `NV_XVE_LINK_CONTROL_STATUS` (`0x88`): Link Control in bits 15:0, Link Status in bits 31:16.
+pub const NV_PCFG_LINK_CONTROL_STATUS: u32 = 0x8_8088;
+
+impl LinkCaps {
+    /// The GPU's own Link Capabilities and Link Control/Status taken from the BAR0 `NV_PCFG` mirror, the registers
+    /// stock's pre-GSP RM reads for them: `kbifGetGpuLinkCapabilities` and `kbifGetGpuLinkControlStatus`
+    /// (`kernel_bif.c`) read through `GPU_BUS_CFG_RD32`, which is `gpuReadBusConfigReg_GM107`
+    /// (`kern_gpu_gm107.c`): `GPU_REG_RD32(DEVICE_BASE(NV_PCFG) + index)`. The live link is in Link Status: the speed
+    /// in bits 19:16 and the width in bits 25:20 of the word.
+    ///
+    /// Both words must be readable (not a PRI error or all ones) and name a speed of Gen1..Gen6 and, for the status, a
+    /// width of at least one lane. Otherwise `self`, read from PCI config space, is kept unchanged. The root port's
+    /// words stay the config-space ones: stock reads those with OS config cycles too (`clPcieReadPortConfigReg`).
+    pub fn with_pcfg_mirror(self, mut rd: impl FnMut(u32) -> Option<u32>) -> Self {
+        let readable = |v: u32| !is_pri_fault_word(v);
+        let caps = rd(NV_PCFG_LINK_CAPS)
+            .filter(|&v| readable(v) && (1..=6).contains(&(v & 0xf)) && (v >> 4) & 0x3f != 0);
+        let status = rd(NV_PCFG_LINK_CONTROL_STATUS).filter(|&v| {
+            readable(v) && (1..=6).contains(&((v >> 16) & 0xf)) && (v >> 20) & 0x3f != 0
+        });
+        match (caps, status) {
+            (Some(gpu), Some(gpu_ctrl_status)) => Self {
+                gpu,
+                gpu_ctrl_status,
+                ..self
+            },
+            _ => self,
+        }
+    }
+}
+
 pub const BUS_INFO_INDEX_INTLINE: u32 = 0x01;
 pub const BUS_INFO_INDEX_PCIE_GPU_LINK_CAPS: u32 = 0x03;
 pub const BUS_INFO_INDEX_PCIE_ROOT_LINK_CAPS: u32 = 0x04;

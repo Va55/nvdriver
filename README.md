@@ -40,10 +40,10 @@ userspace**: `libcuda.so`, `nvidia-smi`/NVML, NVENC/NVDEC, Vulkan/OpenGL, PyTorc
 | GPU family | Path | Status ([details](docs/PARITY_AND_UNLOCKS.md)) |
 |---|---|---|
 | **Volta** (GV100: Tesla V100, Quadro GV100, Titan V) | pre-GSP, native | Tesla V100: live silicon verified against stock (0-diff), head-to-head numbers in [PERFORMANCE.md](docs/PERFORMANCE.md); Quadro GV100 verified on silicon; Titan V not yet tested on silicon |
-| **Ada Lovelace** (AD102–AD107: RTX 4060–4090, L4, L40) | GSP-RM | Live silicon verified on RTX 4060; Stage 2 desktop, video and HDMI audio on RTX 4060 |
-| **Ampere** (GA100, GA102–GA107) | GSP-RM | Community-verified on silicon (RTX A4500, RTX 3080 Ti desktop) |
-| **Turing** (TU102–TU117) | GSP-RM | Community-verified on silicon (RTX 2060, GTX 1650; RTX 2070 on stacked integration branches, not bare `master`) |
-| **Blackwell 2** (GB202–GB207: RTX 50, RTX PRO Blackwell) | GSP-RM | Partial hardware coverage: boot, `nvidia-smi` and CUDA community-verified on `master` (RTX 5090, RTX 5080, RTX 5070 Ti, RTX 5060 Ti, RTX 5060); Vulkan and display in bring-up |
+| **Ada Lovelace** (AD102–AD107: RTX 4060–4090, L4, L40) | GSP-RM | Live silicon verified on RTX 4060 (Stage 2 desktop, video, HDMI audio, CUDA parity, NVENC, Vulkan 3D); RTX 4090 and RTX 4060 Laptop verified for CUDA/Core only; RTX 500 Ada Laptop built, loaded and run with CUDA in VFIO guests; RTX 4060 Ti 16 GB field-tested |
+| **Ampere** (GA100, GA102–GA107) | GSP-RM | Community-verified on silicon (A100, RTX 3090, RTX 3080 Ti desktop, RTX A4500, RTX A5000 Laptop, RTX A2000, CMP 170HX/70HX) |
+| **Turing** (TU102–TU117) | GSP-RM | Community-verified on silicon (RTX 2080 Ti, RTX 2080 compute, RTX 2060/2060 Mobile, GTX 1650/1650 Mobile, Quadro RTX 4000, CMP 50HX; RTX 2070 on stacked integration branches, not bare `master`) |
+| **Blackwell 2** (GB202–GB207: RTX 50, RTX PRO Blackwell) | GSP-RM | Partial hardware coverage: boot, `nvidia-smi` and CUDA community-verified on `master` (RTX 5090, RTX 5080, RTX 5070 Ti, RTX 5060 Ti, RTX 5060, RTX PRO 5000 Blackwell); Vulkan 1.4 3D, GLES 3.2, NVENC/NVDEC and headless Stage 2 verified in VFIO on RTX 5070 Ti (`620.85.02`); bare-metal monitor scanout/hotplug pending |
 | **Pascal** (GP100–GP108) | pre-GSP, native | Partial hardware coverage |
 | **Maxwell 1 / 2** (GM107/GM108, GM200–GM206) | pre-GSP, native | Partial hardware bring-up |
 | **Hopper, Blackwell 1, Rubin** | GSP-RM | Wired and verified offline; no silicon yet |
@@ -94,8 +94,9 @@ Install the matching package first, or put the firmware in place yourself ([docs
 - **Ada boot files:** `bootloader-580.bin`, `booter_load-580.bin`, `booter_unload-580.bin` and `scrubber-580.bin` under
   `nvidia/ad102/`. If they are missing, `./install.sh` extracts them from the `580.178.04` kernel object, and stops if it
   finds none (set `GSP_RM_OBJECT`, [docs/MODULE_PARAMETERS.md](docs/MODULE_PARAMETERS.md#install--module-options)).
-- **Newer driver releases:** a driver profile such as `615.71.09` boots **AD10x only**, but sets the RM interface of the
-  whole module, and needs its own release's firmware ([docs/DRIVER_PROFILES.md](docs/DRIVER_PROFILES.md)).
+- **Newer driver releases:** compiled-in GMCAPI driver profiles (`615.71.09`, `620.73.04`, `620.85.02`, `621.73.03`)
+  boot **AD10x, TU10x/TU11x, and GB20x** (Turing under `620.85.02` / `621.73.03` is offline-only), set the RM interface
+  of the whole module, and need their own release's firmware ([docs/DRIVER_PROFILES.md](docs/DRIVER_PROFILES.md)).
 
 ### 3. Build and install
 
@@ -217,15 +218,15 @@ The project milestones group this by architecture: [docs/MILESTONES.md](docs/MIL
 │   ├── nvidia-drm/           # Standalone Linux DRM GEM/PRIME/KMS module -> nvidia_rs_drm.ko
 │   ├── nvidia-peermem/       # Standalone GPUDirect RDMA peermem bridge -> nvidia_rs_peermem.ko
 │   ├── uvm_bridge/           # 82-symbol version-aware UVM bridge -> nvidia_rs_uvm_bridge.ko
-│   └── modeset_bridge/       # nvidia_get_rm_ops bridge -> nvidia_rs_modeset_bridge.ko
+│   ├── modeset_bridge/       # nvidia_get_rm_ops bridge -> nvidia_rs_modeset_bridge.ko
+│   ├── common/               # Shared kernel-open trace-event helpers
+│   └── vfio_vgpu/            # Shared VFIO vGPU IRQ, retirement & bridge headers
 ├── docs/                     # Install/bring-up guides, parity tables, assets & write-ups
 ├── tools/                    # Validation gate, Unicorn binary oracles, VFIO VM harness & parity suites
 ├── dkms.conf                 # DKMS packaging for automatic rebuilds across kernel upgrades
 ├── install.sh                # Installer with Secure Boot MOK signing support
 └── uninstall.sh              # Reverses install.sh
 ```
-
----
 
 ---
 
@@ -246,7 +247,7 @@ The project milestones group this by architecture: [docs/MILESTONES.md](docs/MIL
 - **[arikamidotnet](https://github.com/arikamidotnet)** & **[FBR-ROM/FBR-RAM-Downloader](https://github.com/FBR-ROM/FBR-RAM-Downloader)** (MIT): Live GV100 / Tesla V100 HBM2 memory-clock unlock (`0x98BC98` multicast HBMPLL coefficient programming, `PMC_BOOT_0` canary, PRI-ring write-only safety window, 16-partition lock + readback verification, and 36-bit hardware DRAM cycle-counter metering), along with the upstream research it credits (`cmpunlocker`, `170tune`, `CMP100-210`).
 - **[Zagitta/gpu-unlock](https://github.com/Zagitta/gpu-unlock)** & **[JustAResearcher/gpu-unlock-ada](https://github.com/JustAResearcher/gpu-unlock-ada)**: Ada Lovelace (`AD10x`) pre-GSP SM Speed-Select (`SS0`/`SS1`) FP32-accumulate Tensor Core unlock research.
 - **[Cinderella-Man/geforce-dynbar1-p2p](https://github.com/Cinderella-Man/geforce-dynbar1-p2p)** & **[tinygrad/open-gpu-kernel-modules](https://github.com/tinygrad/open-gpu-kernel-modules)**: Consumer GeForce Dynamic BAR1 P2P (`RMDynBar1P2PEnable`) & P2P unlock research.
-- **[us4us/nvidia-open-gpu-kernel-modules](https://github.com/us4us/nvidia-open-gpu-kernel-modules)** & **[scottjg/nvidia-armsbc](https://github.com/scottjg/nvidia-armsbc)**: Mainline Linux `dma-buf` / P2PDMA export and non-coherent ARM64 SBC PCIe support inspiration.
+- **[us4useu/nvidia-open-gpu-kernel-modules](https://github.com/us4useu/nvidia-open-gpu-kernel-modules)** & **[scottjg/nvidia-armsbc](https://github.com/scottjg/nvidia-armsbc)**: Mainline Linux `dma-buf` / P2PDMA export and non-coherent ARM64 SBC PCIe support inspiration.
 - **[NVIDIA open-gpu-kernel-modules](https://github.com/NVIDIA/open-gpu-kernel-modules)** (MIT/GPLv2): the open kernel-module sources of each release, the reference for the interfaces and behaviour `nvdriver` matches.
 - **All contributors:** [github.com/nvdriver/nvdriver/graphs/contributors](https://github.com/nvdriver/nvdriver/graphs/contributors), and everyone who sent a field report.
 

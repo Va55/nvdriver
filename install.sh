@@ -312,6 +312,9 @@ release_policy_lock() {
     POLICY_LOCK_HELD=0
     sudo rm -rf -- "$POLICY_LOCK" 2>/dev/null || true
   fi
+  if [ "${1:-}" != "keep_cdi" ]; then
+    nvdriver_restore_cdi_refresh
+  fi
 }
 acquire_policy_lock() {
   local tries=${NVDRIVER_POLICY_LOCK_TRIES:-60}
@@ -360,6 +363,12 @@ fi
 echo "== unload =="
 sudo systemctl stop nvdriver-tune.service 2>/dev/null || true
 nvdriver_stop_persistenced "$UNLOAD_STOCK"
+if [ -z "${NVDRIVER_UDEV_BACKUP:-}" ]; then
+  trap release_policy_lock EXIT
+  trap 'exit 130' INT
+  trap 'exit 143' TERM
+fi
+nvdriver_stop_cdi_refresh "$UNLOAD_STOCK"
 nvdriver_detach_install_nodes /dev "$BIND_DEV_NODES" "$UNLOAD_STOCK"
 if [ -d /sys/bus/pci/drivers/nvidia_rs ]; then
   for dev in /sys/bus/pci/drivers/nvidia_rs/[0-9a-f][0-9a-f][0-9a-f][0-9a-f]:*; do
@@ -382,7 +391,12 @@ if [ "$UNLOAD_STOCK" = "1" ]; then
       fi
     fi
   done
+  STOCK_WAS_PINNED=0
+  if [ -d /sys/module/nvidia ] && [ ! -L /sys/module/nvidia ]; then
+    STOCK_WAS_PINNED=1
+  fi
 else
+  STOCK_WAS_PINNED=0
   echo "Keeping stock NVIDIA modules loaded (UNLOAD_STOCK=0 / side-by-side mode)."
 fi
 for m in nvidia_rs_drm nvidia_rs_modeset nvidia_rs_peermem nvidia_rs_modeset_bridge nvidia_rs_uvm_bridge nvidia_rs nvidia_rs_dma_retention; do
@@ -788,7 +802,7 @@ if [ "$AUTO_TUNE_EXPLICIT" = "1" ] || [ -e /etc/systemd/system/nvdriver-tune.ser
   fi
 fi
 
-release_policy_lock
+release_policy_lock keep_cdi
 
 echo "== reload =="
 # shellcheck disable=SC2086
@@ -832,6 +846,7 @@ echo "built srcversion: $built_src, loaded: $loaded_src"
   echo "ABORT: loaded nvidia_rs srcversion differs from freshly built module" >&2
   exit 1
 }
+nvdriver_verify_stock_absent "$UNLOAD_STOCK" "$AUTOLOAD" "$CONFIGURE_MODPROBE" "$STOCK_WAS_PINNED" /sys/module || exit 1
 # Only report successful binding when the explicit single-device target
 # really belongs to nvdriver. Existing wildcard/legacy modes are unchanged.
 if [ "$UNLOAD_STOCK" = "0" ]; then
@@ -844,6 +859,11 @@ if [ "$UNLOAD_STOCK" = "0" ]; then
   fi
 fi
 echo "nvdriver installed and verified."
+CDI_DO_REFRESH=0
+if [ "$BIND_DEV_NODES" = "1" ] && { [ ! -d /sys/module/nvidia ] || [ -L /sys/module/nvidia ]; }; then
+  CDI_DO_REFRESH=1
+fi
+nvdriver_restore_cdi_refresh "$CDI_DO_REFRESH"
 if [ "$PERSISTENCED_WAS_ACTIVE" = "1" ]; then
   sudo systemctl start nvidia-persistenced 2>/dev/null || echo "WARN: nvidia-persistenced did not restart; check 'systemctl status nvidia-persistenced'." >&2
 fi

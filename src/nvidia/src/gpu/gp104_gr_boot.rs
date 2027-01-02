@@ -1,8 +1,9 @@
-//! GP104 (Tesla P4) PGRAPH netlist decoding, `gp106_gr_init` wiring, and golden context save.
+//! Pascal (`GP104` / `GP106`) PGRAPH netlist & standalone GR init-list decoding,
+//! `gp106_gr_init` wiring, and golden context save.
 
 use super::{
     gp106_gr_init::{self, Topology},
-    gr_global_buffers::{self, GP104_FAMILY},
+    gr_global_buffers::{self, Family, GP104_FAMILY, GP106_FAMILY},
     gr_golden::{self, GlobalCtxBuffers, GoldenOutcome, GoldenRegions, Io},
     gr_netlist::{self, Limits, Netlist},
 };
@@ -40,51 +41,109 @@ pub struct NetlistInitLists<'a> {
     pub sw_veid_bundle_init: &'a [u8],
 }
 
-fn require_aligned<'a>(nl: &Netlist<'a>, id: u32, stride: usize) -> Result<&'a [u8], NetlistError> {
-    let bytes = nl.get(id).ok_or(NetlistError::MissingRegion(id))?.bytes;
+fn require_aligned_slice(bytes: &[u8], id: u32, stride: usize) -> Result<&[u8], NetlistError> {
     if bytes.is_empty() || !bytes.len().is_multiple_of(stride) {
         return Err(NetlistError::InvalidRegionAlignment(id));
     }
     Ok(bytes)
 }
 
+fn validate_nonctx(bytes: &[u8]) -> Result<&[u8], NetlistError> {
+    if !gp106_gr_init::sw_nonctx_ok(bytes) {
+        return Err(NetlistError::InvalidNonCtx);
+    }
+    Ok(bytes)
+}
+
+fn validate_veid_bundle_init(bytes: &[u8]) -> Result<&[u8], NetlistError> {
+    if !bytes.len().is_multiple_of(8) {
+        return Err(NetlistError::InvalidRegionAlignment(
+            REGION_SW_VEID_BUNDLE_INIT,
+        ));
+    }
+    if !bytes.is_empty() && !gr_golden::gp100::bundles_ok(bytes) {
+        return Err(NetlistError::InvalidBundleInit);
+    }
+    Ok(bytes)
+}
+
+fn validate_bundle_init(bytes: &[u8]) -> Result<&[u8], NetlistError> {
+    let bytes = require_aligned_slice(bytes, REGION_SW_BUNDLE_INIT, 8)?;
+    if !gr_golden::gp100::bundles_ok(bytes) {
+        return Err(NetlistError::InvalidBundleInit);
+    }
+    Ok(bytes)
+}
+
+fn validate_ctx_load(bytes: &[u8]) -> Result<&[u8], NetlistError> {
+    let bytes = require_aligned_slice(bytes, REGION_SW_CTX_LOAD, 12)?;
+    if !gr_golden::gp100::sw_ctx_load_ok(bytes) {
+        return Err(NetlistError::InvalidCtxLoad);
+    }
+    Ok(bytes)
+}
+
+fn validate_method_init(bytes: &[u8]) -> Result<&[u8], NetlistError> {
+    let bytes = require_aligned_slice(bytes, REGION_SW_METHOD_INIT, 8)?;
+    if !gr_golden::gp100::methods_ok(bytes, |class_id| {
+        matches!(class_id, 0x902d | 0xc197 | 0xc1c0)
+    }) {
+        return Err(NetlistError::InvalidMethodInit);
+    }
+    Ok(bytes)
+}
+
 impl<'a> NetlistInitLists<'a> {
-    /// Parses and validates all GR init lists from a decoded GP104 netlist before any MMIO.
+    /// Validates standalone Pascal (`GP104` / `GP106`) GR init lists (such as `linux-firmware`
+    /// `nvidia/gp106/gr/sw_{nonctx,bundle_init,ctx,method_init}.bin`) before any MMIO.
+    pub fn from_slices(
+        sw_nonctx: &'a [u8],
+        sw_bundle_init: &'a [u8],
+        sw_ctx_load: &'a [u8],
+        sw_method_init: &'a [u8],
+        sw_veid_bundle_init: &'a [u8],
+    ) -> Result<Self, NetlistError> {
+        let sw_nonctx = validate_nonctx(sw_nonctx)?;
+        let sw_veid_bundle_init = validate_veid_bundle_init(sw_veid_bundle_init)?;
+        let sw_bundle_init = validate_bundle_init(sw_bundle_init)?;
+        let sw_ctx_load = validate_ctx_load(sw_ctx_load)?;
+        let sw_method_init = validate_method_init(sw_method_init)?;
+        Ok(Self {
+            sw_nonctx,
+            sw_bundle_init,
+            sw_ctx_load,
+            sw_method_init,
+            sw_veid_bundle_init,
+        })
+    }
+
+    /// Parses and validates all GR init lists from a decoded Pascal netlist before any MMIO.
     pub fn parse(netlist_bytes: &'a [u8]) -> Result<Self, NetlistError> {
         let nl = Netlist::parse(netlist_bytes, NETLIST_LIMITS).map_err(NetlistError::Parse)?;
-        let sw_nonctx = nl
-            .get(REGION_SW_NONCTX)
-            .ok_or(NetlistError::MissingRegion(REGION_SW_NONCTX))?
-            .bytes;
-        if !gp106_gr_init::sw_nonctx_ok(sw_nonctx) {
-            return Err(NetlistError::InvalidNonCtx);
-        }
-        let sw_veid_bundle_init = match nl.get(REGION_SW_VEID_BUNDLE_INIT) {
-            Some(r) if !r.bytes.len().is_multiple_of(8) => {
-                return Err(NetlistError::InvalidRegionAlignment(
-                    REGION_SW_VEID_BUNDLE_INIT,
-                ));
-            }
-            Some(r) if !r.bytes.is_empty() && !gr_golden::gp100::bundles_ok(r.bytes) => {
-                return Err(NetlistError::InvalidBundleInit);
-            }
-            Some(r) => r.bytes,
-            None => &[],
-        };
-        let sw_bundle_init = require_aligned(&nl, REGION_SW_BUNDLE_INIT, 8)?;
-        if !gr_golden::gp100::bundles_ok(sw_bundle_init) {
-            return Err(NetlistError::InvalidBundleInit);
-        }
-        let sw_ctx_load = require_aligned(&nl, REGION_SW_CTX_LOAD, 12)?;
-        if !gr_golden::gp100::sw_ctx_load_ok(sw_ctx_load) {
-            return Err(NetlistError::InvalidCtxLoad);
-        }
-        let sw_method_init = require_aligned(&nl, REGION_SW_METHOD_INIT, 8)?;
-        if !gr_golden::gp100::methods_ok(sw_method_init, |class_id| {
-            matches!(class_id, 0x902d | 0xc197 | 0xc1c0)
-        }) {
-            return Err(NetlistError::InvalidMethodInit);
-        }
+        let sw_nonctx = validate_nonctx(
+            nl.get(REGION_SW_NONCTX)
+                .ok_or(NetlistError::MissingRegion(REGION_SW_NONCTX))?
+                .bytes,
+        )?;
+        let sw_veid_bundle_init = validate_veid_bundle_init(
+            nl.get(REGION_SW_VEID_BUNDLE_INIT)
+                .map_or(&[][..], |r| r.bytes),
+        )?;
+        let sw_bundle_init = validate_bundle_init(
+            nl.get(REGION_SW_BUNDLE_INIT)
+                .ok_or(NetlistError::MissingRegion(REGION_SW_BUNDLE_INIT))?
+                .bytes,
+        )?;
+        let sw_ctx_load = validate_ctx_load(
+            nl.get(REGION_SW_CTX_LOAD)
+                .ok_or(NetlistError::MissingRegion(REGION_SW_CTX_LOAD))?
+                .bytes,
+        )?;
+        let sw_method_init = validate_method_init(
+            nl.get(REGION_SW_METHOD_INIT)
+                .ok_or(NetlistError::MissingRegion(REGION_SW_METHOD_INIT))?
+                .bytes,
+        )?;
         Ok(Self {
             sw_nonctx,
             sw_bundle_init,
@@ -95,21 +154,21 @@ impl<'a> NetlistInitLists<'a> {
     }
 }
 
-/// Builds GP104 [`GlobalCtxBuffers`] using stock `GP104_FAMILY` sizes (`0x3000`, `0x627400`).
-pub const fn global_ctx_buffers(
+/// Builds Pascal [`GlobalCtxBuffers`] for a `gr_global_buffers::Family` using stock pre-InitLocked
+/// maximum TPC sizing.
+pub const fn global_ctx_buffers_for_family(
+    family: &Family,
     bundle_cb_va: u64,
     pagepool_va: u64,
     attrib_cb_va: u64,
 ) -> Option<GlobalCtxBuffers> {
     let (Some(bundle), Some(max_tpcs)) = (
-        gr_global_buffers::bundle_cb(&GP104_FAMILY),
-        gr_global_buffers::tpcs_before_init(&GP104_FAMILY.chip),
+        gr_global_buffers::bundle_cb(family),
+        gr_global_buffers::tpcs_before_init(&family.chip),
     ) else {
         return None;
     };
-    let Some(attrib) =
-        gr_global_buffers::attribute_cb(&GP104_FAMILY, max_tpcs, GP104_FAMILY.chip.id_14)
-    else {
+    let Some(attrib) = gr_global_buffers::attribute_cb(family, max_tpcs, family.chip.id_14) else {
         return None;
     };
     Some(GlobalCtxBuffers {
@@ -119,6 +178,24 @@ pub const fn global_ctx_buffers(
         attrib_cb_va,
         attrib_cb_size: attrib.bytes,
     })
+}
+
+/// Builds GP104 [`GlobalCtxBuffers`] using stock `GP104_FAMILY` sizes (`0x3000`, `0x627400`).
+pub const fn global_ctx_buffers(
+    bundle_cb_va: u64,
+    pagepool_va: u64,
+    attrib_cb_va: u64,
+) -> Option<GlobalCtxBuffers> {
+    global_ctx_buffers_for_family(&GP104_FAMILY, bundle_cb_va, pagepool_va, attrib_cb_va)
+}
+
+/// Builds GP106 [`GlobalCtxBuffers`] using stock `GP106_FAMILY` sizes (`0x3000`, `0x207c00`).
+pub const fn gp106_global_ctx_buffers(
+    bundle_cb_va: u64,
+    pagepool_va: u64,
+    attrib_cb_va: u64,
+) -> Option<GlobalCtxBuffers> {
+    global_ctx_buffers_for_family(&GP106_FAMILY, bundle_cb_va, pagepool_va, attrib_cb_va)
 }
 
 pub fn init_gr<I: Io>(io: &mut I, lists: &NetlistInitLists<'_>) -> Result<Topology, NvStatus> {

@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT
+// SPDX-License-Identifier: LicenseRef-MITNC-1.1
 //! A P100 as far as [`start`] and [`stop`] reach, for the tests.
 extern crate std;
 use super::{

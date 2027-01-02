@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT
+// SPDX-License-Identifier: LicenseRef-MITNC-1.1
 #include <linux/acpi.h>
 #include <linux/completion.h>
 #include <linux/module.h>
