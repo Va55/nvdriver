@@ -4669,6 +4669,7 @@ const EMPTY_PENDING_LEGACY_PCIE: nv_rs_core::gpu::pcie_bif::PendingLegacyPcieRes
         prereq_vals: [0; 9],
         pex_fallback: false,
         pex_hold_written: false,
+        hold_only: false,
     };
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -5204,6 +5205,7 @@ pub(crate) fn copy_pending_legacy_pcie(
     dst.prereq_mask = src.prereq_mask;
     dst.pex_fallback = src.pex_fallback;
     dst.pex_hold_written = src.pex_hold_written;
+    dst.hold_only = src.hold_only;
     let mut i = 0;
     while i < dst.prereq_vals.len() {
         dst.prereq_vals[i] = src.prereq_vals[i];

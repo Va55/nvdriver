@@ -12,18 +12,15 @@
 #include "linux/types.h"
 #include <string.h>
 
-/* PCIe override fixture: real kernel fixtures disable the override via a
- * per-BDF map entry; the adapter's direct unit tests pass a null PCI token and
- * use the global Gen3 request and upstream baseline 1. */
+/* Minimal no-op adapters for the first-open stage fixture. */
 u32 nv_rs_pci_upstream_max_gen(void *pci) { (void)pci; return 3; }
 int nv_rs_pci_upstream_get_target_gen(void *pci)
 {
-    return pci ? 0 : 1;
+    return pci ? 0 : -EINVAL;
 }
 int nv_rs_pci_upstream_set_target_gen(void *pci, u32 gen)
 {
-    (void)pci;
-    if (gen < 1 || gen > 5)
+    if (!pci || gen < 1 || gen > 5)
         return -EINVAL;
     return 0;
 }

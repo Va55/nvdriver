@@ -838,6 +838,10 @@ pub struct PendingLegacyPcieRestore {
     pub pex_fallback: bool,
     /// The PEX helper left the XVE link-speed control hold bit pending.
     pub pex_hold_written: bool,
+    /// Qualifies `recovery_retrain_to`: the failed Pascal attempt wrote no endpoint
+    /// target, so only link controls were held. Deferred recovery still tries the
+    /// baseline, but completes at whatever speed a finished retrain settles at.
+    pub hold_only: bool,
 }
 
 impl PendingLegacyPcieRestore {
@@ -901,6 +905,7 @@ impl PendingLegacyPcieRestore {
             prereq_vals: [0; 9],
             pex_fallback: false,
             pex_hold_written: false,
+            hold_only: false,
         }
     }
 
@@ -951,6 +956,7 @@ impl PendingLegacyPcieRestore {
         self.record_upstream_tls(newer.upstream_tls, newer.upstream_port);
         if self.recovery_retrain_to.is_none() {
             self.recovery_retrain_to = newer.recovery_retrain_to;
+            self.hold_only = newer.hold_only;
         }
         if self.recovery_cfg0_width.is_none() {
             self.recovery_cfg0_width = newer.recovery_cfg0_width;
@@ -1381,7 +1387,8 @@ fn retry_link_speed_with_pex<R: RegisterIo>(
 
 /// Retries a skipped partial-promotion recovery retrain back to `target_before` after the
 /// outer rollback restored endpoint LCS2. Clears `pending.recovery_retrain_to` only once the
-/// link settles at `target_before` and `NV_XP_PL_LINK_CONFIG_0` is restored; any register
+/// link settles at `target_before` (or, for `pending.hold_only`, completes at any settled
+/// speed) and `NV_XP_PL_LINK_CONFIG_0` is restored; any register
 /// cleanup failure during the retry is recorded back into `pending`.
 #[inline(never)]
 fn retry_recovery_retrain_to_before<R: RegisterIo>(
@@ -1399,6 +1406,7 @@ fn retry_recovery_retrain_to_before<R: RegisterIo>(
         }
         pending.recovery_retrain_to = None;
         pending.recovery_cfg0_width = None;
+        pending.hold_only = false;
         return Ok(());
     }
     let lcs = read_valid_bar0(io, NV_XVE_LINK_CONTROL_STATUS)?;
@@ -1432,7 +1440,13 @@ fn retry_recovery_retrain_to_before<R: RegisterIo>(
         let incomplete_downward_mirror =
             cur > target_before && recovered > target_before && recovered <= cur;
         if !pending.pex_fallback || !(mirror_shortfall || incomplete_downward_mirror) {
-            return Err(NvStatus(0x65));
+            // Without a written endpoint target the completed retrain leaves no
+            // register to restore: accept the settled speed (stock divergence SD-3320).
+            return if pending.hold_only {
+                Ok(())
+            } else {
+                Err(NvStatus(0x65))
+            };
         }
         pex_attempted = true;
         let (pex_result, hold_pending) =
@@ -1440,7 +1454,7 @@ fn retry_recovery_retrain_to_before<R: RegisterIo>(
         pending.pex_hold_written |= hold_pending;
         let observed = pex_result?;
         restore_xp_cfg0_rate_idle(io, observed, orig_width_bits, delay_us)?;
-        if observed != target_before {
+        if observed != target_before && !pending.hold_only {
             return Err(NvStatus(0x65));
         }
         Ok(())
@@ -1464,6 +1478,7 @@ fn retry_recovery_retrain_to_before<R: RegisterIo>(
     if res.is_ok() {
         pending.recovery_retrain_to = None;
         pending.recovery_cfg0_width = None;
+        pending.hold_only = false;
     }
     match (res, cleanup_err) {
         (Ok(()), None) => Ok(()),
@@ -1827,10 +1842,16 @@ fn trigger_pascal_xp_link_change<R: RegisterIo>(
     }
     if let Some(target_before) = skipped_recovery_target {
         if let Some(pending) = pending_restore.as_deref_mut() {
-            pending.recovery_retrain_to = pending.recovery_retrain_to.or(Some(target_before));
+            if pending.recovery_retrain_to.is_none() {
+                pending.recovery_retrain_to = Some(target_before);
+                pending.hold_only = pex_fallback && saved_lcs2.is_none();
+            }
             if let Some(orig_width_bits) = programmed_cfg0_width {
                 pending.recovery_cfg0_width = pending.recovery_cfg0_width.or(Some(orig_width_bits));
             }
+            // The deferred retrain may need the PEX retry even when this attempt
+            // failed in the mirror path before reaching it.
+            pending.pex_fallback |= pex_fallback;
         }
     }
     if pex_attempted {
@@ -11404,6 +11425,133 @@ mod legacy_pex_tests {
         assert!(!upstream_only.pex_fallback);
         assert!(!upstream_only.pex_hold_written);
         assert!(upstream_only.is_empty());
+    }
+
+    #[test]
+    fn hold_only_follows_the_recovery_baseline_it_qualifies() {
+        let hold_only = PendingLegacyPcieRestore {
+            recovery_retrain_to: Some(PcieSpeed::Gen1),
+            hold_only: true,
+            ..Default::default()
+        };
+        let mut empty = PendingLegacyPcieRestore::default();
+        empty.merge_from(&hold_only);
+        assert!(empty.hold_only);
+        assert!(!empty.upstream_only().hold_only);
+
+        // An earlier baseline that owes an endpoint target stays strict.
+        let mut strict = PendingLegacyPcieRestore {
+            recovery_retrain_to: Some(PcieSpeed::Gen2),
+            ..Default::default()
+        };
+        strict.merge_from(&hold_only);
+        assert_eq!(strict.recovery_retrain_to, Some(PcieSpeed::Gen2));
+        assert!(!strict.hold_only);
+    }
+
+    #[test]
+    fn hold_only_recovery_completes_at_the_settled_speed() {
+        // Both the mirror and PEX settle at Gen2, below the Gen3 baseline.
+        for hold_only in [true, false] {
+            let mut pending = PendingLegacyPcieRestore {
+                recovery_retrain_to: Some(PcieSpeed::Gen3),
+                pex_fallback: true,
+                pex_hold_written: true,
+                hold_only,
+                ..Default::default()
+            };
+            let mut io = LegacyPexMock::new(2, 2);
+            io.regs[7] |= 4; // hold bit pending in the control word
+
+            let res = pending.try_restore_with_upstream(&mut io, None, |_| 0, |_| {});
+            assert_eq!(
+                io.xp_triggers + io.pex_triggers,
+                12,
+                "one mirror attempt and 11 PEX retries try the baseline first"
+            );
+            assert_eq!(io.speed(), PcieSpeed::Gen2);
+            assert_eq!(io.regs[7] & 4, 0, "hold cleared");
+            if hold_only {
+                assert_eq!(res, Ok(()));
+                assert_eq!(pending, PendingLegacyPcieRestore::default());
+                assert_eq!(
+                    io.regs[9] & 0x000c_0000,
+                    pascal_link_rate_bits(PcieSpeed::Gen2),
+                    "CFG0 rate follows the accepted speed"
+                );
+            } else {
+                assert_eq!(res, Err(NvStatus(0x65)));
+                assert_eq!(pending.recovery_retrain_to, Some(PcieSpeed::Gen3));
+            }
+        }
+    }
+
+    /// Reports the shared CFG0/PEX command field busy after the first mirror trigger.
+    struct StuckMirrorMock {
+        inner: LegacyPexMock,
+        stuck: bool,
+    }
+
+    impl RegisterIo for StuckMirrorMock {
+        fn read32(&mut self, offset: u32) -> Result<u32, NvStatus> {
+            let value = self.inner.read32(offset)?;
+            if offset == NV_XP_PL_LINK_CONFIG_0 && self.stuck && self.inner.xp_triggers > 0 {
+                return Ok(value | 1);
+            }
+            Ok(value)
+        }
+        fn write32(&mut self, offset: u32, value: u32) -> Result<(), NvStatus> {
+            self.inner.write32(offset, value)
+        }
+    }
+
+    #[test]
+    fn mirror_failure_without_endpoint_write_completes_on_a_disabled_retry() {
+        let mut io = StuckMirrorMock {
+            inner: LegacyPexMock::new(3, 2),
+            stuck: true,
+        };
+        io.inner.regs[1] = 3; // LCS2 already at the Gen3 target: no endpoint write
+        let mut pending = PendingLegacyPcieRestore::default();
+        let run = |req_gen, io: &mut StuckMirrorMock, pending: &mut PendingLegacyPcieRestore| {
+            apply_legacy_bif_pcie_gen_override_with_upstream_and_pending_pex(
+                LegacyBifChip::Gp102ToGp104,
+                req_gen,
+                3,
+                test_port(),
+                || 1,
+                |_| 0,
+                Some(pending),
+                true,
+                io,
+                |_| {},
+            )
+        };
+        let res = run(3, &mut io, &mut pending);
+        assert!(
+            matches!(
+                res,
+                Err(LegacyBifError {
+                    cleanup_status: Some(_),
+                    ..
+                })
+            ),
+            "an unfinished recovery is cleanup-fatal: {res:?}"
+        );
+        assert_eq!(io.inner.pex_triggers, 0, "PEX was never attempted");
+        assert_eq!(io.inner.lcs2_writes, 0, "no endpoint target was written");
+        assert_eq!(pending.recovery_retrain_to, Some(PcieSpeed::Gen1));
+        assert!(pending.pex_fallback, "the retry keeps the PEX fallback");
+        assert!(pending.hold_only);
+
+        // The mirror no longer moves the link; the disabled retry needs PEX.
+        io.stuck = false;
+        io.inner.mirror_generation = 0;
+        io.inner.armed = false;
+        assert_eq!(run(1, &mut io, &mut pending), Ok(None));
+        assert_eq!(io.inner.pex_triggers, 1);
+        assert_eq!(io.inner.speed(), PcieSpeed::Gen1);
+        assert_eq!(pending, PendingLegacyPcieRestore::default());
     }
 
     #[test]
