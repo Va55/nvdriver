@@ -10088,19 +10088,17 @@ mod pex_tests {
         /// 1-based `NV_XVE_LINK_SPEED_CONTROL` write numbers that fail.
         fail_writes: &'static [u32],
         speed_writes: u32,
-        fail_pex_read: bool,
-        /// PEX reads allowed before `fail_pex_read` starts failing.
-        allowed_pex_reads: u32,
+        command_read_failed: bool,
     }
 
     impl RegisterIo for FailingSpeedControl {
         fn read32(&mut self, offset: u32) -> Result<u32, NvStatus> {
-            if offset == NV_XVE_PEX_LINK_CONTROL && self.fail_pex_read {
-                if self.allowed_pex_reads > 0 {
-                    self.allowed_pex_reads -= 1;
-                } else {
-                    return Err(PEX_LINK_TRAIN_TIMEOUT);
-                }
+            if offset == NV_XVE_PEX_LINK_CONTROL
+                && self.inner.link_control & 4 != 0
+                && !self.command_read_failed
+            {
+                self.command_read_failed = true;
+                return Err(PEX_LINK_TRAIN_TIMEOUT);
             }
             self.inner.read32(offset)
         }
@@ -10164,18 +10162,22 @@ mod pex_tests {
             inner: MockPexRegs::new((16 << 20) | (3 << 16), 0x0064_0003),
             fail_writes: &[2],
             speed_writes: 0,
-            fail_pex_read: true,
-            allowed_pex_reads: 3,
+            command_read_failed: false,
         };
         assert_eq!(
             bif.force_link_speed_with_pex(&mut regs, PcieSpeed::Gen1, |_| {}),
             Err(NvStatus(0x20))
         );
+        assert!(regs.command_read_failed, "command readback failed");
+        assert_eq!(
+            regs.speed_writes, 2,
+            "restore attempted after idle confirmation"
+        );
         assert_eq!(regs.inner.link_control & 4, 4, "hold bit pending");
 
         // The next call clears the pending hold, runs normally, and restores the
         // original word (bit 2 clear).
-        regs.fail_pex_read = false;
+
         assert_eq!(
             bif.force_link_speed_with_pex(&mut regs, PcieSpeed::Gen1, |_| {}),
             Ok(PcieSpeed::Gen1)
