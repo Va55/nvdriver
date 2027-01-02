@@ -1423,9 +1423,15 @@ fn retry_recovery_retrain_to_before<R: RegisterIo>(
             return Ok(());
         }
         // Recovery retries the same link-change command through the bounded
-        // PEX sequence only after a clean mirror shortfall (settled below the
-        // baseline). An overshoot or an unrelated mirror error is not retried.
-        if recovered > target_before || !pending.pex_fallback {
+        // PEX sequence after a clean mirror shortfall (settled below the
+        // baseline) or an ineffective downward mirror attempt that started
+        // above the baseline and did not overshoot its starting speed (for
+        // example, left the link unchanged after a late PEX completion). A
+        // genuine overshoot or an unrelated mirror error is not retried.
+        let mirror_shortfall = recovered < target_before;
+        let incomplete_downward_mirror =
+            cur > target_before && recovered > target_before && recovered <= cur;
+        if !pending.pex_fallback || !(mirror_shortfall || incomplete_downward_mirror) {
             return Err(NvStatus(0x65));
         }
         pex_attempted = true;
@@ -11332,23 +11338,52 @@ mod legacy_pex_tests {
     }
 
     #[test]
-    fn pending_recovery_does_not_retry_pex_on_overshoot() {
+    fn pending_pex_recovery_uses_pex_after_ineffective_downward_mirror() {
+        // A Gen1-to-Gen3 attempt timed out with PEX busy and a later PEX
+        // completion left the link at Gen3. The mirror recovery attempt toward
+        // the Gen1 baseline leaves the link unchanged; PEX must still restore
+        // the retained baseline once idle.
         let mut pending = PendingLegacyPcieRestore {
             recovery_retrain_to: Some(PcieSpeed::Gen1),
             pex_fallback: true,
             ..Default::default()
         };
-        let mut io = LegacyPexMock::new(1, 0); // mirror inert at Gen3, above the Gen1 baseline
-        io.regs[0] = (16 << 20) | (3 << 16);
+        let mut io = LegacyPexMock::new(1, 0); // PEX reaches Gen1; mirror inert at current speed
+        io.regs[0] = (16 << 20) | (3 << 16); // late completion left Gen3 above the Gen1 baseline
+
+        let res = pending.try_restore_with_upstream(&mut io, None, |_| 0, |_| {});
+        assert_eq!(res, Ok(()));
+        assert_eq!(io.speed(), PcieSpeed::Gen1);
+        assert_eq!(
+            io.xp_triggers, 1,
+            "mirror recovery ran once and left the link unchanged"
+        );
+        assert_eq!(
+            io.pex_triggers, 1,
+            "ineffective downward mirror retried through PEX"
+        );
+        assert!(pending.is_empty());
+        assert!(pending.recovery_retrain_to.is_none());
+        assert!(!pending.pex_fallback);
+    }
+
+    #[test]
+    fn pending_recovery_does_not_retry_pex_on_overshoot() {
+        let mut pending = PendingLegacyPcieRestore {
+            recovery_retrain_to: Some(PcieSpeed::Gen3),
+            pex_fallback: true,
+            ..Default::default()
+        };
+        let mut io = LegacyPexMock::new(1, 4); // mirror moves Gen1 -> Gen4, past the Gen3 baseline
 
         let res = pending.try_restore_with_upstream(&mut io, None, |_| 0, |_| {});
         assert_eq!(res, Err(NvStatus(0x65)));
         assert_eq!(
             io.pex_triggers, 0,
-            "overshoot must not start PEX retraining"
+            "genuine overshoot must not start PEX retraining"
         );
-        assert_eq!(io.speed(), PcieSpeed::Gen3);
-        assert_eq!(pending.recovery_retrain_to, Some(PcieSpeed::Gen1));
+        assert_eq!(io.speed(), PcieSpeed::Gen4);
+        assert_eq!(pending.recovery_retrain_to, Some(PcieSpeed::Gen3));
         assert!(pending.pex_fallback);
     }
 
