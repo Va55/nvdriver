@@ -26,7 +26,8 @@ pub const NV_XVE_PRIV_MISC_2: u32 = 0x0008_8484;
 pub const NV_XVE_PRIV_XV_BLKCG2_PCIE: u32 = 0x0008_8610;
 /// `NV_XVE_PRIV_XV_708` (`_nv017590rm`: sets bit 0).
 pub const NV_XVE_PRIV_XV_708: u32 = 0x0008_8708;
-/// `NV_XP_DL_MGR_0` (`SAFE_MODE` / ASPM gate bit 2 during link speed transitions).
+/// `NV_XP_DL_MGR_0` (`SAFE_MODE` / ASPM gate bit 2 during link speed transitions),
+/// also the XVE link-speed control word (`0x0008b8c0`).
 pub const NV_XP_DL_MGR_0: u32 = 0x0008_b8c0;
 /// `NV_XP_CYA_8B940` (`_nv017584rm`/`_nv017585rm`/`_nv017586rm`: bits `[4:0]`).
 pub const NV_XP_CYA_8B940: u32 = 0x0008_b940;
@@ -50,11 +51,11 @@ pub const LINK_STATUS_TRAINING_BIT: u32 = 1 << 27;
 pub const LINK_CTRL_ASPM_MASK: u32 = 0x3;
 
 /// PEX link-training command register (BAR0 `0x0008c040`) programmed by stock's
-/// link-speed change (`_nv017105`).
-pub const NV_XVE_PEX_LINK_CONTROL: u32 = 0x0008_c040;
-/// XVE link-speed control word (BAR0 `0x0008b8c0`) whose bit 2 is held while the
-/// link-speed change runs and restored afterwards.
-pub const NV_XVE_LINK_SPEED_CONTROL: u32 = 0x0008_b8c0;
+/// link-speed change (`_nv017105`). This is the same register as
+/// [`NV_XP_PL_LINK_CONFIG_0`], not a separate PHY control.
+pub const NV_XVE_PEX_LINK_CONTROL: u32 = NV_XP_PL_LINK_CONFIG_0;
+/// XVE link-speed control word (BAR0 `0x0008b8c0`), an alias of [`NV_XP_DL_MGR_0`].
+pub const NV_XVE_LINK_SPEED_CONTROL: u32 = NV_XP_DL_MGR_0;
 
 /// PEX command bits `19:18`: generation target (`3 - generation`, so Gen3 = 0).
 const PEX_SPEED_SHIFT: u32 = 18;
@@ -840,8 +841,10 @@ pub struct PendingLegacyPcieRestore {
 }
 
 impl PendingLegacyPcieRestore {
+    /// True when every saved endpoint fields obligation (including the
+    /// CFG0/rate recovery records) is clear, ignoring the upstream TLS pair.
     #[inline]
-    const fn endpoint_is_empty(&self) -> bool {
+    const fn endpoint_fields_clear(&self) -> bool {
         self.xp_dl_mgr_0.is_none()
             && self.xve_priv_xv_0.is_none()
             && self.xve_aspm.is_none()
@@ -852,25 +855,17 @@ impl PendingLegacyPcieRestore {
             && self.prereq_cfg0_rate.is_none()
             && self.generic_retrain_to.is_none()
             && self.prereq_mask == 0
-            && !self.pex_fallback
-            && !self.pex_hold_written
+    }
+
+    #[inline]
+    const fn endpoint_is_empty(&self) -> bool {
+        self.endpoint_fields_clear() && !self.pex_fallback && !self.pex_hold_written
     }
 
     /// Returns true when every field except the PEX flags is clear.
     #[inline]
     const fn all_but_pex_clear(&self) -> bool {
-        self.xp_dl_mgr_0.is_none()
-            && self.xve_priv_xv_0.is_none()
-            && self.xve_aspm.is_none()
-            && self.xve_lcs2.is_none()
-            && self.xve_dev_ctrl.is_none()
-            && self.upstream_tls.is_none()
-            && self.recovery_retrain_to.is_none()
-            && self.recovery_cfg0_width.is_none()
-            && self.prereq_cfg0_rate.is_none()
-            && self.generic_retrain_to.is_none()
-            && self.prereq_mask == 0
-            && !self.pex_hold_written
+        self.endpoint_fields_clear() && self.upstream_tls.is_none() && !self.pex_hold_written
     }
 
     #[inline]
@@ -1349,6 +1344,39 @@ impl TempXpControls {
         }
         restored_8b8c0
     }
+
+    /// Records the temporary-control restore obligations without writing any
+    /// register. Used when a PEX command may still be busy, so writing XP
+    /// controls now could race the in-flight command.
+    fn record_pending(&self, pending: &mut PendingLegacyPcieRestore) {
+        if self.wrote_8b8c0 {
+            pending.xp_dl_mgr_0 = pending.xp_dl_mgr_0.or(Some(self.orig_8b8c0));
+        }
+        if self.wrote_88150 {
+            pending.xve_priv_xv_0 = pending.xve_priv_xv_0.or(Some(self.orig_88150));
+        }
+        if self.wrote_aspm {
+            pending.xve_aspm = pending.xve_aspm.or(Some(self.orig_aspm as u8));
+        }
+    }
+}
+
+/// Retries the same link-change command through the bounded `_nv017105` PEX
+/// sequence after a clean config-mirror shortfall. Returns the observed speed
+/// (after confirming the PEX command is idle) and whether the control-word hold
+/// restore was left pending.
+fn retry_link_speed_with_pex<R: RegisterIo>(
+    io: &mut R,
+    target: PcieSpeed,
+    delay_us: &mut impl FnMut(u32),
+) -> (Result<PcieSpeed, NvStatus>, bool) {
+    let bif = PcieBifState::new(PcieSpeed::Gen3);
+    let (result, hold_pending) = bif.force_link_speed_with_pex_tracked(io, target, delay_us);
+    let result = result.and_then(|observed| {
+        confirm_pex_idle(io)?;
+        Ok(observed)
+    });
+    (result, hold_pending)
 }
 
 /// Retries a skipped partial-promotion recovery retrain back to `target_before` after the
@@ -1377,45 +1405,53 @@ fn retry_recovery_retrain_to_before<R: RegisterIo>(
     let orig_8b8c0 = read_valid_bar0(io, NV_XP_DL_MGR_0)?;
     let orig_88150 = read_valid_bar0(io, NV_XVE_PRIV_XV_0)?;
     let mut temp_xp = TempXpControls::disable_aspm(io, lcs, orig_88150, orig_8b8c0)?;
+    let mut pex_attempted = false;
     let res = (|| -> Result<(), NvStatus> {
         temp_xp.enable_xp_overrides(io)?;
         let cfg0 = read_valid_bar0(io, NV_XP_PL_LINK_CONFIG_0)?;
         let orig_width_bits = pending.recovery_cfg0_width.unwrap_or(cfg0 & 0x0070_0000);
-        let mirror = (|| -> Result<(), NvStatus> {
-            let recovered = run_pascal_xp_link_change_attempts(
-                io,
-                target_before,
-                orig_width_bits,
-                1,
-                None,
-                delay_us,
-            )?;
-            restore_xp_cfg0_rate_idle(io, recovered, orig_width_bits, delay_us)?;
-            if recovered != target_before {
-                return Err(NvStatus(0x65));
-            }
-            Ok(())
-        })();
-        if mirror.is_ok() {
+        let recovered = run_pascal_xp_link_change_attempts(
+            io,
+            target_before,
+            orig_width_bits,
+            1,
+            None,
+            delay_us,
+        )?;
+        restore_xp_cfg0_rate_idle(io, recovered, orig_width_bits, delay_us)?;
+        if recovered == target_before {
             return Ok(());
         }
-        if pending.pex_fallback {
-            let bif = PcieBifState::new(PcieSpeed::Gen3);
-            let (pex_result, hold_pending) =
-                bif.force_link_speed_with_pex_tracked(io, target_before, &mut delay_us);
-            pending.pex_hold_written |= hold_pending;
-            let observed = pex_result?;
-            confirm_pex_idle(io)?;
-            restore_xp_cfg0_rate_idle(io, observed, orig_width_bits, delay_us)?;
-            if observed != target_before {
-                return Err(NvStatus(0x65));
-            }
-            return Ok(());
+        // Recovery retries the same link-change command through the bounded
+        // PEX sequence only after a clean mirror shortfall (settled below the
+        // baseline). An overshoot or an unrelated mirror error is not retried.
+        if recovered > target_before || !pending.pex_fallback {
+            return Err(NvStatus(0x65));
         }
-        mirror
+        pex_attempted = true;
+        let (pex_result, hold_pending) =
+            retry_link_speed_with_pex(io, target_before, &mut delay_us);
+        pending.pex_hold_written |= hold_pending;
+        let observed = pex_result?;
+        restore_xp_cfg0_rate_idle(io, observed, orig_width_bits, delay_us)?;
+        if observed != target_before {
+            return Err(NvStatus(0x65));
+        }
+        Ok(())
     })();
+    if pex_attempted {
+        temp_xp.wrote_8b8c0 = true;
+    }
+    let pex_busy = pex_attempted && confirm_pex_idle(io).is_err();
     let mut cleanup_err: Option<NvStatus> = None;
-    let temp_restored_hold = temp_xp.restore(io, &mut cleanup_err, Some(pending));
+    let mut temp_restored_hold = false;
+    if pex_busy {
+        // Do not write XP controls while a PEX command may still be active;
+        // defer the restore obligations to the next open.
+        temp_xp.record_pending(pending);
+    } else {
+        temp_restored_hold = temp_xp.restore(io, &mut cleanup_err, Some(pending));
+    }
     if temp_restored_hold {
         pending.pex_hold_written = false;
     }
@@ -1645,21 +1681,18 @@ fn trigger_pascal_xp_link_change<R: RegisterIo>(
             Some(&mut programmed_cfg0_width),
             delay_us,
         )?;
-        if after == target {
+        if after >= target {
             return Ok((before, after));
         }
         if pex_fallback {
-            // The config-mirror retrain left the link below the requested
-            // generation. On Pascal the PEX link-training command (`_nv017105`)
-            // is what actually switches the PHY; a completed shortfall is
-            // returned as the observed speed instead of being rolled back.
+            // The config-mirror retrain settled below the requested generation.
+            // Retry the same link-change command through the bounded `_nv017105`
+            // sequence; a completed shortfall is returned as the observed speed
+            // instead of being rolled back.
             pex_attempted = true;
-            let bif = PcieBifState::new(PcieSpeed::Gen3);
-            let (pex_result, hold_pending) =
-                bif.force_link_speed_with_pex_tracked(io, target, &mut delay_us);
+            let (pex_result, hold_pending) = retry_link_speed_with_pex(io, target, &mut delay_us);
             pex_hold_pending = hold_pending;
             let observed = pex_result?;
-            confirm_pex_idle(io)?;
             return Ok((before, observed));
         }
         Err(NvStatus(0xffff))
@@ -1770,7 +1803,17 @@ fn trigger_pascal_xp_link_change<R: RegisterIo>(
             }
         }
     }
-    let temp_restored_hold = temp_xp.restore(io, &mut cleanup_err, pending_restore.as_deref_mut());
+    let pex_busy = pex_busy_status.is_some();
+    let mut temp_restored_hold = false;
+    if pex_busy {
+        // A still-busy PEX command makes XP control writes unsafe; record the
+        // temporary-control restore obligations instead of writing them now.
+        if let Some(pending) = pending_restore.as_deref_mut() {
+            temp_xp.record_pending(pending);
+        }
+    } else {
+        temp_restored_hold = temp_xp.restore(io, &mut cleanup_err, pending_restore.as_deref_mut());
+    }
     if pex_hold_pending && temp_restored_hold {
         // Temporary-control cleanup wrote the original 0x8b8c0 word, which clears
         // the hold bit the PEX helper failed to restore.
@@ -1879,9 +1922,10 @@ pub fn apply_legacy_bif_link_speed_with_upstream_and_pending<R: RegisterIo>(
 }
 
 /// Like [`apply_legacy_bif_link_speed_with_upstream_and_pending`], with an explicit Pascal
-/// PEX fallback flag for the automatic `force_pcie_gen=0` Maxwell/Pascal path. When
-/// `pex_fallback` is set and the config-mirror retrain leaves the link below the resolved
-/// target, the PEX link-training command is attempted before treating training as failed.
+/// retry flag for the automatic `force_pcie_gen=0` Maxwell/Pascal path. When
+/// `pex_fallback` is set and the config-mirror retrain settles below the resolved target,
+/// the same link-change command is retried through the bounded `_nv017105` sequence
+/// before treating training as failed.
 #[allow(clippy::too_many_arguments)]
 pub fn apply_legacy_bif_link_speed_with_upstream_and_pending_pex<R: RegisterIo>(
     chip: LegacyBifChip,
@@ -1974,28 +2018,14 @@ pub fn apply_legacy_bif_pcie_gen_override_with_upstream_and_pending<R: RegisterI
     upstream_raw: u32,
     upstream_port: Option<UpstreamPortId>,
     get_upstream_tls: impl FnOnce() -> i32,
-    mut set_upstream_tls: impl FnMut(u32) -> i32,
-    mut pending_restore: Option<&mut PendingLegacyPcieRestore>,
+    set_upstream_tls: impl FnMut(u32) -> i32,
+    pending_restore: Option<&mut PendingLegacyPcieRestore>,
     io: &mut R,
-    mut delay_us: impl FnMut(u32),
+    delay_us: impl FnMut(u32),
 ) -> Result<Option<(PcieSpeed, PcieSpeed, PcieSpeed)>, LegacyBifError> {
-    flush_pending_restore(
-        &mut pending_restore,
-        io,
-        upstream_port,
-        &mut set_upstream_tls,
-        &mut delay_us,
-    )?;
-    let Some(requested) = PcieSpeed::from_u32(req_gen) else {
-        return Ok(None);
-    };
-    if requested < PcieSpeed::Gen2 {
-        return Ok(None);
-    }
-    let cap = requested.min(PcieSpeed::Gen3);
-    apply_legacy_bif_link_speed_inner(
+    apply_legacy_bif_pcie_gen_override_with_upstream_and_pending_pex(
         chip,
-        Some(cap),
+        req_gen,
         upstream_raw,
         upstream_port,
         get_upstream_tls,
@@ -2007,11 +2037,12 @@ pub fn apply_legacy_bif_pcie_gen_override_with_upstream_and_pending<R: RegisterI
     )
 }
 
-/// Like [`apply_legacy_bif_pcie_gen_override_with_upstream_and_pending`], with an explicit
-/// Pascal PEX fallback flag. When `pex_fallback` is set and the config-mirror retrain leaves
-/// the link below the requested generation, the PEX link-training command (`_nv017105`) is
-/// attempted before treating the retrain as failed; a completed shortfall is returned as the
-/// observed generation and PEX cleanup obligations are recorded in `pending_restore`.
+/// Like [`apply_legacy_bif_pcie_gen_override_with_upstream`], with an explicit Pascal
+/// retry flag. When `pex_fallback` is set and the config-mirror retrain settles below the
+/// requested generation, the same link-change command is retried through the bounded
+/// `_nv017105` sequence before treating the retrain as failed; a completed shortfall is
+/// returned as the observed generation and PEX cleanup obligations are recorded in
+/// `pending_restore`.
 #[allow(clippy::too_many_arguments)]
 pub fn apply_legacy_bif_pcie_gen_override_with_upstream_and_pending_pex<R: RegisterIo>(
     chip: LegacyBifChip,
@@ -2773,7 +2804,7 @@ impl PcieBifState {
     /// before touching the link again; the restore failure is returned even when the
     /// link operation also failed.
     ///
-    /// Deliberately omitted from the full `_nv017105` sequence (stock divergence SD-64):
+    /// Deliberately omitted from the full `_nv017105` sequence (stock divergence SD-3320):
     /// the `NV_XVE_PRIV_XV_0` bits 7/8 force-and-restore (the controls are already set on
     /// this board and the helper has no BIF policy callbacks to restore them) and the
     /// `0x137450 = 3` write when `gpu_4de5` is present.
@@ -10972,6 +11003,7 @@ mod legacy_pex_tests {
         triggers_with_hold: u32,
         triggers_without_hold: u32,
         lcs2_writes: u32,
+        priv_xv_0_writes_while_pex_busy: u32,
     }
 
     impl LegacyPexMock {
@@ -11020,6 +11052,7 @@ mod legacy_pex_tests {
                 triggers_with_hold: 0,
                 triggers_without_hold: 0,
                 lcs2_writes: 0,
+                priv_xv_0_writes_while_pex_busy: 0,
             }
         }
 
@@ -11052,6 +11085,9 @@ mod legacy_pex_tests {
         fn write32(&mut self, offset: u32, value: u32) -> Result<(), NvStatus> {
             if offset == NV_XVE_LINK_CONTROL_STATUS_2 {
                 self.lcs2_writes += 1;
+            }
+            if offset == NV_XVE_PRIV_XV_0 && (self.regs[9] & 0x1f) != 0 {
+                self.priv_xv_0_writes_while_pex_busy += 1;
             }
             if offset == NV_XVE_LINK_SPEED_CONTROL && (value & 4) == 0 {
                 if self.pex_trigger_seen {
@@ -11277,22 +11313,43 @@ mod legacy_pex_tests {
     }
 
     #[test]
-    fn pending_pex_recovery_uses_pex_when_the_mirror_does_not_move_the_link() {
+    fn pending_pex_recovery_uses_pex_after_a_clean_mirror_shortfall() {
+        let mut pending = PendingLegacyPcieRestore {
+            recovery_retrain_to: Some(PcieSpeed::Gen3),
+            pex_fallback: true,
+            ..Default::default()
+        };
+        let mut io = LegacyPexMock::new(3, 2); // mirror stops at Gen2, PEX reaches Gen3
+
+        let res = pending.try_restore_with_upstream(&mut io, None, |_| 0, |_| {});
+        assert_eq!(res, Ok(()));
+        assert_eq!(io.speed(), PcieSpeed::Gen3);
+        assert_eq!(io.xp_triggers, 1, "recovery ran one mirror retrain");
+        assert!(io.pex_triggers >= 1, "clean shortfall retried through PEX");
+        assert!(pending.is_empty());
+        assert!(pending.recovery_retrain_to.is_none());
+        assert!(!pending.pex_fallback);
+    }
+
+    #[test]
+    fn pending_recovery_does_not_retry_pex_on_overshoot() {
         let mut pending = PendingLegacyPcieRestore {
             recovery_retrain_to: Some(PcieSpeed::Gen1),
             pex_fallback: true,
             ..Default::default()
         };
-        let mut io = LegacyPexMock::new(1, 0); // PEX reaches Gen1; mirror inert at Gen3
+        let mut io = LegacyPexMock::new(1, 0); // mirror inert at Gen3, above the Gen1 baseline
         io.regs[0] = (16 << 20) | (3 << 16);
 
         let res = pending.try_restore_with_upstream(&mut io, None, |_| 0, |_| {});
-        assert_eq!(res, Ok(()));
-        assert_eq!(io.speed(), PcieSpeed::Gen1);
-        assert!(io.pex_triggers >= 1, "deferred recovery used PEX");
-        assert!(pending.is_empty());
-        assert!(pending.recovery_retrain_to.is_none());
-        assert!(!pending.pex_fallback);
+        assert_eq!(res, Err(NvStatus(0x65)));
+        assert_eq!(
+            io.pex_triggers, 0,
+            "overshoot must not start PEX retraining"
+        );
+        assert_eq!(io.speed(), PcieSpeed::Gen3);
+        assert_eq!(pending.recovery_retrain_to, Some(PcieSpeed::Gen1));
+        assert!(pending.pex_fallback);
     }
 
     #[test]
@@ -11352,11 +11409,19 @@ mod legacy_pex_tests {
         assert_eq!(set_calls.get(), 1, "upstream TLS restored while PEX busy");
         assert_eq!(io.lcs2_writes, 1, "endpoint target restored while PEX busy");
         assert_eq!(io.xp_triggers, 11, "recovery XP retrain ran while PEX busy");
+        assert_eq!(
+            io.priv_xv_0_writes_while_pex_busy, 0,
+            "temporary XP controls restored while PEX busy"
+        );
         assert!(io.regs[9] & 0x1f != 0, "mock PEX command is still busy");
         assert!(pending.pex_fallback, "PEX obligation retained");
         assert_eq!(pending.recovery_retrain_to, Some(PcieSpeed::Gen1));
         assert!(pending.upstream_tls.is_some(), "upstream target retained");
         assert!(pending.xve_lcs2.is_some(), "endpoint target retained");
+        assert!(
+            pending.xp_dl_mgr_0.is_some() && pending.xve_priv_xv_0.is_some(),
+            "temporary XP control obligations retained while PEX busy"
+        );
         assert_eq!(
             pending.prereq_cfg0_rate, None,
             "recovery_retrain_to owns CFG0 rate restoration; no stale rate recorded"
@@ -11377,6 +11442,29 @@ mod legacy_pex_tests {
             "CFG0 rate follows the recovered Gen1 baseline"
         );
         assert!(pending.is_empty());
+    }
+
+    #[test]
+    fn pending_pex_recovery_defers_temp_controls_while_pex_busy() {
+        let mut pending = PendingLegacyPcieRestore {
+            recovery_retrain_to: Some(PcieSpeed::Gen3),
+            pex_fallback: true,
+            ..Default::default()
+        };
+        let mut io = LegacyPexMock::new(3, 2);
+        io.keep_pex_busy = true;
+
+        let res = pending.try_restore_with_upstream(&mut io, None, |_| 0, |_| {});
+        assert_eq!(res, Err(NvStatus(0x65)));
+        assert!(io.pex_triggers >= 1, "clean shortfall retried through PEX");
+        assert_eq!(
+            io.priv_xv_0_writes_while_pex_busy, 0,
+            "temporary XP controls restored while PEX busy"
+        );
+        assert_eq!(pending.recovery_retrain_to, Some(PcieSpeed::Gen3));
+        assert!(pending.pex_fallback);
+        assert!(pending.xp_dl_mgr_0.is_some());
+        assert!(pending.xve_priv_xv_0.is_some());
     }
 
     /// Saved-word restoration mock: the first two control-word writes (the

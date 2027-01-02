@@ -2098,6 +2098,8 @@ impl LockedGpuRegisters {
     pub(crate) fn retained_idle_pcie_gen(
         &self,
     ) -> Option<nv_rs_core::gpu::pcie_bif::PcieSpeed> {
+        // SAFETY: the locked register guard holds a live GPU lease and serializes
+        // access to the cell; `raw` remains valid for the guard's lifetime.
         unsafe {
             (*self.registers.gpu.raw.as_ptr())
                 .retained_idle_pcie_gen
@@ -2108,6 +2110,9 @@ impl LockedGpuRegisters {
         &mut self,
         speed: nv_rs_core::gpu::pcie_bif::PcieSpeed,
     ) {
+        // SAFETY: the locked register guard holds a live GPU lease and serializes
+        // this update; the cell and the durable recovery owner stay valid for the
+        // guard's lifetime.
         unsafe {
             let gpu = self.registers.gpu.raw.as_ptr();
             (*gpu).retained_idle_pcie_gen.set(Some(speed));
@@ -2115,6 +2120,9 @@ impl LockedGpuRegisters {
         }
     }
     pub(crate) fn clear_retained_idle_pcie_gen(&mut self) {
+        // SAFETY: the locked register guard holds a live GPU lease and serializes
+        // this update; the cell and the durable recovery owner stay valid for the
+        // guard's lifetime.
         unsafe {
             let gpu = self.registers.gpu.raw.as_ptr();
             (*gpu).retained_idle_pcie_gen.set(None);
@@ -4132,19 +4140,21 @@ pub unsafe extern "C" fn nv_rs_gpu_retry_gv100_p0_restore(storage: *mut KernelGp
             let bif = nv_rs_core::gpu::pcie_bif::PcieBifState::new(
                 nv_rs_core::gpu::pcie_bif::PcieSpeed::Gen3,
             );
-            let mut restored = matches!(
-                bif.transition_link_speed_with_retrain_tracked(
+            let (mut restored, clean_shortfall) = match bif
+                .transition_link_speed_with_retrain_tracked(
                     &mut io,
                     orig_speed,
                     orig_speed,
                     (*storage).architecture == 0x13,
                     |us| nv_rs_os_busy_us(us),
-                ),
-                Ok((_, after)) if after >= orig_speed
-            );
-            // GP102's config-mirror retrain alone does not move the PHY; retry
-            // the link through the Pascal PEX training command before giving up.
-            if !restored && (*storage).architecture == 0x13 {
+                ) {
+                Ok((_, after)) => (after >= orig_speed, after < orig_speed),
+                Err(_) => (false, false),
+            };
+            // Retry the same link-change command through the bounded PEX sequence
+            // only after a clean config-mirror shortfall. A failed rollback or any
+            // other transition error must not start another link change.
+            if clean_shortfall && (*storage).architecture == 0x13 {
                 restored = matches!(
                     bif.force_link_speed_with_pex(&mut io, orig_speed, |us| nv_rs_os_busy_us(us)),
                     Ok(after) if after >= orig_speed

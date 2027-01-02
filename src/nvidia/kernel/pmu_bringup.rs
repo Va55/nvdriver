@@ -6745,9 +6745,9 @@ pub(crate) fn step_idle_pcie_speed(
         )
         .map_err(|(_, prior)| prior)?;
     if pex_fallback {
-        // The config-mirror retrain alone does not move the GP102 PHY; stock's
-        // `_nv017105` PEX link-training command does (same fallback as the
-        // active-link override in adapter_start.rs).
+        // The config-mirror retrain settled away from the target; on GP102 retry
+        // the same link-change command through the bounded `_nv017105` sequence
+        // (same path as the active-link override in adapter_start.rs).
         return idle_pcie_pex_fallback(before, after, target, || {
             bif.force_link_speed_with_pex(regs, target, |us| {
                 // SAFETY: `nv_rs_os_busy_us` only busy-waits for `us` microseconds
