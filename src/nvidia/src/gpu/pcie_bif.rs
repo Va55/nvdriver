@@ -2826,7 +2826,7 @@ impl PcieBifState {
     /// Returns the speed observed after the attempt: a link that never reaches `target`
     /// is reported as the lower speed, not as an error. The XVE link-speed control word
     /// (`NV_XVE_LINK_SPEED_CONTROL` bit 2) is held for the attempt and its restore is
-    /// attempted on both success and every error path. A restore write that fails keeps the original word
+    /// deferred if PEX idle cannot be confirmed after an error. A failed restore keeps the held word
     /// (the hold bit stays visible in the register) so the next call retries clearing it
     /// before touching the link again; the restore failure is returned even when the
     /// link operation also failed.
@@ -2963,9 +2963,12 @@ impl PcieBifState {
             }
             Ok(observed)
         })();
-        // Attempt the control-word restore on every path. Its failure is the
-        // status returned even when the link operation also failed: the hold bit
-        // was not cleared and remains pending in the register.
+        // A failed command may still be active. Preserve its error and defer
+        // the hold restore until a caller confirms idle.
+        if result.is_err() && confirm_pex_idle(io).is_err() {
+            return (result, true);
+        }
+        // A failed restore takes precedence over the link operation error.
         match io.write32(NV_XVE_LINK_SPEED_CONTROL, saved) {
             Ok(()) => (result, false),
             Err(error) => (Err(error), true),
@@ -10004,7 +10007,7 @@ mod pex_tests {
             regs.inner.trigger_writes, 0,
             "no trigger for an unaccepted command"
         );
-        assert_eq!(regs.inner.link_control, 0x0064_0003);
+        assert_eq!(regs.inner.link_control, 0x0064_0003 | 4);
     }
 
     #[test]
@@ -10149,7 +10152,7 @@ mod pex_tests {
             0,
             "the still-busy command word is not rewritten to the observed speed"
         );
-        assert_eq!(regs.link_control, 0x0064_0003);
+        assert_eq!(regs.link_control, 0x0064_0003 | 4);
     }
 
     #[test]
@@ -10162,7 +10165,7 @@ mod pex_tests {
             fail_writes: &[2],
             speed_writes: 0,
             fail_pex_read: true,
-            allowed_pex_reads: 1,
+            allowed_pex_reads: 3,
         };
         assert_eq!(
             bif.force_link_speed_with_pex(&mut regs, PcieSpeed::Gen1, |_| {}),
@@ -10882,12 +10885,11 @@ mod pex_tests {
             triggered: false,
             completion_word: 16 << 20,
         };
-        assert_eq!(
-            bif.force_link_speed_with_pex(&mut regs, PcieSpeed::Gen3, |_| {}),
-            Err(PEX_LINK_TRAIN_TIMEOUT),
-            "busy completion reports timeout, not invalid-speed 0x56"
-        );
-        assert_eq!(regs.link_control, 0x0064_0003, "hold restored on timeout");
+        let (result, hold_pending) =
+            bif.force_link_speed_with_pex_tracked(&mut regs, PcieSpeed::Gen3, |_| {});
+        assert_eq!(result, Err(PEX_LINK_TRAIN_TIMEOUT));
+        assert!(hold_pending);
+        assert_eq!(regs.link_control, 0x0064_0003 | 4, "hold stays set while busy");
     }
 
     #[test]
@@ -11686,6 +11688,8 @@ mod legacy_pex_tests {
         );
         assert!(io.regs[9] & 0x1f != 0, "mock PEX command is still busy");
         assert!(pending.pex_fallback, "PEX obligation retained");
+        assert!(pending.pex_hold_written);
+        assert_eq!(io.regs[7] & 4, 4);
         assert_eq!(pending.recovery_retrain_to, Some(PcieSpeed::Gen1));
         assert!(pending.upstream_tls.is_some(), "upstream target retained");
         assert!(pending.xve_lcs2.is_some(), "endpoint target retained");
